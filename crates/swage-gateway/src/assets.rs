@@ -186,7 +186,7 @@ mod tests {
 
     #[tokio::test]
     async fn escaped_font_path_serves_embedded_font() {
-        let response = serve_embedded_path("/fonts/HankenGrotesk%5Bwght%5D.ttf", TestAssets::get);
+        let response = serve_embedded_path("/fonts/Geist%5Bwght%5D.ttf", TestAssets::get);
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "font/ttf");
@@ -195,7 +195,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             body.as_ref(),
-            include_bytes!("../../../frontend/public/fonts/HankenGrotesk[wght].ttf")
+            include_bytes!("../../../frontend/public/fonts/Geist[wght].ttf")
         );
     }
 

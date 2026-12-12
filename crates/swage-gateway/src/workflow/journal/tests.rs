@@ -7,16 +7,13 @@ use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, WorkflowAgentCallDispatch, WorkflowBudget, WorkflowCallUsage,
     WorkflowRunDetailResponse, WorkflowRunEnding, WorkflowUsageUnavailableReason,
 };
-use swage_storage::{
-    ProviderRoundStore, SessionStore, SqliteStorage, TopicStore, TurnState, TurnStore,
-    WorkflowStore,
-};
+use swage_storage::{ProviderRoundStore, SessionStore, SqliteStorage, TopicStore, WorkflowStore};
 use swage_workflow::{AgentCallResult, journal_args_hash};
 use tokio::sync::{Notify, oneshot};
 
 use super::*;
 use crate::error::{Json, Path};
-use crate::workflow::agent_call::{BARE_WORKFLOW_AGENT_ID, attempt_cause_for};
+use crate::workflow::agent_call::attempt_cause_for;
 use crate::workflow::ending::{terminal_account_from_journal, worker_account};
 use crate::workflow::run_projection::get_run;
 use crate::workflow::staged_pauses::workflow_test_hook;
@@ -25,8 +22,8 @@ use crate::workflow::test_support::{
     GatedRoundProvider, ScriptedRecordingProvider, WorkflowTestApi, dispatch_attempt,
     journalled_agent_call, only_agent_call, scripted_text_output, send_worker_call,
     spawn_worker_call_host, stored_worker_liveness, wait_for_open_worker_round, wait_for_run_state,
-    wait_for_terminal, worker_call_record_fixture, worker_call_request, workflow_journey,
-    workflow_test_config,
+    wait_for_terminal, worker_call_record_fixture, worker_call_request, worker_turn,
+    workflow_journey, workflow_test_config,
 };
 
 struct ParkedFirstDeltaProvider {
@@ -115,39 +112,6 @@ impl swage_provider::LlmProvider for ParkedFirstDeltaProvider {
             ])),
         )
     }
-}
-
-/// A worker turn standing in for one attempt of a call: its own session,
-/// thread, and turn, so the provider rounds hang off a real row.
-async fn worker_turn(storage: &SqliteStorage, topic_id: Uuid, input: &str) -> Uuid {
-    let session = storage
-        .create_session(swage_storage::NewSession {
-            agent_id: BARE_WORKFLOW_AGENT_ID.into(),
-            metadata: Some(serde_json::json!({})),
-            ..swage_storage::fixtures::new_session(topic_id)
-        })
-        .await
-        .expect("worker session");
-    let thread = swage_storage::store::ThreadStore::create(
-        storage,
-        swage_storage::NewThread {
-            session_id: session.id,
-            agent_id: BARE_WORKFLOW_AGENT_ID.into(),
-        },
-    )
-    .await
-    .expect("worker thread");
-    storage
-        .create_turn(swage_storage::NewTurn {
-            thread_id: thread.id,
-            agent_id: BARE_WORKFLOW_AGENT_ID.into(),
-            state: TurnState::Processing,
-            user_input: Some(input.into()),
-            parent_turn_id: None,
-        })
-        .await
-        .expect("worker turn")
-        .id
 }
 
 async fn open_round(storage: &SqliteStorage, turn_id: Uuid, round: i64) {
@@ -548,9 +512,16 @@ async fn a_worker_that_failed_before_sending_has_zero_recorded_spend() {
     let (storage, state, run) = worker_call_record_fixture(provider).await;
     let (run_id, entry_id) = journalled_agent_call(&storage, run.topic_id).await;
     let journal = storage.list_workflow_journal(run_id).await.unwrap();
-    let turns_spend = failed_worker_spend(storage.as_ref(), &journal[0]).await;
+    let turns_spend =
+        worker_call_spend(storage.as_ref(), &journal[0], &AttemptAdmission::default()).await;
     state
-        .fail_workflow_worker(entry_id, "could not set up worker", None, None, turns_spend)
+        .fail_workflow_worker(
+            entry_id,
+            "could not set up worker",
+            None,
+            None,
+            &turns_spend,
+        )
         .await
         .unwrap();
 

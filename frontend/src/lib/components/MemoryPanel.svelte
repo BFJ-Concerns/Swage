@@ -1,4 +1,5 @@
 <script lang="ts">
+  import "./settings/catalogue.css";
   import { getConversation, getThread } from "../api/conversations";
   import { getMemoryPage, instructCurator, listMemoryPages } from "../api/memory";
   import type { MemoryInstructionResponse } from "../protocol/MemoryInstructionResponse";
@@ -224,114 +225,170 @@
 
 <section class="memory" aria-label="Memory">
   {#if error}
-    <p class="error" role="alert">{error}</p>
+    <p class="notice error" role="alert"><span>{error}</span></p>
   {/if}
 
-  <div class="pages">
-    {#if loading}
-      <p class="note">Loading memory…</p>
-    {:else if empty}
-      <p class="note">No memory pages yet. The curator writes them from your conversations.</p>
-    {:else}
-      {#each groups as group (group.topicId ?? "general")}
-        {#if group.pages.length > 0 || group.error}
-          <div class="scope" role="list" aria-label={`${group.label} memory pages`}>
-            <p class="scope-label">{group.label}</p>
-            {#if group.error}<p class="note" role="alert">{group.error}</p>{/if}
-            {#each group.pages as page (page.reference)}
-              {@const selected = opened?.topicId === group.topicId && opened?.page.reference === page.reference}
-              <button
-                type="button"
-                class:selected
-                aria-pressed={selected}
-                onclick={() => void openPage(group.topicId, page.reference)}
-              >
-                <span class="reference">{page.reference}</span>
-                {#if page.summary}<span class="summary">{page.summary}</span>{/if}
-              </button>
-            {/each}
-          </div>
-        {/if}
-      {/each}
-    {/if}
-  </div>
-
-  <div class="detail">
-    {#if opened}
-      <article class="page" aria-label={`Memory page ${opened.page.reference}`}>
-        <header>
-          <code>{opened.page.reference}</code>
-          {#if opened.page.summary}<p class="summary">{opened.page.summary}</p>{/if}
-        </header>
-        <pre>{#each bodyParts as part}{#if part.source}<a href={sourcePath(part.source)}>{sourceLabels[sourceThreadKey(part.source)]?.[part.source.position] ?? part.text}</a>{:else}{part.text}{/if}{/each}</pre>
-      </article>
-    {/if}
-
-    <form class="curator" onsubmit={(event) => { event.preventDefault(); void send(); }}>
-      <p class="scope-label">Tell the curator what to change</p>
-      <select aria-label="Memory to instruct about" bind:value={instructionScope}>
-        <option value="">General memory</option>
-        {#each topics as topic (topic.id)}
-          <option value={topic.id}>{topic.name}</option>
+  <div class="catalogue">
+    <div class="pages">
+      {#if loading}
+        <p class="catalogue-state" role="status">Loading memory…</p>
+      {:else if empty}
+        <p class="catalogue-state">Nothing is remembered yet. The curator writes memory pages from what you say in sessions.</p>
+      {:else}
+        {#each groups as group (group.topicId ?? "general")}
+          {#if group.pages.length > 0 || group.error}
+            <p class="eyebrow scope-label">{group.label}</p>
+            {#if group.error}<p class="catalogue-state error" role="alert">{group.error}</p>{/if}
+            <div class="catalogue-list" role="list" aria-label={`${group.label} memory pages`}>
+              {#each group.pages as page (page.reference)}
+                {@const selected = opened?.topicId === group.topicId && opened?.page.reference === page.reference}
+                <button
+                  type="button"
+                  aria-pressed={selected}
+                  onclick={() => void openPage(group.topicId, page.reference)}
+                >
+                  <span class="catalogue-name reference">{page.reference}</span>
+                  {#if page.summary}<span class="catalogue-about">{page.summary}</span>{/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
         {/each}
-      </select>
-      <textarea
-        aria-label="Instruction to the curator"
-        placeholder="Forget that I take Fridays off"
-        rows="3"
-        bind:value={instruction}
-      ></textarea>
-      <button type="submit" disabled={sending || !instruction.trim()}>
-        {sending ? "Curator working…" : "Send to curator"}
-      </button>
-    </form>
+      {/if}
+    </div>
 
-    {#if result}
-      <div class="result">
-        <p class="reply">{result.reply}</p>
-        {#each result.step_failure_notices ?? [] as notice}
-          <p class="reply">{notice}</p>
-        {/each}
-        {#if result.pages_changed.length === 0}
-          <p class="note">No page changed.</p>
-        {:else}
-          <div aria-label="Pages the curator changed">
-            {#each result.pages_changed as page (page.reference)}
-              <article class="page">
-                <header><code>{page.reference}</code></header>
-                <pre>{page.body}</pre>
-              </article>
-            {/each}
-          </div>
-        {/if}
-      </div>
-    {/if}
+    <div class="detail">
+      {#if opened}
+        <article class="catalogue-detail page" aria-label={`Memory page ${opened.page.reference}`}>
+          <header>
+            <div>
+              <h2 class="reference">{opened.page.reference}</h2>
+              {#if opened.page.summary}<p>{opened.page.summary}</p>{/if}
+            </div>
+          </header>
+          <pre>{#each bodyParts as part}{#if part.source}<a href={sourcePath(part.source)}>{sourceLabels[sourceThreadKey(part.source)]?.[part.source.position] ?? part.text}</a>{:else}{part.text}{/if}{/each}</pre>
+        </article>
+      {/if}
+
+      <form class="curator" onsubmit={(event) => { event.preventDefault(); void send(); }}>
+        <h2>Change what is remembered</h2>
+        <p class="lead">Say what to add, correct or forget, and the curator rewrites the pages.</p>
+        <select class="input" aria-label="Memory to instruct about" bind:value={instructionScope}>
+          <option value="">General memory</option>
+          {#each topics as topic (topic.id)}
+            <option value={topic.id}>{topic.name}</option>
+          {/each}
+        </select>
+        <textarea
+          class="input"
+          aria-label="Instruction to the curator"
+          placeholder="Forget that I take Fridays off"
+          rows="3"
+          bind:value={instruction}
+        ></textarea>
+        <button type="submit" class="btn primary reactive" disabled={sending || !instruction.trim()}>
+          {sending ? "The curator is working…" : "Send to the curator"}
+        </button>
+      </form>
+
+      {#if result}
+        <div class="result">
+          <p class="notice"><span>{result.reply}</span></p>
+          {#each result.step_failure_notices ?? [] as notice}
+            <p class="notice warning"><span>{notice}</span></p>
+          {/each}
+          {#if result.pages_changed.length === 0}
+            <p class="catalogue-state">No page changed.</p>
+          {:else}
+            <div aria-label="Pages the curator changed">
+              {#each result.pages_changed as page (page.reference)}
+                <article class="page">
+                  <header><h3 class="reference">{page.reference}</h3></header>
+                  <pre>{page.body}</pre>
+                </article>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
   </div>
 </section>
 
 <style>
-  .memory { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(20rem, 2fr); gap: 18px; align-items: start; }
-  .pages { display: flex; flex-direction: column; gap: 12px; }
-  .scope { display: flex; flex-direction: column; border: 2px solid var(--ink); }
-  .scope-label { margin: 0; padding: 8px 14px; font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; border-bottom: 1px solid var(--ink); }
-  .scope button { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 12px 14px; border: 0; border-bottom: 1px solid var(--ink); background: var(--paper); color: var(--ink); text-align: left; cursor: pointer; }
-  .scope button:last-child { border-bottom: 0; }
-  .scope button.selected { background: var(--ink); color: var(--paper); }
-  .reference, code { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
-  .summary { margin: 0; font-size: 12px; opacity: .75; }
-  .detail { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
-  .page { border: 2px solid var(--ink); padding: 18px; }
-  .page header { border-bottom: 1px solid var(--ink); padding-bottom: 10px; }
-  pre { margin: 12px 0 0; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  pre a { color: var(--ink); text-decoration: underline; }
-  .curator { display: flex; flex-direction: column; gap: 10px; border: 2px solid var(--ink); padding: 0 0 14px; }
-  .curator select, .curator textarea, .curator button { margin: 0 14px; }
-  .curator textarea { font: inherit; resize: vertical; }
-  .curator button { align-self: flex-start; padding: 8px 14px; border: 2px solid var(--ink); background: var(--ink); color: var(--paper); cursor: pointer; }
-  .curator button:disabled { opacity: .5; cursor: default; }
-  .result { display: flex; flex-direction: column; gap: 12px; }
-  .reply { margin: 0; padding: 14px; border-left: 4px solid var(--accent); }
-  .note { margin: 0; padding: 14px; border: 2px solid var(--ink); }
-  .error { grid-column: 1 / -1; margin: 0; padding: 16px; border: 2px solid var(--accent); background: var(--ink); color: var(--paper); }
-  @media (max-width: 760px) { .memory { grid-template-columns: 1fr; } }
+  .memory {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+  }
+
+  .pages,
+  .detail,
+  .result {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+    min-width: 0;
+  }
+
+  .pages {
+    gap: var(--space-2);
+  }
+
+  .scope-label:not(:first-child) {
+    margin-top: var(--space-4);
+  }
+
+  .reference {
+    font-family: var(--font-mono);
+    font-size: var(--font-body-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .page h3 {
+    padding-bottom: var(--space-2);
+    border-bottom: var(--rule);
+  }
+
+  pre {
+    margin-top: var(--space-3);
+    color: var(--ink-soft);
+    font-family: var(--font-mono);
+    font-size: var(--font-body-sm);
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  pre a {
+    color: var(--accent-text);
+    text-decoration: underline;
+  }
+
+  .curator {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+    padding-top: var(--space-4);
+    border-top: var(--border);
+  }
+
+  .detail > .curator:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .curator h2 {
+    font-size: var(--font-body-md);
+    font-weight: 600;
+  }
+
+  .lead {
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
+  }
+
+  .curator textarea {
+    resize: vertical;
+  }
 </style>

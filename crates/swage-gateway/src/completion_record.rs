@@ -52,6 +52,7 @@ use crate::secret::SecretManager;
 
 /// Wraps a provider so that every completion made through it is recorded.
 pub struct RecordingProvider {
+    provider_id: Option<String>,
     inner: Arc<dyn LlmProvider>,
     recorder: CompletionRecorder,
     refused_reasoning: Option<RefusedReasoning>,
@@ -78,6 +79,7 @@ impl RecordingProvider {
         secret_manager: SecretManager,
     ) -> Self {
         Self {
+            provider_id: None,
             inner,
             recorder: CompletionRecorder {
                 storage,
@@ -85,6 +87,12 @@ impl RecordingProvider {
             },
             refused_reasoning: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_provider_id(mut self, provider_id: &str) -> Self {
+        self.provider_id = Some(provider_id.to_owned());
+        self
     }
 
     /// Record, beside each completion, the reasoning steps supplied that
@@ -137,6 +145,9 @@ struct CompletionAccount {
     max_tokens: Option<u32>,
     started: Instant,
     content: String,
+    /// Reply text the stream is holding back, which a completion cut short
+    /// keeps as the end of its content.
+    held_text: swage_core::ReportedHeldText,
     reasoning: String,
     tool_calls: Vec<Value>,
     finish_reason: Option<FinishReason>,
@@ -170,6 +181,7 @@ impl CompletionAccount {
             max_tokens,
             started: Instant::now(),
             content: String::new(),
+            held_text: swage_core::ReportedHeldText::default(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
             finish_reason: None,
@@ -228,8 +240,11 @@ impl CompletionAccount {
     }
 
     fn take_chunk(&mut self, chunk: &StreamChunk) {
+        self.held_text.follow(chunk);
         match chunk {
             StreamChunk::Delta { content } => self.content.push_str(content),
+            // Followed above, and counted only if the stream is cut short.
+            StreamChunk::HeldReplyText { .. } => {}
             StreamChunk::Reasoning { content, .. } => self.reasoning.push_str(content),
             StreamChunk::Usage(usage) => {
                 *self.input_tokens.get_or_insert(0) += usage.input_tokens;
@@ -238,10 +253,15 @@ impl CompletionAccount {
             StreamChunk::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason.clone().unwrap_or(FinishReason::Unknown));
             }
+            StreamChunk::ProviderCallStopped { message, sent } => {
+                if !sent {
+                    self.sent_request = None;
+                }
+                self.error = Some(message.clone());
+            }
             StreamChunk::Error { message }
             | StreamChunk::ProviderClientUnavailable { message }
-            | StreamChunk::ProviderRedirected { message }
-            | StreamChunk::ProviderCallStopped { message, .. } => {
+            | StreamChunk::ProviderRedirected { message } => {
                 self.error = Some(message.clone());
             }
             StreamChunk::ProviderAnomaly { message } => {
@@ -262,6 +282,8 @@ impl CompletionAccount {
             StreamChunk::ProviderRequestSent { request, .. } => {
                 self.sent_request = Some(request.clone());
             }
+            // The failure that follows it is what the record keeps.
+            StreamChunk::ProviderRequestNotSent | StreamChunk::ProviderRequestHeld(_) => {}
             // A one-off completion has no later request to send it back on.
             StreamChunk::NativeReasoning(_)
             | StreamChunk::ProviderAttempt(_)
@@ -397,33 +419,59 @@ impl CompletionRecorder {
             })
             .ok();
         let id = Uuid::new_v4();
+        // The completion and what its request left out are one account: both
+        // are written, or neither is.
         let left_out = account.left_out_event(id);
-        let event = account.event(id, secret_values.as_deref(), duration_ms);
-        if let Err(error) = self.storage.create_audit_event(event).await {
+        let events = std::iter::once(account.event(id, secret_values.as_deref(), duration_ms))
+            .chain(left_out)
+            .collect();
+        if let Err(error) = self.storage.create_audit_events(events).await {
             tracing::warn!(%error, "failed to record a completion in the audit record");
-        }
-        if let Some(left_out) = left_out
-            && let Err(error) = self.storage.create_audit_event(left_out).await
-        {
-            tracing::warn!(%error, "failed to record supplied reasoning left out of a request");
         }
     }
 
     /// Record on a task of its own, so that neither a caller that stops
-    /// waiting nor a stream dropped mid-read loses the record.
+    /// waiting nor a stream dropped mid-read loses the record; the
+    /// gateway's stop waits for it ([`completion_records_written`]).
     fn record_detached(&self, account: CompletionAccount) {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let duration_ms =
                     u64::try_from(account.started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let recorder = self.clone();
-                handle.spawn(async move { recorder.record(account, duration_ms).await });
+                RECORDS_BEING_WRITTEN.spawn_on(
+                    async move { recorder.record(account, duration_ms).await },
+                    &handle,
+                );
             }
             Err(_) => tracing::warn!(
                 model = %account.model,
                 "completion dropped outside a runtime was not recorded"
             ),
         }
+    }
+}
+
+/// The completion records being written on tasks of their own. The
+/// adapters that write them are built before the gateway's state exists,
+/// and one gateway runs in a process, so the set is the process's.
+static RECORDS_BEING_WRITTEN: std::sync::LazyLock<tokio_util::task::TaskTracker> =
+    std::sync::LazyLock::new(tokio_util::task::TaskTracker::new);
+
+/// Wait, for at most `within`, until every completion record already being
+/// written has been written, so a gateway that stops just after a
+/// completion ends keeps its record.
+pub(crate) async fn completion_records_written(within: std::time::Duration) {
+    let written = async {
+        while !RECORDS_BEING_WRITTEN.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    if tokio::time::timeout(within, written).await.is_err() {
+        tracing::warn!(
+            pending = RECORDS_BEING_WRITTEN.len(),
+            "the gateway stopped before every completion record was written"
+        );
     }
 }
 
@@ -454,6 +502,11 @@ impl Drop for PendingCompletion {
             // A stream its reader stops reading after `Done` has still ended;
             // one dropped before then was cut short.
             account.interrupted = account.finish_reason.is_none() && account.error.is_none();
+            if account.interrupted {
+                // What the stream still held is the reply's as far as
+                // anything said before its reader stopped.
+                account.content.push_str(account.held_text.text());
+            }
         }
         self.finish();
     }
@@ -491,6 +544,12 @@ impl Stream for RecordingStream {
 impl LlmProvider for RecordingProvider {
     fn model_id(&self) -> &str {
         self.inner.model_id()
+    }
+
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.provider_id
+            .as_deref()
+            .or_else(|| self.inner.configured_provider_id())
     }
 
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
@@ -561,7 +620,12 @@ impl LlmProvider for RecordingProvider {
                     account.take_response(response);
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
-                Err(error) => account.error = Some(error.to_string()),
+                Err(error) => {
+                    if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
+                        account.sent_request = None;
+                    }
+                    account.error = Some(error.to_string());
+                }
             }
         }
         pending.finish();
@@ -608,7 +672,12 @@ impl LlmProvider for RecordingProvider {
                     account.take_tool_response(response);
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
-                Err(error) => account.error = Some(error.to_string()),
+                Err(error) => {
+                    if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
+                        account.sent_request = None;
+                    }
+                    account.error = Some(error.to_string());
+                }
             }
         }
         pending.finish();
@@ -780,6 +849,86 @@ mod tests {
         )
     }
 
+    /// A completion that ends just before the gateway stops is recorded:
+    /// the stop waits for the records still being written.
+    #[test]
+    fn a_completion_ended_just_before_the_gateway_stops_is_recorded() {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        std::thread::scope(|scope| {
+            runtime.block_on(async {
+                let backend = Arc::clone(&storage) as Arc<dyn Storage>;
+                let provider = RecordingProvider::new(
+                    Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+                        "refused",
+                        "fixture-model",
+                    )),
+                    Arc::clone(&backend),
+                    SecretManager::new(backend),
+                );
+                // The store is busy as the completion ends, and frees only
+                // once the gateway has begun to stop, so its record is still
+                // being written then.
+                let busy = storage.db.lock().await;
+                let _ = provider.complete(request(None)).await;
+                scope.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    drop(busy);
+                });
+                completion_records_written(std::time::Duration::from_secs(10)).await;
+            });
+            runtime.shutdown_background();
+        });
+
+        let reader = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recorded = reader.block_on(async {
+            storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_kind == "completion")
+                .count()
+        });
+        assert_eq!(recorded, 1);
+    }
+
+    /// A request the provider chain refuses for naming a model no provider
+    /// serves leaves a `completion` event, as any refused call does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chain_refusing_an_unserved_model_records_the_refusal() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let backend = Arc::clone(&storage) as Arc<dyn Storage>;
+        let chain = crate::startup::build_provider_chain(
+            vec![Box::new(recording(&storage))],
+            swage_provider::retry::RetryConfig::default(),
+            &backend,
+            &SecretManager::new(Arc::clone(&backend)),
+        );
+        let unserved = CompletionRequest {
+            model: Some("elsewhere".into()),
+            ..request(None)
+        };
+        assert!(chain.complete(unserved).await.is_err());
+
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["outcome"], "failed");
+        assert!(
+            events[0].metadata["error"]
+                .as_str()
+                .unwrap()
+                .contains("no provider is configured for model 'elsewhere'"),
+            "{:?}",
+            events[0].metadata
+        );
+    }
+
     /// Detached records land on a spawned task; wait until `count` exist.
     async fn completions(storage: &SqliteStorage, count: usize) -> Vec<swage_storage::AuditEvent> {
         for _ in 0..200 {
@@ -934,6 +1083,46 @@ mod tests {
         assert_eq!(events[0].metadata["content"], "half an ");
     }
 
+    /// Reply text a stream is holding back when its reader stops is the
+    /// end of what the completion returned. A stream read to its end has
+    /// settled what it held, so its record takes only the text it sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_dropped_while_it_holds_reply_text_keeps_that_text() {
+        let holding = |storage: &Arc<SqliteStorage>| {
+            let storage = Arc::clone(storage) as Arc<dyn Storage>;
+            RecordingProvider::new(
+                Arc::new(crate::test_support::MockProvider::new(vec![
+                    StreamChunk::Delta {
+                        content: "It is ".into(),
+                    },
+                    StreamChunk::HeldReplyText {
+                        content: "<thi".into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::Stop),
+                    },
+                ])),
+                Arc::clone(&storage),
+                SecretManager::new(storage),
+            )
+        };
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let mut stream = holding(&storage).stream(request(None));
+        stream.next().await;
+        stream.next().await;
+        drop(stream);
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["outcome"], "interrupted");
+        assert_eq!(events[0].metadata["content"], "It is <thi");
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let _: Vec<StreamChunk> = holding(&storage).stream(request(None)).collect().await;
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["outcome"], "finished");
+        assert_eq!(events[0].metadata["content"], "It is ");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_registered_value_returned_inside_json_text_is_masked() {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
@@ -1063,6 +1252,10 @@ mod tests {
         let chain = crate::startup::build_provider_chain(
             vec![recorded(&storage), recorded(&storage)],
             swage_provider::retry::RetryConfig::default(),
+            &(Arc::clone(&storage) as Arc<dyn swage_storage::Storage>),
+            &crate::secret::SecretManager::new(
+                Arc::clone(&storage) as Arc<dyn swage_storage::Storage>
+            ),
         );
         let turn_id = Uuid::new_v4();
         let _: Vec<StreamChunk> = COMPLETION_ATTRIBUTION
@@ -1249,5 +1442,45 @@ mod tests {
         let event = account.event(Uuid::new_v4(), Some(&[]), 0);
         assert_eq!(event.metadata["input_tokens"], 40);
         assert_eq!(event.metadata["output_tokens"], 5);
+    }
+
+    /// A completion's record and the account of the reasoning its request
+    /// left out are written together: a write that cannot keep the one
+    /// keeps neither, so no completion stands recorded without it.
+    #[tokio::test]
+    async fn a_completion_is_never_recorded_without_the_reasoning_it_left_out() {
+        for refused in [false, true] {
+            let storage = Arc::new(crate::test_support::MockStorage::new());
+            if refused {
+                storage.fail_audit_writes_of("supplied_reasoning_left_out");
+            }
+            let shared = Arc::clone(&storage) as Arc<dyn Storage>;
+            let recorder = CompletionRecorder {
+                storage: Arc::clone(&shared),
+                secret_manager: SecretManager::new(shared),
+            };
+            let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, false);
+            account.left_out_reasoning = Some(LeftOutReasoning {
+                refused: RefusedReasoning {
+                    model: "fixture-model".into(),
+                    why: "it takes no supplied reasoning".into(),
+                },
+                messages: vec![1],
+            });
+            recorder.record(account, 1).await;
+            let kinds: Vec<String> = storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|event| event.event_kind)
+                .collect();
+            let expected: &[&str] = if refused {
+                &[]
+            } else {
+                &["completion", "supplied_reasoning_left_out"]
+            };
+            assert_eq!(kinds, expected, "refused: {refused}");
+        }
     }
 }

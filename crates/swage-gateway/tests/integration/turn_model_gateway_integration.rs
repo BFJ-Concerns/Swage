@@ -165,6 +165,7 @@ async fn turn_request_alias_uses_the_canonical_provider_model_without_reselectin
     let (base, storage, server) = start_server(Arc::clone(&provider)).await;
     let conversation: Value = reqwest::Client::new()
         .post(format!("{base}/api/conversations"))
+        .json(&json!({"selected_model_id": "default"}))
         .send()
         .await
         .unwrap()
@@ -181,8 +182,7 @@ async fn turn_request_alias_uses_the_canonical_provider_model_without_reselectin
         .await
         .unwrap()
         .unwrap();
-    // The conversation keeps the default it started on; the turn's own
-    // model does not replace it.
+    // A turn override leaves the conversation's explicit selection in force.
     assert_eq!(session.selected_model_id.as_deref(), Some("default"));
     let snapshot: Value = serde_json::from_str(
         &storage

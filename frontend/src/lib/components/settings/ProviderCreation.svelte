@@ -1,4 +1,10 @@
+<!--
+  Adding a provider: choose its kind, and for a kind with no address of its
+  own, say where it is. The provider then appears in the list, open, ready
+  for its key.
+-->
 <script lang="ts">
+  import Icon from "../Icon.svelte";
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { ProviderProtocol } from "../../types";
 
@@ -17,9 +23,11 @@
     // the reason it cannot be added, or null once it is.
     onconnect: (kind: ProviderKindDefinition, draft: EndpointDraft) => string | null;
     onclearerror: () => void;
+    /** Whether any provider exists yet: with none, adding the first is the page's one job. */
+    hasProviders: boolean;
   }
 
-  let { kinds, adapters, onpick, onconnect, onclearerror }: Props = $props();
+  let { kinds, adapters, onpick, onconnect, onclearerror, hasProviders }: Props = $props();
   let adding = $state(false);
   let endpoint = $state<{ kind: ProviderKindDefinition; draft: EndpointDraft } | null>(null);
   let connectError = $state<string | null>(null);
@@ -62,79 +70,138 @@
   }
 </script>
 
-<div class="field">
-  <div class="key">
-    Add provider
-    <small>Pick a kind. Swage generates the internal config key.</small>
-  </div>
-  <div class="val val-stack">
-    {#if !adding}
-      <div class="opt-row">
-        <button type="button" class="opt opt-anchor" onclick={toggle}>
-          <span class="anchor-mark" aria-hidden="true">+</span><span>Add provider</span>
-        </button>
+<div class="creation">
+  {#if !adding}
+    <button type="button" class="btn" class:primary={!hasProviders} class:reactive={!hasProviders} onclick={toggle}>
+      <Icon name="plus" size={0.8} /><span>Add provider</span>
+    </button>
+  {:else}
+    <div class="kinds float" role="group" aria-label="Kind of provider">
+      <div class="kinds-head">
+        <h3>What kind of provider?</h3>
+        <button type="button" class="btn small quiet" onclick={toggle}>Cancel</button>
       </div>
-    {:else}
-      <div class="opt-row add-row">
+      <ul>
         {#each kinds as kind (kind.id)}
-          <button type="button" class="opt opt-pick" class:active={endpoint?.kind.id === kind.id} onclick={() => pick(kind)}>
-            <span class="pick-mark" aria-hidden="true">+</span><span>{kind.label}<small class="kind-guidance">{kind.description}</small></span>
-          </button>
+          <li>
+            <button type="button" class="kind reactive" aria-pressed={endpoint?.kind.id === kind.id} onclick={() => pick(kind)}>
+              <span class="kind-name">{kind.label}</span>
+              <span class="kind-guidance">{kind.description}</span>
+            </button>
+          </li>
         {/each}
-        <button type="button" class="opt opt-cancel" onclick={toggle}><span aria-hidden="true">×</span><span>Cancel</span></button>
-      </div>
+      </ul>
       {#if endpoint}
-        <div class="search-row compatible-form">
-          <div class="compatible-field">
-            <label class="key" for="compatible-name">Provider name</label>
-            <input id="compatible-name" type="text" class="text search" bind:value={endpoint.draft.name} placeholder={placeholders[endpoint.kind.id]?.name} autocomplete="off" />
-          </div>
+        <form class="endpoint" onsubmit={(event) => { event.preventDefault(); connect(); }}>
+          <label class="stack" for="compatible-name">
+            <span>Provider name</span>
+            <input id="compatible-name" type="text" class="input" bind:value={endpoint.draft.name} placeholder={placeholders[endpoint.kind.id]?.name} autocomplete="off" />
+          </label>
           {#if endpoint.kind.id === "Plugin"}
-            <div class="compatible-field">
-              <label class="key" for="compatible-adapter">{settingsLabels["providers.*.adapter"]}</label>
-              <select id="compatible-adapter" class="text" value={endpoint.draft.adapter} onchange={(event) => { if (endpoint) endpoint.draft.adapter = event.currentTarget.value; connectError = null; }} aria-describedby="compatible-adapter-help">
+            <label class="stack" for="compatible-adapter">
+              <span>{settingsLabels["providers.*.adapter"]}</span>
+              <select id="compatible-adapter" class="input" value={endpoint.draft.adapter} onchange={(event) => { if (endpoint) endpoint.draft.adapter = event.currentTarget.value; connectError = null; }} aria-describedby="compatible-adapter-help">
                 <option value="" disabled>Choose an adapter</option>
                 {#each adapters as adapter (adapter.value)}<option value={adapter.value}>{adapter.label}</option>{/each}
               </select>
               <small id="compatible-adapter-help" class="field-help">The installed plugin that translates this endpoint's requests and replies.</small>
-            </div>
+            </label>
           {/if}
-          <div class="compatible-field">
-            <label class="key" for="compatible-base-url">{settingsLabels["providers.*.base_url"]}</label>
-            <input id="compatible-base-url" type="text" class="text" value={endpoint.draft.baseUrl} oninput={(event) => { if (endpoint) endpoint.draft.baseUrl = event.currentTarget.value; connectError = null; }} placeholder={placeholders[endpoint.kind.id]?.baseUrl} autocomplete="off" aria-describedby="compatible-base-url-help compatible-base-url-error" />
-            <small id="compatible-base-url-help" class="field-help">{endpoint.kind.id === "Plugin" ? "The endpoint the adapter's routes are relative to." : "Override the provider's canonical endpoint."}</small>
-            <p id="compatible-base-url-error" class="field-error" role="alert">{connectError ?? ""}</p>
-          </div>
-          <button type="button" class="opt opt-pick" onclick={connect}><span class="pick-mark" aria-hidden="true">+</span><span>Connect</span></button>
-        </div>
+          <label class="stack" for="compatible-base-url">
+            <span>{settingsLabels["providers.*.base_url"]}</span>
+            <input id="compatible-base-url" type="text" class="input" value={endpoint.draft.baseUrl} oninput={(event) => { if (endpoint) endpoint.draft.baseUrl = event.currentTarget.value; connectError = null; }} placeholder={placeholders[endpoint.kind.id]?.baseUrl} aria-invalid={!!connectError} aria-describedby="compatible-base-url-help compatible-base-url-error" autocomplete="off" />
+            <small id="compatible-base-url-help" class="field-help">{endpoint.kind.id === "Plugin" ? "The address the adapter's routes are relative to." : "The address requests are sent to, usually ending in /v1."}</small>
+          </label>
+          <p id="compatible-base-url-error" class="setting-error" role="alert">{connectError ?? ""}</p>
+          <div><button type="submit" class="btn primary reactive">Add this provider</button></div>
+        </form>
       {/if}
-    {/if}
-  </div>
+    </div>
+  {/if}
 </div>
 
 <style>
-  .kind-guidance { display: block; max-width: 32ch; margin-top: 6px; font-family: var(--font-body); font-size: var(--font-label-sm); line-height: 1.4; text-transform: none; letter-spacing: 0; }
-  .opt-anchor { padding: 7px 16px 7px 7px; gap: 12px; border-width: 1.5px; }
-  .opt-anchor .anchor-mark { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin: -1px 0; border: 1px solid currentColor; color: var(--ink-orange); font-family: var(--font-mono); font-weight: 500; font-size: 14px; line-height: 1; }
-  .opt-anchor:hover:not(:disabled):not(.active) { background: var(--paper); }
-  .opt-anchor:hover:not(:disabled):not(.active)::before { content: ""; position: absolute; inset: 0; background: var(--accent); transform: translate(var(--offset), var(--offset)); z-index: -1; mix-blend-mode: var(--shadow-blend); opacity: var(--shadow-opacity); pointer-events: none; }
-  .opt-anchor:hover:not(:disabled) .anchor-mark { color: var(--accent); }
-  .opt-pick.active .pick-mark, .opt-pick:hover:not(:disabled):not(.active) .pick-mark { color: inherit; }
-  .opt-cancel { gap: 6px; border-color: transparent; color: var(--ink-soft); padding-left: 10px; padding-right: 10px; }
-  .opt-cancel:hover:not(:disabled) { background: transparent; color: var(--ink-orange); }
-  .add-row > .opt { animation: chip-in 220ms cubic-bezier(0.4, 0, 0.2, 1) backwards; }
-  .add-row > .opt:nth-child(1) { animation-delay: 0ms; }
-  .add-row > .opt:nth-child(2) { animation-delay: 35ms; }
-  .add-row > .opt:nth-child(3) { animation-delay: 70ms; }
-  .add-row > .opt:nth-child(4) { animation-delay: 105ms; }
-  .add-row > .opt:nth-child(5) { animation-delay: 140ms; }
-  .add-row > .opt:nth-child(6) { animation-delay: 200ms; }
-  .compatible-form { flex-wrap: wrap; }
-  .compatible-field { display: flex; flex-direction: column; gap: 4px; min-width: 220px; flex: 1; }
-  .compatible-field .key { font-size: var(--font-meta); color: var(--ink-soft); }
-  .field-help { font-family: var(--font-body); font-size: var(--font-label-sm); color: var(--ink-soft); }
-  .field-error { min-height: 0; }
-  .field-error:empty { display: none; }
-  @keyframes chip-in { from { opacity: 0; transform: translateX(-6px); } to { opacity: 1; transform: translateX(0); } }
-  @media (prefers-reduced-motion: reduce) { .add-row > .opt { animation: none; } }
+  .creation {
+    padding: var(--space-3) 0 var(--space-2);
+  }
+
+  .kinds {
+    padding: var(--space-3);
+  }
+
+  .kinds-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding: 0 var(--space-1) var(--space-2);
+  }
+
+  h3 {
+    font-size: var(--font-body-lg);
+    font-weight: 600;
+  }
+
+  ul {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+    gap: var(--space-2);
+    list-style: none;
+  }
+
+  .kind {
+    display: grid;
+    gap: var(--space-1);
+    width: 100%;
+    height: 100%;
+    padding: var(--space-3);
+    border: var(--border);
+    border-radius: var(--radius);
+    text-align: left;
+    transition: border-color 0.15s, background 0.15s;
+  }
+
+  .kind:hover {
+    border-color: var(--rule-strong);
+    background: var(--surface-2);
+  }
+
+  .kind[aria-pressed="true"] {
+    border-color: var(--accent);
+    background: var(--surface-2);
+  }
+
+  .kind-name {
+    font-weight: 600;
+  }
+
+  .kind-guidance {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+    line-height: 1.4;
+  }
+
+  .endpoint {
+    display: grid;
+    gap: var(--space-3);
+    max-width: 32rem;
+    margin-top: var(--space-4);
+    padding: var(--space-4) var(--space-1) var(--space-1);
+    border-top: var(--border);
+  }
+
+  .stack {
+    display: grid;
+    gap: var(--space-1);
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+  }
+
+  .field-help {
+    color: var(--ink-mute);
+  }
+
+  .setting-error:empty {
+    display: none;
+  }
 </style>

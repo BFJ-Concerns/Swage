@@ -202,3 +202,53 @@ pub(crate) fn another_providers_conversation() -> CompletionRequest {
         ..empty_completion_request()
     }
 }
+
+/// A wrapper that passes every request and reads every reply, passing its
+/// bytes on and stopping the call at the reply's end with
+/// [`StopsAtEnd::REASON`].
+#[derive(Debug, Default)]
+pub(crate) struct StopsAtEnd;
+
+impl StopsAtEnd {
+    pub(crate) const REASON: &'static str = "The wrapper stopped the reply at its end.";
+}
+
+#[async_trait::async_trait]
+impl crate::call_wrapper::CallWrapper for StopsAtEnd {
+    async fn before_send(
+        &self,
+        call: crate::call_wrapper::OutgoingCall,
+    ) -> Result<crate::call_wrapper::Admitted, crate::call_wrapper::CallStopped> {
+        Ok(crate::call_wrapper::Admitted {
+            reply: Some(Box::new(StoppingReader(call.provider))),
+            ..Default::default()
+        })
+    }
+}
+
+struct StoppingReader(String);
+
+#[async_trait::async_trait]
+impl crate::call_wrapper::ReplyReader for StoppingReader {
+    async fn head(
+        &mut self,
+        _: reqwest::StatusCode,
+        _: &reqwest::header::HeaderMap,
+    ) -> Result<bytes::Bytes, crate::call_wrapper::CallStopped> {
+        Ok(bytes::Bytes::new())
+    }
+
+    async fn body(
+        &mut self,
+        bytes: bytes::Bytes,
+    ) -> Result<bytes::Bytes, crate::call_wrapper::CallStopped> {
+        Ok(bytes)
+    }
+
+    async fn end(&mut self) -> Result<bytes::Bytes, crate::call_wrapper::CallStopped> {
+        Err(crate::call_wrapper::CallStopped {
+            provider: self.0.clone(),
+            reason: StopsAtEnd::REASON.to_owned(),
+        })
+    }
+}

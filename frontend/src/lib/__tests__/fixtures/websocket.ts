@@ -41,6 +41,21 @@ export class MockWebSocket {
     this.onopen?.({});
   }
 
+  /**
+   * Simulate the gateway admitting a conversation's view: the socket opens
+   * and the gateway says the view holds the conversation, on `terms`.
+   */
+  simulateAttached(terms: { running_turn_id?: string; silence_limit_ms?: number } = {}): void {
+    if (this.readyState !== MockWebSocket.OPEN) this.simulateOpen();
+    this.simulateMessage({
+      type: "attached",
+      channels: ["tools", "retry"],
+      heartbeat_interval_ms: 5_000,
+      silence_limit_ms: 15_000,
+      ...terms,
+    });
+  }
+
   /** Simulate a valid server message. */
   simulateMessage(data: unknown): void {
     this.onmessage?.({ data: JSON.stringify(data) });

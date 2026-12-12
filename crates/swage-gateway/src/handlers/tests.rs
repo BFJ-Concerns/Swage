@@ -155,7 +155,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         completed.expect("turn should reach a terminal state")
     };
     assert_eq!(poll.turn_id, turn_id);
-    assert_eq!(poll.state, "completed");
+    assert_eq!(poll.state.as_str(), "completed");
     assert_eq!(
         poll.assistant_response.as_deref(),
         Some("Hello from the async route")

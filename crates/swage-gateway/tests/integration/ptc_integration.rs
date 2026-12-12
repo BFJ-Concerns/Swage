@@ -700,9 +700,13 @@ async fn ptc_sub_tool_calls_persist_with_parent_id() {
         .find(|m| m["role"] == "assistant")
         .expect("assistant message should exist after turn");
 
-    let tool_calls = assistant_msg["tool_calls"]
+    let tool_calls: Vec<&Value> = assistant_msg["parts"]
         .as_array()
-        .expect("tool_calls field should be present");
+        .expect("a reply must carry its parts")
+        .iter()
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| &part["call"])
+        .collect();
 
     // There should be at least the python_execute call and a sub-tool call.
     assert!(
@@ -993,10 +997,22 @@ async fn ptc_nested_question_interrupt_settles_the_parent_and_child_records() {
     assert_eq!(child.status.as_deref(), Some(INTERRUPTED_TOOL_STATUS));
     assert_eq!(child.result.as_deref(), Some(INTERRUPTED_TOOL_RESULT));
     assert!(child.model_result.is_some());
-    assert_eq!(
-        events.last().unwrap()["message"],
-        "approval timed out during tool execution; turn interrupted"
-    );
+    let reason = "approval timed out during tool execution; turn interrupted";
+    assert_eq!(events.last().unwrap()["message"], reason);
+    let audit = swage_storage::AuditStore::list_audit_events_filtered(
+        storage.as_ref(),
+        swage_storage::AuditEventFilter {
+            entity_kind: Some("tool_call".into()),
+            entity_id: Some(child.id.to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let [event] = audit.as_slice() else {
+        panic!("expected the nested call's settlement: {audit:?}");
+    };
+    assert_eq!(event.metadata["reason"], reason);
 }
 
 #[tokio::test(flavor = "multi_thread")]

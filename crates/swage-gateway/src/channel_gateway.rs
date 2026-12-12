@@ -572,22 +572,26 @@ async fn queue_channel_rows(
         })
         .collect();
     let found_holding = state.turn_ownership.session(session_id).holder().await;
-    match state.storage.enqueue_turn_inputs(inputs).await {
-        Ok(queued) => {
-            crate::turn_queue::announce_queued_inputs(state, session_id, &queued, found_holding)
-                .await?;
-        }
-        Err(error @ swage_core::StorageError::ConstraintViolation(_)) => {
+    match crate::turn_queue::queue_arrival(
+        state,
+        session_id,
+        found_holding,
+        state.storage.enqueue_turn_inputs(inputs),
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(error @ GatewayError::Storage(swage_core::StorageError::ConstraintViolation(_))) => {
             let queued = state.storage.list_queued_turn_inputs(session_id).await?;
             if !rows.iter().all(|row| {
                 queued
                     .iter()
                     .any(|input| input.channel_message_ids.contains(&row.id))
             }) {
-                return Err(error.into());
+                return Err(error);
             }
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     }
     Ok(())
 }

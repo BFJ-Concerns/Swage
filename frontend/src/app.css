@@ -1,6 +1,7 @@
 /* Global reset and base styles for the Swage web interface. */
 
-@import "./lib/styles/riso.css";
+@import "./lib/styles/tokens.css";
+@import "./lib/styles/primitives.css";
 
 *,
 *::before,
@@ -10,6 +11,10 @@
   padding: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body,
 #app {
@@ -17,25 +22,100 @@ body,
   width: 100%;
 }
 
-/*
-  Default to the light riso theme. Toggle to .theme-cyanotype on the body to
-  switch — every theme-aware token resolves through the same custom-property
-  names, so component CSS doesn't change.
-*/
 body {
   font-family: var(--font-body);
+  font-size: var(--font-body-md);
+  font-weight: 400;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  background: var(--paper-deep);
+  background: var(--ground);
   color: var(--ink);
-  line-height: 1.55;
-  font-size: 13px;
+  overflow: hidden;
+}
+
+/* Wider text spacing, for people who read more easily with it (WCAG 1.4.12). */
+body.text-spacing-wider {
+  line-height: 1.7;
+  letter-spacing: 0.035em;
+  word-spacing: 0.12em;
+}
+
+/* The app sits above the background field. */
+#app {
+  position: relative;
+  z-index: 1;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 34%, transparent);
+}
+
+/* One focus ring everywhere, shown for keyboard focus only. */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+
+button {
+  /* Strip the browser's default button chrome; `.btn` and components opt back in. */
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+a {
+  color: var(--accent-text);
+  text-decoration: none;
+  text-underline-offset: 0.2em;
+}
+
+a:hover,
+body.links-underlined a {
+  text-decoration: underline;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  line-height: 1.25;
+}
+
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+/* Scroll areas take a thin bar in the rule colour. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule-soft) transparent;
 }
 
 /*
-  .sr-only — content available to assistive tech but not rendered visually.
-  Used for throttled live-region status messages that mirror a visual state
-  (e.g. "Generating…" while tokens stream) without re-announcing every token.
+  .sr-only: content for assistive technology that is not drawn. Used for
+  throttled live-region status messages that mirror a visual state without
+  announcing every token.
 */
 .sr-only {
   position: absolute;
@@ -50,17 +130,11 @@ body {
   border: 0;
 }
 
-button,
-input,
-textarea {
-  font: inherit;
-  color: inherit;
-}
-
-button {
-  /* Strip the browser's default button chrome — components opt back in. */
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: 0;
+/* With movement off, nothing animates and nothing eases. */
+body.motion-off *,
+body.motion-off *::before,
+body.motion-off *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
 }

@@ -204,7 +204,11 @@ pub async fn handle_shutdown(
 
     for turn in active_turns {
         storage
-            .update_turn_state(turn.id, TurnState::Interrupted)
+            .end_turn_with_reason(
+                turn.id,
+                TurnState::Interrupted,
+                "A shutdown request interrupted the agent.",
+            )
             .await?;
     }
 
@@ -340,6 +344,13 @@ mod tests {
             self.inner.list_turns_by_thread(thread_id).await
         }
 
+        async fn list_turn_ids_in_written_order(
+            &self,
+            thread_id: Uuid,
+        ) -> Result<Vec<Uuid>, StorageError> {
+            self.inner.list_turn_ids_in_written_order(thread_id).await
+        }
+
         async fn list_child_turns(
             &self,
             parent_turn_id: Uuid,
@@ -379,6 +390,20 @@ mod tests {
             _: swage_storage::model::NewAuditEvent,
         ) -> Result<(), StorageError> {
             unimplemented!()
+        }
+
+        async fn end_turn_with_reason(
+            &self,
+            id: Uuid,
+            state: TurnState,
+            reason: &str,
+        ) -> Result<(), StorageError> {
+            match self.injected_failure {
+                InjectedFailure::UpdateTurnState => Err(self.injected_error()),
+                InjectedFailure::UpdateThreadState | InjectedFailure::ThreadIdleWonRace => {
+                    self.inner.end_turn_with_reason(id, state, reason).await
+                }
+            }
         }
 
         async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError> {
@@ -1000,6 +1025,29 @@ mod tests {
 
         let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
         assert_eq!(turn.state, TurnState::Interrupted);
+
+        let events = swage_storage::AuditStore::list_audit_events_filtered(
+            storage.as_ref(),
+            swage_storage::model::AuditEventFilter {
+                entity_kind: Some("turn".into()),
+                entity_id: Some(turn_id.to_string()),
+                event_kind: Some("state_transition".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let interruptions: Vec<_> = events
+            .iter()
+            .filter(|event| event.metadata["to_state"] == "interrupted")
+            .collect();
+        let [event] = interruptions.as_slice() else {
+            panic!("expected one interruption: {events:?}");
+        };
+        assert_eq!(
+            event.metadata["reason"],
+            "A shutdown request interrupted the agent."
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

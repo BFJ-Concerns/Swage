@@ -1527,6 +1527,186 @@ async fn due_run_meeting_an_executing_predecessor_is_skipped_and_recorded() {
     assert_eq!(predecessor.state, ScheduleRunState::Running);
 }
 
+struct PauseFirstScheduleAdmission(tokio_util::sync::CancellationToken);
+
+#[async_trait]
+impl swage_hook::Hook for PauseFirstScheduleAdmission {
+    fn name(&self) -> &str {
+        "pause-first-schedule-admission"
+    }
+
+    async fn execute(&self, event: &swage_hook::HookEvent) -> swage_hook::HookOutcome {
+        if matches!(event, swage_hook::HookEvent::BeforeInbound { .. }) && !self.0.is_cancelled() {
+            self.0.cancel();
+            std::future::pending().await
+        } else {
+            swage_hook::HookOutcome::Continue
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_queued_schedule_waits_for_restoration_before_accounting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    let inbound = CancellationToken::new();
+    let mut hooks = swage_hook::HookRegistry::new();
+    hooks.register(swage_hook::HookRegistration::new(Arc::new(
+        PauseFirstScheduleAdmission(inbound.clone()),
+    )));
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(vec![text_round("restored reply")])),
+        swage_config::ResolvedConfig::default(),
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        Some(Arc::new(hooks)),
+    );
+    let router = build_router(state.clone());
+    let session_id = create_conversation(&router).await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let schedule = schedule::create_schedule(
+        &state,
+        create_request(
+            "check in",
+            ScheduleSpec::Interval {
+                every: "every 5 seconds".into(),
+            },
+            continuation(session_id),
+        ),
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let run = schedule::trigger_schedule(&state, schedule.id)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(run.state, ScheduleRunState::Pending);
+    let queued_id = state
+        .storage
+        .list_queued_turn_inputs(session_id)
+        .await
+        .unwrap()[0]
+        .id;
+    state.vacate_session(session_id).await;
+
+    let retry_started = Arc::new(tokio::sync::Notify::new());
+    storage
+        .with_conn({
+            let retry_started = retry_started.clone();
+            let attempts = AtomicUsize::new(0);
+            move |conn| {
+                conn.create_scalar_function(
+                    "observe_restore_attempt",
+                    0,
+                    rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                    move |_| {
+                        // The first two attempts are inline. The third is the
+                        // hand-off's first background attempt.
+                        if attempts.fetch_add(1, Ordering::Relaxed) == 2 {
+                            retry_started.notify_one();
+                        }
+                        Ok(0)
+                    },
+                )?;
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_queue_restore BEFORE INSERT ON turn_queue
+                 BEGIN
+                   SELECT observe_restore_attempt();
+                   SELECT RAISE(ABORT, 'injected queue restore failure');
+                 END;",
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let mut drain = tokio::spawn({
+        let state = state.clone();
+        async move { swage_gateway::turn_queue::drain_queue(&state, session_id).await }
+    });
+    let bound = std::time::Duration::from_secs(10);
+    tokio::time::timeout(bound, inbound.cancelled())
+        .await
+        .unwrap();
+    swage_gateway::turn::cancel_turn(&state, session_id)
+        .await
+        .unwrap();
+    tokio::time::timeout(bound, async {
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!("the drain returned before restoration: {result:?}"),
+            () = retry_started.notified() => {}
+        }
+    })
+    .await
+    .expect("hand-off retries restoration");
+    let unsettled = state
+        .storage
+        .get_schedule_run(run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unsettled.state, ScheduleRunState::Running);
+    assert!(
+        state
+            .storage
+            .list_delivery_records()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER reject_queue_restore")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(bound, drain).await.unwrap().unwrap();
+    let restored = state
+        .storage
+        .get_schedule_run(run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.state, ScheduleRunState::Pending);
+    assert!(restored.turn_id.is_none());
+    assert_eq!(
+        state
+            .storage
+            .list_queued_turn_inputs(session_id)
+            .await
+            .unwrap()[0]
+            .id,
+        queued_id
+    );
+
+    let finished = swage_gateway::turn_queue::drain_queue(&state, session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let completed = state
+        .storage
+        .get_schedule_run(run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.state, ScheduleRunState::Completed);
+    assert_eq!(completed.turn_id, Some(finished));
+    assert_eq!(completed.output_text.as_deref(), Some("restored reply"));
+    let deliveries = state.storage.list_delivery_records().await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].run_id, Some(run.id));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_continuation_queues_then_settles_the_run_and_enforces_the_cap() {
     let dir = tempfile::tempdir().unwrap();

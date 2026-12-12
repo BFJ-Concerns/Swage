@@ -10,11 +10,13 @@ import type {
   ConversationSummary,
   ConversationDetail,
   MessageView,
+  ToolCallView,
 } from "../types";
 import type { MessageView as WireMessageView } from "../protocol/MessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "../protocol/QueuedMessageView";
 import * as api from "../api/conversations";
 import { isPersonsMessage } from "../message-authorship";
+import { textThenCalls } from "../message-parts";
 
 type RecordRefresh = {
   /** A newer event can retire the read while it is in flight. */
@@ -80,7 +82,8 @@ export interface ConversationStore {
     /** The thread the reply belongs to; absent means the thread in view. */
     thread_id?: string;
     turn_id?: string;
-    tool_calls?: MessageView["tool_calls"];
+    /** The reply as it was drawn while it ran; absent, its text alone. */
+    parts?: MessageView["parts"];
     failure_message?: string;
   }, conversationId?: string | null): void;
   /**
@@ -91,6 +94,7 @@ export interface ConversationStore {
   appendRecordedMessage(message: WireMessageView, conversationId: string, queuedId?: string): void;
   /** Show a message the gateway is holding for the conversation's next turn. */
   appendQueuedMessage(queued: WireQueuedMessageView, conversationId: string): void;
+  restoreQueuedMessages?(inputs: WireQueuedMessageView[], conversationId: string): void;
   /** Drop the held messages a drain took, by id; later arrivals stay held. */
   clearQueuedMessages(conversationId: string, queuedIds: string[]): void;
   /**
@@ -101,7 +105,7 @@ export interface ConversationStore {
   settleUnansweredRequest?(
     settlement: {
       turn_state: Extract<MessageView["turn_state"], "completed" | "refused" | "incomplete" | "failed" | "interrupted" | "cancelled">;
-      tool_calls: MessageView["tool_calls"];
+      tool_calls: ToolCallView[];
       turn_id?: string;
       thread_id?: string | null;
       /** The client id the request was sent with, while no row names its turn. */
@@ -120,6 +124,7 @@ export interface ConversationStore {
    */
   adoptRecordedRequest?(message: WireMessageView, conversationId: string): void;
   /** Drop messages the conversation no longer holds, by id. */
+  discardOptimisticRequest?(clientId: string, conversationId: string): void;
   removeMessages?(messageIds: string[], conversationId: string): void;
   /** Install a fetched snapshot only when its owner is still selected. */
   replaceActiveConversationIfCurrent?(conversation: ConversationDetail): void;
@@ -325,7 +330,7 @@ export function createConversationStore(
       return {
         ...incoming,
         turn_state: current.turn_state,
-        tool_calls: current.tool_calls ?? incoming.tool_calls,
+        parts: current.parts ?? incoming.parts,
         failure_message: current.failure_message ?? incoming.failure_message,
         step_failure_notices: current.step_failure_notices ?? incoming.step_failure_notices,
       };
@@ -436,7 +441,7 @@ export function createConversationStore(
       turn_state: MessageView["turn_state"];
       thread_id?: string;
       turn_id?: string;
-      tool_calls?: MessageView["tool_calls"];
+      parts?: MessageView["parts"];
       failure_message?: string;
       step_failure_notices?: MessageView["step_failure_notices"];
     },
@@ -475,7 +480,7 @@ export function createConversationStore(
       ...(message.origin === undefined ? {} : { origin: message.origin }),
       ...(threadId === undefined ? {} : { thread_id: threadId }),
       ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
-      ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
+      ...(message.parts === undefined ? {} : { parts: message.parts }),
       ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
       ...(message.step_failure_notices?.length ? { step_failure_notices: message.step_failure_notices } : {}),
     };
@@ -539,11 +544,9 @@ export function createConversationStore(
         : { turn_id: message.turn_id }),
       ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
       step_failure_notices: message.step_failure_notices,
-      // The wire tool-call view narrows to the display view the same way
-      // the conversation API's fetch does.
-      ...(message.tool_calls.length === 0
-        ? {}
-        : { tool_calls: message.tool_calls as unknown as MessageView["tool_calls"] }),
+      // The wire parts narrow to the display view the same way the
+      // conversation API's fetch does.
+      parts: message.parts as unknown as MessageView["parts"],
     }, conversationId, queuedId);
   }
 
@@ -558,8 +561,26 @@ export function createConversationStore(
 
   async function readConversationList(topicId: string | null): Promise<void> {
     const generation = ++listGeneration;
+    const opened = get(activeConversationStore);
     const list = await api.listConversations(topicId);
-    if (generation === listGeneration) conversationsStore.set(sortByRecency(list));
+    if (generation !== listGeneration) return;
+    conversationsStore.set(sortByRecency(list));
+
+    // The list receives the session's pin even while the socket owns the
+    // open transcript. Keep its model in step without replacing its messages.
+    const summary = list.find((row) => row.id === opened?.id);
+    const active = get(activeConversationStore);
+    if (summary && active && active.id === summary.id &&
+        active.selected_model_id === opened?.selected_model_id &&
+        active.unmatched_model_choice === opened?.unmatched_model_choice &&
+        ((active.selected_model_id ?? null) !== (summary.selected_model_id ?? null) ||
+         (active.unmatched_model_choice ?? null) !== (summary.unmatched_model_choice ?? null))) {
+      activeConversationStore.set({
+        ...active,
+        selected_model_id: summary.selected_model_id ?? null,
+        unmatched_model_choice: summary.unmatched_model_choice ?? null,
+      });
+    }
   }
 
   return {
@@ -704,7 +725,7 @@ export function createConversationStore(
         turn_state: message.turn_state,
         ...(message.thread_id === undefined ? {} : { thread_id: message.thread_id }),
         ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
-        ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
+        ...(message.parts === undefined ? {} : { parts: message.parts }),
         ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
       }, conversationId);
     },
@@ -742,12 +763,21 @@ export function createConversationStore(
         ...messages[index],
         turn_state: settlement.turn_state,
         ...(settlement.failure_message ? { failure_message: settlement.failure_message } : {}),
+        // The request was written before any call its turn made.
         ...(settlement.tool_calls && settlement.tool_calls.length > 0
-          ? { tool_calls: settlement.tool_calls }
+          ? { parts: textThenCalls(messages[index].content, settlement.tool_calls) }
           : {}),
       };
       messages[index] = settledMessage;
       activeConversationStore.set({ ...activeConversation, messages });
+    },
+
+    discardOptimisticRequest(clientId, conversationId) {
+      const active = get(activeConversationStore);
+      if (active?.id !== conversationId) return;
+      const messages = active.messages.filter((message) =>
+        message.id !== undefined || message.client_id !== clientId || !isPersonsMessage(message));
+      if (messages.length !== active.messages.length) activeConversationStore.set({ ...active, messages });
     },
 
     removeMessages(messageIds, conversationId) {
@@ -800,10 +830,10 @@ export function createConversationStore(
         ...(message.turn_id == null ? {} : { turn_id: message.turn_id }),
         ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
         step_failure_notices: message.step_failure_notices,
-        // The wire tool-call view narrows to the display view the same way
-        // the conversation API's fetch does.
+        // The wire parts narrow to the display view the same way the
+        // conversation API's fetch does.
         ...(ended
-          ? { turn_state: message.turn_state, tool_calls: message.tool_calls as unknown as MessageView["tool_calls"] }
+          ? { turn_state: message.turn_state, parts: message.parts as unknown as MessageView["parts"] }
           : {}),
       };
       activeConversationStore.set({ ...activeConversation, messages });
@@ -825,6 +855,18 @@ export function createConversationStore(
         ...activeConversation,
         messages: activeConversation.messages.filter((_, index) => index !== optimisticIndex),
         queued: [...held, queued],
+      });
+    },
+
+    restoreQueuedMessages(inputs, conversationId) {
+      const drained = drainedQueueIds.get(conversationId);
+      const restored = new Set(inputs.map((input) => input.id));
+      for (const id of restored) drained?.delete(id);
+      const activeConversation = get(activeConversationStore);
+      if (activeConversation?.id !== conversationId) return;
+      activeConversationStore.set({
+        ...activeConversation,
+        queued: [...inputs, ...(activeConversation.queued ?? []).filter((input) => !restored.has(input.id))],
       });
     },
 

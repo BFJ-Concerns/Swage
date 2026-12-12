@@ -1396,7 +1396,7 @@ mod tests {
                     "content": "Hello",
                     "timestamp": "2025-01-01T00:01:00Z",
                     "turn_state": "completed",
-                    "tool_calls": [],
+                    "parts": [{"type": "text", "text": "Hello"}],
                 }
             ],
         });

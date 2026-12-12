@@ -223,7 +223,7 @@ pub(crate) async fn expire_approval(
             .map_err(|error| ApiError::internal(error.to_string()))?;
         state
             .storage
-            .update_turn_state(turn.id, TurnState::Interrupted)
+            .end_turn_with_reason(turn.id, TurnState::Interrupted, reason)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?;
         if state

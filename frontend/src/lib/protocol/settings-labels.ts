@@ -9,6 +9,7 @@ export const settingsLabels = {
   "context.budget": "Context token budget",
   "context.timeout": "Context assembly timeout",
   "default_model": "Default model",
+  "default_model_automatic": "Default model",
   "generation_presets.*.max_tokens": "Max tokens",
   "generation_presets.*.metadata": "Metadata",
   "generation_presets.*.stop_sequences": "Stop sequences",

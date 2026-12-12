@@ -1,4 +1,4 @@
-//! The time a turn began, carried on the message that opened it.
+//! The time a turn began, carried on each message the turn was sent.
 //!
 //! The time is part of what each turn adds to a conversation rather than of
 //! the standing context ahead of it: a later turn sends the earlier turns
@@ -9,11 +9,13 @@ use chrono::{DateTime, Utc};
 use swage_core::ChatMessage;
 
 /// The words that tell the model when a turn began. Instruction text: the
-/// line closes the turn's opening message, a user-role message whose other
-/// text is its sender's, most often the person's, and every later request
-/// repeats it there unchanged.
-/// A model therefore reads one such line for each turn so far, all but the
-/// last of them about a moment now past, and takes the latest as the present.
+/// line closes each user-role message the turn was sent, whose other text
+/// is its sender's, most often the person's, and every later request
+/// repeats it there unchanged; a retry carries its own time on the input it
+/// reuses.
+/// A model therefore reads such lines for each turn so far, all but the
+/// latest turn's about a moment now past, and takes the latest as the
+/// present.
 /// So the line says by its label that the platform wrote it, dates the
 /// message it sits on rather than naming "now", and is whole without any
 /// other text: it goes wherever the message goes, a summariser's transcript
@@ -57,8 +59,8 @@ fn shown(began: DateTime<Utc>) -> DateTime<Utc> {
 /// wrote, however their text ends.
 const SEPARATOR: &str = "\n\n";
 
-/// `opening`, the message a turn opened with, carrying when the turn began
-/// after its own content. The time is a part of its own, opening with
+/// `opening`, a message a turn was sent, carrying when the turn began after
+/// its own content. The time is a part of its own, opening with
 /// [`SEPARATOR`] so that it stands apart from the content wherever a
 /// provider is sent the message's text parts as one text.
 pub fn stamped(opening: ChatMessage, began: DateTime<Utc>) -> ChatMessage {

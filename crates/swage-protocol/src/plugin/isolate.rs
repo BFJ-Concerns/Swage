@@ -195,9 +195,10 @@ pub struct PluginTurnReply {
 /// as it came. A step marks a user message it writes that nobody sent the
 /// agent, such as reference material it placed in the conversation, and
 /// leaves a request unmarked. When the conversation is cut down to fit,
-/// it is kept from an unmarked user message on, and a summary keeps such a
-/// message as the request it serves. The mark is refused on a message
-/// under another role.
+/// it opens on an unmarked user message, kept ahead of the latest messages
+/// where the cut falls after it, and on a marked one only where no user
+/// message is unmarked; a summary keeps such a message as the request it
+/// serves. The mark is refused on a message under another role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     untagged,

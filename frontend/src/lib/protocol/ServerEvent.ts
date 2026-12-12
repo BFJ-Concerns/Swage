@@ -15,7 +15,29 @@ import type { WorkflowRunStartedEvent } from "./WorkflowRunStartedEvent";
 /**
  * Events sent by the server to the client over the WebSocket connection.
  */
-export type ServerEvent = { "type": "subscribed",
+export type ServerEvent = { "type": "attached",
+/**
+ * The channels in force from this frame on: the names the
+ * upgrade's query gave that the gateway recognises, in the order
+ * given.
+ */
+channels: Array<string>,
+/**
+ * How often the gateway sends `heartbeat` on this socket.
+ */
+heartbeat_interval_ms: number,
+/**
+ * How long the view hears nothing before it takes the socket for
+ * dead and dials again. At least three times the interval, so that
+ * the gateway's own wait, one interval shorter, still outlasts a
+ * missed answer.
+ */
+silence_limit_ms: number,
+/**
+ * The turn running as the view was attached, whose replay follows
+ * at once. Absent where none runs.
+ */
+running_turn_id?: string | null, } | { "type": "turn_replay_started", turn_id: string, } | { "type": "turn_replay_ended", turn_id: string, } | { "type": "heartbeat" } | { "type": "subscribed",
 /**
  * Recognised channels from this request, in the order requested.
  */
@@ -49,7 +71,7 @@ module_id?: string | null, } | { "type": "library_updated", entry_id: string, } 
 /**
  * Correlates a WebSocket submission with its local request.
  */
-client_id?: string | null, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
+client_id?: string | null, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "queue_restored", session_id: string, inputs: Array<QueuedMessageView>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
 /**
  * Output-limit cause when the reply is incomplete.
  */
@@ -83,7 +105,11 @@ errors: Array<SchemaValidationError>, } | { "type": "delegation_started", parent
 /**
  * Output-limit cause when the child response is incomplete.
  */
-incomplete_reason?: string | null, parent_turn_id: string, child_turn_id?: string | null, target_agent_id: string, success: boolean, } | { "type": "workflow_run_started", event: WorkflowRunStartedEvent, } | { "type": "workflow_entry_started", event: WorkflowEntryEvent, } | { "type": "workflow_entry_completed", event: WorkflowEntryEvent, } | { "type": "workflow_run_completed", event: WorkflowRunCompletedEvent, } | { "type": "error", code: string, message: string, } | { "type": "turn_failed", turn_id: string, code: string, message: string, } | { "type": "turn_interrupted", turn_id: string, code: string, message: string, } | { "type": "cancelled", turn_id: string, } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
+incomplete_reason?: string | null, parent_turn_id: string, child_turn_id?: string | null, target_agent_id: string, success: boolean, } | { "type": "workflow_run_started", event: WorkflowRunStartedEvent, } | { "type": "workflow_entry_started", event: WorkflowEntryEvent, } | { "type": "workflow_entry_completed", event: WorkflowEntryEvent, } | { "type": "workflow_run_completed", event: WorkflowRunCompletedEvent, } | { "type": "error", code: string, message: string, } | { "type": "message_refused",
+/**
+ * The client id the message was sent with, when it carried one.
+ */
+client_id?: string | null, code: string, message: string, } | { "type": "turn_failed", turn_id: string, code: string, message: string, } | { "type": "turn_interrupted", turn_id: string, code: string, message: string, } | { "type": "cancelled", turn_id: string, } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
 /**
  * Token budget consumed by this skill's instructions in the context window.
  */

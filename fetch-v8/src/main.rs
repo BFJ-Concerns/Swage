@@ -3,7 +3,8 @@
 //! archive nobody checked.
 //!
 //! The pin names a rusty_v8 release version and, per target, the release asset
-//! and its sha256. The version must match the `v8` package Cargo.lock resolves;
+//! and its SHA-384 digest, which checks the archive before it is linked. The
+//! version must match the `v8` package Cargo.lock resolves;
 //! a dependency upgrade that moves V8 fails here until the pin is updated on
 //! purpose. The verified archive lands at `vendor/v8/librusty_v8.a.gz`, where
 //! `.cargo/config.toml` points the v8 crate's build script, and is also left
@@ -14,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 
 const PIN_FILE: &str = "v8-archive.toml";
 const VENDOR_DIR: &str = "vendor/v8";
@@ -26,7 +27,7 @@ type Result<T> = std::result::Result<T, String>;
 struct Pin {
     version: String,
     asset: String,
-    sha256: String,
+    sha384: String,
 }
 
 fn main() -> ExitCode {
@@ -50,7 +51,7 @@ fn run() -> Result<String> {
 
     let directory = root.join(VENDOR_DIR);
     let destination = directory.join(ARCHIVE_NAME);
-    if destination.is_file() && sha256_of(&destination)? == pin.sha256 {
+    if destination.is_file() && sha384_of(&destination)? == pin.sha384 {
         return Ok(format!(
             "V8 {} archive for {target} present and verified at {VENDOR_DIR}/{ARCHIVE_NAME}",
             pin.version,
@@ -65,7 +66,7 @@ fn run() -> Result<String> {
         .map_err(|error| format!("staging a V8 archive in {}: {error}", directory.display()))?;
 
     let obtained = match &cached {
-        Some(cached) if cached.is_file() && sha256_of(cached)? == pin.sha256 => {
+        Some(cached) if cached.is_file() && sha384_of(cached)? == pin.sha384 => {
             fs::copy(cached, staged.path())
                 .map_err(|error| format!("copying {}: {error}", cached.display()))?;
             format!("copied from {}", cached.display())
@@ -76,13 +77,13 @@ fn run() -> Result<String> {
         }
     };
 
-    let actual = sha256_of(staged.path())?;
-    if actual != pin.sha256 {
+    let actual = sha384_of(staged.path())?;
+    if actual != pin.sha384 {
         return Err(format!(
-            "V8 archive {} does not match {PIN_FILE}: the pin records sha256 {} but the archive \
+            "V8 archive {} does not match {PIN_FILE}: the pin records sha384 {} but the archive \
              {obtained} is {actual}. Either the release asset changed under its version — \
              check it before trusting it — or the pin is stale and needs updating on purpose.",
-            pin.asset, pin.sha256
+            pin.asset, pin.sha384
         ));
     }
     staged
@@ -100,8 +101,8 @@ fn run() -> Result<String> {
     }
 
     Ok(format!(
-        "V8 {} archive for {target} {obtained}, verified (sha256 {}) and placed at {VENDOR_DIR}/{ARCHIVE_NAME}",
-        pin.version, pin.sha256
+        "V8 {} archive for {target} {obtained}, verified (sha384 {}) and placed at {VENDOR_DIR}/{ARCHIVE_NAME}",
+        pin.version, pin.sha384
     ))
 }
 
@@ -151,7 +152,7 @@ fn read_pin(path: &Path, target: &str) -> Result<Pin> {
         .ok_or_else(|| {
             format!(
                 "{PIN_FILE} pins no archive for target {target}: add an [archive.{target}] table \
-                 with the release asset's name and sha256"
+                 with the release asset's name and sha384"
             )
         })?;
     let field = |name: &str| {
@@ -164,7 +165,7 @@ fn read_pin(path: &Path, target: &str) -> Result<Pin> {
     Ok(Pin {
         version,
         asset: field("name")?,
-        sha256: field("sha256")?.to_ascii_lowercase(),
+        sha384: field("sha384")?.to_ascii_lowercase(),
     })
 }
 
@@ -187,14 +188,14 @@ fn check_lock_version(lock: &Path, pinned: &str) -> Result<()> {
     } else {
         Err(format!(
             "Cargo.lock resolves v8 {resolved} but {PIN_FILE} pins {pinned}: update the pin to the \
-             archive of the new release (its name and sha256) before building"
+             archive of the new release (its name and sha384) before building"
         ))
     }
 }
 
-fn sha256_of(path: &Path) -> Result<String> {
+fn sha384_of(path: &Path) -> Result<String> {
     let bytes = fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    Ok(Sha256::digest(bytes)
+    Ok(Sha384::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())

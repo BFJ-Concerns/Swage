@@ -5,6 +5,7 @@ import type { AuditEventListResponse } from "../protocol/AuditEventListResponse"
 import type { ScheduleListResponse } from "../protocol/ScheduleListResponse";
 import type { ScheduleRunListResponse } from "../protocol/ScheduleRunListResponse";
 import type { TriggerScheduleResponse } from "../protocol/TriggerScheduleResponse";
+import type { UpdateScheduleRequest } from "../protocol/UpdateScheduleRequest";
 import { gatewayRequestInit } from "../protocol/client";
 import { ApiError } from "./error";
 
@@ -113,4 +114,16 @@ export async function fetchScheduleRuns(
 ): Promise<ScheduleRunListResponse> {
   const response = await request(`/api/schedules/${scheduleId}/runs`, "GET");
   return response.json() as Promise<ScheduleRunListResponse>;
+}
+
+export async function updateSchedule(
+  scheduleId: string,
+  payload: UpdateScheduleRequest,
+): Promise<void> {
+  await request(`/api/schedules/${scheduleId}`, "PUT", payload);
+}
+
+/** Delete a schedule together with its recorded runs. */
+export async function deleteSchedule(scheduleId: string): Promise<void> {
+  await request(`/api/schedules/${scheduleId}`, "DELETE");
 }

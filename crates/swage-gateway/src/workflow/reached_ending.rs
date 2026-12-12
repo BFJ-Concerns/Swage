@@ -1,0 +1,138 @@
+//! An ending a run reached but could not write.
+//!
+//! The supervisor tries a failed ending again until it is written. Should
+//! the gateway stop first, the outcome would otherwise live only in memory
+//! and the next start would replay the script, which can reach a different
+//! ending. So once an ending fails to write, the outcome is recorded as an
+//! `ending_reached` audit event, and a later start writes that ending rather
+//! than replaying the run.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use swage_core::StorageError;
+use swage_protocol::client::workflow::WorkflowRunCancellation;
+use swage_storage::{AuditEventFilter, NewAuditEvent, Storage};
+use uuid::Uuid;
+
+use super::ending::WorkflowRunOutcome;
+
+const ENDING_REACHED: &str = "ending_reached";
+
+/// The outcome the engine settled, as recorded.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct ReachedEnding {
+    state: String,
+    output: Option<Value>,
+    handover: Option<Value>,
+    error: Option<String>,
+    cancellation: Option<WorkflowRunCancellation>,
+    /// The audit events that were to be written with the ending.
+    events: Vec<ReachedEvent>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ReachedEvent {
+    event_kind: String,
+    summary: String,
+    metadata: Value,
+}
+
+/// The record of `outcome`, reached by run `run_id` and not yet written.
+pub(super) fn reached_ending_event(run_id: Uuid, outcome: &WorkflowRunOutcome) -> NewAuditEvent {
+    let reached = ReachedEnding {
+        state: outcome.state.into(),
+        output: outcome.output.clone(),
+        handover: outcome.handover.clone(),
+        error: outcome.error.clone(),
+        cancellation: outcome.cancellation.clone(),
+        events: outcome
+            .events
+            .iter()
+            .map(|event| ReachedEvent {
+                event_kind: event.event_kind.clone(),
+                summary: event.summary.clone(),
+                metadata: event.metadata.clone(),
+            })
+            .collect(),
+    };
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: None,
+        entity_kind: "workflow_run".into(),
+        entity_id: run_id.to_string(),
+        event_kind: ENDING_REACHED.into(),
+        summary: format!(
+            "Workflow run reached its ending ({}) before it could be written",
+            outcome.state
+        ),
+        metadata: serde_json::to_value(reached).expect("a reached ending serialises"),
+    }
+}
+
+/// The ending run `run_id` reached and has not written, with when it was
+/// recorded.
+pub(super) async fn recorded_reached_ending(
+    storage: &dyn Storage,
+    run_id: Uuid,
+) -> Result<Option<(ReachedEnding, DateTime<Utc>)>, StorageError> {
+    let events = storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some("workflow_run".into()),
+            entity_id: Some(run_id.to_string()),
+            event_kind: Some(ENDING_REACHED.into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await?;
+    events
+        .into_iter()
+        .next()
+        .map(|event| {
+            serde_json::from_value(event.metadata)
+                .map(|reached| (reached, event.created_at))
+                .map_err(|error| StorageError::QueryFailed(error.to_string()))
+        })
+        .transpose()
+}
+
+impl ReachedEnding {
+    /// The outcome to write for a run found in `expected_state`.
+    pub(super) fn into_outcome(
+        self,
+        run_id: Uuid,
+        expected_state: &'static str,
+    ) -> Result<WorkflowRunOutcome, StorageError> {
+        let state = match self.state.as_str() {
+            "completed" => "completed",
+            "failed" => "failed",
+            "cancelled" => "cancelled",
+            other => {
+                return Err(StorageError::QueryFailed(format!(
+                    "a reached ending names no terminal state: {other}"
+                )));
+            }
+        };
+        Ok(WorkflowRunOutcome {
+            expected_state,
+            state,
+            output: self.output,
+            handover: self.handover,
+            error: self.error,
+            cancellation: self.cancellation,
+            events: self
+                .events
+                .into_iter()
+                .map(|event| NewAuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: None,
+                    entity_kind: "workflow_run".into(),
+                    entity_id: run_id.to_string(),
+                    event_kind: event.event_kind,
+                    summary: event.summary,
+                    metadata: event.metadata,
+                })
+                .collect(),
+        })
+    }
+}

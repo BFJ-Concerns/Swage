@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 use swage_core::GatewayError;
 
 /// A stored body's address and size, as the observation row records them.
+/// The SHA-256 digest is a content address and is not checked on a read, so
+/// it stays SHA-256.
 #[derive(Debug, Clone)]
 pub struct StoredBody {
     /// Lowercase hex SHA-256 of the bytes — the file's address.

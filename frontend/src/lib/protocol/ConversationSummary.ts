@@ -5,7 +5,11 @@ export type ConversationSummary = { id: string,
 /**
  * The agent definition the session runs under.
  */
-agent_id: string, selected_model_id?: string | null, created_at: string, last_activity: string, message_preview?: string | null,
+agent_id: string, selected_model_id?: string | null,
+/**
+ * A previous release's model choice that could not be matched.
+ */
+unmatched_model_choice?: string | null, created_at: string, last_activity: string, message_preview?: string | null,
 /**
  * The first non-empty message the person sent, for labelling the conversation.
  */

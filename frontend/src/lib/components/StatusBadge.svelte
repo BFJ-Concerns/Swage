@@ -3,7 +3,7 @@
 
   Six semantic registers name "what state is this thing in"; every caller maps
   its domain state to a register and never to a colour. This component is the
-  SOLE reader of the --status-*-hue token family (riso.css) — no other surface
+  SOLE reader of the --status-*-hue token family (styles/tokens.css) — no other surface
   reaches for the raw hues, so the palette has exactly one consumer to reason
   about and to verify (scripts/verify-status-hues.mjs).
 
@@ -68,7 +68,7 @@
   class:dashed={treatment.dashed}
   style:--badge-hue={treatment.hue}
   style:--badge-bg={treatment.stamp ? treatment.hue : "transparent"}
-  style:--badge-fg={treatment.stamp ? "var(--paper)" : treatment.hue}
+  style:--badge-fg={treatment.stamp ? "var(--surface)" : treatment.hue}
 >
   {#if treatment.pip}
     <!-- Decorative live-activity pulse; the label carries the meaning. -->
@@ -99,7 +99,7 @@
     border-style: dashed;
   }
 
-  /* in-motion's pulsing pip — a square, in keeping with the riso vocabulary
+  /* in-motion's pulsing pip — a square, like the mark on a running tool call
      (see ToolCallDisplay). The badge label stays at full contrast; only the
      pip animates, so the motion cue never costs legibility. */
   .pip {

@@ -5,22 +5,21 @@
  * The badge is the sole reader of the --status-*-hue tokens; these tests pin
  * the mapping from a register to its treatment (stamp vs. outline, dashed edge,
  * pulsing pip) and to the hue token it reads, so a future edit can't silently
- * repaint a register or drop a cue. Actual colour values live in riso.css and
- * are gated by the verification script, not here.
+ * repaint a register or drop a cue. The verification script checks the colour
+ * values in styles/tokens.css.
  */
 import { describe, it, expect, afterEach } from "vitest";
 import { mount, unmount } from "svelte";
-import StatusBadge from "../components/StatusBadge.svelte";
+import StatusBadge, { type Register } from "../components/StatusBadge.svelte";
 
 type MountedComponent = ReturnType<typeof mount>;
 
 let mounted: MountedComponent | null = null;
 
-function render(props: { register: string; label: string }): HTMLElement {
+function render(props: { register: Register; label: string }): HTMLElement {
   const target = document.createElement("div");
   document.body.appendChild(target);
-  // register is typed as Register in the component; the string is fine at runtime.
-  mounted = mount(StatusBadge, { target, props: props as never });
+  mounted = mount(StatusBadge, { target, props });
   return target;
 }
 
@@ -33,17 +32,23 @@ afterEach(() => {
 });
 
 describe("StatusBadge", () => {
-  it("renders the label text for every register", () => {
-    const target = render({ register: "calm", label: "connected" });
-    expect(target.textContent).toContain("connected");
+  it.each<{ register: Register; label: string }>([
+    { register: "calm", label: "connected" },
+    { register: "wants-a-human", label: "interrupted" },
+    { register: "not-yet", label: "paused" },
+    { register: "in-motion", label: "running" },
+    { register: "elsewhere", label: "remote" },
+    { register: "trouble", label: "failed" },
+  ])("renders the label text for $register", ({ register, label }) => {
+    const target = render({ register, label });
+    expect(target.textContent?.trim()).toBe(label);
   });
 
-  it("paints stamp registers with a solid hue fill and paper text", () => {
+  it("paints stamp registers with a solid hue fill and surface-coloured text", () => {
     const badge = render({ register: "wants-a-human", label: "interrupted" })
       .querySelector(".badge") as HTMLElement;
-    // A stamp fills with the register hue and reverses the text to paper.
     expect(badge.style.getPropertyValue("--badge-bg")).toBe("var(--status-wants-human-hue)");
-    expect(badge.style.getPropertyValue("--badge-fg")).toBe("var(--paper)");
+    expect(badge.style.getPropertyValue("--badge-fg")).toBe("var(--surface)");
   });
 
   it("paints outline registers transparent with hue text", () => {

@@ -18,6 +18,10 @@ agent_id: string,
  */
 agent_display_name: string, selected_model_id?: string | null,
 /**
+ * A previous release's model choice that could not be matched.
+ */
+unmatched_model_choice?: string | null,
+/**
  * How much the session asks before it acts.
  */
 permission_preset: PermissionPreset, created_at: string, last_activity: string,

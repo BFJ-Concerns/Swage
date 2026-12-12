@@ -106,9 +106,10 @@ impl ToolContext for SandboxToolContext {
 ///
 /// Sends `Ready`, then dispatches incoming messages until `Shutdown` arrives:
 ///
-/// - `ToolCallRequest` → look up tool, execute, send `ToolCallResult`
-/// - `Shutdown` → send `ShutdownAck`, return `Ok`
-/// - Anything else → send `ErrorMessage(Protocol)`, continue
+/// A request returns a tool result, or a matching error if dispatch is
+/// refused. A cancel drops a matching execution and is ignored after it
+/// answers. Shutdown ends the loop after acknowledgement. Unexpected frames
+/// get a protocol error.
 ///
 /// This function is `pub(crate)` so tests can inject a pre-connected
 /// `AgentConnection` without touching the filesystem or environment.
@@ -176,7 +177,7 @@ pub(crate) async fn run_loop(
                                     request_id,
                                     Value::Null,
                                     duration_ms,
-                                    Some("tool call cancelled".into()),
+                                    Some(crate::ipc::message::TOOL_CALL_CANCELLED.into()),
                                 )
                                 .await?;
                             }
@@ -231,8 +232,9 @@ enum ToolOutcome {
 }
 
 /// Drive `execution` while still reading the host's messages, so a cancel for
-/// `request_id` can stop it. Dropping the execution stops whatever it started —
-/// the shell tool kills its command's process group on drop.
+/// `request_id` can drop it. Dropping the execution ends the wait. The
+/// shell tool kills its command's process group on drop, and work that
+/// already took effect or runs outside that group may survive.
 async fn execute_until_cancelled(
     conn: &mut AgentConnection,
     request_id: &str,
@@ -241,6 +243,7 @@ async fn execute_until_cancelled(
     tokio::pin!(execution);
     loop {
         tokio::select! {
+            biased;
             result = &mut execution => return Ok(ToolOutcome::Finished(result)),
             message = conn.receive_message() => match message? {
                 IpcMessage::ToolCallCancel { request_id: cancelled } if cancelled == request_id => {

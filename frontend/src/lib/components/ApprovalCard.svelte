@@ -1,15 +1,16 @@
 <!--
-  Approval card — shown above the message input while a turn is gated on a
-  question to the person, with the arguments of the call it asks about. The
-  input and its Stop stay usable beside it.
+  A question waiting on the person: what the agent wants to do, the call it
+  would make, and the answers on offer. It lies over the foot of the
+  conversation, above the composer, so it arrives and leaves without moving
+  what is being read; the composer and its Stop stay usable beneath it.
 
   The question arrives with the answers it offers (`approval.offered`), and
   the card shows exactly those: one allowing answer per offered scope, and
   the refusal. Which scopes a kind of question offers is decided where the
   question is defined (`swage-protocol`, client/question.rs), never here.
 
-  A question a session owns rather than a turn — confirming a switch of the
-  session's preset — is shown and answered by the same card.
+  A question a session owns rather than a turn (confirming a switch of the
+  session's permissions) is shown and answered by the same card.
 -->
 <script lang="ts">
   import { approvePendingAction, rejectPendingAction } from "../api/operator";
@@ -45,110 +46,109 @@
     try {
       await send();
     } catch (err) {
-      error = err instanceof Error ? err.message : "Approval decision failed.";
+      error = err instanceof Error ? err.message : "Your answer did not reach the gateway. Try again.";
     } finally {
       busy = null;
     }
   }
 
-  const subjectLabel = $derived(approval.tool_name ?? approval.subject.kind);
+  const SUBJECT_WORDS: Record<PendingApproval["subject"]["kind"], string> = {
+    tool_call: "Tool call",
+    location: "Folder access",
+    site: "Website",
+    unsandboxed: "Outside the sandbox",
+    unrestricted: "Permissions",
+  };
+  const subjectLabel = $derived(approval.tool_name ?? SUBJECT_WORDS[approval.subject.kind]);
 </script>
 
-<div class="approval-card" role="dialog" aria-label="Approval required">
-  <header class="head">
-    <span class="head-label">Approval required</span>
-    <span class="head-badge">{subjectLabel}</span>
-  </header>
-  <p class="body-text">{approval.prompt}</p>
-  <div class="arguments"><QuestionArguments args={approval.tool_arguments} /></div>
+<div class="approval-card float" role="dialog" aria-label="Approval required">
+  <div class="tape" aria-hidden="true"></div>
+  <div class="body">
+    <header class="head">
+      <span class="eyebrow head-label">Waiting for your answer</span>
+      <span class="tag head-badge">{subjectLabel}</span>
+    </header>
+    <p class="body-text">{approval.prompt}</p>
+    <div class="arguments"><QuestionArguments args={approval.tool_arguments} /></div>
 
-  {#if error}
-    <p class="approval-error" role="alert">{error}</p>
-  {/if}
+    {#if error}
+      <p class="approval-error" role="alert">{error}</p>
+    {/if}
 
-  <div class="actions">
-    {#each approval.offered as scope, index (scope)}
+    <div class="actions">
+      {#each approval.offered as scope, index (scope)}
+        <button
+          type="button"
+          class="btn"
+          class:primary={index === 0}
+          class:reactive={index === 0}
+          onclick={() => allow(scope)}
+          disabled={busy !== null}
+        >
+          {busy === scope ? "Allowing…" : allowLabel(approval.subject, scope)}
+        </button>
+      {/each}
+
       <button
         type="button"
-        class="btn"
-        class:primary={index === 0}
-        onclick={() => allow(scope)}
+        class="btn danger deny"
+        onclick={deny}
         disabled={busy !== null}
       >
-        {busy === scope ? "Allowing…" : allowLabel(approval.subject, scope)}
+        {busy === "deny" ? "Denying…" : "Deny"}
       </button>
-    {/each}
-
-    <button
-      type="button"
-      class="btn danger"
-      onclick={deny}
-      disabled={busy !== null}
-    >
-      {busy === "deny" ? "Denying…" : "Deny"}
-    </button>
+    </div>
   </div>
 </div>
 
 <style>
-  /*
-    Sits flush with the conversation pane edges so the input slot it replaces
-    stays the same size.
-  */
   .approval-card {
-    margin: 12px 22px 18px;
-    border: var(--border-strong);
-    background: var(--paper);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    position: relative;
-    isolation: isolate;
+    display: grid;
+    grid-template-columns: 0.6rem minmax(0, 1fr);
+    max-width: 50rem;
+    margin: 0 auto;
+    border-color: color-mix(in srgb, var(--warning) 55%, transparent);
+    animation: arrive 0.45s var(--ease-spring) both;
   }
 
-  /* No riso offset shadow: the card already carries an ink header band and a
-     2px ink frame, which is enough emphasis. Spending the orange-offset
-     currency here too means it stops singling out the single active selection
-     / primary action it was designed for (UI audit f-18). */
+  @keyframes arrive {
+    from {
+      opacity: 0;
+      translate: 0 0.6rem;
+    }
+  }
+
+  /* Hazard tape down the edge: the card is marked by pattern as well as colour. */
+  .tape {
+    background: repeating-linear-gradient(-45deg, var(--warning) 0 4px, transparent 4px 8px);
+  }
+
+  .body {
+    min-width: 0;
+    padding: 0.7rem 0.9rem 0.8rem;
+  }
 
   .head {
     display: flex;
-    justify-content: space-between;
     align-items: center;
-    padding: 8px 14px;
-    background: var(--ink);
-    color: var(--paper);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
+    gap: var(--space-2);
+    margin-bottom: var(--space-1);
   }
 
-  .head-badge {
-    padding: 2px 8px;
-    background: var(--accent);
-    color: var(--paper);
-    border: 1px solid var(--accent);
-    font-size: 10px;
-    letter-spacing: 0.12em;
+  .head-label {
+    color: var(--warning);
   }
 
   .body-text {
-    margin: 0;
-    padding: 0 14px;
-    /* A question's prompt can carry a second paragraph: what the location
-       it asks about holds. */
-    white-space: pre-line;
-    font-family: var(--font-body);
-    font-size: 13px;
-    line-height: 1.55;
-    color: var(--ink);
+    font-size: var(--font-body-lg);
+    font-weight: 500;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
   }
 
   .arguments {
-    padding: 0 14px;
+    margin-top: var(--space-2);
   }
 
   .arguments:empty {
@@ -156,71 +156,20 @@
   }
 
   .approval-error {
-    margin: 0;
-    padding: 8px 14px;
-    background: color-mix(in srgb, var(--error) 10%, transparent);
-    border-left: 3px solid var(--error);
+    margin-top: var(--space-2);
     color: var(--error);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: var(--font-label-sm);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    font-size: var(--font-body-sm);
   }
 
   .actions {
     display: flex;
-    gap: 8px;
-    padding: 10px 14px 14px;
-    flex-wrap: wrap;
-  }
-
-  .btn {
-    display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 7px 14px;
-    font-family: var(--font-display);
-    font-size: 14px;
-    line-height: 1;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    background: var(--paper);
-    color: var(--ink);
-    border: 1px solid var(--ink);
-    cursor: pointer;
+    flex-wrap: wrap;
+    gap: var(--space-2) 0.7rem;
+    margin-top: var(--space-3);
   }
 
-  .btn:hover:not(:disabled) {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .btn:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-
-  .btn.primary {
-    background: var(--accent);
-    color: var(--paper);
-    border-color: var(--accent);
-  }
-
-  .btn.primary:hover:not(:disabled) {
-    background: var(--ink);
-    color: var(--paper);
-    border-color: var(--ink);
-  }
-
-  .btn.danger {
-    color: var(--ink-orange);
-    border-color: var(--accent);
-  }
-
-  .btn.danger:hover:not(:disabled) {
-    background: var(--accent);
-    color: var(--paper);
-    border-color: var(--accent);
+  .deny {
+    margin-left: auto;
   }
 </style>

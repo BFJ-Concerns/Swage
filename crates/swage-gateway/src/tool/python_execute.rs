@@ -158,7 +158,8 @@ impl Tool for PythonExecuteTool {
                     serialise_tool_context(ctx),
                 )
                 .with_app_state(gateway_ctx.app_state().cloned())
-                .with_questions(ctx.questions()),
+                .with_questions(ctx.questions())
+                .with_call_progress(ctx.call_progress().cloned()),
             ),
             None => {
                 return Err(ToolError::ExecutionFailed {

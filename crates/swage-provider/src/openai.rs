@@ -7,7 +7,7 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use swage_core::{
@@ -18,7 +18,7 @@ use swage_core::{
 };
 
 use crate::http::{HttpClient, SseEvent, request_destination};
-use crate::inline_thinking::{InlineThinking, ReplyPiece};
+use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
@@ -172,6 +172,9 @@ struct OpenAiMessage {
     /// The reasoning that led to an assistant message, sent back.
     #[serde(flatten)]
     reasoning: ChatReasoning,
+    /// Inline reasoning stays separate until adjacent replies are joined.
+    #[serde(skip)]
+    reply_opening: String,
 }
 
 /// The reasoning fields of a Chat Completions assistant message, under the
@@ -230,14 +233,8 @@ impl ChatReasoning {
             .push_str(delta.reasoning.as_deref().unwrap_or_default());
         self.reasoning_content
             .push_str(delta.reasoning_content.as_deref().unwrap_or_default());
-        match &delta.reasoning_details {
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    self.add_detail(detail);
-                }
-            }
-            Some(serde_json::Value::Null) | None => {}
-            Some(detail) => self.add_detail(detail),
+        for detail in reasoning_blocks(delta.reasoning_details.as_ref()) {
+            self.add_detail(detail);
         }
     }
 
@@ -294,11 +291,13 @@ impl ChatReasoning {
     fn sent_back<'a>(kept: impl Iterator<Item = &'a NativeReasoning>) -> KeptChatReasoning {
         let mut sent = KeptChatReasoning::default();
         for kept in kept {
-            let Ok(item) = serde_json::from_value::<KeptChatReasoning>(kept.item.clone()) else {
+            let Ok(mut item) = serde_json::from_value::<KeptChatReasoning>(kept.item.clone())
+            else {
                 continue;
             };
+            item.fields.reasoning_details.retain(is_reasoning_block);
             sent.fields.extend(item.fields);
-            sent.reply_opening.push_str(&item.reply_opening);
+            join_openings(&mut sent.reply_opening, &item.reply_opening);
         }
         if !sent.fields.reasoning_details.is_empty() {
             sent.fields.reasoning.clear();
@@ -615,12 +614,21 @@ impl OpenAiProvider {
         report: &CallReport<'_>,
     ) -> Result<ChatCompletionsResponse, ProviderError> {
         let client = self.make_http_client(false)?;
-        report(CallObservation::RequestSent {
-            model: body.model.clone(),
-            request: Self::request_document(body, false),
-        });
-        let response: ChatCompletionsResponse =
-            client.post_json(CHAT_COMPLETIONS_PATH, body).await?;
+        let response: ChatCompletionsResponse = client
+            .post_json(
+                CHAT_COMPLETIONS_PATH,
+                body,
+                |rewritten: Option<bytes::Bytes>| {
+                    report(CallObservation::RequestSent {
+                        model: body.model.clone(),
+                        request: crate::call_wrapper::as_sent(
+                            Self::request_document(body, false),
+                            rewritten.as_ref(),
+                        ),
+                    });
+                },
+            )
+            .await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -704,14 +712,22 @@ impl OpenAiProvider {
                         .first_mut()
                         .filter(|reply| reply.role == "assistant")
                 {
-                    reply.content = Some(OpenAiContent::opened_by(
-                        kept.reply_opening,
-                        reply.content.take(),
-                    ));
+                    reply.reply_opening = kept.reply_opening;
                 }
                 converted
             })
             .fold(Vec::new(), Self::join_turn)
+            .into_iter()
+            .map(|mut reply| {
+                if !reply.reply_opening.is_empty() {
+                    reply.content = Some(OpenAiContent::opened_by(
+                        std::mem::take(&mut reply.reply_opening),
+                        reply.content.take(),
+                    ));
+                }
+                reply
+            })
+            .collect()
     }
 
     /// `messages` with `message` added as the servers behind this adapter
@@ -720,27 +736,32 @@ impl OpenAiProvider {
     /// user or assistant message following one of its own role joins it,
     /// since the chat templates of many local servers refuse two in a row,
     /// which interrupted tool rounds, notices and deliveries put side by
-    /// side. An assistant message that called tools is answered by the
-    /// tool messages after it and takes nothing more.
+    /// side. Tool calls from adjacent assistant messages stay in order.
     fn join_turn(mut messages: Vec<OpenAiMessage>, message: OpenAiMessage) -> Vec<OpenAiMessage> {
         let carries_nothing = message.content.as_ref().is_none_or(OpenAiContent::is_empty)
             && message.tool_calls.is_none()
             && message.tool_call_id.is_none()
-            && message.reasoning.is_empty();
+            && message.reasoning.is_empty()
+            && message.reply_opening.is_empty();
         if carries_nothing {
             return messages;
         }
         let joins = |previous: &OpenAiMessage| {
             previous.role == message.role
                 && matches!(message.role.as_str(), "user" | "assistant")
-                && previous.tool_calls.is_none()
                 && previous.name == message.name
         };
         match messages.last_mut() {
             Some(previous) if joins(previous) => {
                 previous.content = OpenAiContent::joined(previous.content.take(), message.content);
-                previous.tool_calls = message.tool_calls;
+                if let Some(calls) = message.tool_calls {
+                    previous
+                        .tool_calls
+                        .get_or_insert_with(Vec::new)
+                        .extend(calls);
+                }
                 previous.reasoning.extend(message.reasoning);
+                join_openings(&mut previous.reply_opening, &message.reply_opening);
             }
             _ => messages.push(message),
         }
@@ -772,6 +793,7 @@ impl OpenAiProvider {
             tool_call_id: None,
             tool_calls: None,
             reasoning,
+            reply_opening: String::new(),
         }]
     }
 
@@ -848,6 +870,7 @@ impl OpenAiProvider {
                         Some(tool_calls)
                     },
                     reasoning,
+                    reply_opening: String::new(),
                 }])
             }
             Role::User => {
@@ -863,6 +886,7 @@ impl OpenAiProvider {
                             tool_call_id: Some(call_id.clone()),
                             tool_calls: None,
                             reasoning: ChatReasoning::default(),
+                            reply_opening: String::new(),
                         }),
                         ToolReplayPart::Text { .. } | ToolReplayPart::ToolCall { .. } => None,
                     })
@@ -914,6 +938,7 @@ impl OpenAiProvider {
             tool_call_id: None,
             tool_calls: None,
             reasoning: ChatReasoning::default(),
+            reply_opening: String::new(),
         })
     }
 
@@ -1066,7 +1091,17 @@ impl OpenAiProvider {
         let has_details = carries_details(message.reasoning_details.as_ref());
         let content = message.content.as_deref().unwrap_or_default();
         let (reasoning, content) = if given_apart.is_some() || has_details {
-            (given_apart, content.to_owned())
+            let reasoning = given_apart.or_else(|| {
+                let text: String = reasoning_blocks(message.reasoning_details.as_ref())
+                    .filter_map(|block| {
+                        ["text", "summary"].into_iter().find_map(|field| {
+                            block.get(field)?.as_str().filter(|text| !text.is_empty())
+                        })
+                    })
+                    .collect();
+                (!text.is_empty()).then_some(text)
+            });
+            (reasoning, content.to_owned())
         } else {
             let split = crate::inline_thinking::split_reply(content);
             (split.reasoning, split.reply)
@@ -1131,6 +1166,43 @@ impl OpenAiProvider {
     /// `reasoning` gathers the stream's reasoning in the form it is sent
     /// back in, and `inline` reads reasoning the server leaves in the reply's
     /// text out of it.
+    /// What an event after the finish event adds to the reply: the
+    /// reasoning the finished choice sends late, usage, or the provider's
+    /// failure, which ends the read without undoing the reply. Its content,
+    /// tool calls and any further finish are not the reply's, and a frame
+    /// that cannot be read adds nothing.
+    fn parse_late_event_chunks(
+        event: &SseEvent,
+        reasoning: &mut ChatReasoning,
+        inline: &mut InlineThinking,
+    ) -> Vec<StreamChunk> {
+        let Ok(chunk) = serde_json::from_str::<StreamingChunk>(&event.data) else {
+            return match serde_json::from_str(&event.data) {
+                Ok(ErrorFrame {
+                    error: Some(reason),
+                    usage,
+                }) if !reason.is_null() => {
+                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
+                    error_frame_chunks(&reason, usage.as_ref())
+                }
+                _ => Vec::new(),
+            };
+        };
+        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
+            return error_frame_chunks(error, chunk.usage.as_ref());
+        }
+        let mut chunks = Vec::new();
+        if let Some(choice) = chunk.choices.first() {
+            reasoning.observe(&choice.delta);
+            if let Some(late) = Self::parse_reasoning_delta(&choice.delta) {
+                chunks.extend(reply_pieces(inline.reasoning_given_apart()));
+                chunks.push(late);
+            }
+        }
+        chunks.extend(chunk.usage.as_ref().map(stream_usage));
+        chunks
+    }
+
     fn parse_stream_event_chunks(
         event: &SseEvent,
         tool_acc: &mut ToolCallAccumulator,
@@ -1179,7 +1251,6 @@ impl OpenAiProvider {
                 }
             }
 
-            // Check for finish_reason — emit accumulated tool calls and Done.
             let refusal = choice
                 .delta
                 .refusal
@@ -1190,6 +1261,13 @@ impl OpenAiProvider {
                 });
             *refused |= refusal.is_some();
 
+            let mut chunks = Self::parse_reply_delta(&choice.delta, inline);
+            if refusal.is_some() {
+                // A refusal's words follow any held reply text or reasoning.
+                chunks.extend(reply_pieces(inline.finish()));
+            }
+            chunks.extend(refusal);
+
             if let Some(ref reason) = choice.finish_reason {
                 let finish = if *refused {
                     FinishReason::Refusal
@@ -1197,11 +1275,6 @@ impl OpenAiProvider {
                     Self::parse_finish_reason(Some(reason))
                 };
 
-                // The terminal choice may still carry text; emit it, then any
-                // accumulated tool calls, before Done.
-                let mut chunks = Self::parse_reply_delta(&choice.delta, inline);
-                chunks.extend(reply_pieces(inline.finish()));
-                chunks.extend(refusal);
                 // A limit or filter can cut off a call mid-arguments.
                 let calls = if matches!(finish, FinishReason::Length | FinishReason::ContentFilter)
                 {
@@ -1209,37 +1282,25 @@ impl OpenAiProvider {
                 } else {
                     tool_acc.take()
                 };
-                match calls {
+                let terminal = match calls {
                     Ok(calls) => {
                         chunks.extend(calls.into_iter().map(|call| StreamChunk::ToolUse {
                             call_id: call.call_id,
                             name: call.name,
                             arguments: call.arguments,
-                        }))
+                        }));
+                        StreamChunk::Done {
+                            finish_reason: Some(finish),
+                        }
                     }
-                    Err(error) => {
-                        chunks.push(StreamChunk::Error {
-                            message: error.to_string(),
-                        });
-                        return chunks;
-                    }
-                }
-                if let Some(usage) = usage {
-                    chunks.push(usage);
-                }
-                chunks.push(StreamChunk::Done {
-                    finish_reason: Some(finish),
-                });
+                    Err(error) => StreamChunk::Error {
+                        message: error.to_string(),
+                    },
+                };
+                chunks.extend(usage);
+                chunks.push(terminal);
                 return chunks;
             }
-
-            let mut chunks = Self::parse_reply_delta(&choice.delta, inline);
-            if refusal.is_some() {
-                // A refusal's words are not the reply's text, whatever the
-                // text held back before them.
-                chunks.extend(reply_pieces(inline.finish()));
-            }
-            chunks.extend(refusal);
 
             chunks.extend(usage);
             return chunks;
@@ -1264,8 +1325,29 @@ impl OpenAiProvider {
             chunks.push(chunk);
         }
         if let Some(content) = delta.content.as_deref().filter(|c| !c.is_empty()) {
-            chunks.extend(reply_pieces(inline.push(content)));
+            let tag_open = !inline.opening().is_empty();
+            let pieces = inline.push(content);
+            // Held text this fragment shows to be a reasoning tag is let go
+            // before anything the tag opens goes out.
+            if !tag_open && !inline.opening().is_empty() {
+                chunks.extend(
+                    inline
+                        .let_go_held()
+                        .map(|content| StreamChunk::HeldReplyText { content }),
+                );
+            }
+            chunks.extend(reply_pieces(pieces));
         }
+        // What the splitter holds back is said as it changes, so that a
+        // reader stopping here keeps it.
+        let gave_text = chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Delta { content } if !content.is_empty()));
+        chunks.extend(
+            inline
+                .held_change(gave_text)
+                .map(|content| StreamChunk::HeldReplyText { content }),
+        );
         chunks
     }
 
@@ -1296,15 +1378,29 @@ impl OpenAiProvider {
     }
 }
 
-/// Whether a `reasoning_details` value holds any reasoning: a block, or a
-/// list or object of them; `null`, `[]` and `{}` hold none, and say nothing
-/// of whether the server separates reasoning.
 fn carries_details(details: Option<&serde_json::Value>) -> bool {
-    match details {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Array(blocks)) => !blocks.is_empty(),
-        Some(serde_json::Value::Object(block)) => !block.is_empty(),
-        Some(_) => true,
+    reasoning_blocks(details).next().is_some()
+}
+
+/// The nonempty blocks in a `reasoning_details` field, in provider order.
+fn reasoning_blocks(
+    details: Option<&serde_json::Value>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    let blocks = match details {
+        Some(serde_json::Value::Array(blocks)) => blocks.as_slice(),
+        Some(block) => std::slice::from_ref(block),
+        None => &[],
+    };
+    blocks.iter().filter(|block| is_reasoning_block(block))
+}
+
+fn is_reasoning_block(detail: &serde_json::Value) -> bool {
+    match detail {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(blocks) => !blocks.is_empty(),
+        serde_json::Value::Object(block) => !block.is_empty(),
+        serde_json::Value::String(text) => !text.is_empty(),
+        _ => true,
     }
 }
 
@@ -1523,6 +1619,17 @@ impl LlmProvider for OpenAiProvider {
         let body = self.build_request(&request, true);
         let client = self.make_http_client(true);
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
+        // The endpoint's words are kept as the stream's reason; any echo of
+        // the key it was sent is taken out of them.
+        let api_key = self.config.api_key.clone();
+        let without_key = move |chunk: StreamChunk| match chunk {
+            StreamChunk::Error { message } => StreamChunk::Error {
+                message: crate::provider::without_key(&message, api_key.as_deref()),
+            },
+            chunk => chunk,
+        };
+
+        let document = Self::request_document(&body, true);
 
         spawn_stream_forwarder(move |tx| async move {
             let client = match client {
@@ -1532,15 +1639,18 @@ impl LlmProvider for OpenAiProvider {
                     return;
                 }
             };
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
-                .post_stream(CHAT_COMPLETIONS_PATH, &body, HeaderMap::new())
+                .post_stream(
+                    CHAT_COMPLETIONS_PATH,
+                    &body,
+                    HeaderMap::new(),
+                    departure.reporter(&tx, document),
+                )
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(crate::http::failure_chunk(e));
-                    return;
-                }
+                Err(e) => return departure.fail(&tx, without_key(crate::http::failure_chunk(e))),
             };
 
             tokio::pin!(sse_stream);
@@ -1554,8 +1664,34 @@ impl LlmProvider for OpenAiProvider {
             let mut usage = crate::provider::ReportedUsage::default();
 
             let mut ended = false;
+            // Heard at the finish event, the provider's last word: what
+            // follows it — late reasoning, usage, [DONE] — is read for a
+            // bounded time, and nothing in it undoes the reply.
+            let mut read_on = crate::http::ReadOn::default();
             let terminal = 'events: loop {
-                let chunks = match sse_stream.next().await {
+                let next = read_on.next(&mut sse_stream).await;
+                let chunks = match next {
+                    // The provider's last word: the rest of the body is
+                    // read in settling the reply, and a later failure to
+                    // read it does not undo the reply.
+                    Some(Ok(event)) if event.data == crate::http::END_OF_EVENTS => {
+                        ended = true;
+                        reply_pieces(inline_thinking.finish()).collect()
+                    }
+                    Some(Err(error))
+                        if finish.is_some()
+                            && !matches!(error, ProviderError::CallStopped { .. }) =>
+                    {
+                        ended = true;
+                        reply_pieces(inline_thinking.finish()).collect()
+                    }
+                    // The provider's last word is in: what follows it adds
+                    // the finished choice's late reasoning and usage alone.
+                    Some(Ok(event)) if finish.is_some() => OpenAiProvider::parse_late_event_chunks(
+                        &event,
+                        &mut reasoning,
+                        &mut inline_thinking,
+                    ),
                     Some(Ok(event)) => OpenAiProvider::parse_stream_event_chunks(
                         &event,
                         &mut tool_acc,
@@ -1572,7 +1708,21 @@ impl LlmProvider for OpenAiProvider {
 
                 for chunk in chunks {
                     match chunk {
-                        StreamChunk::Done { .. } => finish = Some(chunk),
+                        StreamChunk::Done { .. } => {
+                            finish = Some(chunk);
+                            read_on.heard();
+                        }
+                        StreamChunk::Error { .. } if finish.is_some() => {
+                            for held in reply_pieces(inline_thinking.finish()) {
+                                if let Some(held) = output.observe(held)
+                                    && tx.send(held).is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            ended = true;
+                            break;
+                        }
                         StreamChunk::Usage(reported) => {
                             if let Some(growth) = usage.growth(reported)
                                 && tx.send(StreamChunk::Usage(growth)).is_err()
@@ -1628,7 +1778,14 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            crate::http::end_reply(&tx, sse_stream.as_mut(), terminal, metadata.wrapped).await;
+            read_on
+                .end(
+                    &tx,
+                    sse_stream.as_mut(),
+                    without_key(terminal),
+                    metadata.wrapped.as_ref(),
+                )
+                .await;
         })
     }
 }
@@ -1641,9 +1798,38 @@ impl LlmProvider for OpenAiProvider {
 mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
+    use futures::StreamExt;
     use swage_config::effort_control::openai_effort_capability;
     use swage_core::{ChatMessage, Role, ToolCall};
     use swage_core::{Effort, ReasoningReplay};
+
+    /// An endpoint that echoes the key it was sent in an error frame has
+    /// its words kept as the stream's reason, without the key: a key
+    /// rotated while the request was outstanding is no longer among the
+    /// values the gateway masks out of what it records.
+    #[tokio::test]
+    async fn an_error_frame_echoing_the_key_sent_is_kept_without_it() {
+        let frame = serde_json::json!({
+            "error": {"message": "key sk-echoed-1234 is not permitted for this model"}
+        });
+        let server = crate::test_support::serve_sse_once(format!("data: {frame}\n\n"));
+        let provider = OpenAiProvider::from_config(ProviderConfig::new(
+            "sk-echoed-1234",
+            "model",
+            server.base_url(),
+        ));
+        let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
+        drop(server);
+        let [
+            StreamChunk::ProviderRequestHeld(_),
+            StreamChunk::Error { message },
+        ] = chunks.as_slice()
+        else {
+            panic!("the error frame should end the stream: {chunks:?}");
+        };
+        assert!(message.contains("is not permitted"), "{message}");
+        assert!(!message.contains("sk-echoed-1234"), "{message}");
+    }
 
     #[tokio::test]
     async fn captured_proxy_stream_preserves_usage_before_completion() {
@@ -1768,6 +1954,214 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn leading_whitespace_stays_held_until_reply_text_arrives() {
+        let chunks = streamed(&[content_frame(" \n\t")]).await;
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::ProviderAnomaly { message }) if message.contains("no Chat Completions model output")),
+            "{chunks:?}"
+        );
+        assert_eq!(reply_of(&chunks), "");
+
+        let chunks = streamed(&[
+            content_frame(" \n\t"),
+            "data: {\"error\":{\"message\":\"gone\",\"code\":500}}\n\n".into(),
+        ])
+        .await;
+        assert!(matches!(chunks.last(), Some(StreamChunk::Error { .. })));
+        assert_eq!(reply_of(&chunks), "");
+
+        let chunks = streamed(&[
+            content_frame(" \n\t"),
+            content_frame("Answer"),
+            STOP_FRAMES.into(),
+        ])
+        .await;
+        assert_eq!(reply_of(&chunks), " \n\tAnswer");
+    }
+
+    /// Text the splitter holds back while it settles what it is is said
+    /// as it changes: let go once it opens reasoning, ended by the reply
+    /// text that gives it.
+    #[tokio::test]
+    async fn held_reply_text_is_said_as_it_changes() {
+        let held = |chunks: &[StreamChunk]| -> Vec<String> {
+            chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::HeldReplyText { content } => Some(content.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let chunks = streamed(&[
+            content_frame("<thi"),
+            content_frame("nk>Plan</think>\n"),
+            content_frame("Answer"),
+            STOP_FRAMES.into(),
+        ])
+        .await;
+        assert_eq!(held(&chunks), ["<thi", ""], "{chunks:?}");
+        assert_eq!(reply_of(&chunks), "Answer");
+
+        let chunks = streamed(&[
+            content_frame("<th"),
+            content_frame("<thi"),
+            content_frame("s is a tag"),
+            STOP_FRAMES.into(),
+        ])
+        .await;
+        assert_eq!(held(&chunks), ["<th"], "{chunks:?}");
+        assert_eq!(reply_of(&chunks), "<th<this is a tag");
+        // A reader of the whole stream is left holding nothing.
+        let mut reader = swage_core::ReportedHeldText::default();
+        for chunk in &chunks {
+            reader.follow(chunk);
+        }
+        assert!(reader.text().is_empty());
+    }
+
+    /// Wherever a reply opening with a reasoning tag is split into
+    /// fragments, and at whatever chunk a reader stops, the reply text it
+    /// keeps holds no part of the tag once the tag has been recognised:
+    /// the held prefix is let go before the reasoning the tag opens. Before
+    /// then, what it keeps is the text received, as nothing yet says it is
+    /// a tag.
+    #[test]
+    fn a_reader_stopping_anywhere_keeps_no_part_of_a_recognised_tag() {
+        let reply = "<think>Plan</think>\nAnswer";
+        let mut splits: Vec<Vec<&str>> = Vec::new();
+        for first in 1..reply.len() {
+            splits.push(vec![&reply[..first], &reply[first..]]);
+            for second in first + 1..reply.len() {
+                splits.push(vec![
+                    &reply[..first],
+                    &reply[first..second],
+                    &reply[second..],
+                ]);
+            }
+        }
+        // The prefixes of the tag a stream can hold, among the first
+        // fragments above.
+        for prefix in ["<", "<t", "<th", "<thi", "<thin", "<think"] {
+            assert!(splits.iter().any(|split| split[0] == prefix));
+        }
+        for split in splits {
+            let mut inline = InlineThinking::default();
+            let mut reader = swage_core::ReportedHeldText::default();
+            let mut given = String::new();
+            let mut received = String::new();
+            for fragment in &split {
+                received.push_str(fragment);
+                let delta: Delta =
+                    serde_json::from_value(serde_json::json!({ "content": fragment })).unwrap();
+                for chunk in OpenAiProvider::parse_reply_delta(&delta, &mut inline) {
+                    reader.follow(&chunk);
+                    if let StreamChunk::Delta { content } = &chunk {
+                        given.push_str(content);
+                    }
+                    let kept = format!("{given}{}", reader.text());
+                    if received.starts_with("<think>") {
+                        assert!(
+                            !kept.contains('<'),
+                            "{split:?}: stopping after {chunk:?} keeps {kept:?}"
+                        );
+                    } else {
+                        assert_eq!(kept, received, "{split:?}: after {chunk:?}");
+                    }
+                }
+            }
+            assert_eq!(given, "Answer", "{split:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn early_end_after_inline_reasoning_reports_a_cut_off_reply() {
+        let chunks = streamed(&[content_frame("<think>Plan</think>\n")]).await;
+        assert_eq!(reasoning_of(&chunks), "Plan");
+        assert_eq!(reply_of(&chunks), "");
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::ProviderAnomaly { message }) if message.contains("cut off")),
+            "{chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finish_frame_leaves_an_empty_block_held_for_late_reasoning() {
+        let held = "<think></think>\n";
+        let finish = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        let chunks = streamed(&[
+            content_frame(held),
+            finish.into(),
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Plan\"}}]}\n\n".into(),
+            "data: [DONE]\n\n".into(),
+        ])
+        .await;
+        assert_eq!(reasoning_of(&chunks), "Plan");
+        assert_eq!(reply_of(&chunks), held);
+        assert!(!chunks.iter().any(|chunk| matches!(
+            chunk, StreamChunk::NativeReasoning(kept) if kept.item.get("reply_opening").is_some()
+        )));
+
+        let chunks = streamed(&[content_frame(held), finish.into()]).await;
+        assert_eq!(reply_of(&chunks), "");
+    }
+
+    /// After the finish event the finished choice's late reasoning and the
+    /// usage still count; content, tool calls, a further finish and a frame
+    /// that cannot be read do not, and none of them ends the read before
+    /// the usage that follows.
+    #[tokio::test]
+    async fn after_the_finish_only_late_reasoning_and_usage_count() {
+        let chunks = streamed(&[
+            content_frame("Answer"),
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".into(),
+            content_frame(" and more"),
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"late","function":{"name":"try_it","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#.to_owned() + "\n\n",
+            "data: not a frame\n\n".into(),
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Plan\"}}]}\n\n".into(),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n"
+                .into(),
+            "data: [DONE]\n\n".into(),
+        ])
+        .await;
+        assert_eq!(reply_of(&chunks), "Answer");
+        assert_eq!(reasoning_of(&chunks), "Plan");
+        assert!(
+            !chunks
+                .iter()
+                .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. })),
+            "{chunks:?}"
+        );
+        assert!(
+            chunks.iter().any(|chunk| matches!(chunk,
+                StreamChunk::Usage(usage) if usage.input_tokens == 4 && usage.output_tokens == 2)),
+            "{chunks:?}"
+        );
+        assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop)
+                })
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_tool_call_keeps_its_terminal_usage() {
+        let chunks = streamed(&[
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"try_it","arguments":"{"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
+                .to_owned() + "\n\n",
+        ])
+        .await;
+        assert!(
+            matches!(chunks.as_slice(), [.., StreamChunk::Usage(usage), StreamChunk::Error { .. }] if usage.input_tokens == 10 && usage.output_tokens == 5),
+            "{chunks:?}"
+        );
+    }
+
     /// Text the splitter holds when an error ends the stream goes out ahead
     /// of the error, whatever the error: a frame naming one, a frame that is
     /// not JSON, or one whose fields are not the shape expected.
@@ -1827,6 +2221,7 @@ mod tests {
         for empty in [
             serde_json::json!([]),
             serde_json::json!({}),
+            serde_json::json!([{}]),
             serde_json::Value::Null,
         ] {
             let chunks = streamed(&[
@@ -1991,6 +2386,77 @@ mod tests {
                 vec!["They want the tags.".to_owned()]
             )
         );
+    }
+
+    #[test]
+    fn a_whole_reply_reports_readable_reasoning_details() {
+        let response: ChatCompletionsResponse = serde_json::from_str(
+            r#"{"choices":[{"message":{"content":"<think>example</think>","reasoning_details":[{"type":"reasoning.text","text":"Plan. "},{"type":"reasoning.encrypted","data":"hidden"},{"type":"reasoning.summary","summary":"Check."}]},"finish_reason":"stop"}]}"#,
+        )
+        .unwrap();
+        let reported = std::sync::Mutex::new(Vec::new());
+        let (content, _) = OpenAiProvider::message_outcome(&response.choices[0], &|seen| {
+            if let CallObservation::Reasoning(text) = seen {
+                reported.lock().unwrap().push(text);
+            }
+        });
+        assert_eq!(content, "<think>example</think>");
+        assert_eq!(reported.into_inner().unwrap().concat(), "Plan. Check.");
+    }
+
+    #[test]
+    fn joined_assistant_reasoning_opens_one_block() {
+        let with_opening = |message: ChatMessage, opening: &str| {
+            message.with_reasoning(vec![kept_chat_reasoning(
+                "local",
+                "m",
+                serde_json::json!({"reply_opening": opening}),
+            )])
+        };
+        let messages = [
+            ChatMessage::new(Role::Assistant, "First."),
+            with_opening(
+                ChatMessage::new(Role::Assistant, "Second."),
+                "<think>Plan.</think>\n",
+            ),
+            with_opening(
+                ChatMessage::new(Role::Assistant, "Third."),
+                "<think>Check.</think>\n",
+            ),
+        ];
+        let sent =
+            serde_json::to_value(OpenAiProvider::convert_messages(&messages, &|_| true)).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!([{
+                "role": "assistant",
+                "content": "<think>Plan.\n\nCheck.</think>\nFirst.\n\nSecond.\n\nThird."
+            }])
+        );
+    }
+
+    #[test]
+    fn joined_assistant_messages_keep_all_tool_calls() {
+        let messages = ["first", "second"].map(|name| {
+            ChatMessage::with_tool_replay(
+                Role::Assistant,
+                vec![ToolReplayPart::ToolCall {
+                    call_id: name.into(),
+                    name: name.into(),
+                    arguments: serde_json::json!({}),
+                }],
+            )
+        });
+        let sent = OpenAiProvider::convert_messages(&messages, &|_| true);
+        assert_eq!(sent.len(), 1);
+        let ids: Vec<_> = sent[0]
+            .tool_calls
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|call| call.id.as_str())
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
     }
 
     /// Text joined to text stays a bare string, as a text-only message is
@@ -2781,6 +3247,20 @@ mod tests {
         );
         assert!(wire[0].get("reasoning").is_none());
         assert_eq!(wire[0]["content"], "Done.");
+    }
+
+    #[test]
+    fn empty_kept_reasoning_details_leave_readable_reasoning_in_replay() {
+        let message =
+            ChatMessage::new(Role::Assistant, "Done.").with_reasoning(vec![kept_chat_reasoning(
+                "local",
+                "m",
+                serde_json::json!({"reasoning": "Plan.", "reasoning_details": [{}]}),
+            )]);
+        let wire =
+            serde_json::to_value(OpenAiProvider::convert_messages(&[message], &|_| true)).unwrap();
+        assert_eq!(wire[0]["reasoning"], "Plan.");
+        assert!(wire[0].get("reasoning_details").is_none());
     }
 
     /// A stream's reasoning is gathered under the fields it came in, its

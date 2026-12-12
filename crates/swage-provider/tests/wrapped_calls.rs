@@ -445,7 +445,7 @@ async fn a_stop_at_a_finished_replys_end_fails_the_reply() {
             .await;
         assert!(ends_on_stop(&chunks, END_STOP), "{name}: {chunks:?}");
 
-        let (base_url, _) = endpoint(move |path| {
+        let base_url = endpoint(move |path| {
             let complete = answer(path);
             let (_, body) = complete.split_once("\r\n\r\n").unwrap();
             format!(
@@ -453,21 +453,58 @@ async fn a_stop_at_a_finished_replys_end_fails_the_reply() {
                 body.len() + 10
             )
         });
-        let chunks: Vec<_> = build(config(&base_url, &Arc::new(Probe::default())))
-            .stream(request())
-            .collect()
-            .await;
+        // A body cut short after the provider's last word leaves the reply
+        // as the provider gave it, and nothing sends it again.
+        let (base_url, paths) = base_url;
+        let chunks: Vec<_> = swage_provider::retry::RetryProvider::new_erased(
+            build(config(&base_url, &Arc::new(Probe::default()))),
+            Default::default(),
+        )
+        .stream(request())
+        .collect()
+        .await;
         assert!(
-            matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
             "{name}: {chunks:?}"
         );
-        assert!(
-            !chunks
-                .iter()
-                .any(|chunk| matches!(chunk, StreamChunk::Done { .. })),
-            "{name}: {chunks:?}"
-        );
+        assert_eq!(paths.lock().unwrap().len(), 1, "{name}");
     }
+}
+
+/// A reply the endpoint finished with nothing shown yet is the provider's
+/// last word too: a content filter's incomplete response is not sent again
+/// because the body after it could not be read.
+#[tokio::test]
+async fn a_filtered_reply_cut_short_after_its_end_is_not_sent_again() {
+    let body = events(
+        &[
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}),
+        ],
+        true,
+    );
+    let (base_url, paths) = endpoint(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len() + 10
+        )
+    });
+    let chunks: Vec<_> = swage_provider::retry::RetryProvider::new_erased(
+        Box::new(ResponsesProvider::from_config(config(
+            &base_url,
+            &Arc::new(Probe::default()),
+        ))),
+        Default::default(),
+    )
+    .stream(request())
+    .collect()
+    .await;
+    assert_eq!(paths.lock().unwrap().len(), 1, "{chunks:?}");
+    assert!(
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
+        "{chunks:?}"
+    );
 }
 
 #[tokio::test]
@@ -552,5 +589,915 @@ async fn a_stop_at_the_end_of_a_reply_that_failed_part_way_is_the_calls_outcome(
             .collect()
             .await;
         assert!(ends_on_stop(&chunks, END_STOP), "{name}: {chunks:?}");
+    }
+}
+
+/// An endpoint that answers one request with `body` as the start of an
+/// event stream and then holds the body open.
+fn held_open(body: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = length.trim().parse().unwrap();
+            }
+        }
+        let mut request = vec![0; content_length];
+        let _ = reader.read_exact(&mut request);
+        let _ = write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+            body.len()
+        );
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    base_url
+}
+
+/// An endpoint that sends each of `parts` after its pause, as one chunked
+/// event-stream reply, then holds the body open.
+fn trickled(parts: Vec<(Duration, String)>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = length.trim().parse().unwrap();
+            }
+        }
+        let mut request = vec![0; content_length];
+        let _ = reader.read_exact(&mut request);
+        let _ = write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        for (pause, part) in parts {
+            std::thread::sleep(pause);
+            let _ = write!(socket, "{:x}\r\n{part}\r\n", part.len());
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    base_url
+}
+
+/// A wrapped Chat Completions reply whose trailer comes late, after its
+/// finish event, still settles within the bound counted from that event.
+#[tokio::test]
+async fn a_late_trailer_does_not_stretch_a_finished_replys_bound() {
+    let finish = events(
+        &[
+            json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "content_filter"}]}),
+        ],
+        false,
+    );
+    let base_url = trickled(vec![
+        (Duration::ZERO, finish),
+        (Duration::from_secs(6), "data: [DONE]\n\n".to_owned()),
+    ]);
+    let config = ProviderConfig::new("test-key", "test-model", &base_url)
+        .with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+    let started = std::time::Instant::now();
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(11),
+        "settled after {took:?}: {chunks:?}"
+    );
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+        "{chunks:?}"
+    );
+}
+
+/// A failure the adapter already knows at the reply's end is reported
+/// within the time a wrapper is given to finish a failed reply, however
+/// long the endpoint holds the body open.
+#[tokio::test]
+async fn a_known_failure_is_reported_while_the_body_is_held_open() {
+    let base_url = held_open(events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"read","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{not json"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    ));
+    let provider = AnthropicProvider::from_config(config(&base_url, &Arc::new(Probe::default())));
+    let chunks: Vec<_> =
+        tokio::time::timeout(Duration::from_secs(6), provider.stream(request()).collect())
+            .await
+            .expect("the known failure is reported within its bound");
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+        "{chunks:?}"
+    );
+}
+
+/// A Gemini reply whose last candidate carries a finish reason is finished
+/// there, within the bound a wrapped reply's end is read for, whether or
+/// not the endpoint closes the body after it.
+#[tokio::test]
+async fn a_gemini_finish_reason_settles_a_reply_held_open() {
+    let base_url = held_open(events(
+        &[json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]})],
+        false,
+    ));
+    let provider =
+        GoogleProvider::from_config(ProviderConfig::new("test-key", "test-model", &base_url));
+    let chunks: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(12),
+        provider.stream(request()).collect(),
+    )
+    .await
+    .expect("the finish reason settles the reply");
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+        "{chunks:?}"
+    );
+}
+
+/// The usage a Gemini stream reports in an event after its finish reason
+/// is counted, and nothing else that event carries is added to the reply,
+/// wrapped or not.
+#[tokio::test]
+async fn a_gemini_usage_event_after_the_finish_is_counted() {
+    let frames = events(
+        &[
+            json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}),
+            json!({"candidates":[{"content":{"parts":[{"text":" more"}]},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3}}),
+        ],
+        false,
+    );
+    for wrapped in [false, true] {
+        let body = frames.clone();
+        let (base_url, _paths) = endpoint(move |_| streamed(body.clone()));
+        let mut config = ProviderConfig::new("test-key", "test-model", &base_url);
+        if wrapped {
+            config =
+                config.with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+        }
+        let chunks: Vec<_> = GoogleProvider::from_config(config)
+            .stream(request())
+            .collect()
+            .await;
+        let usage = chunks.iter().rev().find_map(|chunk| match chunk {
+            StreamChunk::Usage(usage) => Some(usage.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            usage.map(|usage| (usage.input_tokens, usage.output_tokens)),
+            Some((7, 3)),
+            "wrapped {wrapped}: {chunks:?}"
+        );
+        let text: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "hello", "wrapped {wrapped}");
+        assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::Done {
+                    finish_reason: Some(swage_core::FinishReason::Stop)
+                })
+            ),
+            "wrapped {wrapped}: {chunks:?}"
+        );
+    }
+}
+
+/// Lets each request go once released, after telling that it was asked.
+#[derive(Debug, Default)]
+struct Deciding {
+    asked: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl CallWrapper for Deciding {
+    async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        self.asked.notify_one();
+        self.release.notified().await;
+        Ok(Admitted::default())
+    }
+}
+
+/// A call withdrawn while a wrapper decides on its request sends nothing,
+/// whether its caller's token is cancelled or its stream is dropped, and
+/// the wrapper's later Continue does not send it.
+#[tokio::test]
+async fn a_withdrawn_call_sends_nothing_after_its_wrapper_lets_it_go() {
+    for drop_stream in [false, true] {
+        let (base_url, paths) = endpoint(|_| response("200 OK", "application/json", "{}"));
+        let wrapper = Arc::new(Deciding::default());
+        let provider = swage_provider::retry::RetryProvider::new_erased(
+            Box::new(OpenAiProvider::from_config(
+                ProviderConfig::new("test-key", "test-model", &base_url)
+                    .with_provider_id("hosted")
+                    .with_call_wrapper(Some(Arc::clone(&wrapper) as Arc<dyn CallWrapper>)),
+            )),
+            Default::default(),
+        );
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut stream =
+            swage_provider::withdrawal::withdrawn_with(&token, || provider.stream(request()));
+        let reading = tokio::spawn(async move {
+            let mut chunks = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                chunks.push(chunk);
+            }
+            chunks
+        });
+        wrapper.asked.notified().await;
+        if drop_stream {
+            reading.abort();
+        } else {
+            token.cancel();
+        }
+        wrapper.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(paths.lock().unwrap().is_empty(), "drop {drop_stream}");
+        if !drop_stream {
+            let chunks = reading.await.unwrap();
+            assert!(
+                matches!(
+                    chunks.last(),
+                    Some(StreamChunk::ProviderCallStopped { sent: false, .. })
+                ),
+                "{chunks:?}"
+            );
+        }
+    }
+}
+
+/// Stops every request before it leaves.
+#[derive(Debug)]
+struct Vetoing;
+
+#[async_trait]
+impl CallWrapper for Vetoing {
+    async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        Err(stopped(&call.provider, "vetoed"))
+    }
+}
+
+/// A request a wrapper stopped before it left is recorded, by every
+/// adapter, as an attempt that was not sent.
+#[tokio::test]
+async fn a_vetoed_request_is_recorded_as_not_sent() {
+    for (name, build) in adapters() {
+        let (base_url, paths) = endpoint(failing);
+        let provider = swage_provider::retry::RetryProvider::new_erased(
+            build(
+                ProviderConfig::new("test-key", "test-model", &base_url)
+                    .with_provider_id("hosted")
+                    .with_call_wrapper(Some(Arc::new(Vetoing) as Arc<dyn CallWrapper>)),
+            ),
+            Default::default(),
+        );
+        let chunks: Vec<_> = provider.stream(request()).collect().await;
+        let settled = chunks.iter().rev().find_map(|chunk| match chunk {
+            StreamChunk::ProviderAttempt(record) => Some(record.outcome),
+            _ => None,
+        });
+        assert_eq!(
+            settled,
+            Some(swage_core::ProviderAttemptOutcome::NotSent),
+            "{name}: {chunks:?}"
+        );
+        assert!(paths.lock().unwrap().is_empty(), "{name}");
+    }
+}
+
+/// Sends every request with a body of its own in place of the one built.
+#[derive(Debug)]
+struct Rewriting;
+
+#[async_trait]
+impl CallWrapper for Rewriting {
+    async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        Ok(Admitted {
+            body: Some(Bytes::from_static(br#"{"rewritten":true}"#)),
+            ..Admitted::default()
+        })
+    }
+}
+
+/// What a call through `wrapper` reported as sent, unstreamed, and what
+/// its streamed attempt's record holds as the request.
+async fn reported_requests(
+    build: Build,
+    wrapper: Arc<dyn CallWrapper>,
+) -> (Vec<Value>, Option<Value>) {
+    let (base_url, _paths) = endpoint(|_| response("400 Bad Request", "text/plain", "refused"));
+    let config = || {
+        ProviderConfig::new("test-key", "test-model", &base_url)
+            .with_provider_id("hosted")
+            .with_call_wrapper(Some(Arc::clone(&wrapper)))
+    };
+    let sent = Mutex::new(Vec::new());
+    let _ = build(config())
+        .complete_reporting(request(), &|observation| {
+            if let swage_provider::CallObservation::RequestSent { request, .. } = observation {
+                sent.lock().unwrap().push(request);
+            }
+        })
+        .await;
+    let chunks: Vec<_> =
+        swage_provider::retry::RetryProvider::new_erased(build(config()), Default::default())
+            .stream(request())
+            .collect()
+            .await;
+    let attempt = chunks.iter().rev().find_map(|chunk| match chunk {
+        StreamChunk::ProviderAttempt(record) => record.request.clone(),
+        _ => None,
+    });
+    (sent.into_inner().unwrap(), attempt)
+}
+
+/// A request a wrapper stopped is never reported as sent, and one it
+/// rewrote is reported, and held by its attempt's record, as it left.
+#[tokio::test]
+async fn a_request_is_recorded_as_sent_only_as_it_left() {
+    for (name, build) in adapters() {
+        let (sent, _) = reported_requests(build, Arc::new(Vetoing)).await;
+        assert!(sent.is_empty(), "{name}: {sent:?}");
+
+        let (sent, attempt) = reported_requests(build, Arc::new(Rewriting)).await;
+        assert_eq!(sent.len(), 1, "{name}: {sent:?}");
+        assert_eq!(sent[0]["body"], json!({"rewritten": true}), "{name}");
+        assert_eq!(
+            attempt.map(|request| request["body"].clone()),
+            Some(json!({"rewritten": true})),
+            "{name}"
+        );
+    }
+}
+
+/// Each adapter's reply finished by its provider, with the event that
+/// finishes it, as a body to send.
+fn finished_replies() -> [(&'static str, Build, String); 4] {
+    [
+        (
+            "chat completions",
+            |config| Box::new(OpenAiProvider::from_config(config)),
+            events(
+                &[json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]})],
+                false,
+            ),
+        ),
+        (
+            "responses",
+            |config| Box::new(ResponsesProvider::from_config(config)),
+            events(
+                &[
+                    json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}),
+                ],
+                true,
+            ),
+        ),
+        (
+            "anthropic",
+            |config| Box::new(AnthropicProvider::from_config(config)),
+            events(
+                &[
+                    json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+                    json!({"type":"message_stop"}),
+                ],
+                true,
+            ),
+        ),
+        (
+            "google",
+            |config| Box::new(GoogleProvider::from_config(config)),
+            events(
+                &[
+                    json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"SAFETY"}]}),
+                ],
+                false,
+            ),
+        ),
+    ]
+}
+
+/// What follows a provider's final event — a malformed frame, an error —
+/// does not undo the reply, wrapped or not, and nothing sends it again.
+#[tokio::test]
+async fn a_malformed_frame_after_the_final_event_does_not_resend_the_reply() {
+    for (name, build, finished) in finished_replies() {
+        for wrapped in [false, true] {
+            let body = format!("{finished}data: {{not json\n\ndata: [DONE]\n\n");
+            let (base_url, paths) = endpoint(move |_| streamed(body.clone()));
+            let mut config = ProviderConfig::new("test-key", "test-model", &base_url);
+            if wrapped {
+                config = config
+                    .with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+            }
+            let chunks: Vec<_> =
+                swage_provider::retry::RetryProvider::new_erased(build(config), Default::default())
+                    .stream(request())
+                    .collect()
+                    .await;
+            assert_eq!(
+                paths.lock().unwrap().len(),
+                1,
+                "{name} wrapped {wrapped}: {chunks:?}"
+            );
+            assert!(
+                !chunks
+                    .iter()
+                    .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
+                "{name} wrapped {wrapped}: {chunks:?}"
+            );
+        }
+    }
+}
+
+/// A body held open after the provider's final event settles the reply
+/// within the bound a wrapped reply's end is read for, wrapped or not.
+#[tokio::test]
+async fn a_body_held_open_after_the_final_event_settles_within_its_bound() {
+    for (name, build, finished) in finished_replies() {
+        for wrapped in [false, true] {
+            // One wrapped case is enough to wait out the bound.
+            if wrapped && name != "chat completions" {
+                continue;
+            }
+            let base_url = held_open(finished.clone());
+            let mut config = ProviderConfig::new("test-key", "test-model", &base_url);
+            if wrapped {
+                config = config
+                    .with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+            }
+            let chunks: Vec<_> = tokio::time::timeout(
+                Duration::from_secs(12),
+                build(config).stream(request()).collect(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name} wrapped {wrapped} never settled"));
+            assert!(
+                matches!(
+                    chunks.last(),
+                    Some(StreamChunk::Done { .. } | StreamChunk::ProviderAnomaly { .. })
+                ),
+                "{name} wrapped {wrapped}: {chunks:?}"
+            );
+        }
+    }
+}
+
+/// A key carried in a provider's address: lower-case letters alone, as
+/// some keys are.
+const ADDRESS_KEY: &str = "notarealkeyatall";
+
+/// Every adapter's configuration for `base_url` with [`ADDRESS_KEY`] in
+/// its path, wrapped or not.
+fn keyed_config(base_url: &str, wrapped: bool) -> ProviderConfig {
+    let config = ProviderConfig::new(
+        "test-key",
+        "test-model",
+        format!("{base_url}/proxy/{ADDRESS_KEY}/v1"),
+    );
+    if wrapped {
+        config.with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>))
+    } else {
+        config
+    }
+}
+
+/// What a call reported as sent, and the error it ended on, unstreamed;
+/// and what its stream yielded.
+async fn keyed_call(
+    build: Build,
+    base_url: &str,
+    wrapped: bool,
+) -> (usize, String, Vec<StreamChunk>) {
+    let sent = Mutex::new(0);
+    let outcome = build(keyed_config(base_url, wrapped))
+        .complete_reporting(request(), &|observation| {
+            if let swage_provider::CallObservation::RequestSent { .. } = observation {
+                *sent.lock().unwrap() += 1;
+            }
+        })
+        .await;
+    let chunks = build(keyed_config(base_url, wrapped))
+        .stream(request())
+        .collect()
+        .await;
+    (sent.into_inner().unwrap(), format!("{outcome:?}"), chunks)
+}
+
+/// An address that refuses every connection, and the socket holding its
+/// port: bound but never listening, so no other test's endpoint can take
+/// the port while it is held.
+fn refusing() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let base_url = format!("http://{}", socket.local_addr().unwrap());
+    (socket, base_url)
+}
+
+/// A request that could not reach its endpoint is never reported as sent,
+/// and its failure names where it went with no key the address carries,
+/// wrapped or not.
+#[tokio::test]
+async fn an_unreachable_endpoint_is_not_sent_to_and_its_failure_names_no_key() {
+    let (_closed, base_url) = refusing();
+    for (name, build) in adapters() {
+        for wrapped in [false, true] {
+            let (sent, outcome, chunks) = keyed_call(build, &base_url, wrapped).await;
+            assert_eq!(sent, 0, "{name} wrapped {wrapped}: {outcome}");
+            assert!(
+                outcome.starts_with("Err"),
+                "{name} wrapped {wrapped}: {outcome}"
+            );
+            assert!(
+                !outcome.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {outcome}"
+            );
+            assert!(
+                outcome.contains("/proxy/REDACTED/v1"),
+                "{name} wrapped {wrapped} names where it went: {outcome}"
+            );
+            let chunks = format!("{chunks:?}");
+            assert!(
+                !chunks.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {chunks}"
+            );
+        }
+    }
+}
+
+/// A provider echoing its own address in a reply — an error event in a
+/// stream, an error body unstreamed — hands on no key the address carries.
+#[tokio::test]
+async fn a_reply_echoing_its_address_hands_on_no_key() {
+    let echo = format!("no such route /proxy/{ADDRESS_KEY}/v1");
+    let error = json!({"error": {"type": "invalid_request_error", "message": echo}});
+    let typed =
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": echo}});
+    let replies: [(&str, Build, String); 4] = [
+        (
+            "chat completions",
+            adapters()[0].1,
+            events(std::slice::from_ref(&error), false),
+        ),
+        (
+            "responses",
+            adapters()[1].1,
+            events(&[json!({"type": "error", "message": echo})], true),
+        ),
+        ("anthropic", adapters()[2].1, events(&[typed], true)),
+        (
+            "google",
+            adapters()[3].1,
+            events(
+                &[
+                    json!({"candidates": [{"content": {"role": "model", "parts": [{"text": echo}]}}]}),
+                ],
+                false,
+            ),
+        ),
+    ];
+    for (name, build, stream) in replies {
+        // Each call is made unstreamed, then streamed.
+        let unstreamed = error.to_string();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (base_url, paths) = endpoint(move |_| {
+            if calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .is_multiple_of(2)
+            {
+                response("200 OK", "application/json", &unstreamed)
+            } else {
+                streamed(stream.clone())
+            }
+        });
+        for wrapped in [false, true] {
+            let (_, outcome, chunks) = keyed_call(build, &base_url, wrapped).await;
+            assert!(
+                !outcome.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {outcome}"
+            );
+            let chunks = format!("{chunks:?}");
+            assert!(
+                !chunks.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {chunks}"
+            );
+            assert!(
+                chunks.contains("REDACTED"),
+                "{name} wrapped {wrapped}: {chunks}"
+            );
+        }
+        assert!(!paths.lock().unwrap().is_empty(), "{name}");
+    }
+}
+
+/// An attempt whose request could not reach its endpoint is recorded as
+/// not sent, by every adapter, wrapped or not.
+#[tokio::test]
+async fn an_unreachable_attempt_is_recorded_as_not_sent() {
+    let (_closed, base_url) = refusing();
+    for (name, build) in adapters() {
+        for wrapped in [false, true] {
+            let provider = swage_provider::retry::RetryProvider::new_erased(
+                build(keyed_config(&base_url, wrapped)),
+                swage_provider::retry::RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                },
+            );
+            let chunks: Vec<_> = provider.stream(request()).collect().await;
+            let settled = chunks.iter().rev().find_map(|chunk| match chunk {
+                StreamChunk::ProviderAttempt(record) if record.ended_at_ms.is_some() => {
+                    Some(record.outcome)
+                }
+                _ => None,
+            });
+            assert_eq!(
+                settled,
+                Some(swage_core::ProviderAttemptOutcome::NotSent),
+                "{name} wrapped {wrapped}: {chunks:?}"
+            );
+        }
+    }
+}
+
+/// A Chat Completions reply that finishes twice keeps its first finish:
+/// the reply is not sent again, and its outcome is the first.
+#[tokio::test]
+async fn a_second_finish_event_does_not_undo_the_first() {
+    let frames = events(
+        &[
+            json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "content_filter"}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    for wrapped in [false, true] {
+        let body = frames.clone();
+        let (base_url, paths) = endpoint(move |_| streamed(body.clone()));
+        let mut config = ProviderConfig::new("test-key", "test-model", &base_url);
+        if wrapped {
+            config =
+                config.with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+        }
+        let provider = swage_provider::retry::RetryProvider::new_erased(
+            Box::new(OpenAiProvider::from_config(config)),
+            swage_provider::retry::RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            },
+        );
+        let chunks: Vec<_> = provider.stream(request()).collect().await;
+        assert_eq!(
+            paths.lock().unwrap().len(),
+            1,
+            "wrapped {wrapped}: {chunks:?}"
+        );
+        assert!(
+            chunks.iter().any(|chunk| matches!(
+                chunk,
+                StreamChunk::Done {
+                    finish_reason: Some(swage_core::FinishReason::ContentFilter)
+                }
+            )),
+            "wrapped {wrapped}: {chunks:?}"
+        );
+    }
+}
+
+/// Gemini's refusal to follow a redirect to another origin holds for its
+/// calls, streamed or not: the other origin is never sent the request.
+#[tokio::test]
+async fn a_gemini_call_is_not_redirected_to_another_origin() {
+    for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+        let (elsewhere, reached) = endpoint(|_| response("200 OK", "application/json", "{}"));
+        let (base_url, _paths) = endpoint(move |_| {
+            format!(
+                "HTTP/1.1 {status}\r\nLocation: {elsewhere}/taken\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        let provider =
+            GoogleProvider::from_config(ProviderConfig::new("test-key", "test-model", &base_url));
+        let _ = provider.complete(request()).await;
+        let _: Vec<_> = provider.stream(request()).collect().await;
+        assert!(reached.lock().unwrap().is_empty(), "{status}");
+    }
+}
+
+/// Each streaming adapter's reply carrying `text` as its content, whole and
+/// as an event stream.
+fn content_replies(text: &str) -> [(&'static str, Build, String, String); 4] {
+    [
+        (
+            "chat completions",
+            adapters()[0].1,
+            json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}).to_string(),
+            events(
+                &[json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]})],
+                false,
+            ),
+        ),
+        (
+            "responses",
+            adapters()[1].1,
+            json!({"status": "completed", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}]}).to_string(),
+            events(
+                &[
+                    json!({"type": "response.output_text.delta", "delta": text}),
+                    json!({"type": "response.completed", "response": {"status": "completed"}}),
+                ],
+                true,
+            ),
+        ),
+        (
+            "anthropic",
+            adapters()[2].1,
+            json!({"type": "message", "role": "assistant", "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}).to_string(),
+            events(
+                &[
+                    json!({"type": "message_start", "message": {"usage": {"input_tokens": 1, "output_tokens": 1}}}),
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+                    json!({"type": "content_block_stop", "index": 0}),
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+                    json!({"type": "message_stop"}),
+                ],
+                true,
+            ),
+        ),
+        (
+            "google",
+            adapters()[3].1,
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": "STOP"}]}).to_string(),
+            events(
+                &[json!({"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": "STOP"}]})],
+                false,
+            ),
+        ),
+    ]
+}
+
+/// A reply whose content repeats the address's key — as written, or with
+/// JSON escapes standing for its characters — hands on no key, streamed or
+/// not, wrapped or not.
+#[tokio::test]
+async fn reply_content_repeating_the_address_hands_on_no_key() {
+    let escaped = format!("\\u{:04x}{}", ADDRESS_KEY.as_bytes()[0], &ADDRESS_KEY[1..]);
+    for written in [ADDRESS_KEY.to_owned(), escaped] {
+        for (name, build, whole, stream) in content_replies(&format!("bad key {ADDRESS_KEY}")) {
+            let whole = whole.replace(ADDRESS_KEY, &written);
+            let stream = stream.replace(ADDRESS_KEY, &written);
+            // Each call is made unstreamed, then streamed.
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let (base_url, _paths) = endpoint(move |_| {
+                if calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    .is_multiple_of(2)
+                {
+                    response("200 OK", "application/json", &whole)
+                } else {
+                    streamed(stream.clone())
+                }
+            });
+            for wrapped in [false, true] {
+                let (_, outcome, chunks) = keyed_call(build, &base_url, wrapped).await;
+                let chunks = format!("{chunks:?}");
+                for seen in [&outcome, &chunks] {
+                    assert!(
+                        !seen.contains(ADDRESS_KEY) && seen.contains("bad key REDACTED"),
+                        "{name} {written} wrapped {wrapped}: {seen}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// What a provider answers beside a streamed reply's body — the reply's id
+/// in its headers, the names of its events — hands on no key the address
+/// carries, wrapped or not.
+#[tokio::test]
+async fn a_reply_id_or_event_name_repeating_the_address_hands_on_no_key() {
+    for (name, build, _, stream) in content_replies("hello") {
+        let Some(last_name) = stream.rfind("event: ") else {
+            continue;
+        };
+        let name_end = last_name + stream[last_name..].find('\n').unwrap();
+        let stream = format!(
+            "{}event: {ADDRESS_KEY}{}",
+            &stream[..last_name],
+            &stream[name_end..]
+        );
+        let (base_url, _paths) = endpoint(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-request-id: req-{ADDRESS_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",
+                stream.len()
+            )
+        });
+        for wrapped in [false, true] {
+            let chunks: Vec<_> = build(keyed_config(&base_url, wrapped))
+                .stream(request())
+                .collect()
+                .await;
+            let witness = chunks
+                .iter()
+                .rev()
+                .find_map(|chunk| match chunk {
+                    StreamChunk::ProviderResponseWitness(witness) => Some(witness),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} wrapped {wrapped}: {chunks:?}"));
+            assert_eq!(
+                witness.request_id.as_deref(),
+                Some("req-REDACTED"),
+                "{name} wrapped {wrapped}"
+            );
+            assert_eq!(
+                witness.terminal_event.as_deref(),
+                Some("REDACTED"),
+                "{name} wrapped {wrapped}"
+            );
+            let chunks = format!("{chunks:?}");
+            assert!(
+                !chunks.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {chunks}"
+            );
+        }
+    }
+}
+
+/// A request its endpoint received and redirected is reported as sent, and
+/// its attempt recorded as sent, though the redirect leads to an address
+/// that refuses the onward connection: by every adapter, wrapped or not,
+/// for 307 and 308.
+#[tokio::test]
+async fn a_request_redirected_to_a_refusing_address_was_sent() {
+    let (_closed, refused) = refusing();
+    for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+        let location = format!("{refused}/next");
+        let (base_url, _paths) = endpoint(move |_| {
+            format!(
+                "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        for (name, build) in adapters() {
+            for wrapped in [false, true] {
+                let (sent, outcome, _) = keyed_call(build, &base_url, wrapped).await;
+                assert_eq!(sent, 1, "{status} {name} wrapped {wrapped}: {outcome}");
+                let provider = swage_provider::retry::RetryProvider::new_erased(
+                    build(keyed_config(&base_url, wrapped)),
+                    swage_provider::retry::RetryConfig {
+                        max_retries: 0,
+                        ..Default::default()
+                    },
+                );
+                let chunks: Vec<_> = provider.stream(request()).collect().await;
+                let settled = chunks.iter().rev().find_map(|chunk| match chunk {
+                    StreamChunk::ProviderAttempt(record) if record.ended_at_ms.is_some() => {
+                        Some(record.outcome)
+                    }
+                    _ => None,
+                });
+                assert_ne!(
+                    settled,
+                    Some(swage_core::ProviderAttemptOutcome::NotSent),
+                    "{status} {name} wrapped {wrapped}: {chunks:?}"
+                );
+                assert!(
+                    settled.is_some(),
+                    "{status} {name} wrapped {wrapped}: {chunks:?}"
+                );
+            }
+        }
     }
 }

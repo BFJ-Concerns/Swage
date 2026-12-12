@@ -8,8 +8,6 @@ use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
 
 use swage_core::secret_masking::mask_record_text;
 
-use super::mask_browser_text;
-
 pub type RefTable = HashMap<String, RefEntry>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,10 +226,10 @@ impl<'a> Renderer<'a> {
             return;
         }
 
-        mask_browser_text(&mut name, self.secrets);
+        mask_record_text(&mut name, self.secrets);
         let name = name.trim();
         let mut display_role = role.clone();
-        mask_browser_text(&mut display_role, self.secrets);
+        mask_record_text(&mut display_role, self.secrets);
         let mut line = format!("{}- {}", "  ".repeat(depth), display_role);
         if !name.is_empty() {
             line.push_str(&format!(" \"{}\"", escape_text(name)));
@@ -445,7 +443,7 @@ fn state_text(node: &AxNode, mask_value: bool, secrets: &[String]) -> String {
                 Some(false) => {}
                 None => {
                     let mut value = short_json(value);
-                    mask_browser_text(&mut value, secrets);
+                    mask_record_text(&mut value, secrets);
                     states.push(format!("{name}={value}"));
                 }
             }
@@ -456,7 +454,7 @@ fn state_text(node: &AxNode, mask_value: bool, secrets: &[String]) -> String {
     } else if let Some(mut value) = ax_value_string(node.value.as_ref())
         && !value.is_empty()
     {
-        mask_browser_text(&mut value, secrets);
+        mask_record_text(&mut value, secrets);
         states.push(format!("value=\"{}\"", escape_text(&value)));
     }
     if states.is_empty() {

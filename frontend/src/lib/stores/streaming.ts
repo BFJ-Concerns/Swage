@@ -1,7 +1,11 @@
 // Streaming store — owns the current turn's streaming state.
 //
-// Accumulates tokens during an active turn, tracks whether the agent is
-// generating, and controls the send/stop toggle state.
+// Builds the running turn's output from its frames in the order they arrive
+// (a passage of text, the calls that followed it, the next passage), tracks
+// whether the agent is generating, and controls the send/stop toggle state.
+// A socket that attaches while a turn runs is sent that turn again from its
+// start: the output held is dropped at `turn_replay_started` and built again
+// from the frames that follow.
 
 import { derived, fromStore, get, writable, type Writable } from "svelte/store";
 
@@ -12,6 +16,9 @@ import type { MessageView as RecordedMessage } from "../protocol/MessageView";
 import type { MessageAttachment } from "../protocol/MessageAttachment";
 import type { QuestionSubject } from "../protocol/QuestionSubject";
 import { stopConversationTurn } from "../api/conversations";
+import {
+  appendText, callsOf, endCall, startCall, textOf, withCalls, type MessagePart,
+} from "../message-parts";
 import type { ConversationDetail, MessageView, ServerEvent, ToolCallView } from "../types";
 import type { ConversationStore } from "./conversations";
 
@@ -55,6 +62,10 @@ export interface WaitingSend {
   readonly unconfirmed?: string;
 }
 
+export interface RefusedSend extends WaitingSend {
+  readonly reason: string;
+}
+
 export interface ProviderRetryState {
   turn_id: string;
   attempt: number;
@@ -74,9 +85,13 @@ export interface ConversationStreamState {
   /** The gateway accepted Stop for the turn whose ending is still pending. */
   readonly stopRequested: boolean;
   readonly activeTurnGeneration: number;
+  /** The running turn's output so far, in the order it arrived. */
+  readonly parts: readonly MessagePart[];
+  /** The text among `parts`. */
   readonly streamedContent: string;
   readonly turnError: { code: string; message: string } | null;
   readonly turnStartedAt: string | null;
+  /** The calls among `parts`. */
   readonly activeToolCalls: ToolCallView[];
   readonly providerRetry: ProviderRetryState | null;
   readonly pendingApproval: PendingApproval | null;
@@ -85,6 +100,7 @@ export interface ConversationStreamState {
   readonly turnAwaitingAnswer: boolean;
   /** Messages sent while a turn ran that the gateway has not yet accounted for. */
   readonly waitingSends: readonly WaitingSend[];
+  readonly refusedSends: readonly RefusedSend[];
 }
 
 export interface StreamingStore {
@@ -93,12 +109,15 @@ export interface StreamingStore {
   streamFor?(conversationId: string | null): ConversationStreamState;
   /** Monotonic local identity for the current streamed projection. */
   readonly activeTurnGeneration: number;
+  /** The running turn's output so far, in the order it arrived. */
+  readonly parts: readonly MessagePart[];
+  /** The text among `parts`. */
   readonly streamedContent: string;
   readonly turnError: { code: string; message: string } | null;
   readonly turnStartedAt: string | null;
-  // Live tool calls for the current turn. Populated as tool_start/tool_end
-  // events arrive. Cleared when the turn completes normally. Preserved (for
-  // display) when a turn ends in error or is cancelled.
+  // The calls among `parts`. Populated as tool_start/tool_end events arrive.
+  // Cleared when the turn completes normally. Preserved (for display) when a
+  // turn ends in error or is cancelled.
   readonly activeToolCalls: ToolCallView[];
   readonly providerRetry: ProviderRetryState | null;
   // The oldest question in the conversation still awaiting a decision; the
@@ -155,6 +174,7 @@ export interface StreamingStore {
     checkMissing?: ReadonlySet<string>,
   ): void;
   clearUnconfirmedSend?(clientId: string): boolean;
+  takeRefusedSend?(conversationId: string, clientId: string): void;
 }
 
 const UNCONFIRMED_SEND = "The gateway has no record of this message after reconnecting.";
@@ -162,29 +182,20 @@ const UNCONFIRMED_SEND = "The gateway has no record of this message after reconn
 // Cancellation records the stop decision without asserting completed effects.
 const CANCELLED_TOOL_RESULT = "tool call was cancelled when its turn was stopped";
 
-function settleToolCall(calls: ToolCallView[], end: Extract<ServerEvent, { type: "tool_end" }>): ToolCallView[] {
-  const settled = {
-    call_id: end.call_id,
-    tool: end.tool,
-    result: end.result,
-    status: end.status,
-    execution: end.execution,
-    admitted_as: end.admitted_as,
-    duration_ms: end.duration_ms,
-    truncated: end.truncated,
-    total_bytes: end.total_bytes ?? null,
-    parent_call_id: end.parent_call_id ?? null,
-  };
-  // A call id can recur within a turn: the end settles the latest call of
-  // its id still running.
-  const running = calls.findLastIndex((call) => call.call_id === end.call_id && call.status === null);
-  if (running >= 0) {
-    return calls.map((call, index) => index === running ? { ...call, ...settled } : call);
-  }
-  // A call a gate settled — a hook that blocked it, an approval denied —
-  // ends with no start, and is a call of its own beside any settled call
-  // of its id.
-  return [...calls, { arguments: null, ...settled }];
+// The frames at which a replayed turn's output is all there is of it so far.
+const endsReplay: ReadonlySet<ServerEvent["type"]> = new Set([
+  "turn_replay_ended", "turn_complete", "turn_failed", "turn_interrupted", "cancelled",
+  "output_schema_failed", "error",
+]);
+
+/** The passages among the parts, without the calls between them. */
+function textAlone(parts: MessagePart[]): MessagePart[] {
+  return parts.filter((part) => part.type === "text");
+}
+
+/** The calls among the parts, without the passages between them. */
+function withoutText(parts: MessagePart[]): MessagePart[] {
+  return parts.filter((part) => part.type !== "text");
 }
 
 function settleCancelledCall(call: ToolCallView): ToolCallView {
@@ -227,6 +238,7 @@ export interface StreamingStoreOptions {
     appendRecordedMessage?: ConversationStore["appendRecordedMessage"];
     /** Drops messages the conversation no longer holds. */
     removeMessages?: ConversationStore["removeMessages"];
+    discardOptimisticRequest?: ConversationStore["discardOptimisticRequest"];
     /** Gives a person's message its recorded identity, text and cause. */
     adoptRecordedRequest?: ConversationStore["adoptRecordedRequest"];
     /** Shows a message the gateway holds for the conversation's next turn. */
@@ -234,6 +246,7 @@ export interface StreamingStoreOptions {
       queued: import("../protocol/QueuedMessageView").QueuedMessageView,
       conversationId: string,
     ): void;
+    restoreQueuedMessages?: ConversationStore["restoreQueuedMessages"];
     /** The held messages became the next turn's input. */
     clearQueuedMessages?(conversationId: string, queuedIds: string[]): void;
   };
@@ -272,21 +285,22 @@ export function createStreamingStore(
     isStreamingStore: Writable<boolean>;
     stopRequestedStore: Writable<boolean>;
     stopRequestedState: { current: boolean };
-    streamedContentStore: Writable<string>;
+    /** The running turn's output, in the order it arrived. */
+    partsStore: Writable<MessagePart[]>;
     turnErrorStore: Writable<{ code: string; message: string } | null>;
     turnStartedAtStore: Writable<string | null>;
-    activeToolCallsStore: Writable<ToolCallView[]>;
     providerRetryStore: Writable<ProviderRetryState | null>;
     /** Every question waiting in the conversation, oldest first: a turn's,
      *  and any number of reply actions' running beside it. */
     pendingApprovalsStore: Writable<PendingApproval[]>;
     waitingSendsStore: Writable<WaitingSend[]>;
     waitingSendsState: { current: WaitingSend[] };
+    refusedSendsStore: Writable<RefusedSend[]>;
+    refusedSendsState: { current: RefusedSend[] };
     isStreamingState: { current: boolean };
-    streamedContentState: { current: string };
+    partsState: { current: MessagePart[] };
     turnErrorState: { current: { code: string; message: string } | null };
     turnStartedAtState: { current: string | null };
-    activeToolCallsState: { current: ToolCallView[] };
     providerRetryState: { current: ProviderRetryState | null };
     pendingApprovalState: { current: PendingApproval | null };
     turnAwaitingAnswerState: { current: boolean };
@@ -295,6 +309,12 @@ export function createStreamingStore(
     runningTurnId: string | null;
     /** A turn whose record was read before the socket delivered its ending. */
     recoveredTurnId?: string;
+    /**
+     * The running turn's output while the gateway sends that turn again from
+     * its start: built here, beside what is drawn, and drawn in its place
+     * once it is whole. Null outside a replay.
+     */
+    replay: { turnId: string; parts: MessagePart[] } | null;
     pendingRequest?: {
       message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0] & { client_id: string };
       queued?: boolean;
@@ -309,6 +329,7 @@ export function createStreamingStore(
     isStreaming: false,
     stopRequested: false,
     activeTurnGeneration: 0,
+    parts: [],
     streamedContent: "",
     turnError: null,
     turnStartedAt: null,
@@ -317,6 +338,7 @@ export function createStreamingStore(
     pendingApproval: null,
     turnAwaitingAnswer: false,
     waitingSends: [],
+    refusedSends: [],
   };
 
   function createStreamState(): InternalStreamState {
@@ -324,35 +346,36 @@ export function createStreamingStore(
     const threadIdState = fromStore(threadIdStore);
     const isStreamingStore = writable(false);
     const stopRequestedStore = writable(false);
-    const streamedContentStore = writable("");
+    const partsStore = writable<MessagePart[]>([]);
     const turnErrorStore = writable<{ code: string; message: string } | null>(null);
     const turnStartedAtStore = writable<string | null>(null);
-    const activeToolCallsStore = writable<ToolCallView[]>([]);
     const providerRetryStore = writable<ProviderRetryState | null>(null);
     const pendingApprovalsStore = writable<PendingApproval[]>([]);
     const waitingSendsStore = writable<WaitingSend[]>([]);
+    const refusedSendsStore = writable<RefusedSend[]>([]);
     return {
       isStreamingStore,
       stopRequestedStore,
       stopRequestedState: fromStore(stopRequestedStore),
-      streamedContentStore,
+      partsStore,
       turnErrorStore,
       turnStartedAtStore,
-      activeToolCallsStore,
       providerRetryStore,
       pendingApprovalsStore,
       waitingSendsStore,
       waitingSendsState: fromStore(waitingSendsStore),
+      refusedSendsStore,
+      refusedSendsState: fromStore(refusedSendsStore),
       isStreamingState: fromStore(isStreamingStore),
-      streamedContentState: fromStore(streamedContentStore),
+      partsState: fromStore(partsStore),
       turnErrorState: fromStore(turnErrorStore),
       turnStartedAtState: fromStore(turnStartedAtStore),
-      activeToolCallsState: fromStore(activeToolCallsStore),
       providerRetryState: fromStore(providerRetryStore),
       pendingApprovalState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting[0] ?? null)),
       turnAwaitingAnswerState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting.some(isTurnQuestion))),
       activeTurnGeneration: 0,
       runningTurnId: null,
+      replay: null,
       get threadId() { return threadIdState.current; },
       set threadId(value: string | null) { threadIdStore.set(value); },
     };
@@ -398,14 +421,16 @@ export function createStreamingStore(
       get isStreaming() { return stream.isStreamingState.current || hasProcessingRequest(conversationId); },
       get stopRequested() { return stream.stopRequestedState.current; },
       get activeTurnGeneration() { return stream.activeTurnGeneration; },
-      get streamedContent() { return stream.streamedContentState.current; },
+      get parts() { return stream.partsState.current; },
+      get streamedContent() { return textOf(stream.partsState.current); },
       get turnError() { return stream.turnErrorState.current; },
       get turnStartedAt() { return stream.turnStartedAtState.current; },
-      get activeToolCalls() { return stream.activeToolCallsState.current; },
+      get activeToolCalls() { return callsOf(stream.partsState.current); },
       get providerRetry() { return stream.providerRetryState.current; },
       get pendingApproval() { return stream.pendingApprovalState.current; },
       get turnAwaitingAnswer() { return stream.turnAwaitingAnswerState.current; },
       get waitingSends() { return stream.waitingSendsState.current; },
+      get refusedSends() { return stream.refusedSendsState.current; },
     };
   }
 
@@ -441,11 +466,18 @@ export function createStreamingStore(
 
   function clearLiveOutput(stream: InternalStreamState): void {
     stream.stopRequestedStore.set(false);
-    stream.streamedContentStore.set("");
+    stream.partsStore.set([]);
+    if (stream.replay) stream.replay = { turnId: stream.replay.turnId, parts: [] };
     stream.turnStartedAtStore.set(null);
-    stream.activeToolCallsStore.set([]);
     stream.providerRetryStore.set(null);
     dropTurnQuestions(stream, stream.runningTurnId);
+  }
+
+  // A turn's output goes to what is drawn, or, while the gateway sends the
+  // turn again from its start, to the copy that will be drawn in its place.
+  function writeOutput(stream: InternalStreamState, change: (parts: MessagePart[]) => MessagePart[]): void {
+    if (stream.replay) stream.replay = { turnId: stream.replay.turnId, parts: change(stream.replay.parts) };
+    else stream.partsStore.update(change);
   }
 
   function finishStream(conversationId: string | null, stream: InternalStreamState): void {
@@ -480,10 +512,9 @@ export function createStreamingStore(
 
   function pushAssistantMessage(
     conversationId: string | null,
-    content: string,
+    parts: MessagePart[],
     turn_state: Parameters<ConversationStore["appendAssistantMessage"]>[0]["turn_state"],
     turn_id?: string,
-    tool_calls?: ToolCallView[],
     failure_message?: string,
   ): void {
     // The reply belongs to the thread the turn was sent on, whatever the
@@ -492,12 +523,12 @@ export function createStreamingStore(
     const threadId = streams.get(conversationId)?.threadId ??
       (conversation?.id === conversationId ? conversation?.root_thread_id : undefined);
     options?.conversationStore?.appendAssistantMessage({
-      content,
+      content: textOf(parts),
       timestamp: new Date().toISOString(),
       turn_state,
       ...(threadId === undefined ? {} : { thread_id: threadId }),
       ...(turn_id === undefined ? {} : { turn_id }),
-      ...(tool_calls === undefined ? {} : { tool_calls }),
+      ...(callsOf(parts).length === 0 ? {} : { parts }),
       ...(failure_message === undefined ? {} : { failure_message }),
     }, conversationId);
   }
@@ -513,10 +544,9 @@ export function createStreamingStore(
     stream.recoveredTurnId = undefined;
     if (recovering) {
       // Keep any partial reply until the record supplies its output and outcome.
-      const content = get(stream.streamedContentStore);
-      const calls = get(stream.activeToolCallsStore);
-      if (content || calls.length) {
-        pushAssistantMessage(conversationId, content, null, stream.runningTurnId ?? undefined, calls);
+      const parts = get(stream.partsStore);
+      if (parts.length) {
+        pushAssistantMessage(conversationId, parts, null, stream.runningTurnId ?? undefined);
       }
       dropTurnQuestions(stream, stream.runningTurnId);
     }
@@ -530,19 +560,19 @@ export function createStreamingStore(
     setStreamActive(conversationId, stream, true);
   }
 
-  // Commits the response and any settled tool calls to the conversation.
+  // Commits the running reply to the conversation as `parts`: all the turn
+  // drew, or its text alone where its calls stay in view as they are.
   function settleResponse(
     conversationId: string | null,
     stream: InternalStreamState,
     turnState: Extract<MessageView["turn_state"], "completed" | "refused" | "incomplete" | "failed" | "interrupted" | "cancelled">,
-    turnId?: string,
-    toolCalls?: ToolCallView[],
+    turnId: string | undefined,
+    parts: MessagePart[],
     failureMessage?: string,
   ): void {
-    const streamedContent = get(stream.streamedContentStore);
-    if (streamedContent || (toolCalls?.length ?? 0) > 0) {
-      pushAssistantMessage(conversationId, streamedContent, turnState, turnId, toolCalls, failureMessage);
-    } else if (get(stream.activeToolCallsStore).length === 0) {
+    if (parts.length > 0) {
+      pushAssistantMessage(conversationId, parts, turnState, turnId, failureMessage);
+    } else if (callsOf(get(stream.partsStore)).length === 0) {
       options?.conversationStore?.settleUnansweredRequest?.(
         {
           turn_state: turnState,
@@ -554,7 +584,7 @@ export function createStreamingStore(
         }, conversationId,
       );
     }
-    stream.streamedContentStore.set("");
+    stream.partsStore.update(withoutText);
   }
 
   function recordedRequestFor(
@@ -578,6 +608,10 @@ export function createStreamingStore(
     },
     get activeTurnGeneration(): number {
       return currentStreamState()?.activeTurnGeneration ?? 0;
+    },
+
+    get parts(): readonly MessagePart[] {
+      return streamView(currentStreamState()).parts;
     },
 
     get streamedContent(): string {
@@ -615,69 +649,76 @@ export function createStreamingStore(
       // turn, wait for the socket to announce a new one before showing output.
       if (stream.recoveredTurnId &&
           (event.type === "token" || event.type === "tool_start" || event.type === "tool_end")) return;
+      // A replay is whole at its closing frame, or at the frame that ends
+      // its turn where the turn ended first: the output it built is drawn.
+      if (stream.replay && endsReplay.has(event.type)) {
+        stream.partsStore.set(stream.replay.parts);
+        stream.replay = null;
+      }
       switch (event.type) {
         case "token":
-          stream.streamedContentStore.update((streamedContent) => streamedContent + event.content);
+          writeOutput(stream, (parts) => appendText(parts, event.content));
           break;
 
-        case "tool_start": {
-          // A new tool call has begun. Build an in-progress placeholder.
-          const startEntry: ToolCallView = {
-            call_id: event.call_id,
-            tool: event.tool,
-            arguments: event.arguments,
-            result: null,
-            status: null,
-            duration_ms: null,
-            truncated: false,
-            total_bytes: null,
-            parent_call_id: event.parent_call_id ?? null,
-            summary: event.summary ?? null,
-          };
-
-          if (event.parent_call_id) {
-            // Sub-tool call (e.g. invoked from within python_execute) — nest it
-            // under the parent rather than adding to the top-level list.
-            stream.activeToolCallsStore.update((activeToolCalls) => {
-              const parent = activeToolCalls.findLastIndex((call) => call.call_id === event.parent_call_id);
-              return activeToolCalls.map((call, index) =>
-                index === parent
-                  ? { ...call, sub_calls: [...(call.sub_calls ?? []), startEntry] }
-                  : call,
-              );
-            });
-          } else {
-            // Top-level call — append to the flat list as before.
-            stream.activeToolCallsStore.update((activeToolCalls) => [
-              ...activeToolCalls,
-              startEntry,
-            ]);
-          }
+        case "tool_start":
+          writeOutput(stream, (parts) => startCall(parts, event));
           break;
-        }
 
         case "tool_end":
-          stream.activeToolCallsStore.update((calls) => {
-            if (!event.parent_call_id) return settleToolCall(calls, event);
-            const parent = calls.findLastIndex((call) => call.call_id === event.parent_call_id);
-            return calls.map((call, index) => index === parent
-              ? { ...call, sub_calls: settleToolCall(call.sub_calls ?? [], event) }
-              : call);
-          });
+          writeOutput(stream, (parts) => endCall(parts, event));
+          break;
+
+        case "attached":
+          // A new socket: a replay the last one did not finish is void.
+          stream.replay = null;
+          break;
+
+        case "turn_replay_started":
+          // The frames that follow are the running turn from its start.
+          // What is drawn of it stays until all of them are read.
+          stream.replay = { turnId: event.turn_id, parts: [] };
+          // If the replayed turn is a different turn from one whose record was
+          // already recovered, stop suppressing its tokens and tool frames.
+          if (stream.recoveredTurnId && stream.recoveredTurnId !== event.turn_id) {
+            stream.recoveredTurnId = undefined;
+          }
+          break;
+
+        case "turn_replay_ended":
+        case "heartbeat":
           break;
 
         case "turn_complete":
           if (stream.recoveredTurnId === event.turn_id) break;
           if ((stream.pendingRequest || stream.runningTurnId) && !ownsTurn(stream, event.turn_id)) break;
           // Preserve the terminal state and tool calls in the conversation.
-          settleResponse(ownerId, stream, event.incomplete_reason ? "incomplete" : "completed", event.turn_id, get(stream.activeToolCallsStore));
+          settleResponse(ownerId, stream, event.incomplete_reason ? "incomplete" : "completed", event.turn_id, get(stream.partsStore));
           stream.turnErrorStore.set(null);
           setStreamActive(ownerId, stream, false);
           stream.turnStartedAtStore.set(null);
           // Tool calls are now captured in the message history — clear live state.
-          stream.activeToolCallsStore.set([]);
+          stream.partsStore.set([]);
           stream.providerRetryStore.set(null);
           break;
+
+        case "message_refused": {
+          const waiting = takeWaitingSend(stream, event.client_id);
+          if (waiting) {
+            stream.refusedSendsStore.update((sends) => [...sends, { ...waiting, reason: event.message }]);
+            break;
+          }
+          const pending = stream.pendingRequest;
+          if (!pending || pending.queued || stream.runningTurnId ||
+              (event.client_id != null && event.client_id !== pending.message.client_id)) break;
+
+          if (ownerId) options?.conversationStore?.discardOptimisticRequest?.(pending.message.client_id, ownerId);
+          stream.refusedSendsStore.update((sends) => [...sends, {
+            ...pending.message, thread_id: stream.threadId, reason: event.message,
+          }]);
+          setStreamActive(ownerId, stream, false);
+          stream.turnStartedAtStore.set(null);
+          break;
+        }
 
         case "turn_failed":
           // The ending of a turn this view is not running — one another
@@ -725,24 +766,24 @@ export function createStreamingStore(
           const interrupted =
             code === "approval_timeout" || code === "gateway_shutdown" || code === "turn_interrupted";
           const refused = code === "provider_refused";
-          const toolCalls = get(stream.activeToolCallsStore);
+          const parts = get(stream.partsStore);
           const settleCalls = interrupted || refused || code === "agent_error";
           const failedSend = !interrupted && !refused && stream.pendingRequest && !stream.pendingRequest.queued;
-          if (interrupted && !get(stream.streamedContentStore) && options?.conversationStore?.settleUnansweredRequest) {
+          if (interrupted && !textOf(parts) && options?.conversationStore?.settleUnansweredRequest) {
             options.conversationStore.settleUnansweredRequest(
-              { turn_state: "interrupted", tool_calls: toolCalls, thread_id: stream.threadId }, ownerId,
+              { turn_state: "interrupted", tool_calls: callsOf(parts), thread_id: stream.threadId }, ownerId,
             );
           } else {
             settleResponse(
               ownerId, stream, interrupted ? "interrupted" : refused ? "refused" : "failed",
-              stream.runningTurnId ?? undefined, settleCalls ? toolCalls : undefined,
+              stream.runningTurnId ?? undefined, settleCalls ? parts : textAlone(parts),
               failedSend || code === "agent_error" || code === "not_connected" ? message : undefined,
             );
           }
           stream.turnErrorStore.set({ code, message });
           setStreamActive(ownerId, stream, false);
           stream.turnStartedAtStore.set(null);
-          if (settleCalls) stream.activeToolCallsStore.set([]);
+          if (settleCalls) stream.partsStore.set([]);
           stream.providerRetryStore.set(null);
           break;
         }
@@ -751,9 +792,9 @@ export function createStreamingStore(
           if ((stream.pendingRequest || stream.runningTurnId) && !ownsTurn(stream, event.turn_id)) break;
           settleResponse(
             ownerId, stream, "failed", event.turn_id,
-            get(stream.activeToolCallsStore), event.failure_message,
+            get(stream.partsStore), event.failure_message,
           );
-          stream.activeToolCallsStore.set([]);
+          stream.partsStore.set([]);
           stream.turnErrorStore.set({
             code: "output_schema_failed",
             message: event.failure_message,
@@ -780,13 +821,14 @@ export function createStreamingStore(
             }, ownerId);
             break;
           }
-          const settledCalls = state === "cancelled"
-            ? get(stream.activeToolCallsStore).map(settleCancelledCall)
-            : get(stream.activeToolCallsStore);
+          const settled = state === "cancelled"
+            ? withCalls(get(stream.partsStore), settleCancelledCall)
+            : get(stream.partsStore);
+          const settledCalls = callsOf(settled);
           stream.runningTurnId = event.turn_id;
-          const partial = get(stream.streamedContentStore);
+          const partial = textOf(settled);
           if (partial) {
-            settleResponse(ownerId, stream, state, event.turn_id, settledCalls, explanation);
+            settleResponse(ownerId, stream, state, event.turn_id, settled, explanation);
           } else if (options?.conversationStore?.settleUnansweredRequest) {
             options.conversationStore.settleUnansweredRequest({
               turn_state: state,
@@ -799,7 +841,7 @@ export function createStreamingStore(
           }
           finishStream(ownerId, stream);
           if (!partial && !options?.conversationStore?.settleUnansweredRequest) {
-            stream.activeToolCallsStore.set(settledCalls);
+            stream.partsStore.set(settled);
           }
           break;
         }
@@ -880,6 +922,10 @@ export function createStreamingStore(
           }
           break;
 
+        case "queue_restored":
+          options?.conversationStore?.restoreQueuedMessages?.(event.inputs, event.session_id);
+          break;
+
         case "queue_drained":
           // The held messages are now recorded messages (each announced on
           // its own) and a new turn is running on them: this is that turn
@@ -938,7 +984,16 @@ export function createStreamingStore(
               options?.conversationStore?.appendOptimisticUserMessage(message, ownerId);
             }
           }
-          if (stream.pendingRequest && stream.pendingRequest.message.client_id !== event.client_id) break;
+          if (stream.pendingRequest && stream.pendingRequest.message.client_id !== event.client_id) {
+            // During a replay, the gateway authoritatively names the turn that
+            // is running now: a stale local pending request for an earlier turn
+            // must yield so the new turn's output is not installed under it.
+            if (stream.replay?.turnId === event.turn_id) {
+              stream.pendingRequest = undefined;
+            } else {
+              break;
+            }
+          }
           stream.recoveredTurnId = undefined;
           if (stream.runningTurnId !== event.turn_id) {
             clearLiveOutput(stream);
@@ -1057,6 +1112,11 @@ export function createStreamingStore(
       }));
     },
 
+    takeRefusedSend(conversationId, clientId): void {
+      streams.get(conversationId)?.refusedSendsStore.update((sends) =>
+        sends.filter((send) => send.client_id !== clientId));
+    },
+
     clearUnconfirmedSend(clientId): boolean {
       const stream = currentStreamState();
       if (!stream) return false;
@@ -1098,9 +1158,8 @@ export function createStreamingStore(
         return;
       }
       // Clear state from any previous turn.
-      stream.streamedContentStore.set("");
+      stream.partsStore.set([]);
       stream.turnErrorStore.set(null);
-      stream.activeToolCallsStore.set([]);
       stream.providerRetryStore.set(null);
       stream.activeTurnGeneration += 1;
       stream.turnStartedAtStore.set(new Date().toISOString());
@@ -1209,6 +1268,7 @@ export function withConversationAutoCreate(
         isStreaming: base.isStreaming,
         stopRequested: false,
         activeTurnGeneration: base.activeTurnGeneration,
+        parts: base.parts,
         streamedContent: base.streamedContent,
         turnError: base.turnError,
         turnStartedAt: base.turnStartedAt,
@@ -1217,12 +1277,16 @@ export function withConversationAutoCreate(
         pendingApproval: base.pendingApproval,
         turnAwaitingAnswer: base.turnAwaitingAnswer,
         waitingSends: [],
+        refusedSends: [],
       };
       if (!isCreatingState.current || conversationId !== null) return stream;
       return { ...stream, isStreaming: true };
     },
     get activeTurnGeneration(): number {
       return base.activeTurnGeneration;
+    },
+    get parts(): readonly MessagePart[] {
+      return base.parts;
     },
     get streamedContent(): string {
       return base.streamedContent;
@@ -1253,6 +1317,7 @@ export function withConversationAutoCreate(
     cancelTurn: () => base.cancelTurn(),
     reconcileWaitingSends: (conversationId, threadId, messages, queued, checkMissing) =>
       base.reconcileWaitingSends?.(conversationId, threadId, messages, queued, checkMissing),
+    takeRefusedSend: (conversationId, clientId) => base.takeRefusedSend?.(conversationId, clientId),
     clearUnconfirmedSend: (clientId) => base.clearUnconfirmedSend?.(clientId) ?? false,
 
     startTurn(

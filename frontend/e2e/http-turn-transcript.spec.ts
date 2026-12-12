@@ -16,7 +16,7 @@ async function openConversation(page: Page, id: string): Promise<void> {
   const ready = page.waitForEvent("websocket", {
     predicate: socket => new URL(socket.url()).pathname === `/api/conversations/${id}/ws`,
   }).then(socket => socket.waitForEvent("framereceived", {
-    predicate: frame => JSON.parse(String(frame.payload)).type === "subscribed",
+    predicate: frame => JSON.parse(String(frame.payload)).type === "attached",
   }));
   await page.goto(`/conversations/${id}`);
   await ready;

@@ -161,9 +161,14 @@ impl ProviderRoundStore for SqliteStorage {
         &self,
         turn_id: Uuid,
         round: i64,
-        text: String,
+        mut text: String,
+        mut emitted_text: Option<String>,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), StorageError> {
+        self.mask(&mut text);
+        if let Some(emitted) = &mut emitted_text {
+            self.mask(emitted);
+        }
         let rows = reasoning
             .iter()
             .map(serde_json::to_string)
@@ -183,9 +188,17 @@ impl ProviderRoundStore for SqliteStorage {
                 )?;
             }
             tx.execute(
-                "INSERT INTO provider_round_text (turn_id, round, text, recorded_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (turn_id, round) DO UPDATE SET text = excluded.text, recorded_at = excluded.recorded_at",
-                params![turn_id.to_string(), round, text, chrono::Utc::now().to_rfc3339()],
+                "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, emitted_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (turn_id, round) DO UPDATE SET text = excluded.text,
+                     recorded_at = excluded.recorded_at, emitted_text = excluded.emitted_text",
+                params![
+                    turn_id.to_string(),
+                    round,
+                    text,
+                    chrono::Utc::now().to_rfc3339(),
+                    emitted_text
+                ],
             )?;
             tx.commit()
         })
@@ -224,12 +237,14 @@ impl ProviderRoundStore for SqliteStorage {
     ) -> Result<Vec<ProviderRoundText>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT round, text FROM provider_round_text WHERE turn_id=?1 ORDER BY round ASC",
+                "SELECT round, text, emitted_text FROM provider_round_text
+                 WHERE turn_id=?1 ORDER BY round ASC",
             )?;
             let rows = stmt.query_map(params![turn_id.to_string()], |row| {
                 Ok(ProviderRoundText {
                     round: row.get(0)?,
                     text: row.get(1)?,
+                    emitted_text: row.get(2)?,
                 })
             })?;
             rows.collect()

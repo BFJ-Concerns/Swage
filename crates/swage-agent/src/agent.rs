@@ -1226,6 +1226,7 @@ mod approval_tests {
                     parent_turn_id: None,
                     existing_turn_id: Some(turn.id),
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    provider_withdrawal: None,
                     compaction_focus: None,
                     effort: None,
                 },
@@ -1531,6 +1532,7 @@ mod compaction_caller_tests {
                     existing_turn_id: None,
                     effort: None,
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    provider_withdrawal: None,
                 },
                 event_tx,
             )
@@ -1815,6 +1817,56 @@ pub struct Agent {
 // Message processing — the core execution loop
 // ---------------------------------------------------------------------------
 
+/// The record a Stop leaves of `attempt`: a settlement the provider already
+/// queued where one waits, otherwise ended now — as not sent where the
+/// adapter said its request was held (`departure`, or a
+/// `ProviderRequestHeld` waiting) and the transport had not been handed it,
+/// and as interrupted otherwise.
+fn settle_attempt_on_stop(
+    stream: &mut (impl futures::Stream<Item = swage_core::StreamChunk> + Unpin),
+    mut attempt: swage_core::ProviderAttemptRecord,
+    mut departure: Option<swage_core::RequestDeparture>,
+) -> swage_core::ProviderAttemptRecord {
+    use futures::{FutureExt, StreamExt};
+
+    // The provider may already have settled the attempt while Stop was
+    // competing with the next stream read. Preserve a settlement already
+    // waiting at the receiver, with bounded work so a chatty stream cannot
+    // delay cancellation.
+    for _ in 0..64 {
+        let Some(Some(chunk)) = stream.next().now_or_never() else {
+            break;
+        };
+        if let swage_core::StreamChunk::ProviderRequestHeld(held) = &chunk {
+            departure = Some(held.clone());
+        }
+        if let swage_core::StreamChunk::ProviderAttempt(record) = chunk
+            && record.id == attempt.id
+        {
+            let round = attempt.round;
+            attempt = record;
+            attempt.round = round;
+            if attempt.ended_at_ms.is_some() {
+                return attempt;
+            }
+        }
+    }
+    attempt.ended_at_ms = Some(
+        chrono::Utc::now()
+            .timestamp_millis()
+            .try_into()
+            .unwrap_or_default(),
+    );
+    // A request the transport was never handed never left.
+    if departure.is_some_and(|departure| !departure.may_have_left()) {
+        attempt.outcome = swage_core::ProviderAttemptOutcome::NotSent;
+        attempt.error = Some("the turn was stopped before its request was sent".to_owned());
+    } else {
+        attempt.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
+    }
+    attempt
+}
+
 impl Agent {
     /// Process a turn through the streaming execution path.
     ///
@@ -1838,9 +1890,18 @@ impl Agent {
             session_id: request.execution.session_id,
             turn_id: request.existing_turn_id,
         };
-        swage_provider::attribution::COMPLETION_ATTRIBUTION
-            .scope(attribution, self.run_turn_streaming(request, event_tx))
-            .await
+        let withdrawal = request
+            .provider_withdrawal
+            .clone()
+            .unwrap_or_else(|| request.cancellation_token.clone());
+        Box::pin(swage_provider::attribution::COMPLETION_ATTRIBUTION.scope(
+            attribution,
+            swage_provider::withdrawal::within(
+                withdrawal,
+                self.run_turn_streaming(request, event_tx),
+            ),
+        ))
+        .await
     }
 
     async fn run_turn_streaming(
@@ -1854,6 +1915,9 @@ impl Agent {
         let parent_turn_id = request.parent_turn_id;
         let existing_turn_id = request.existing_turn_id;
         let cancel_token = request.cancellation_token;
+        let provider_withdrawal = request
+            .provider_withdrawal
+            .unwrap_or_else(|| cancel_token.clone());
         let compaction_focus = request.compaction_focus;
 
         // 1. Create a Pending turn (or reuse a pre-created placeholder) before
@@ -2047,6 +2111,7 @@ impl Agent {
             sender: &event_tx,
             text: reply_text,
             secrets,
+            emitted_since_record: String::new(),
         };
         // 5–6. Streaming LLM loop with tool dispatch.
         let mut accumulated = String::new();
@@ -2086,6 +2151,7 @@ impl Agent {
                     &execution,
                     &mut reply_events,
                     &cancel_token,
+                    &provider_withdrawal,
                     &accumulated,
                     &mut total_input_tokens,
                     &mut total_output_tokens,
@@ -2250,7 +2316,7 @@ impl Agent {
                                         // tool, or the turn is unattended and
                                         // runs its granted calls without
                                         // review.
-                                        self.dispatch_tool_call(
+                                        self.dispatch_tool_call_in_turn(
                                             call,
                                             &execution,
                                             &llm_request.messages,
@@ -2259,6 +2325,7 @@ impl Agent {
                                             &mut approval_scope,
                                             Some(record.id),
                                             &admission,
+                                            &mut ending_calls,
                                         )
                                         .await?
                                     } else {
@@ -2285,7 +2352,7 @@ impl Agent {
                                             ApprovalGateOutcome::Approved { scope } => {
                                                 // Approved — proceed with normal dispatch.
                                                 crate::approval::with_user_approval_note(
-                                                    self.dispatch_tool_call(
+                                                    self.dispatch_tool_call_in_turn(
                                                         call,
                                                         &execution,
                                                         &llm_request.messages,
@@ -2294,6 +2361,7 @@ impl Agent {
                                                         &mut approval_scope,
                                                         Some(record.id),
                                                         &admission,
+                                                        &mut ending_calls,
                                                     )
                                                     .await?,
                                                     scope,
@@ -2315,7 +2383,7 @@ impl Agent {
                                     }
                                 }
                                 Ok(PreToolUseOutcome::Proceed) => {
-                                    self.dispatch_tool_call(
+                                    self.dispatch_tool_call_in_turn(
                                         call,
                                         &execution,
                                         &llm_request.messages,
@@ -2324,6 +2392,7 @@ impl Agent {
                                         &mut approval_scope,
                                         Some(record.id),
                                         &admission,
+                                        &mut ending_calls,
                                     )
                                     .await?
                                 }
@@ -2468,6 +2537,11 @@ impl Agent {
                     });
                     tool_position += 1;
                     total_tool_calls += 1;
+                    // The call's own result is saved even if it answered a Stop.
+                    // Settle the partial reply before processing any further work.
+                    if cancel_token.is_cancelled() {
+                        return Err(AgentError::Cancelled);
+                    }
                     if let Some(error) = interruption.or_else(|| self.required_step_error()) {
                         return Err(error);
                     }
@@ -2521,7 +2595,13 @@ impl Agent {
                     // This function owns the accumulated partial: no cancellation
                     // from tool dispatch may leave without recording it here.
                     return Err(self
-                        .settle_stopped_turn(thread_id, turn.id, &accumulated, &mut reply_events)
+                        .settle_stopped_turn_with_calls(
+                            thread_id,
+                            turn.id,
+                            &accumulated,
+                            std::mem::take(&mut ending_calls),
+                            &mut reply_events,
+                        )
                         .await);
                 }
                 Err(error) => {
@@ -2629,6 +2709,10 @@ impl Agent {
                         attempts: attempt,
                         final_reply: safe_attempt,
                     };
+                    let explanation = crate::failure_explanation::describe_schema_failure(
+                        attempt,
+                        &validation_errors,
+                    );
                     self.record_failed_reply(
                         &execution,
                         &prior_attempts,
@@ -2637,7 +2721,7 @@ impl Agent {
                             attempts: attempt,
                             errors: validation_errors,
                         },
-                        &exhausted.to_string(),
+                        &explanation,
                         &mut reply_events,
                     )
                     .await;
@@ -2692,6 +2776,7 @@ impl Agent {
                         &execution,
                         &mut reply_events,
                         &cancel_token,
+                        &provider_withdrawal,
                         &prior_attempts,
                         &mut total_input_tokens,
                         &mut total_output_tokens,
@@ -2815,16 +2900,15 @@ impl Agent {
             let _ = event_tx.send(failed);
             return Err(AgentError::StorageFailed(error));
         }
-        self.storage
-            .update_turn_state(
-                turn.id,
-                if incomplete_reason.is_some() {
-                    TurnState::Incomplete
-                } else {
-                    TurnState::Completed
-                },
-            )
-            .await?;
+        if let Some(account) = &incomplete_account {
+            self.storage
+                .end_turn_with_reason(turn.id, TurnState::Incomplete, &account.content)
+                .await?;
+        } else {
+            self.storage
+                .update_turn_state(turn.id, TurnState::Completed)
+                .await?;
+        }
 
         // 12. Thread → Idle.
         self.storage
@@ -2863,6 +2947,7 @@ impl Agent {
         execution: &TurnExecutionContext,
         reply_events: &mut ReplyEvents<'_>,
         cancel_token: &tokio_util::sync::CancellationToken,
+        withdrawal: &tokio_util::sync::CancellationToken,
         accumulated_prefix: &str,
         total_input_tokens: &mut u32,
         total_output_tokens: &mut u32,
@@ -2906,7 +2991,14 @@ impl Agent {
             request: request_snapshot,
         });
 
-        let mut stream = self.provider.stream(request.clone());
+        // A Stop withdraws the round's calls before it cancels the turn, so
+        // no request a wrapper is still deciding on leaves after it.
+        let mut stream = swage_provider::withdrawal::withdrawn_with(withdrawal, || {
+            self.provider.stream(request.clone())
+        });
+        // Once the round's calls are withdrawn, nothing more is read from
+        // them: the turn's cancellation follows, and settles the round.
+        let mut withdrawn = false;
         let mut text = String::new();
         // Where steps follow the model call, the round's text waits here
         // for them: none of it is shown, and none is kept, until the reply
@@ -2916,6 +3008,9 @@ impl Agent {
             .as_ref()
             .filter(|steps| steps.serves_after());
         let mut held = steps_after.map(|_| String::new());
+        // The reply text the stream says it is holding back, which a Stop
+        // keeps as the end of the partial reply.
+        let mut held_by_stream = swage_core::ReportedHeldText::default();
         let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
         let mut native_reasoning = Vec::new();
@@ -2932,7 +3027,26 @@ impl Agent {
                 });
             }
         };
+        // Plain reasoning deltas arrive token-by-token from streaming providers;
+        // coalesce them into one event per round (or attempt) so downstream
+        // snapshot persistence does not rewrite the context record per token.
+        let mut pending_reasoning = String::new();
+        let flush_reasoning = |pending: &mut String| {
+            if !pending.is_empty() {
+                let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
+                    turn_id: execution.turn_id,
+                    round,
+                    content: std::mem::take(pending),
+                    details: None,
+                });
+            }
+        };
+        let mut tokens_dirty = false;
+        let mut last_tokens_flush: Option<std::time::Instant> = None;
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
+        // Whether the open attempt's request has left, where its adapter
+        // says: `Some(false)` from when it is ready until it leaves.
+        let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
 
         loop {
             tokio::select! {
@@ -2941,17 +3055,31 @@ impl Agent {
                     // A stopped turn sends nothing more: dropping the
                     // stream ends its attempt and any retry it would start,
                     // before the stop's settlement is written.
+                    let settled_attempt = active_attempt.take()
+                        .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_departure.take()));
                     drop(stream);
+                    flush_reasoning(&mut pending_reasoning);
                     record_witness(&mut latest_witness);
-                    if let Some(mut record) = active_attempt.take() {
-                        record.ended_at_ms = Some(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default());
-                        record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
+                    if tokens_dirty {
+                        let _ = self
+                            .storage
+                            .update_tokens(
+                                execution.turn_id,
+                                (*total_input_tokens).into(),
+                                (*total_output_tokens).into(),
+                            )
+                            .await;
+                    }
+                    if let Some(record) = settled_attempt {
                         let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                     }
+                    // Where steps after the model call hold the round's
+                    // text, none of it is kept, held text included.
+                    let held_text = if held.is_none() { held_by_stream.text() } else { "" };
                     let stopped = self.settle_stopped_turn(
                         execution.thread_id,
                         execution.turn_id,
-                        &format!("{accumulated_prefix}{text}"),
+                        &format!("{accumulated_prefix}{text}{held_text}"),
                         reply_events,
                     ).await;
                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
@@ -2961,12 +3089,32 @@ impl Agent {
                     });
                     return Err(stopped);
                 }
-                chunk = stream.next() => {
+                () = withdrawal.cancelled(), if !withdrawn => withdrawn = true,
+                chunk = stream.next(), if !withdrawn => {
+                    if let Some(chunk) = &chunk {
+                        held_by_stream.follow(chunk);
+                    }
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
+                            flush_reasoning(&mut pending_reasoning);
                             record_witness(&mut latest_witness);
+                            if tokens_dirty {
+                                self.storage
+                                    .update_tokens(
+                                        execution.turn_id,
+                                        (*total_input_tokens).into(),
+                                        (*total_output_tokens).into(),
+                                    )
+                                    .await?;
+                            }
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
-                            self.storage.update_turn_state(execution.turn_id, TurnState::Refused).await?;
+                            let reason = provider_stop_reason.as_deref().map_or_else(
+                                || "The model refused this request.".to_owned(),
+                                |reason| format!("The model refused this request. The provider said: {reason}"),
+                            );
+                            self.storage
+                                .end_turn_with_reason(execution.turn_id, TurnState::Refused, &reason)
+                                .await?;
                             self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
@@ -2995,26 +3143,46 @@ impl Agent {
                                 reply_events.push(&content);
                             }
                         },
+                        // Held text is never shown: it may yet turn out
+                        // not to be the reply's. `held_by_stream` keeps it
+                        // for a Stop.
+                        Some(StreamChunk::HeldReplyText { .. }) => {}
                         Some(StreamChunk::Reasoning { content, details }) => {
-                            let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
-                                turn_id: execution.turn_id,
-                                round,
-                                content: content.clone(),
-                                details: details.clone(),
-                            });
+                            if details.is_none() {
+                                pending_reasoning.push_str(&content);
+                            } else {
+                                flush_reasoning(&mut pending_reasoning);
+                                let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
+                                    turn_id: execution.turn_id,
+                                    round,
+                                    content,
+                                    details,
+                                });
+                            }
                         }
                         Some(StreamChunk::NativeReasoning(kept)) => native_reasoning.push(kept),
                         Some(StreamChunk::Usage(usage)) => {
                             *usage_reported = true;
                             *total_input_tokens += usage.input_tokens;
                             *total_output_tokens += usage.output_tokens;
-                            // Stored as reported, so a turn that ends on Stop or
-                            // a failed round keeps what it has already spent.
-                            self.storage.update_tokens(
-                                execution.turn_id,
-                                (*total_input_tokens).into(),
-                                (*total_output_tokens).into(),
-                            ).await?;
+                            // Persist the first report immediately and coalesce
+                            // rapid per-chunk updates from streaming-usage
+                            // providers (flushing any remainder on round exit).
+                            if last_tokens_flush
+                                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+                            {
+                                self.storage
+                                    .update_tokens(
+                                        execution.turn_id,
+                                        (*total_input_tokens).into(),
+                                        (*total_output_tokens).into(),
+                                    )
+                                    .await?;
+                                last_tokens_flush = Some(std::time::Instant::now());
+                                tokens_dirty = false;
+                            } else {
+                                tokens_dirty = true;
+                            }
                         }
                         Some(StreamChunk::ProviderResponseWitness(witness)) => {
                             provider_stop_reason = witness.stop_reason.clone();
@@ -3024,8 +3192,10 @@ impl Agent {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    flush_reasoning(&mut pending_reasoning);
                                     record_witness(&mut latest_witness);
                                     provider_stop_reason = None;
+                                    attempt_departure = None;
                                 }
                                 Some(record.clone())
                             } else {
@@ -3041,6 +3211,10 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });
                             }
                         }
+                        // The retry layer settles its attempt by this; the
+                        // attempt records reaching here are already settled.
+                        Some(StreamChunk::ProviderRequestNotSent) => {}
+                        Some(StreamChunk::ProviderRequestHeld(departure)) => attempt_departure = Some(departure),
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
                             let _ = event_tx.send(AgentEvent::ProviderRetryStarted {
                                 turn_id: execution.turn_id,
@@ -3065,7 +3239,18 @@ impl Agent {
                             | StreamChunk::ProviderRedirected { message }
                             | StreamChunk::ProviderCallStopped { message, .. },
                         ) => {
+                            flush_reasoning(&mut pending_reasoning);
                             record_witness(&mut latest_witness);
+                            if tokens_dirty {
+                                let _ = self
+                                    .storage
+                                    .update_tokens(
+                                        execution.turn_id,
+                                        (*total_input_tokens).into(),
+                                        (*total_output_tokens).into(),
+                                    )
+                                    .await;
+                            }
                             let persisted = self.persist_terminal_response(
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
@@ -3096,7 +3281,17 @@ impl Agent {
                             return Err(failure);
                         }
                         Some(StreamChunk::ProviderAnomaly { message }) => {
+                            flush_reasoning(&mut pending_reasoning);
                             record_witness(&mut latest_witness);
+                            if tokens_dirty {
+                                self.storage
+                                    .update_tokens(
+                                        execution.turn_id,
+                                        (*total_input_tokens).into(),
+                                        (*total_output_tokens).into(),
+                                    )
+                                    .await?;
+                            }
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
@@ -3125,7 +3320,17 @@ impl Agent {
             }
         }
 
+        flush_reasoning(&mut pending_reasoning);
         record_witness(&mut latest_witness);
+        if tokens_dirty {
+            self.storage
+                .update_tokens(
+                    execution.turn_id,
+                    (*total_input_tokens).into(),
+                    (*total_output_tokens).into(),
+                )
+                .await?;
+        }
         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
             turn_id: execution.turn_id,
             round,
@@ -3179,6 +3384,7 @@ impl Agent {
                     execution.turn_id,
                     round as i64,
                     text.clone(),
+                    Some(reply_events.take_emitted()),
                     native_reasoning.clone(),
                 )
                 .await?;
@@ -3209,13 +3415,24 @@ struct ReplyEvents<'a> {
     sender: &'a tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     text: ReplyText,
     secrets: RegisteredSecretValues,
+    /// Masked reply text emitted to views since the previous recorded provider
+    /// round, so the stored record places each passage on the exact side of
+    /// each tool call that views drew it on.
+    emitted_since_record: String,
 }
 
 impl ReplyEvents<'_> {
+    fn take_emitted(&mut self) -> String {
+        std::mem::take(&mut self.emitted_since_record)
+    }
+
     fn push(&mut self, text: &str) {
         match &mut self.text {
             ReplyText::Held => {}
-            ReplyText::Plain => self.send_text(text),
+            ReplyText::Plain => {
+                let text = text.to_owned();
+                self.send_text(&text);
+            }
             ReplyText::Masked(masking) => {
                 let safe = masking.push(text, &self.secrets.current());
                 self.send_text(&safe);
@@ -3259,8 +3476,9 @@ impl ReplyEvents<'_> {
         }
     }
 
-    fn send_text(&self, text: &str) {
+    fn send_text(&mut self, text: &str) {
         if !text.is_empty() {
+            self.emitted_since_record.push_str(text);
             let _ = self.sender.send(AgentEvent::Token {
                 content: text.to_owned(),
             });
@@ -3270,6 +3488,53 @@ impl ReplyEvents<'_> {
 
 #[cfg(test)]
 mod reply_event_tests {
+    #[test]
+    fn stop_keeps_an_attempts_already_buffered_settlement() {
+        use swage_core::{ProviderAttemptOutcome, ProviderAttemptRecord, StreamChunk};
+        let active = ProviderAttemptRecord {
+            id: "attempt".into(),
+            round: 2,
+            attempt: 1,
+            provider: "mock".into(),
+            provider_id: Some("test-provider".into()),
+            model_id: "mock".into(),
+            contributed_output: false,
+            route_id: "direct".into(),
+            destination: None,
+            request: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+            outcome: ProviderAttemptOutcome::Outstanding,
+            usage: None,
+            error: None,
+        };
+        let mut pending = futures::stream::pending();
+        assert_eq!(
+            super::settle_attempt_on_stop(&mut pending, active.clone(), None).outcome,
+            ProviderAttemptOutcome::Interrupted
+        );
+
+        for outcome in [
+            ProviderAttemptOutcome::Succeeded,
+            ProviderAttemptOutcome::Failed,
+        ] {
+            let settled = ProviderAttemptRecord {
+                outcome,
+                round: 0,
+                ended_at_ms: Some(2),
+                contributed_output: true,
+                ..active.clone()
+            };
+            let mut ready = futures::stream::iter([StreamChunk::ProviderAttempt(settled)]);
+            let recorded = super::settle_attempt_on_stop(&mut ready, active.clone(), None);
+            assert_eq!(recorded.outcome, outcome);
+            assert_eq!(recorded.ended_at_ms, Some(2));
+            assert_eq!(recorded.round, active.round);
+            assert_eq!(recorded.provider_id, active.provider_id);
+            assert!(recorded.contributed_output);
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -3282,6 +3547,7 @@ mod reply_event_tests {
                 sender: &sender,
                 text: ReplyText::Start(String::new()),
                 secrets,
+                emitted_since_record: String::new(),
             };
             reply.push(opening);
             assert!(events.try_recv().is_err());
@@ -3313,6 +3579,7 @@ mod reply_event_tests {
             sender: &sender,
             text: ReplyText::Start(String::new()),
             secrets: secrets.clone(),
+            emitted_since_record: String::new(),
         };
         let mut text = r#"["hi\u0064den"]"#.to_owned();
         reply.push(&text[..5]);
@@ -3561,6 +3828,10 @@ fn compact_tool_error_detail(message: &str) -> String {
     shortened
 }
 
+/// How long a stopped call's nested calls are given to settle their own
+/// records before the turn's ending settles what is left.
+const NESTED_CALLS_SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Agent {
     #[allow(clippy::too_many_arguments)]
     async fn race_tool_dispatch(
@@ -3575,91 +3846,150 @@ impl Agent {
         ctx: &AgentToolContext,
         reviewed: bool,
         dispatch_started_at: std::time::Instant,
+        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
     ) -> Result<Result<ToolOutput, swage_core::ToolError>, AgentError> {
         let (questions, mut requests) = crate::tool_questions::channel();
         let mut ctx = ctx.clone();
         ctx.questions = (!approval_scope.unattended && !approval_scope.bypasses_permissions)
             .then_some(questions);
-        let dispatch = async {
-            if reviewed {
-                dispatcher
-                    .dispatch_approved(
-                        &action.name,
-                        action.arguments.clone(),
-                        &ctx,
-                        &self.config.agent_id,
-                    )
-                    .await
-            } else {
-                dispatcher
-                    .dispatch(
-                        &action.name,
-                        action.arguments.clone(),
-                        &ctx,
-                        &self.config.agent_id,
-                    )
-                    .await
-            }
-        };
-        tokio::pin!(dispatch);
-        loop {
-            tokio::select! {
-                result = &mut dispatch => return Ok(result),
-                _ = cancel_token.cancelled() => break,
-                Some(request) = requests.recv() => {
-                    match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
-                        Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
-                        result => result?,
+        let stopped = {
+            let dispatch = async {
+                if reviewed {
+                    dispatcher
+                        .dispatch_approved(
+                            &action.name,
+                            action.arguments.clone(),
+                            &ctx,
+                            &self.config.agent_id,
+                        )
+                        .await
+                } else {
+                    dispatcher
+                        .dispatch(
+                            &action.name,
+                            action.arguments.clone(),
+                            &ctx,
+                            &self.config.agent_id,
+                        )
+                        .await
+                }
+            };
+            tokio::pin!(dispatch);
+            loop {
+                tokio::select! {
+                    result = &mut dispatch => return Ok(result),
+                    _ = cancel_token.cancelled() => break,
+                    Some(request) = requests.recv() => {
+                        match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
+                            Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
+                            Err(error @ AgentError::ToolQuestionTimedOut) => {
+                                // The turn's ending (`end_turn`) settles this
+                                // call and any open nested calls together as
+                                // interrupted with the timeout's reason.
+                                ctx.progress.settle_nested_with_turn();
+                                return Err(error);
+                            }
+                            result => result?,
+                        }
                     }
                 }
             }
+            // Whatever is running the call hears the stop and may still answer
+            // it (`crate::stopped_call`). An answered call is the caller's to
+            // record, as any call's answer is; only a cut-off call is settled
+            // here. Dropping `dispatch` at the end of this block lets whatever
+            // the tool reports as it unwinds land in `ctx.progress` below.
+            crate::stopped_call::stop_call(&ctx, dispatch).await
+        };
+        let execution_outcome = match stopped {
+            crate::stopped_call::StoppedCall::Answered(result) => return Ok(result),
+            crate::stopped_call::StoppedCall::CutOff(execution) => execution,
+        };
+        // Calls it ran on the session's behalf settle their own records,
+        // each with what it had done, possibly on another task: they are
+        // given a moment to, so the turn is not told ended before them.
+        if !ctx
+            .progress
+            .nested_calls_settled(NESTED_CALLS_SETTLE_LIMIT)
+            .await
+        {
+            tracing::warn!(
+                turn_id = %execution.turn_id,
+                call_id = %call.call_id,
+                "calls nested in a stopped call had not settled in time; the turn's ending settles them"
+            );
         }
         // The call is settled with the turn's ending, by whoever holds its
-        // partial reply (`settle_stopped_turn`), or by shutdown's recovery:
-        // which of a Stop and a shutdown ended the turn decides how. Until
-        // then its record keeps what the call had reached.
-        let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
-            ctx.execution_started
-                .load(std::sync::atomic::Ordering::SeqCst),
-        );
+        // partial reply (`settle_stopped_turn_with_calls`), so its account,
+        // partial reply, state and idle thread land in one write.
         let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
         let admitted_as = self.mask_admitted_invocation(ctx.admission.admitted_as(
             &call.name,
             &call.arguments,
             &execution_outcome,
         ));
-        if let Some(record_id) = ctx.tool_call_record_id
-            && let Err(error) = self
-                .storage
-                .record_cut_off_tool_call(
-                    record_id,
-                    execution_outcome,
-                    duration_ms as i64,
-                    admitted_as.clone(),
-                )
-                .await
-        {
-            let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                turn_id: execution.turn_id,
-                reason: format!(
-                    "how far cancelled tool '{}' got could not be recorded: {error}",
-                    call.name
+        let (settlement, status) = self.stopped_call_settlement(execution.turn_id).await;
+        let mut raw_result = swage_storage::store::cut_short_result(
+            settlement,
+            ctx.progress.cut_short_account().as_deref(),
+        );
+        self.storage
+            .registered_secret_values()
+            .mask(&mut raw_result);
+        let result = self.scan_output(&dispatcher.scan_output_text(&raw_result));
+        if let Some(record_id) = ctx.tool_call_record_id {
+            let model_result = swage_core::compact_tool_result_for_model_with_reference(
+                &result,
+                true,
+                swage_core::tool_result_reference(
+                    &execution.turn_id.to_string(),
+                    &call.call_id,
+                    Some(record_id),
                 ),
+            );
+            ending_calls.push(swage_storage::model::ToolCallSettlement {
+                id: record_id,
+                result: result.clone(),
+                model_result,
+                status: status.to_owned(),
+                duration_ms: duration_ms as i64,
+                truncated: false,
+                total_bytes: None,
+                execution: Some(execution_outcome),
+                admitted_as: admitted_as.clone(),
             });
         }
-        let (result, status) = swage_storage::store::started_call_settlement(&TurnState::Cancelled);
         let _ = event_tx.send(AgentEvent::ToolEnd {
             admitted_as,
             execution: Some(execution_outcome),
             call_id: call.call_id.clone(),
             tool_name: call.name.clone(),
-            result: Value::String(result.to_string()),
+            result: Value::String(result),
             status: status.to_string(),
             duration_ms: Some(duration_ms),
         });
         Err(AgentError::Cancelled)
     }
 
+    /// How a call the cancel token cut off settles: if the turn already has a
+    /// terminal state in storage it follows that state; otherwise shutdown's
+    /// interruption settles it interrupted and a person's Stop cancels it.
+    async fn stopped_call_settlement(&self, turn_id: Uuid) -> (&'static str, &'static str) {
+        if let Ok(Some(turn)) = self.storage.get_turn(turn_id).await
+            && turn.state.is_terminal()
+        {
+            return swage_storage::store::started_call_settlement(&turn.state);
+        }
+        if self
+            .interruption
+            .as_ref()
+            .and_then(|reason| reason.get())
+            .is_some()
+        {
+            return swage_storage::store::started_call_settlement(&TurnState::Interrupted);
+        }
+        swage_storage::store::started_call_settlement(&TurnState::Cancelled)
+    }
     fn mask_admitted_invocation(
         &self,
         invocation: Option<swage_protocol::client::conversation::ToolInvocation>,
@@ -3729,6 +4059,7 @@ impl Agent {
         timeout_secs: Option<u64>,
         timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
         dispatch_started_at: std::time::Instant,
+        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
     ) -> Result<ToolDispatchResult, AgentError> {
         // The call came back from execution having done nothing and waits
         // on the location: a call cut short now ran nothing, so its record
@@ -3776,6 +4107,7 @@ impl Agent {
                     approval_scope,
                     &granted_ctx,
                     dispatch_started_at,
+                    ending_calls,
                 )
                 .await;
         }
@@ -3829,6 +4161,7 @@ impl Agent {
                     subject,
                     timer.clone(),
                     dispatch_started_at,
+                    ending_calls,
                 )
                 .await;
         };
@@ -3863,6 +4196,7 @@ impl Agent {
                     approval_scope,
                     &approved_ctx,
                     dispatch_started_at,
+                    ending_calls,
                 )
                 .await
                 .map(|mut result| {
@@ -3884,6 +4218,7 @@ impl Agent {
             subject,
             timer,
             dispatch_started_at,
+            ending_calls,
         )
         .await
     }
@@ -3905,6 +4240,7 @@ impl Agent {
         subject: QuestionSubject,
         timer: Option<swage_core::QuestionTimer>,
         dispatch_started_at: std::time::Instant,
+        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
     ) -> Result<ToolDispatchResult, AgentError> {
         use crate::approval::ApprovalGateOutcome;
 
@@ -3935,6 +4271,7 @@ impl Agent {
                     approval_scope,
                     approved_ctx,
                     dispatch_started_at,
+                    ending_calls,
                 )
                 .await
                 .map(|result| crate::approval::with_user_approval_note(result, scope)),
@@ -3968,6 +4305,7 @@ impl Agent {
         approval_scope: &mut TurnApprovalScope,
         reached_ctx: &AgentToolContext,
         dispatch_started_at: std::time::Instant,
+        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
     ) -> Result<ToolDispatchResult, AgentError> {
         let result = self
             .race_tool_dispatch(
@@ -3981,6 +4319,7 @@ impl Agent {
                 reached_ctx,
                 true,
                 dispatch_started_at,
+                ending_calls,
             )
             .await?;
         match result {
@@ -4017,6 +4356,7 @@ impl Agent {
                     timeout_secs,
                     timeout_policy,
                     dispatch_started_at,
+                    ending_calls,
                 ))
                 .await
             }
@@ -4177,6 +4517,8 @@ impl Agent {
     /// Returns the payload, status and approval feedback on normal completion
     /// (including rejections), or `Err` when the turn must be interrupted
     /// (timeout with interrupt policy, or storage errors).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_tool_call(
         &self,
         call: &ToolCall,
@@ -4187,6 +4529,34 @@ impl Agent {
         approval_scope: &mut TurnApprovalScope,
         record_id: Option<Uuid>,
         admission: &swage_tool::admission::Admission,
+    ) -> Result<ToolDispatchResult, AgentError> {
+        let mut ending_calls = Vec::new();
+        self.dispatch_tool_call_in_turn(
+            call,
+            execution,
+            current_context,
+            event_tx,
+            cancel_token,
+            approval_scope,
+            record_id,
+            admission,
+            &mut ending_calls,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_tool_call_in_turn(
+        &self,
+        call: &ToolCall,
+        execution: &TurnExecutionContext,
+        current_context: &[ChatMessage],
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        approval_scope: &mut TurnApprovalScope,
+        record_id: Option<Uuid>,
+        admission: &swage_tool::admission::Admission,
+        ending_calls: &mut Vec<swage_storage::model::ToolCallSettlement>,
     ) -> Result<ToolDispatchResult, AgentError> {
         // Emit ToolStart — client can render a "running…" indicator.
         let _ = event_tx.send(AgentEvent::ToolStart {
@@ -4233,6 +4603,7 @@ impl Agent {
                 &ctx,
                 false,
                 dispatch_started_at,
+                ending_calls,
             )
             .await?
         {
@@ -4275,6 +4646,7 @@ impl Agent {
                             &ctx,
                             true,
                             dispatch_started_at,
+                            ending_calls,
                         )
                         .await?
                     {
@@ -4305,6 +4677,7 @@ impl Agent {
                                     timeout_secs,
                                     timeout_policy,
                                     dispatch_started_at,
+                                    ending_calls,
                                 )
                                 .await;
                         }
@@ -4359,6 +4732,7 @@ impl Agent {
                                 &ctx,
                                 true,
                                 dispatch_started_at,
+                                ending_calls,
                             )
                             .await?
                         {
@@ -4388,6 +4762,7 @@ impl Agent {
                                     timeout_secs,
                                     timeout_policy,
                                     dispatch_started_at,
+                                    ending_calls,
                                 )
                                 .await
                             }
@@ -4453,6 +4828,7 @@ impl Agent {
                     timeout_secs,
                     timeout_policy,
                     dispatch_started_at,
+                    ending_calls,
                 )
                 .await
             }
@@ -5280,13 +5656,25 @@ impl Agent {
         partial: &str,
         reply_events: &mut ReplyEvents<'_>,
     ) -> AgentError {
+        self.settle_stopped_turn_with_calls(thread_id, turn_id, partial, Vec::new(), reply_events)
+            .await
+    }
+
+    async fn settle_stopped_turn_with_calls(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        partial: &str,
+        calls: Vec<swage_storage::model::ToolCallSettlement>,
+        reply_events: &mut ReplyEvents<'_>,
+    ) -> AgentError {
         let reply = (!partial.is_empty())
             .then(|| self.assistant_reply(thread_id, turn_id, self.scan_output(partial)));
         let ending = match self.interruption.as_ref().and_then(|reason| reason.get()) {
             Some(reason) => swage_storage::model::TurnEnding::ShutDown(reason.clone()),
             None => swage_storage::model::TurnEnding::Cancelled,
         };
-        self.end_turn_with_reply(thread_id, turn_id, reply, Vec::new(), ending, reply_events)
+        self.end_turn_with_reply(thread_id, turn_id, reply, calls, ending, reply_events)
             .await;
         AgentError::Cancelled
     }

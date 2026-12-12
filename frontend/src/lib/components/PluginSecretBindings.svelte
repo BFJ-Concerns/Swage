@@ -45,11 +45,11 @@
 </script>
 
 {#if loading}
-  <p role="status">Loading held secrets…</p>
+  <p role="status">Reading the secrets held…</p>
 {:else if inventoryError}
-  <p role="alert">{inventoryError} <button type="button" onclick={loadInventory}>Retry</button></p>
+  <p role="alert">{inventoryError} <button type="button" class="text-btn" onclick={loadInventory}>Read them again</button></p>
 {:else if canGrant && eligible.length === 0}
-  <p>No active held secrets are available for this plugin.</p>
+  <p>No secret is held that this plugin could be given.</p>
 {/if}
 
 <ul>
@@ -57,18 +57,18 @@
     <li>
       <span><code>{secret.name}</code> — {secret.description}</span>
       {#if plugin.profile === "isolate"}
-        <span role="status">{secret.secret_id ? grantLabel(secret.secret_id) : "No grant"}</span>
+        <span role="status">{secret.secret_id ? grantLabel(secret.secret_id) : "Not given a secret"}</span>
         <div class="controls">
           {#if canGrant && eligible.length}
-            <select aria-label={`Held secret for ${secret.name}`} bind:value={choices[secret.name]} {disabled}>
-              <option value="">Choose a held secret</option>
+            <select class="input" aria-label={`Held secret for ${secret.name}`} bind:value={choices[secret.name]} {disabled}>
+              <option value="">Choose a secret</option>
               {#each eligible as held (held.id)}
                 <option value={held.id} disabled={secret.secret_id === held.id}>{held.name}</option>
               {/each}
             </select>
             <button
               type="button"
-              class="grant"
+              class="btn small primary"
               aria-label={`Grant ${secret.name}`}
               disabled={disabled || !choices[secret.name] || secret.secret_id === choices[secret.name]}
               onclick={() => void onchange(plugin, {
@@ -79,6 +79,7 @@
           {#if secret.secret_id}
             <button
               type="button"
+              class="btn small"
               aria-label={`Revoke ${secret.name}`}
               {disabled}
               onclick={() => void onchange(plugin, {
@@ -93,20 +94,43 @@
 </ul>
 
 <style>
-  p { margin: 0 0 8px; }
-  ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 12px; }
-  li { display: grid; gap: 4px; }
-  .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-  select, button {
-    min-height: 32px;
-    border: 1px solid var(--ink);
-    background: var(--paper);
-    color: var(--ink);
-    font: inherit;
-    padding: 4px 8px;
+  p {
+    padding-bottom: var(--space-2);
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
   }
-  select { max-width: 100%; }
-  button { cursor: pointer; }
-  .grant { background: var(--ink); color: var(--paper); }
-  button:disabled { opacity: .5; cursor: default; }
+
+  ul {
+    display: grid;
+    gap: var(--space-3);
+    list-style: none;
+  }
+
+  li {
+    display: grid;
+    gap: var(--space-1);
+    font-size: var(--font-body-sm);
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: var(--font-label-md);
+  }
+
+  [role="status"] {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  select {
+    width: auto;
+    max-width: 100%;
+  }
 </style>

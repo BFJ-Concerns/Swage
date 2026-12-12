@@ -707,7 +707,9 @@ fn message_appended_serialises_the_recorded_view() {
             attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
             turn_state: None,
-            tool_calls: Vec::new(),
+            parts: vec![swage_protocol::client::conversation::MessagePart::Text {
+                text: "Summarise the inbox".into(),
+            }],
             failure_message: None,
             step_failure_notices: Vec::new(),
         },
@@ -738,7 +740,9 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
             attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
             turn_state: None,
-            tool_calls: Vec::new(),
+            parts: vec![swage_protocol::client::conversation::MessagePart::Text {
+                text: "Memory updated".into(),
+            }],
             failure_message: None,
             step_failure_notices: Vec::new(),
         },
@@ -1490,22 +1494,40 @@ async fn a_duplicate_socket_receives_the_reason_over_the_websocket() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let url = format!("ws://{address}/ws/{session_id}");
-    let (mut first, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    let duplicate = tokio_tungstenite::connect_async(&url).await;
-    assert!(
-        duplicate.is_ok(),
-        "the browser must receive the rejection reason on the socket: {duplicate:?}"
+    let (first, second) = tokio::join!(
+        tokio_tungstenite::connect_async(&url),
+        tokio_tungstenite::connect_async(&url),
     );
-    let (mut duplicate, _) = duplicate.unwrap();
-    let frame = timeout(Duration::from_secs(3), duplicate.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let event: ServerEvent = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-    assert!(matches!(event, ServerEvent::Error { code, .. } if code == "already_connected"));
-    assert!(first.close(None).await.is_ok());
-    let _ = duplicate.close(None).await;
+    async fn observe(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> ServerEvent {
+        use futures::SinkExt;
+        // One socket may have already received its refusal and close.
+        let _ = ws
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"type":"subscribe","channels":[]}"#.into(),
+            ))
+            .await;
+        let frame = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+    let (mut first, _) = first.unwrap();
+    let (mut second, _) = second.unwrap();
+    let (a, b) = tokio::join!(observe(&mut first), observe(&mut second));
+    assert!(
+        matches!((&a, &b),
+            (ServerEvent::Attached { .. }, ServerEvent::Error { code, .. })
+            | (ServerEvent::Error { code, .. }, ServerEvent::Attached { .. })
+            if code == "already_connected"
+        ),
+        "{a:?}, {b:?}"
+    );
     server.abort();
 }
 
@@ -1667,4 +1689,71 @@ fn session_updated_is_a_list_signal_and_not_a_conversation_event() {
         Uuid::new_v4(),
         &event
     ));
+}
+
+/// Messages that wait while a turn runs each keep the model chosen with
+/// them: a later message's choice does not move an earlier one.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_websocket_sends_keep_their_own_model_choices() {
+    let mut config = crate::test_support::sandboxed_turn_config();
+    for key in ["first-model", "second-model"] {
+        config.models.entries.insert(
+            key.to_string(),
+            swage_config::ModelEndpointConfig {
+                model_id: format!("{key}-wire"),
+                ..Default::default()
+            },
+        );
+    }
+    let (state, session_id) = crate::test_support::make_state_with_config(
+        vec![],
+        crate::test_support::with_mock_provider_entries(config),
+    )
+    .await;
+    crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "busy")
+        .await
+        .unwrap();
+    state
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
+    let (listener, mut session_events) = tokio::sync::mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    for (content, model) in [("one", "first-model"), ("two", "second-model")] {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_client_message(
+            &serde_json::json!({
+                "type": "send_message",
+                "content": content,
+                "selected_model_id": model,
+            })
+            .to_string(),
+            &state,
+            session_id,
+            tx,
+            Arc::new(tokio::sync::Mutex::new(
+                crate::subscription::SubscriptionState::new(false),
+            )),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !matches!(
+                session_events.recv().await.unwrap(),
+                ServerEvent::MessageQueued { .. }
+            ) {}
+        })
+        .await
+        .unwrap();
+    }
+    let queued = state
+        .storage
+        .list_queued_turn_inputs(session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        queued
+            .iter()
+            .map(|input| (input.content.as_str(), input.requested_model.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("one", Some("first-model")), ("two", Some("second-model"))]
+    );
 }

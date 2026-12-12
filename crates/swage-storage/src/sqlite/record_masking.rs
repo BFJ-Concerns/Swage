@@ -6,6 +6,9 @@
 //! content column on insert and update. Product keys and the conversation's
 //! typed state retain the values the runtime reads back.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
@@ -15,7 +18,11 @@ use swage_core::RegisteredSecretValues;
 const SECRET_TABLES: &[&str] = &["secrets", "managed_secret_values"];
 
 /// Install the masking functions and triggers on `conn`.
-pub(super) fn install(conn: &Connection, values: &RegisteredSecretValues) -> rusqlite::Result<()> {
+pub(super) fn install(
+    conn: &Connection,
+    values: &RegisteredSecretValues,
+    skip_context_snapshot: &Arc<AtomicBool>,
+) -> rusqlite::Result<()> {
     for (name, mask_text) in [
         ("swage_mask", mask_record as fn(&mut String, &[String])),
         (
@@ -33,7 +40,15 @@ pub(super) fn install(conn: &Connection, values: &RegisteredSecretValues) -> rus
         ),
     ] {
         let values = values.clone();
+        let skip =
+            (name == "swage_mask_context_snapshot").then(|| Arc::clone(skip_context_snapshot));
         conn.create_scalar_function(name, 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+            if skip
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return ctx.get::<Value>(0);
+            }
             if let ValueRef::Text(bytes) = ctx.get_raw(0) {
                 let mut text = String::from_utf8_lossy(bytes).into_owned();
                 mask_text(&mut text, &values.current());

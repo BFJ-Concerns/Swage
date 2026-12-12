@@ -188,6 +188,9 @@ pub(super) async fn reauthorise_named_child_placement(
     }))
 }
 
+/// The owner of the worktree a delegated call works in, the same for each
+/// attempt at the call. The SHA-256 digest is an identifier and guards
+/// nothing, so it stays SHA-256.
 pub(crate) fn delegate_worktree_owner(sender_turn_id: Uuid, delegate_call_id: &str) -> Uuid {
     let mut digest = Sha256::new();
     digest.update(sender_turn_id.as_bytes());
@@ -278,7 +281,15 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     Box::new(move |_: swage_storage::TurnState| {
                         Box::pin(async move {
                             if state.child_turn_ends.claim(turn_id) {
-                                super::tell_turn_end(&state, session_id, turn_id, None, None).await;
+                                // The parent can drop this future after the claim.
+                                // The task owns the telling through its last hook.
+                                let telling = tokio::spawn(async move {
+                                    super::tell_turn_end(&state, session_id, turn_id, None, None)
+                                        .await;
+                                });
+                                if let Err(error) = telling.await {
+                                    tracing::warn!(%turn_id, %error, "child end-hook task failed");
+                                }
                             }
                         }) as futures::future::BoxFuture<'static, ()>
                     })
@@ -426,16 +437,21 @@ impl GatewayDelegatedContextAssembler {
                 if !ends.claim(turn_id) {
                     return;
                 }
-                crate::plugin::slot::observe(
-                    &end_hooks,
-                    "turn_end",
-                    serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
-                )
-                .await;
+                let telling = tokio::spawn(async move {
+                    crate::plugin::slot::observe(
+                        &end_hooks,
+                        "turn_end",
+                        serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
+                    ).await;
+                });
+                if let Err(error) = telling.await {
+                    tracing::warn!(%turn_id, %error, "child end-hook task failed");
+                }
             }) as futures::future::BoxFuture<'static, ()>
         }));
         // What the steps after the child's model calls change of the calls,
         // read where the calls are dispatched.
+        let step_failures = Arc::new(crate::turn_graph::steps::StepFailurePolicy::default());
         let model_choices = crate::turn_graph::model_call::ModelChoices::default();
         let dispatcher = match &self.delegated_tools {
             Some(tools) => {
@@ -454,7 +470,7 @@ impl GatewayDelegatedContextAssembler {
                         graph_revision: active_graph.revision,
                         provider: &provider,
                         stop: Some(cancel_token),
-                        failures: None,
+                        failures: Some(&step_failures),
                     }),
                     &model_choices,
                 );
@@ -614,7 +630,7 @@ impl GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
         );
         let output = context_program
@@ -639,7 +655,7 @@ impl GatewayDelegatedContextAssembler {
                 variables: &session_variables,
                 tokeniser: &tokeniser,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
             elements,
             output,
@@ -692,9 +708,15 @@ impl GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
             &model_choices,
+            &super::configuration::session_tool_output_directory(
+                &self.state.config_root,
+                &self.topic.location(),
+                session.id,
+                session.metadata.as_ref(),
+            ),
         );
         Ok(DelegatedAssembly {
             tool_dispatcher: dispatcher,
@@ -702,6 +724,7 @@ impl GatewayDelegatedContextAssembler {
             report,
             compaction_summariser,
             model_call_steps,
+            required_step_failure: Some(step_failures.stop_reason()),
             observe_end: observe_end.take(),
         })
     }
@@ -954,6 +977,7 @@ async fn announce_delegated_outcome(
 pub(crate) async fn track_delegated_session(
     state: &AppState,
     token: CancellationToken,
+    withdrawal: CancellationToken,
     mut started_rx: tokio::sync::oneshot::Receiver<swage_agent::DetachedDelegation>,
     forward_started: Option<tokio::sync::oneshot::Sender<swage_agent::DetachedDelegation>>,
     mut execution: std::pin::Pin<
@@ -968,7 +992,7 @@ pub(crate) async fn track_delegated_session(
                     let session_id = started.child_session_id;
                     let turn_id = started.child_turn_id;
                     let owner = match state.turn_ownership.session(session_id).claim().await {
-                        Some(claim) => Some(claim.start(turn_id, token)),
+                        Some(claim) => Some(claim.start_with_withdrawal(turn_id, token, withdrawal)),
                         None => {
                             tracing::warn!(%session_id, %turn_id, "a delegated child's session is held by another turn; Stop does not reach the child");
                             None
@@ -981,6 +1005,7 @@ pub(crate) async fn track_delegated_session(
                     let result = execution.await;
                     // The guard stays armed until the child has handed its
                     // session on: a stop can drop this future while it settles.
+                    deliver_after_delegated_turn(state, session_id, turn_id).await;
                     announce_delegated_outcome(state, session_id, turn_id, &result).await;
                     match registration.owner.take() {
                         Some(owner) => {
@@ -1000,6 +1025,7 @@ pub(crate) async fn track_delegated_session(
             if let Ok(started) = started_rx.try_recv() {
                 let session_id = started.child_session_id;
                 let turn_id = started.child_turn_id;
+                deliver_after_delegated_turn(state, session_id, turn_id).await;
                 announce_delegated_outcome(state, session_id, turn_id, &result).await;
                 crate::service::announce_session_updated(&state.broadcast, session_id);
                 if let Some(sender) = forward_started { let _ = sender.send(started); }
@@ -1007,6 +1033,30 @@ pub(crate) async fn track_delegated_session(
             }
             result
         },
+    }
+}
+
+/// Deliver, as a delegated child's turn ends, what its own detached
+/// children left waiting for it, attached to that turn as any turn's ending
+/// delivers them. A failed delivery leaves them waiting for the child's next
+/// turn.
+async fn deliver_after_delegated_turn(state: &AppState, session_id: Uuid, turn_id: Uuid) {
+    let delivered = match state.storage.get_turn(turn_id).await {
+        Ok(Some(turn)) => {
+            super::detached_delivery::deliver_detached_results(
+                state,
+                session_id,
+                &turn.agent_id,
+                turn.thread_id,
+                super::detached_delivery::DeliveryPoint::Turn(turn_id),
+            )
+            .await
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(error.into()),
+    };
+    if let Err(error) = delivered {
+        tracing::warn!(%error, %turn_id, "detached results that ended during a delegated turn could not be delivered with it; its next turn delivers them");
     }
 }
 
@@ -1331,14 +1381,6 @@ impl DelegationHandler for GatewayDelegationHandler {
             sender_session_id,
         )
         .await?;
-        let fixed_selection = existing_named_child
-            .as_ref()
-            .map(|child| {
-                child.session.delegated_selection.clone().ok_or_else(|| {
-                    AgentError::InvalidConfig("named child has no creation selection".into())
-                })
-            })
-            .transpose()?;
         let read_child_option = |key: &str| -> Result<Option<serde_json::Value>, AgentError> {
             existing_named_child
                 .as_ref()
@@ -1403,8 +1445,28 @@ impl DelegationHandler for GatewayDelegationHandler {
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
             (target_resolved, browser)
         };
+        // Nobody can choose another model while every model is switched
+        // off, so that is said before any remedy that asks for one.
+        super::ensure_any_model_offered(
+            &target_resolved.models,
+            &format!("delegated agent '{target_agent_id}'"),
+            "Switch one on and try again.",
+        )
+        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let fixed_selection = existing_named_child
+            .as_ref()
+            .map(|child| {
+                if let Some(choice) = &child.session.unmatched_model_choice {
+                    return Err(AgentError::InvalidConfig(format!(
+                        "The named child's previous model choice '{choice}' could not be matched during upgrade. Start a new child under a different name with an offered model."
+                    )));
+                }
+                child.session.delegated_selection.clone().ok_or_else(|| {
+                    AgentError::InvalidConfig("named child has no creation selection".into())
+                })
+            })
+            .transpose()?;
         let mut prompt_decision = None;
-        let mut task_names_model = false;
         let mut target_resolved = match task_definition.as_deref() {
             Some(id) => {
                 let mut definition =
@@ -1426,10 +1488,6 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                     prompt_decision = Some(decision);
                 }
-                task_names_model = definition
-                    .model_id
-                    .as_deref()
-                    .is_some_and(|model| !model.trim().is_empty());
                 super::apply_task_definition(target_resolved, &definition)
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
             }
@@ -1449,21 +1507,43 @@ impl DelegationHandler for GatewayDelegationHandler {
         }
         let retain_effort = fixed_selection.is_some();
         let mut selection = match fixed_selection {
-            Some(selection) => selection,
-            None => {
-                // A new child takes its agent's chosen model; one the
-                // catalogue no longer offers refuses the delegation rather
-                // than run it on the default model.
-                if !task_names_model
-                    && let Some(refusal) = super::unavailable_definition_model(
-                        &self.state,
-                        target_agent_id,
-                        topic_id,
+            Some(selection) => {
+                if !selection.model_key.is_empty() {
+                    super::ensure_model_offered(
                         &target_resolved.models,
+                        &selection.model_key,
+                        "The named child's model",
+                        "Start a new child under a different name with an offered model.",
                     )
-                    .await
-                {
-                    return Err(AgentError::InvalidConfig(refusal));
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                    let offered = &target_resolved.models.entries[&selection.model_key];
+                    if selection.model.as_ref().is_some_and(|pinned| {
+                        pinned.provider_id != offered.provider_id
+                            || pinned.model_id != offered.model_id
+                    }) {
+                        return Err(AgentError::InvalidConfig(format!(
+                            "The named child's model '{}' now points to a different model. Start a new child under a different name.",
+                            selection.model_key
+                        )));
+                    }
+                }
+                selection
+            }
+            None => {
+                super::ensure_some_model_offered(
+                    &target_resolved.models,
+                    &format!("delegated agent '{target_agent_id}'"),
+                    "Switch one on and try again.",
+                )
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                if !target_resolved.models.default.is_empty() {
+                    super::ensure_model_offered(
+                        &target_resolved.models,
+                        &target_resolved.models.default,
+                        &format!("The model configured for delegated agent '{target_agent_id}'"),
+                        "Choose a task with an offered model or update the delegated agent's model.",
+                    )
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 }
                 let model = target_resolved
                     .models
@@ -1557,6 +1637,9 @@ impl DelegationHandler for GatewayDelegationHandler {
         if let Some(existing) = existing_named_child.as_ref() {
             session_metadata = existing.metadata.clone();
         }
+        let output_owner = existing_named_child
+            .as_ref()
+            .map_or_else(Uuid::new_v4, |child| child.session.id);
         let (mut target_agent_config, mut tool_root) = build_agent_config_for_topic_workspace(
             &self.state,
             target_agent_id.to_string(),
@@ -1573,16 +1656,18 @@ impl DelegationHandler for GatewayDelegationHandler {
             child_provider.as_ref(),
             &mut target_agent_config,
         );
-        // The child's tool output is saved where its configuration puts it,
-        // made before the child's session exists; recorded with the session,
-        // a later turn in the child's conversation reads the images its tools
-        // saved from there.
-        if existing_named_child.is_none()
-            && let Some(directory) = &target_agent_config.tool_output_directory
-        {
-            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
-                serde_json::Value::String(directory.to_string_lossy().into_owned());
+        if existing_named_child.is_none() {
+            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] = serde_json::Value::String(
+                super::configuration::delegated_tool_output_name(output_owner),
+            );
         }
+        target_agent_config.tool_output_directory =
+            Some(super::configuration::session_tool_output_directory(
+                &self.state.config_root,
+                &topic.location(),
+                output_owner,
+                Some(&session_metadata),
+            ));
         let mut worktree_owner_id = None;
         let placement = if existing_named_child.is_some() {
             reauthorise_named_child_placement(
@@ -1842,6 +1927,10 @@ impl DelegationHandler for GatewayDelegationHandler {
         match completion_mode {
             DelegateCompletionMode::Wait => {
                 let child_cancel_token = cancel_token.child_token();
+                let child_withdrawal = swage_provider::withdrawal::current().map_or_else(
+                    || child_cancel_token.child_token(),
+                    |token| token.child_token(),
+                );
                 let delegate_message_id = delegate_msg.id;
                 let (started_tx, started_rx) = tokio::sync::oneshot::channel();
                 let tracking_state = self.state.clone();
@@ -1849,39 +1938,41 @@ impl DelegationHandler for GatewayDelegationHandler {
                 // accumulate the parents' turn frames on the same stack. The
                 // tracking runs with it, so a dropped wait aborts both and the
                 // child's registration releases it.
-                let child_task = AbortOnDropHandle::new(tokio::spawn(
-                    async move {
-                        let execution = Box::pin(
-                            executor.execute_delegation(
-                                &delegate_msg,
-                                Some(sender_turn_id),
-                                Some(sender_session_id),
-                                topic_id,
-                                target_agent_config,
-                                target_context_transfer_config,
+                let child_task =
+                    AbortOnDropHandle::new(tokio::spawn(swage_provider::withdrawal::within(
+                        child_withdrawal.clone(),
+                        async move {
+                            let execution =
+                                Box::pin(executor.execute_delegation(
+                                    &delegate_msg,
+                                    Some(sender_turn_id),
+                                    Some(sender_session_id),
+                                    topic_id,
+                                    target_agent_config,
+                                    target_context_transfer_config,
+                                    None,
+                                    session_metadata,
+                                    session_runtime,
+                                    child_cancel_token.clone(),
+                                    Some(started_tx),
+                                    existing_child,
+                                    placement.as_ref().map(|placement| {
+                                        placement.path.to_string_lossy().into_owned()
+                                    }),
+                                    child_effort,
+                                ));
+                            track_delegated_session(
+                                &tracking_state,
+                                child_cancel_token,
+                                child_withdrawal,
+                                started_rx,
                                 None,
-                                session_metadata,
-                                session_runtime,
-                                child_cancel_token.clone(),
-                                Some(started_tx),
-                                existing_child,
-                                placement
-                                    .as_ref()
-                                    .map(|placement| placement.path.to_string_lossy().into_owned()),
-                                child_effort,
-                            ),
-                        );
-                        track_delegated_session(
-                            &tracking_state,
-                            child_cancel_token,
-                            started_rx,
-                            None,
-                            execution,
-                        )
-                        .await
-                    }
-                    .in_current_span(),
-                ));
+                                execution,
+                            )
+                            .await
+                        }
+                        .in_current_span(),
+                    )));
                 let result = child_task.await.unwrap_or_else(|error| {
                     Err(swage_core::ToolError::ExecutionFailed {
                         name: "delegate".into(),
@@ -1954,6 +2045,10 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
             DelegateCompletionMode::Detach => {
                 let child_cancel_token = cancel_token.child_token();
+                let child_withdrawal = swage_provider::withdrawal::current().map_or_else(
+                    || child_cancel_token.child_token(),
+                    |token| token.child_token(),
+                );
                 let delegate_message_id = delegate_msg.id;
                 let (started_tx, started_rx) = tokio::sync::oneshot::channel();
                 let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
@@ -1963,66 +2058,86 @@ impl DelegationHandler for GatewayDelegationHandler {
                 let placement = placement.clone();
                 let retain_worktree = child.is_some();
 
-                tokio::spawn(async move {
-                    let execution = Box::pin(
-                        executor.execute_delegation(
-                            &delegate_msg,
-                            Some(sender_turn_id),
-                            Some(sender_session_id),
-                            topic_id,
-                            target_agent_config,
-                            target_context_transfer_config,
-                            None,
-                            session_metadata,
-                            session_runtime,
-                            child_cancel_token.clone(),
-                            Some(started_tx),
-                            existing_child,
-                            placement
-                                .as_ref()
-                                .map(|placement| placement.path.to_string_lossy().into_owned()),
-                            child_effort,
-                        ),
-                    );
-                    let result = Box::pin(track_delegated_session(
-                        &tracking_state,
-                        child_cancel_token,
-                        started_rx,
-                        Some(registered_tx),
-                        execution,
-                    ))
-                    .await;
+                tokio::spawn(swage_provider::withdrawal::within(
+                    child_withdrawal.clone(),
+                    async move {
+                        let execution = Box::pin(
+                            executor.execute_delegation(
+                                &delegate_msg,
+                                Some(sender_turn_id),
+                                Some(sender_session_id),
+                                topic_id,
+                                target_agent_config,
+                                target_context_transfer_config,
+                                None,
+                                session_metadata,
+                                session_runtime,
+                                child_cancel_token.clone(),
+                                Some(started_tx),
+                                existing_child,
+                                placement
+                                    .as_ref()
+                                    .map(|placement| placement.path.to_string_lossy().into_owned()),
+                                child_effort,
+                            ),
+                        );
+                        let result = Box::pin(track_delegated_session(
+                            &tracking_state,
+                            child_cancel_token,
+                            child_withdrawal,
+                            started_rx,
+                            Some(registered_tx),
+                            execution,
+                        ))
+                        .await;
 
-                    shutdown_sandbox_guard(
-                        &target_sandbox_guard,
-                        "failed to shut down detached delegated sandbox",
-                    )
-                    .await;
+                        shutdown_sandbox_guard(
+                            &target_sandbox_guard,
+                            "failed to shut down detached delegated sandbox",
+                        )
+                        .await;
 
-                    match result {
-                        // execute_delegation has persisted the Result as Pending.
-                        // The parent's next turn owns its delivery: Step 7 appends
-                        // it to the parent thread before claiming it Delivered.
-                        Ok(result_msg) => {
-                            if result_msg.payload.get("error").is_none()
-                                && !retain_worktree
-                                && let Some(owner_id) = worktree_owner_id
-                            {
-                                worktree_host.cleanup_owner(owner_id).await;
+                        match result {
+                            // execute_delegation has persisted the Result as Pending.
+                            // It is delivered now, attached to the first of the
+                            // parent's replies that ended after the child did; one
+                            // that ended while the parent's running turn ran is left
+                            // for that turn's end (turn/detached_delivery.rs).
+                            Ok(result_msg) => {
+                                if let Some(parent_thread) = result_msg
+                                    .payload
+                                    .get("parent_thread_id")
+                                    .and_then(|value| value.as_str())
+                                    .and_then(|value| Uuid::parse_str(value).ok())
+                                    && let Err(error) =
+                                        super::detached_delivery::deliver_on_arrival(
+                                            &tracking_state,
+                                            parent_thread,
+                                        )
+                                        .await
+                                {
+                                    tracing::warn!(%error, %parent_thread, "a detached result could not be delivered as it arrived; the parent's next turn delivers it");
+                                }
+                                if result_msg.payload.get("error").is_none()
+                                    && !retain_worktree
+                                    && let Some(owner_id) = worktree_owner_id
+                                {
+                                    worktree_host.cleanup_owner(owner_id).await;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = detached_router
+                                    .fail_message(delegate_message_id, &error.to_string())
+                                    .await;
+                                tracing::warn!(
+                                    delegate_message_id = %delegate_message_id,
+                                    error = ?error,
+                                    "detached delegation failed"
+                                );
                             }
                         }
-                        Err(error) => {
-                            let _ = detached_router
-                                .fail_message(delegate_message_id, &error.to_string())
-                                .await;
-                            tracing::warn!(
-                                delegate_message_id = %delegate_message_id,
-                                error = ?error,
-                                "detached delegation failed"
-                            );
-                        }
-                    }
-                });
+                    },
+                ));
 
                 let mut detached = registered_rx.await.map_err(|_| {
                     AgentError::InvalidConfig(
@@ -2275,6 +2390,7 @@ mod settlement_tests {
         });
         track_delegated_session(
             &state,
+            CancellationToken::new(),
             CancellationToken::new(),
             started_rx,
             Some(registered),
@@ -2602,6 +2718,7 @@ mod settlement_tests {
                 >());
                 track_delegated_session(
                     &state,
+                    CancellationToken::new(),
                     CancellationToken::new(),
                     started_rx,
                     None,

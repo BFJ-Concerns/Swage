@@ -20,18 +20,20 @@ pub struct DelegatedSelection {
 }
 
 impl DelegatedSelection {
-    pub(crate) fn mask_content(&mut self, secrets: &[String]) {
+    pub(crate) fn mask_content(&mut self, secrets: &[String]) -> bool {
+        let mut changed = false;
         if let Some(preset) = &mut self.preset {
             for sequence in &mut preset.stop_sequences {
-                mask_record_text(sequence, secrets);
+                changed |= mask_record_text(sequence, secrets);
             }
             if let Some(metadata) = &mut preset.metadata {
-                mask_answer(metadata, secrets, &Default::default());
+                changed |= mask_answer(metadata, secrets, &Default::default());
             }
         }
         if let Some(note) = self.effort.as_mut().and_then(|effort| effort.note.as_mut()) {
-            mask_record_text(note, secrets);
+            changed |= mask_record_text(note, secrets);
         }
+        changed
     }
 }
 

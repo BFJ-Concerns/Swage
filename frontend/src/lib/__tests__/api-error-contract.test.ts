@@ -46,24 +46,24 @@ describe("frontend API error contract", () => {
       failedResponse(JSON.stringify({ code: "validation_error", message: "invalid input" }), 422),
     );
 
-    const failure = await request().catch((error: unknown) => error);
-
-    expect(failure).toBeInstanceOf(ApiError);
-    const error = failure as ApiError;
-    expect(error.status).toBe(422);
-    expect(error.is("validation_error")).toBe(true);
-    expect(error.message).toBe("invalid input");
+    const result = request();
+    await expect(result).rejects.toBeInstanceOf(ApiError);
+    await expect(result).rejects.toMatchObject({
+      status: 422,
+      code: "validation_error",
+      message: "invalid input",
+    });
   });
 
   it.each(wrappers)("keeps an out-of-contract error diagnostic through $name", async ({ request }) => {
     vi.mocked(fetch).mockResolvedValueOnce(failedResponse("upstream unavailable", 502));
 
-    const failure = await request().catch((error: unknown) => error);
-
-    expect(failure).toBeInstanceOf(ApiError);
-    const error = failure as ApiError;
-    expect(error.status).toBe(502);
-    expect(error.code).toBeNull();
-    expect(error.message).toContain("upstream unavailable");
+    const result = request();
+    await expect(result).rejects.toBeInstanceOf(ApiError);
+    await expect(result).rejects.toMatchObject({
+      status: 502,
+      code: null,
+      message: expect.stringContaining("upstream unavailable"),
+    });
   });
 });

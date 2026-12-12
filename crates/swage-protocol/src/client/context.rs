@@ -252,7 +252,14 @@ pub struct ProviderAttemptRecord {
     pub attempt: u32,
     /// Provider adapter that opened this attempt (for example, `anthropic`).
     pub provider: String,
+    /// Swage's configured provider ID, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     pub model_id: String,
+    /// Model output escaped this attempt into the turn before it ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub contributed_output: bool,
     /// Stable position in the provider chain, independent of retry number and
     /// cooldown order. A standalone provider uses `direct`.
     pub route_id: String,

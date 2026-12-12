@@ -25,17 +25,16 @@
 
 <style>
   .question-arguments {
-    margin: 0;
+    max-height: 15rem;
+    padding: 0.45rem 0.65rem;
+    overflow-y: auto;
+    border-left: 2px solid var(--ink-faint);
+    background: var(--ground);
+    color: var(--ink-soft);
     font-family: var(--font-mono);
-    font-size: var(--font-label-sm);
+    font-size: var(--font-label-md);
     line-height: 1.5;
     white-space: pre-wrap;
     word-break: break-word;
-    background: var(--paper-deep);
-    color: var(--ink);
-    padding: 8px 10px;
-    border-left: 2px solid var(--ink);
-    max-height: 240px;
-    overflow-y: auto;
   }
 </style>

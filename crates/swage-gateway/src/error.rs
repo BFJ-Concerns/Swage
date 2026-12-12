@@ -98,7 +98,7 @@ impl ApiError {
         StatusCode::from_u16(self.code.status()).expect("error codes name valid statuses")
     }
 
-    fn body(&self) -> ApiErrorBody {
+    pub(crate) fn body(&self) -> ApiErrorBody {
         ApiErrorBody {
             code: self.code,
             message: self.message.clone(),

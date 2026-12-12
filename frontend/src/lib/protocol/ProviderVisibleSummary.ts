@@ -7,12 +7,17 @@ import type { ProviderRequestCapture } from "./ProviderRequestCapture";
 import type { ProviderResponseCapture } from "./ProviderResponseCapture";
 import type { ResolvedEffort } from "./ResolvedEffort";
 import type { ResolvedOutputLimit } from "./ResolvedOutputLimit";
+import type { TurnServingModel } from "./TurnServingModel";
 
 /**
  * A snapshot can be read while the turn is still gathering these records.
  * Concrete attempts are identified by the report's provider_attempts.
  */
-export type ProviderVisibleSummary = { effective_model?: EffectiveModel | null, effort?: ResolvedEffort | null, output_limit?: ResolvedOutputLimit | null,
+export type ProviderVisibleSummary = { effective_model?: EffectiveModel | null,
+/**
+ * Serving identities reported by a runtime that owns its own calls.
+ */
+runtime_serving_models?: Array<TurnServingModel>, effort?: ResolvedEffort | null, output_limit?: ResolvedOutputLimit | null,
 /**
  * Where the turn's model takes no tools: that answer, where it comes
  * from and why. The turn was offered no tools.

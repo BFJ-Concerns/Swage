@@ -494,6 +494,23 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             first[..],
             "the first turn is resent unchanged"
         );
+        // The background handed down is delivered material on both turns,
+        // so no cut keeps it in place of what the child was asked.
+        let background_delivered = |request: &swage_core::CompletionRequest| {
+            request
+                .messages
+                .iter()
+                .find(|message| {
+                    message
+                        .text_content()
+                        .contains("Inherited Background Context")
+                })
+                .is_some_and(ChatMessage::is_delivered)
+        };
+        assert!(
+            background_delivered(&requests[0]) && background_delivered(&requests[1]),
+            "the inherited background is delivered material on each turn"
+        );
         let stamped = |message: &[swage_core::ContentPart]| {
             message
                 .iter()
@@ -872,6 +889,43 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
                 .any(|model| model.provider_id == "second")
         );
     }
+    let before_withdrawal = captured.lock().unwrap().len();
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .models
+        .entries
+        .remove("original-route");
+    let error = handler
+        .handle_delegation(
+            "a",
+            "continue after withdrawal",
+            Some("retained"),
+            None,
+            None,
+            None,
+            None,
+            Some("held"),
+            DispatchContextComposition::default(),
+            "withdrawn",
+            "root",
+            parent_turn,
+            topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .err()
+        .expect("withdrawn child model must fail before dispatch");
+    assert!(
+        error
+            .to_string()
+            .contains("The named child's model 'original-route' is no longer offered"),
+        "{error}"
+    );
+    assert_eq!(captured.lock().unwrap().len(), before_withdrawal);
+
     let child = storage
         .list_sessions_by_agent_id("a")
         .await
@@ -1174,4 +1228,76 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
         "{:?}",
         requests[1].messages
     );
+}
+
+/// A delegation in a scope that switches off every model it had is refused,
+/// not sent to the installation's provider in their place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegation_in_a_scope_with_every_model_switched_off_reaches_no_provider() {
+    let _swage_home = SwageHomeGuard::isolate();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegate".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![vec![StreamChunk::Done {
+        finish_reason: None,
+    }]]);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.withheld.insert(
+        "switched-off".into(),
+        swage_config::ModelEndpointConfig {
+            model_id: "switched-off-wire".into(),
+            offered: false,
+            ..Default::default()
+        },
+    );
+    let state = AppState::for_test(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let error = GatewayDelegationHandler::new(state)
+        .handle_delegation(
+            "gateway",
+            "answer",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "call",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .err()
+        .expect("the delegation is refused");
+    assert!(error.to_string().contains("No model is offered"), "{error}");
+    assert!(captured.lock().unwrap().is_empty());
 }

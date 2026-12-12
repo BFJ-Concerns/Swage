@@ -1973,7 +1973,7 @@ async fn native_file_write_remote_allows_writable_dangling_symlink() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn new_topic_sessions_select_the_configured_model_after_config_reload() {
+async fn new_topic_sessions_offer_the_scoped_model_after_config_reload() {
     let root = tempfile::tempdir().unwrap();
     let global = r#"
 [providers]
@@ -1986,12 +1986,6 @@ default = "global"
 [models.entries.global]
 provider_id = "local"
 model_id = "global-wire"
-[models.entries.topic-a]
-provider_id = "local"
-model_id = "a-wire"
-[models.entries.topic-b]
-provider_id = "local"
-model_id = "b-wire"
 "#;
     std::fs::write(root.path().join("config.toml"), global).unwrap();
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
@@ -2010,7 +2004,9 @@ model_id = "b-wire"
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
             directory.join("config.toml"),
-            format!("[models]\ndefault = \"{name}\"\n"),
+            format!(
+                "[models]\ndefault = {name:?}\n[models.entries.{name}]\nprovider_id = \"local\"\nmodel_id = {name:?}\n"
+            ),
         )
         .unwrap();
         topics.push(topic);
@@ -2042,16 +2038,24 @@ model_id = "b-wire"
             )
             .await;
             assert_eq!(status, StatusCode::CREATED, "{created}");
-            assert_eq!(created["selected_model_id"], topic.name);
-            let session_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+            assert!(created["selected_model_id"].is_null());
+            let (_, agents) = http_json(
+                &router,
+                "GET",
+                &format!("/api/topics/{}/agent-definitions", topic.id),
+                None,
+            )
+            .await;
+            let gateway = agents["definitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["id"] == "gateway")
+                .unwrap();
+            assert_eq!(gateway["model_catalogue"]["default_model"], topic.name);
             assert_eq!(
-                swage_storage::SessionStore::get_session(storage.as_ref(), session_id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .selected_model_id
-                    .as_deref(),
-                Some(topic.name.as_str())
+                gateway["model_catalogue"]["offered"][&topic.name],
+                topic.name
             );
             let (_, detail) =
                 http_json(&router, "GET", &format!("/api/topics/{}", topic.id), None).await;

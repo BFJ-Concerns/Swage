@@ -72,8 +72,63 @@ pub trait TopicStore: Send + Sync {
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
 }
 
+/// An operator mutation of a topic's workspace attachment.
+pub enum WorkspaceAttachmentChange {
+    Attach {
+        workspace: NewWorkspaceAttachment,
+        set_as_default: bool,
+        active_session_id: Option<Uuid>,
+    },
+    Edit {
+        topic_id: Uuid,
+        id: Uuid,
+        edit: WorkspaceAttachmentEdit,
+    },
+}
+
+pub enum WorkspaceAttachmentEdit {
+    SetTrust(bool),
+    Relink(String),
+    Detach,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceAttachmentChangeError {
+    #[error("topic {0} not found")]
+    TopicNotFound(Uuid),
+    #[error("session {0} not found")]
+    SessionNotFound(Uuid),
+    #[error("session {session_id} does not belong to topic {topic_id}")]
+    SessionOutsideTopic { session_id: Uuid, topic_id: Uuid },
+    #[error("workspace attachment {0} not found")]
+    AttachmentNotFound(Uuid),
+    #[error("workspace attachment {id} does not belong to topic {topic_id}")]
+    AttachmentOutsideTopic { id: Uuid, topic_id: Uuid },
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+pub type WorkspaceAttachmentAudit = Box<
+    dyn FnOnce(
+            &WorkspaceAttachment,
+            Option<&WorkspaceAttachment>,
+            Option<&WorkspaceAttachment>,
+        ) -> Result<NewAuditEvent, StorageError>
+        + Send,
+>;
+
 #[async_trait]
 pub trait WorkspaceAttachmentStore: Send + Sync {
+    /// Apply an operator change and write its audit event in one transaction.
+    /// The event builder receives the affected attachment and its before and
+    /// after snapshots. An absent snapshot means the attachment did not exist.
+    /// On detach the returned attachment is the one that was removed.
+    async fn change_workspace_attachment(
+        &self,
+        change: WorkspaceAttachmentChange,
+        audit: WorkspaceAttachmentAudit,
+    ) -> Result<WorkspaceAttachment, WorkspaceAttachmentChangeError>;
+
     async fn create_workspace_attachment(
         &self,
         workspace: NewWorkspaceAttachment,
@@ -142,6 +197,12 @@ pub trait SessionStore: Send + Sync {
         &self,
         session: NewSession,
         runtime: SessionRuntime,
+    ) -> Result<Session, StorageError>;
+    /// Create the conversation and its root thread together.
+    async fn create_conversation_session(
+        &self,
+        session: NewSession,
+        selected_model_id: Option<String>,
     ) -> Result<Session, StorageError>;
     async fn get_session(&self, id: Uuid) -> Result<Option<Session>, StorageError>;
     /// List sessions in the topic ordered by updated_at DESC.
@@ -289,6 +350,11 @@ pub trait DeliveryStore: Send + Sync {
 #[async_trait]
 pub trait AuditStore: Send + Sync {
     async fn create_audit_event(&self, event: NewAuditEvent) -> Result<AuditEvent, StorageError>;
+    /// Record `events` together: every one of them is kept, or none is.
+    async fn create_audit_events(
+        &self,
+        events: Vec<NewAuditEvent>,
+    ) -> Result<Vec<AuditEvent>, StorageError>;
     async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError>;
     async fn list_audit_events_by_session(
         &self,
@@ -359,6 +425,16 @@ pub trait TurnQueueStore: Send + Sync {
         &self,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
+    /// Queue an input under the ID reserved for its submission.
+    async fn enqueue_reserved_turn_input(
+        &self,
+        _id: Uuid,
+        _input: NewQueuedTurnInput,
+    ) -> Result<QueuedTurnInput, StorageError> {
+        Err(StorageError::QueryFailed(
+            "reserved queue IDs are unsupported".into(),
+        ))
+    }
     /// Atomically interrupt a delegating parent and enqueue its continuation,
     /// transferring only its named presented inbox rows back to pending and
     /// claiming them for the queued input. The interruption is the parent's
@@ -396,6 +472,28 @@ pub trait TurnQueueStore: Send + Sync {
         session_id: Uuid,
         agent_id: &str,
     ) -> Result<Option<DrainedTurnQueue>, StorageError>;
+    /// Take a batch only while the gateway can still start work.
+    async fn drain_queued_turn_inputs_before_shutdown(
+        &self,
+        session_id: Uuid,
+        agent_id: &str,
+        shutdown: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<DrainedTurnQueue>, StorageError> {
+        if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Ok(None);
+        }
+        self.drain_queued_turn_inputs(session_id, agent_id).await
+    }
+    /// Cancel a turn before admission and restore the inputs it took.
+    ///
+    /// A separately submitted request keeps its reserved ID in the queue.
+    /// Its provisional turn is removed so the next drain can use that ID.
+    async fn restore_unadmitted_queue(
+        &self,
+        _turn_id: Uuid,
+    ) -> Result<Option<crate::model::RestoredTurnQueue>, StorageError> {
+        Ok(None)
+    }
     /// Sources and admission decisions in queue order, including vetoed rows.
     async fn turn_input_accounts(
         &self,
@@ -691,6 +789,18 @@ pub trait TurnStore: Send + Sync {
         attribution: TurnAttribution,
     ) -> Result<Turn, StorageError>;
 
+    /// Open a turn under the ID reserved for its submission.
+    async fn create_reserved_turn(
+        &self,
+        _id: Uuid,
+        _turn: NewTurn,
+        _attribution: TurnAttribution,
+    ) -> Result<Turn, StorageError> {
+        Err(StorageError::QueryFailed(
+            "reserved turn IDs are unsupported".into(),
+        ))
+    }
+
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError>;
     /// Interrupt a live turn while retaining any delegation it was waiting
     /// on, with `reason` as its failure message unless an earlier one
@@ -702,17 +812,18 @@ pub trait TurnStore: Send + Sync {
         id: Uuid,
         reason: &str,
     ) -> Result<(), StorageError> {
-        let live = self
-            .get_turn(id)
-            .await?
-            .is_some_and(|turn| !turn.state.is_terminal());
-        if live {
-            self.record_turn_failure_message(id, reason).await?;
-        }
-        self.update_turn_state(id, TurnState::Interrupted).await
+        self.end_turn_with_reason(id, TurnState::Interrupted, reason)
+            .await
     }
     /// List all turns for a thread ordered by created_at ascending.
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError>;
+    /// The ids of a thread's turns in the order they were written, which
+    /// stands where a clock stepped back between two of them and
+    /// `created_at` does not.
+    async fn list_turn_ids_in_written_order(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<Uuid>, StorageError>;
     /// The turns a delegating turn started — its children by
     /// `parent_turn_id` — in creation order.
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
@@ -735,6 +846,23 @@ pub trait TurnStore: Send + Sync {
         calls: Vec<crate::model::ToolCallSettlement>,
         ending: crate::model::TurnEnding,
     ) -> Result<TurnState, StorageError>;
+    /// Keep the cause with the terminal state of a turn that is still open.
+    async fn end_turn_with_reason(
+        &self,
+        id: Uuid,
+        state: TurnState,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        if matches!(state, TurnState::Failed | TurnState::Interrupted)
+            && self
+                .get_turn(id)
+                .await?
+                .is_some_and(|turn| !turn.state.is_terminal())
+        {
+            self.record_turn_failure_message(id, reason).await?;
+        }
+        self.update_turn_state(id, state).await
+    }
     /// Fail a turn still open, with `reason` as its failure message unless an
     /// earlier one stands, in one write: the turn never reads failed without
     /// why, and a write that cannot keep the reason leaves the turn open.
@@ -856,6 +984,17 @@ pub trait MessageStore: Send + Sync {
         turn_id: Uuid,
         admission: QueuedInputAdmission,
     ) -> Result<(), StorageError>;
+
+    /// Commit a veto's ending, transcript notice and removal of awaiting inputs together.
+    async fn fail_inbound_veto(
+        &self,
+        _turn_id: Uuid,
+        _reason: &str,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "atomic inbound veto is unsupported".into(),
+        ))
+    }
 
     /// Give one queued message that admission refused the failed turn of its
     /// own a refused direct message has, so the turn that drained it goes on
@@ -995,32 +1134,56 @@ pub trait ToolCallStore: Send + Sync {
     ) -> Result<usize, StorageError> {
         let mut settled = 0;
         for record in self.list_tool_calls_by_turn(turn_id).await? {
-            if record.status.is_some() {
-                continue;
+            if self
+                .settle_started_tool_call(record, result, status)
+                .await?
+                .is_some()
+            {
+                settled += 1;
             }
-            let (model_result, execution) = started_call_settled_record(
-                turn_id,
-                &record.call_id,
-                record.id,
-                record.execution,
-                result,
-                status,
-            );
-            self.update_tool_call_result(
-                record.id,
-                result,
-                &model_result,
-                status,
-                record.duration_ms.unwrap_or(0),
-                false,
-                None,
-                execution,
-                record.admitted_as,
-            )
-            .await?;
-            settled += 1;
         }
         Ok(settled)
+    }
+
+    /// Settle `record` as [`settle_started_tool_calls`](Self::settle_started_tool_calls)
+    /// settles each started call, when it has not settled. Returns the call
+    /// as settled, or `None` where it had already settled.
+    async fn settle_started_tool_call(
+        &self,
+        record: ToolCallRecord,
+        result: &str,
+        status: &str,
+    ) -> Result<Option<ToolCallRecord>, StorageError> {
+        if record.status.is_some() {
+            return Ok(None);
+        }
+        let (model_result, execution) = started_call_settled_record(
+            record.turn_id,
+            &record.call_id,
+            record.id,
+            record.execution,
+            result,
+            status,
+        );
+        self.update_tool_call_result(
+            record.id,
+            result,
+            &model_result,
+            status,
+            record.duration_ms.unwrap_or(0),
+            false,
+            None,
+            execution,
+            record.admitted_as.clone(),
+        )
+        .await?;
+        Ok(Some(ToolCallRecord {
+            result: Some(result.to_owned()),
+            model_result: Some(model_result),
+            status: Some(status.to_owned()),
+            execution,
+            ..record
+        }))
     }
 }
 
@@ -1069,6 +1232,38 @@ pub const CANCELLED_TOOL_STATUS: &str = "cancelled";
 /// dropping a future does not establish that external effects stopped.
 pub const CANCELLED_TOOL_RESULT: &str = "tool call was cancelled when its turn was stopped";
 
+/// The result a call cut short before it returned settles with: `settlement`,
+/// which says why it has no result of its own, then what the call had
+/// reported doing by then, where it reported anything.
+pub fn cut_short_result(settlement: &str, progress: Option<&str>) -> String {
+    match progress
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+    {
+        Some(account) => format!("{settlement}. What it had done by then: {account}"),
+        None => settlement.to_owned(),
+    }
+}
+
+/// How a started call settles when its turn's dispatch was cut off: a
+/// shutdown records the turn interrupted before it wakes the token a Stop
+/// uses, so a call it cut off is interrupted with its turn, and any other
+/// wake is a stop, which cancels the call.
+pub async fn cut_short_settlement<S: TurnStore + ?Sized>(
+    storage: &S,
+    turn_id: Uuid,
+) -> (&'static str, &'static str) {
+    let interrupted = storage
+        .get_turn(turn_id)
+        .await
+        .is_ok_and(|turn| turn.is_some_and(|turn| turn.state == TurnState::Interrupted));
+    started_call_settlement(if interrupted {
+        &TurnState::Interrupted
+    } else {
+        &TurnState::Cancelled
+    })
+}
+
 /// Status for a call that ran but whose result could not be recorded.
 pub const TOOL_RESULT_UNAVAILABLE_STATUS: &str = "result_unavailable";
 
@@ -1096,6 +1291,17 @@ pub fn started_call_settlement(state: &TurnState) -> (&'static str, &'static str
 pub trait ContextSnapshotStore: Send + Sync {
     /// Persist an assembly report for `turn_id`. Replaces any existing entry.
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError>;
+    /// Persist a first turn's assembly report and, where its session still
+    /// has no model, make `model_key` the session's model: both are written
+    /// or neither, so a conversation's model is never set without the
+    /// record of the turn that chose it. Answers whether the model was set.
+    async fn store_snapshot_pinning_model(
+        &self,
+        turn_id: Uuid,
+        report_json: &str,
+        session_id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError>;
     /// Fetch the raw report JSON for `turn_id`. Returns `None` if no snapshot
     /// was stored for that turn.
     async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError>;
@@ -1414,6 +1620,15 @@ pub trait ApprovalStore: Send + Sync {
         state: ApprovalState,
         reason: Option<&str>,
     ) -> Result<bool, StorageError>;
+
+    /// Record each question `turn_id` asked that is still pending as expired
+    /// for `reason`. A question already answered or expired keeps its
+    /// decision and reason. Returns how many questions were recorded.
+    async fn record_turn_questions_stopped(
+        &self,
+        turn_id: Uuid,
+        reason: &str,
+    ) -> Result<u64, StorageError>;
 
     /// Mark as Expired any pending approval whose parent turn no longer exists.
     ///
@@ -1982,12 +2197,15 @@ pub trait ProviderRoundStore: Send + Sync {
     /// Keep what a round returned that later requests send back: its
     /// reasoning, in the order the provider returned it, which may be none,
     /// and the text its reply settled on, in place of whatever an earlier
-    /// run of the same round kept.
+    /// run of the same round kept. `emitted_text` is the reply text sent to
+    /// views since the previous recorded round (`Some("")` when held back;
+    /// `None` when delivery order is unknown).
     async fn record_provider_round_reply(
         &self,
         turn_id: Uuid,
         round: i64,
         text: String,
+        emitted_text: Option<String>,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), StorageError>;
     /// The reasoning the turn's rounds returned, by round and then in the
@@ -2311,6 +2529,13 @@ mod tests {
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
+        async fn create_conversation_session(
+            &self,
+            _: NewSession,
+            _: Option<String>,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
         async fn get_session(&self, _: Uuid) -> Result<Option<Session>, StorageError> {
             unimplemented!()
         }
@@ -2560,6 +2785,12 @@ mod tests {
     #[async_trait]
     impl AuditStore for StubStorage {
         async fn create_audit_event(&self, _: NewAuditEvent) -> Result<AuditEvent, StorageError> {
+            unimplemented!()
+        }
+        async fn create_audit_events(
+            &self,
+            _: Vec<NewAuditEvent>,
+        ) -> Result<Vec<AuditEvent>, StorageError> {
             unimplemented!()
         }
         async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError> {
@@ -2885,6 +3116,14 @@ mod tests {
 
     #[async_trait]
     impl WorkspaceAttachmentStore for StubStorage {
+        async fn change_workspace_attachment(
+            &self,
+            _: WorkspaceAttachmentChange,
+            _: WorkspaceAttachmentAudit,
+        ) -> Result<WorkspaceAttachment, WorkspaceAttachmentChangeError> {
+            unimplemented!()
+        }
+
         async fn create_workspace_attachment(
             &self,
             _: NewWorkspaceAttachment,
@@ -3264,6 +3503,12 @@ mod tests {
         async fn get_turn(&self, _: Uuid) -> Result<Option<Turn>, StorageError> {
             unimplemented!()
         }
+        async fn list_turn_ids_in_written_order(
+            &self,
+            _thread_id: Uuid,
+        ) -> Result<Vec<Uuid>, StorageError> {
+            unimplemented!()
+        }
         async fn list_turns_by_thread(&self, _thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
             unimplemented!()
         }
@@ -3343,6 +3588,15 @@ mod tests {
             _turn_id: Uuid,
             _report_json: &str,
         ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn store_snapshot_pinning_model(
+            &self,
+            _turn_id: Uuid,
+            _report_json: &str,
+            _session_id: Uuid,
+            _model_key: String,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn get_snapshot(&self, _turn_id: Uuid) -> Result<Option<String>, StorageError> {
@@ -3666,6 +3920,13 @@ mod tests {
             _: ApprovalState,
             _: Option<&str>,
         ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn record_turn_questions_stopped(
+            &self,
+            _: Uuid,
+            _: &str,
+        ) -> Result<u64, StorageError> {
             unimplemented!()
         }
         async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError> {
@@ -4150,6 +4411,7 @@ mod tests {
             _: Uuid,
             _: i64,
             _: String,
+            _: Option<String>,
             _: Vec<swage_core::NativeReasoning>,
         ) -> Result<(), StorageError> {
             unimplemented!()

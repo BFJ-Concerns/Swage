@@ -27,7 +27,11 @@ pub async fn channel_dev_dm_inbound(
     Json(req): Json<DevDmInboundRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let response: ChannelInboundResponse =
-        crate::channel_gateway::handle_dev_dm_inbound(&state, req).await?;
+        tokio::spawn(
+            async move { crate::channel_gateway::handle_dev_dm_inbound(&state, req).await },
+        )
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))??;
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
@@ -36,8 +40,11 @@ pub async fn channel_dev_thread_inbound(
     State(state): State<AppState>,
     Json(req): Json<DevThreadInboundRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let response: ChannelInboundResponse =
-        crate::channel_gateway::handle_dev_thread_inbound(&state, req).await?;
+    let response: ChannelInboundResponse = tokio::spawn(async move {
+        crate::channel_gateway::handle_dev_thread_inbound(&state, req).await
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))??;
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
@@ -92,4 +99,98 @@ pub async fn list_channel_link_codes(
     Ok(Json(
         crate::onboarding::list_channel_link_codes(&state).await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use axum::{body::Body, http::Request};
+    use std::sync::Arc;
+    use swage_hook::{Hook, HookEvent, HookOutcome, HookRegistration, HookRegistry};
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct PausedIntake {
+        pending: CancellationToken,
+        proceed: CancellationToken,
+    }
+
+    #[async_trait]
+    impl Hook for PausedIntake {
+        fn name(&self) -> &str {
+            "paused-channel-intake"
+        }
+
+        async fn execute(&self, event: &HookEvent) -> HookOutcome {
+            if matches!(event, HookEvent::BeforeInbound { .. }) {
+                self.pending.cancel();
+                self.proceed.cancelled().await;
+            }
+            HookOutcome::Continue
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_either_developer_request_after_admission_keeps_its_turn_running() {
+        for (path, body) in [
+            (
+                "dev-dm",
+                serde_json::json!({"account":"test","user_id":"person","text":"hello"}),
+            ),
+            (
+                "dev-thread",
+                serde_json::json!({"account":"test","channel_id":"channel","thread_id":"thread","text":"hello"}),
+            ),
+        ] {
+            let (mut state, _) = crate::test_support::make_state_with_session(
+                crate::test_support::provider_witness_chunks(),
+            )
+            .await;
+            let hook = Arc::new(PausedIntake::default());
+            let mut hooks = HookRegistry::new();
+            hooks.register(HookRegistration::new(hook.clone()));
+            state.hook_registry = Some(Arc::new(hooks));
+            let request = Request::post(format!("/api/channels/{path}/inbound"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let handler = tokio::spawn(crate::server::build_router(state.clone()).oneshot(request));
+
+            tokio::time::timeout(crate::test_support::HANG_BOUND, hook.pending.cancelled())
+                .await
+                .expect("the request reaches its inbound hook with a pending turn");
+            let sessions = state.occupied_sessions().await;
+            assert_eq!(sessions.len(), 1);
+            let session = *sessions.iter().next().unwrap();
+            let thread = crate::thread_selection::resolve_thread_for_session(
+                state.storage.as_ref(),
+                session,
+                None,
+            )
+            .await
+            .unwrap();
+            let turn = state
+                .storage
+                .list_turns_by_thread(thread.id)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(turn.state, swage_storage::TurnState::Pending);
+
+            handler.abort();
+            assert!(handler.await.unwrap_err().is_cancelled());
+            hook.proceed.cancel();
+
+            tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+                while state.session_is_occupied(session).await {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the turn settles after the request future is dropped");
+            let settled = state.storage.get_turn(turn.id).await.unwrap().unwrap();
+            assert_eq!(settled.state, swage_storage::TurnState::Completed, "{path}");
+        }
+    }
 }

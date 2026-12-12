@@ -199,9 +199,15 @@ async fn a_readdressed_result_is_delivered_only_on_the_parents_thread() {
         root.path().to_path_buf(),
     );
 
-    deliver_detached_results(&state, session.id, "lead", sibling_thread, sibling_turn)
-        .await
-        .unwrap();
+    deliver_detached_results(
+        &state,
+        session.id,
+        "lead",
+        sibling_thread,
+        DeliveryPoint::Turn(sibling_turn),
+    )
+    .await
+    .unwrap();
     assert!(
         storage
             .list_messages_by_thread(sibling_thread)
@@ -220,9 +226,15 @@ async fn a_readdressed_result_is_delivered_only_on_the_parents_thread() {
         MessageStatus::Pending
     );
 
-    deliver_detached_results(&state, session.id, "lead", parent_thread, parent_turn)
-        .await
-        .unwrap();
+    deliver_detached_results(
+        &state,
+        session.id,
+        "lead",
+        parent_thread,
+        DeliveryPoint::Turn(parent_turn),
+    )
+    .await
+    .unwrap();
     let delivered = storage
         .list_messages_by_thread(parent_thread)
         .await
@@ -334,9 +346,15 @@ async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivere
     hook_registry.register(HookRegistration::new(Arc::new(BlockResultReceipt)));
     state.hook_registry = Some(Arc::new(hook_registry));
 
-    deliver_detached_results(&state, session.id, "lead", thread.id, turn.id)
-        .await
-        .unwrap();
+    deliver_detached_results(
+        &state,
+        session.id,
+        "lead",
+        thread.id,
+        DeliveryPoint::Turn(turn.id),
+    )
+    .await
+    .unwrap();
 
     let delivered = storage.list_messages_by_thread(thread.id).await.unwrap();
     assert_eq!(delivered.len(), 1, "{delivered:?}");
@@ -359,9 +377,15 @@ async fn a_mailbox_result_a_receive_hook_blocks_is_failed_and_named_not_delivere
         Some("results from scouts are quarantined")
     );
     // Nothing waits: a second turn delivers nothing more.
-    deliver_detached_results(&state, session.id, "lead", thread.id, turn.id)
-        .await
-        .unwrap();
+    deliver_detached_results(
+        &state,
+        session.id,
+        "lead",
+        thread.id,
+        DeliveryPoint::Turn(turn.id),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         storage
             .list_messages_by_thread(thread.id)
@@ -450,9 +474,15 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
         root.path().to_path_buf(),
     );
 
-    deliver_detached_results(&state, other_session, "lead", other_thread, other_turn)
-        .await
-        .unwrap();
+    deliver_detached_results(
+        &state,
+        other_session,
+        "lead",
+        other_thread,
+        DeliveryPoint::Turn(other_turn),
+    )
+    .await
+    .unwrap();
     assert!(
         storage
             .list_messages_by_thread(other_thread)
@@ -471,9 +501,15 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
         MessageStatus::Pending
     );
 
-    deliver_detached_results(&state, parent_session, "lead", parent_thread, parent_turn)
-        .await
-        .unwrap();
+    deliver_detached_results(
+        &state,
+        parent_session,
+        "lead",
+        parent_thread,
+        DeliveryPoint::Turn(parent_turn),
+    )
+    .await
+    .unwrap();
     let delivered = storage
         .list_messages_by_thread(parent_thread)
         .await
@@ -489,4 +525,174 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
             .status,
         MessageStatus::Delivered
     );
+}
+
+/// A child's result can arrive well after its turn ended — its end hooks run
+/// first — and so after replies delivered in between, while a later turn
+/// runs. Wherever it is delivered, its notice is attached to the first of the
+/// parent's turns that ended after the child did; one that ended after every
+/// ended turn is left to the running turn's end, or stands on its own when
+/// nothing runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child() {
+    use swage_core::MessageKind;
+    use swage_storage::model::NewAgentMessage;
+    use swage_storage::store::AgentMessageStore;
+
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let new_turn = async |thread_id: Uuid, agent: &str| {
+        storage
+            .create_turn(NewTurn {
+                thread_id,
+                agent_id: agent.to_string(),
+                state: TurnState::Processing,
+                user_input: Some("work".to_string()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap()
+            .id
+    };
+    let new_thread = async |agent: &str| {
+        let session = storage
+            .create_session(NewSession {
+                agent_id: agent.to_string(),
+                ..new_session(topic.id)
+            })
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: agent.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        (session.id, thread.id)
+    };
+    let end = async |turn_id: Uuid| {
+        storage
+            .update_turn_state(turn_id, TurnState::Completed)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    let (parent_session, parent_thread) = new_thread("lead").await;
+    let first_turn = new_turn(parent_thread, "lead").await;
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let (_, child_thread) = new_thread("scout").await;
+        children.push((child_thread, new_turn(child_thread, "scout").await));
+    }
+    let [
+        (early_thread, early_turn),
+        (during_thread, during_turn),
+        (after_thread, after_turn),
+    ] = children[..]
+    else {
+        unreachable!()
+    };
+    let result_of = async |(child_thread, child_turn): (Uuid, Uuid), answer: &str| {
+        let delegate = storage
+            .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "lead".to_string(),
+                recipient_agent_id: "scout".to_string(),
+                kind: MessageKind::Delegate,
+                correlation_id: None,
+                payload: serde_json::json!({ "task": "work" }),
+            })
+            .await
+            .unwrap();
+        storage
+            .create_agent_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "scout".to_string(),
+                recipient_agent_id: "lead".to_string(),
+                kind: MessageKind::Result,
+                correlation_id: Some(delegate.id),
+                payload: serde_json::json!({
+                    "response": answer,
+                    "child_thread_id": child_thread,
+                    "child_turn_id": child_turn,
+                    "parent_session_id": parent_session,
+                    "parent_thread_id": parent_thread,
+                }),
+            })
+            .await
+            .unwrap();
+    };
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(MockProvider::new(vec![])) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+    let notice_of = async |answer: &str| {
+        let notices: Vec<_> = storage
+            .list_messages_by_thread(parent_thread)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| {
+                message.origin == swage_storage::MessageOrigin::Delegation
+                    && message.content.contains(answer)
+            })
+            .map(|message| message.turn_id)
+            .collect();
+        assert!(notices.len() <= 1, "{answer} is reported once: {notices:?}");
+        notices.first().copied()
+    };
+
+    // The early child ends while the first turn runs; that reply goes out
+    // without its result, and follow-ups start on both threads before the
+    // result arrives: the child's own follow-up does not move its ending.
+    end(early_turn).await;
+    end(first_turn).await;
+    let follow_up = new_turn(parent_thread, "lead").await;
+    new_turn(early_thread, "scout").await;
+    end(during_turn).await;
+    result_of((early_thread, early_turn), "Early answer.").await;
+    result_of((during_thread, during_turn), "During answer.").await;
+    deliver_on_arrival(&state, parent_thread).await.unwrap();
+    assert_eq!(
+        notice_of("Early answer.").await,
+        Some(Some(first_turn)),
+        "the early child goes with the reply it ended before, at once"
+    );
+    assert_eq!(
+        notice_of("During answer.").await,
+        None,
+        "a child that ended during the follow-up waits for its end"
+    );
+
+    end(follow_up).await;
+    deliver_detached_results(
+        &state,
+        parent_session,
+        "lead",
+        parent_thread,
+        DeliveryPoint::Turn(follow_up),
+    )
+    .await
+    .unwrap();
+    assert_eq!(notice_of("During answer.").await, Some(Some(follow_up)));
+
+    // A child that ends after every reply, with nothing running, stands on
+    // its own.
+    end(after_turn).await;
+    result_of((after_thread, after_turn), "After answer.").await;
+    deliver_on_arrival(&state, parent_thread).await.unwrap();
+    assert_eq!(notice_of("After answer.").await, Some(None));
+    deliver_on_arrival(&state, parent_thread).await.unwrap();
+    assert_eq!(notice_of("Early answer.").await, Some(Some(first_turn)));
 }

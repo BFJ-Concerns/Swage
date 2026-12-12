@@ -101,10 +101,11 @@ pub enum RequestDecision {
     Veto { reason: String },
 }
 
-/// One part of a reply, in the order the parts arrive: the head once, then
-/// the body in as many parts as the endpoint sends it in, then the end. A
-/// call that ends any other way ends in `unfinished` instead, wherever it
-/// had reached.
+/// One part of a reply in reading order. The head comes first, followed
+/// by body parts from the endpoint or preceding wrapper, then the end.
+/// A call that ends early while the gateway is serving delivers `unfinished`
+/// to any live handler that still needs its terminal part; nothing is
+/// delivered once the gateway is shutting down.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReplyPart {
@@ -122,10 +123,11 @@ pub enum ReplyPart {
     /// The body has ended.
     End,
     /// The call ended before its reply was read to the end: the request
-    /// could not be sent or was stopped by another wrapper, the reply
+    /// could not be sent or a wrapper stopped it, the reply
     /// failed or was stopped, or whoever made the call went away. Nothing
     /// more of the call arrives, and the answer is not read. It reaches a
-    /// wrapper only in the program that decided the call's request.
+    /// wrapper only in the program that handled the call's request, and not
+    /// once the gateway is shutting down.
     Unfinished,
 }
 

@@ -10,3 +10,22 @@ use crate::event::AgentEvent;
 pub trait FailureExplanation: Send + Sync {
     fn explain(&self, failure: &AgentEvent) -> Option<String>;
 }
+
+/// Describe the last validation errors with the paths the schema rejected.
+pub fn describe_schema_failure(
+    attempts: u32,
+    errors: &[crate::event::SchemaValidationError],
+) -> String {
+    let details = errors
+        .iter()
+        .map(|error| {
+            if error.path.is_empty() {
+                error.message.clone()
+            } else {
+                format!("{}: {}", error.path, error.message)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("Structured output validation failed after {attempts} attempts: {details}")
+}

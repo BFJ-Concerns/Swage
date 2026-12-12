@@ -32,6 +32,7 @@ pub mod skill;
 pub mod surface;
 pub mod topic;
 pub mod turn;
+pub mod turn_follow;
 pub mod turn_graph;
 pub mod typescript_client;
 pub mod voice;
@@ -57,6 +58,7 @@ pub struct ClientSurface {
     api_error: error::ApiErrorBody,
     client_event: websocket::ClientEvent,
     server_event: websocket::ServerEvent,
+    conversation_socket_query: websocket::ConversationSocketQuery,
     voice_capabilities: voice::VoiceCapabilitiesResponse,
     transcribe_audio: voice::TranscribeAudioRequest,
     transcribe_audio_response: voice::TranscribeAudioResponse,
@@ -116,6 +118,8 @@ pub struct ClientSurface {
     message_attachment: turn::MessageAttachment,
     submit_turn_response: turn::SubmitTurnResponse,
     turn_poll: turn::TurnPollResponse,
+    turn_follow_request: turn_follow::TurnFollowRequest,
+    turn_follow_event: turn_follow::TurnFollowEvent,
     send_message: turn::SendMessageRequest,
     message_response: turn::MessageResponse,
     settings: settings::SettingsResponse,

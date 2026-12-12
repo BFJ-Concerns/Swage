@@ -118,6 +118,8 @@ fn scope_key(topic_id: Option<Uuid>) -> String {
 }
 
 /// Join a grant against its serving revision and an eligible inventory entry.
+/// Provider wrappers serve only through placement. Other plugin functions
+/// require their install or topic enablement to be live when a secret is read.
 const SERVING_SECRET: &str = "FROM plugin_secret_grants g
      JOIN plugin_revisions r ON r.plugin_name = g.plugin_name AND r.revision = g.revision
      JOIN secrets s ON s.id = g.secret_id
@@ -125,12 +127,13 @@ const SERVING_SECRET: &str = "FROM plugin_secret_grants g
      AND s.status = 'active' AND
          (s.scope_kind = 'global' OR (s.scope_kind = 'plugin' AND s.scope_id = g.plugin_name))
      AND (?4 IS NULL OR EXISTS (SELECT 1 FROM sessions WHERE id = ?4))
-     AND COALESCE(
-         (SELECT enabled FROM plugin_enablement WHERE plugin_name = g.plugin_name
-          AND scope = (SELECT topic_id FROM sessions WHERE id = ?4)),
-         (SELECT enabled FROM plugin_enablement WHERE plugin_name = g.plugin_name
-          AND scope = 'install'),
-         0) = 1";
+     AND (json_array_length(r.manifest, '$.provides.provider_wrappers') > 0
+          OR COALESCE(
+             (SELECT enabled FROM plugin_enablement WHERE plugin_name = g.plugin_name
+              AND scope = (SELECT topic_id FROM sessions WHERE id = ?4)),
+             (SELECT enabled FROM plugin_enablement WHERE plugin_name = g.plugin_name
+              AND scope = 'install'),
+             0) = 1)";
 
 #[derive(Clone, Copy)]
 enum EnablementScope {

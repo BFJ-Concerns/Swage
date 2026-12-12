@@ -1063,6 +1063,39 @@ pub(super) fn attempt_on_turn(
     }
 }
 
+/// A worker turn standing in for one attempt of a call: its own session,
+/// thread, and turn, so the provider rounds hang off a real row.
+pub(super) async fn worker_turn(storage: &SqliteStorage, topic_id: Uuid, input: &str) -> Uuid {
+    let session = storage
+        .create_session(swage_storage::NewSession {
+            agent_id: BARE_WORKFLOW_AGENT_ID.into(),
+            metadata: Some(serde_json::json!({})),
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .expect("worker session");
+    let thread = swage_storage::store::ThreadStore::create(
+        storage,
+        swage_storage::NewThread {
+            session_id: session.id,
+            agent_id: BARE_WORKFLOW_AGENT_ID.into(),
+        },
+    )
+    .await
+    .expect("worker thread");
+    storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id: thread.id,
+            agent_id: BARE_WORKFLOW_AGENT_ID.into(),
+            state: TurnState::Processing,
+            user_input: Some(input.into()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("worker turn")
+        .id
+}
+
 /// Open an attempt for `cause` and resolve it on `turn_id`, as the run and
 /// the turn do between them.
 pub(super) async fn dispatch_attempt(
@@ -1071,7 +1104,7 @@ pub(super) async fn dispatch_attempt(
     cause: swage_protocol::client::workflow::WorkflowAttemptCause,
     turn_id: Uuid,
 ) {
-    open_agent_call_attempt(storage, entry_id, cause)
+    open_agent_call_attempt(storage, entry_id, cause, None)
         .await
         .expect("open attempt");
     resolve_agent_call_attempt(

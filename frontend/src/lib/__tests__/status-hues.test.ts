@@ -1,24 +1,20 @@
-// @ts-nocheck -- these fixtures use Node's filesystem APIs under Vitest; the
-// browser-only application type-check intentionally does not include Node types.
 /**
  * Palette guard for the status registers.
  *
- * The real arbiter is scripts/verify-status-hues.mjs (run via `npm run
- * verify:hues`), which measures the ACTUAL --status-*-hue tokens in riso.css.
- * This test runs the same measurement inside the suite so `npm test` and CI
- * fail the moment a token drifts below AA contrast or role separation — the
- * failure mode the register system exists to make catchable rather than
- * aesthetic folklore.
+ * Run the CLI verifier against tokens.css and check that the shared button
+ * styles use the measured colour roles.
  */
 import { describe, it, expect } from "vitest";
+// @ts-expect-error Vitest supplies Node APIs. The application has browser types.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+// @ts-expect-error Vitest supplies Node APIs. The application has browser types.
 import { tmpdir } from "node:os";
-// The measurement module is dependency-free JS shared with the CLI script.
-import { measure, RISO_CSS_PATH } from "../../../scripts/verify-status-hues.mjs";
+// @ts-expect-error Vitest supplies Node APIs. The application has browser types.
+import { join } from "node:path";
+import { measure, RISO_CSS_PATH as TOKENS_CSS_PATH } from "../../../scripts/verify-status-hues.mjs";
 
 describe("status register hues", () => {
-  const result = measure(RISO_CSS_PATH);
+  const result = measure(TOKENS_CSS_PATH);
 
   it("passes every AA contrast and ΔE00 role-separation check", () => {
     // A non-empty failures array is the script's own verdict — surface it
@@ -29,7 +25,7 @@ describe("status register hues", () => {
 
   it("keeps shared primary-button ink AA-safe on the accent fill", () => {
     const primaryFillRows = result.rows.filter(
-      (r) => r.register === "--primary-fill-ink on --accent",
+      (r) => r.register === "--on-accent on --accent",
     );
     expect(primaryFillRows).toHaveLength(2);
     for (const row of primaryFillRows) {
@@ -38,10 +34,10 @@ describe("status register hues", () => {
   });
 
   it("routes shared primary-button foreground paint through the AA-safe role", () => {
-    const risoCss = readFileSync(RISO_CSS_PATH, "utf8");
-    expect(risoCss).toMatch(
-      /\.riso-btn\.primary\s*\{[^}]*color:\s*var\(--primary-fill-ink\)\s*;/s,
-    );
+    const primitives = readFileSync("src/lib/styles/primitives.css", "utf8");
+    const primaryRule = primitives.match(/\.btn\.primary\s*\{([^}]*)\}/)?.[1];
+    expect(primaryRule).toMatch(/(?:^|;)\s*color:\s*var\(--on-accent\)\s*;/);
+    expect(primaryRule).toMatch(/(?:^|;)\s*background:\s*var\(--accent\)\s*;/);
   });
 
   it("keeps the dark error red clear of the action orange (the collision fix)", () => {
@@ -63,31 +59,36 @@ describe("status register hues", () => {
   });
 
   it("rejects an unresolved fallback that is not a colour", () => {
-    const fixture = writeRisoFixture((css) =>
-      css.replace("--status-in-motion-hue: #0f6fb2", "--status-in-motion-hue: var(--missing-hue, not-a-colour)"),
-    );
-    try {
-      expect(() => measure(fixture.path)).toThrow("expected a hex colour");
-    } finally {
-      rmSync(fixture.directory, { recursive: true, force: true });
-    }
+    expect(() =>
+      measureWithOverride(".theme-light { --status-in-motion-hue: var(--missing-hue, not-a-colour); }"),
+    ).toThrow("expected a hex colour, received not-a-colour");
   });
 
   it("uses a later root block when resolving shared tokens", () => {
-    const fixture = writeRisoFixture((css) => `${css}\n:root { --accent: var(--error); }\n`);
-    try {
-      const result = measure(fixture.path);
-      expect(result.ok).toBe(false);
-      expect(result.failures).toContainEqual(expect.stringContaining("--error"));
-    } finally {
-      rmSync(fixture.directory, { recursive: true, force: true });
-    }
+    const result = measureWithOverride(":root { --on-accent: var(--accent); }");
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual([
+      "[light] --on-accent: contrast 1.00 < 4.5 (text on --accent)",
+      "[dark] --on-accent: contrast 1.00 < 4.5 (text on --accent)",
+    ]);
+  });
+
+  it("rejects a trouble stamp whose text matches its fill", () => {
+    const result = measureWithOverride(".theme-light { --surface: var(--status-trouble-hue); }");
+    expect(result.failures).toContain(
+      "[light] trouble: contrast 1.00 < 4.5 (text on fill)",
+    );
   });
 });
 
-function writeRisoFixture(transform: (css: string) => string): { directory: string; path: string } {
+function measureWithOverride(rule: string): ReturnType<typeof measure> {
+  const css = readFileSync(TOKENS_CSS_PATH, "utf8");
   const directory = mkdtempSync(join(tmpdir(), "swage-status-hues-"));
-  const fixture = join(directory, "riso.css");
-  writeFileSync(fixture, transform(readFileSync(RISO_CSS_PATH, "utf8")));
-  return { directory, path: fixture };
+  try {
+    const fixturePath = join(directory, "tokens.css");
+    writeFileSync(fixturePath, `${css}\n${rule}\n`);
+    return measure(fixturePath);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }

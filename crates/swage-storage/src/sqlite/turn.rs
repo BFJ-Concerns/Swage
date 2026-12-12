@@ -7,7 +7,7 @@ use swage_core::StorageError;
 
 use crate::model::{InboundAudit, NewTurn, Turn, TurnAttribution, TurnIsolation, TurnState};
 use crate::sqlite::SqliteStorage;
-use crate::store::TurnStore;
+use crate::store::{SecretStore, TurnStore};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -231,12 +231,21 @@ fn append_notice(conn: &rusqlite::Connection, id: Uuid, message: &str) -> rusqli
 impl TurnStore for SqliteStorage {
     async fn create_attributed_turn(
         &self,
+        turn: NewTurn,
+        attribution: TurnAttribution,
+    ) -> Result<Turn, StorageError> {
+        self.create_reserved_turn(Uuid::new_v4(), turn, attribution)
+            .await
+    }
+
+    async fn create_reserved_turn(
+        &self,
+        id: Uuid,
         mut turn: NewTurn,
         attribution: TurnAttribution,
     ) -> Result<Turn, StorageError> {
         self.mask_option(&mut turn.user_input);
-        self.with_conn(|conn| {
-            let id = Uuid::new_v4();
+        self.with_conn(move |conn| {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
             let state_str = turn.state.to_string();
@@ -360,6 +369,30 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
+    async fn list_turn_ids_in_written_order(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            // A row's rowid grows with each row written, whatever the clock
+            // said; carrying a store forward copies the rows in that order.
+            let mut stmt =
+                conn.prepare("SELECT id FROM turns WHERE thread_id = ?1 ORDER BY rowid ASC")?;
+            let ids = stmt.query_map(params![thread_id.to_string()], |row| {
+                let id: String = row.get(0)?;
+                Uuid::parse_str(&id).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })?;
+            ids.collect()
+        })
+        .await
+    }
+
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
@@ -450,7 +483,7 @@ impl TurnStore for SqliteStorage {
                 )
             })?;
             if let Some(reply) = reply {
-                let reply = super::message::insert_appended_message(
+                let reply = super::message::append_message_row(
                     &tx,
                     reply,
                     crate::model::MessageHistory::Replay,
@@ -501,7 +534,13 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+    async fn end_turn_with_reason(
+        &self,
+        id: Uuid,
+        state: TurnState,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        debug_assert!(state.is_terminal());
         self.get_turn(id)
             .await?
             .ok_or_else(|| StorageError::NotFound {
@@ -512,14 +551,22 @@ impl TurnStore for SqliteStorage {
         self.mask(&mut reason);
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE turns SET state = 'failed', completed_at = ?1,
-                                  failure_message = COALESCE(failure_message, ?2)
-                 WHERE id = ?3 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
-                params![Utc::now().to_rfc3339(), reason, id.to_string()],
+                "UPDATE turns SET state = ?1, completed_at = ?2,
+                                  failure_message = CASE WHEN ?1 IN ('failed', 'interrupted')
+                                      THEN COALESCE(failure_message, ?3) ELSE failure_message END,
+                                  provider_ending_reason = CASE WHEN ?1 IN ('refused', 'incomplete')
+                                      THEN ?3 ELSE provider_ending_reason END
+                 WHERE id = ?4 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
+                params![state.to_string(), Utc::now().to_rfc3339(), reason, id.to_string()],
             )?;
             Ok(())
         })
         .await
+    }
+
+    async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+        self.end_turn_with_reason(id, TurnState::Failed, reason)
+            .await
     }
 
     async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
@@ -722,11 +769,15 @@ impl TurnStore for SqliteStorage {
         // Serialise the JSON value to a text string for storage. This mirrors
         // how cost_microcents stores a scalar — we store structured_output as
         // a TEXT column containing compact JSON.
-        let mut json_text =
-            serde_json::to_string(output).map_err(|e| StorageError::Serialisation {
+        let mut output = output.clone();
+        swage_core::secret_masking::mask_json_strings(
+            &mut output,
+            &self.registered_secret_values().current(),
+        );
+        let json_text =
+            serde_json::to_string(&output).map_err(|e| StorageError::Serialisation {
                 message: e.to_string(),
             })?;
-        self.mask(&mut json_text);
         self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE turns SET structured_output = ?1 WHERE id = ?2",
@@ -841,6 +892,45 @@ mod tests {
         let kept = storage.get_turn(ended.id).await.unwrap().unwrap();
         assert_eq!(kept.state, TurnState::Cancelled);
         assert_eq!(kept.failure_message, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_audit_keeps_a_late_reason_once_and_masks_it() {
+        use crate::store::AuditStore;
+
+        let (storage, session_id, thread_id) = make_session_thread().await;
+        storage
+            .registered_secret_values()
+            .replace(vec!["private-token".into()]);
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Interrupted)
+            .await
+            .unwrap();
+        storage
+            .record_turn_failure_message(turn.id, "Stopped with private-token")
+            .await
+            .unwrap();
+        storage
+            .record_turn_failure_message(turn.id, "A later explanation")
+            .await
+            .unwrap();
+
+        let events = storage
+            .list_audit_events_by_session(session_id)
+            .await
+            .unwrap();
+        let reasons: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_kind == "ending_reason_recorded")
+            .collect();
+        assert_eq!(reasons.len(), 1, "{events:?}");
+        assert_eq!(reasons[0].entity_id, turn.id.to_string());
+        assert_eq!(reasons[0].metadata["to_state"], "interrupted");
+        assert_eq!(
+            reasons[0].metadata["reason"],
+            "Stopped with [REDACTED_SECRET]"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1216,15 +1306,33 @@ mod tests {
         let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
 
         storage
-            .record_provider_round_reply(turn.id, 1, "Then.".into(), vec![kept("b")])
+            .record_provider_round_reply(
+                turn.id,
+                1,
+                "Then.".into(),
+                Some("Then.".into()),
+                vec![kept("b")],
+            )
             .await
             .unwrap();
         storage
-            .record_provider_round_reply(turn.id, 0, "Stale.".into(), vec![kept("stale")])
+            .record_provider_round_reply(
+                turn.id,
+                0,
+                "Stale.".into(),
+                Some("".into()),
+                vec![kept("stale")],
+            )
             .await
             .unwrap();
         storage
-            .record_provider_round_reply(turn.id, 0, "First.".into(), vec![kept("a1"), kept("a2")])
+            .record_provider_round_reply(
+                turn.id,
+                0,
+                "First.".into(),
+                Some("First.".into()),
+                vec![kept("a1"), kept("a2")],
+            )
             .await
             .unwrap();
 
@@ -1243,14 +1351,20 @@ mod tests {
             .collect();
         assert_eq!(read, [(0, "a1"), (0, "a2"), (1, "b")]);
         assert_eq!(listed[0].reasoning, kept("a1"));
-        let texts: Vec<(i64, String)> = storage
+        let texts: Vec<(i64, String, Option<String>)> = storage
             .list_provider_round_text(turn.id)
             .await
             .unwrap()
             .into_iter()
-            .map(|kept| (kept.round, kept.text))
+            .map(|kept| (kept.round, kept.text, kept.emitted_text))
             .collect();
-        assert_eq!(texts, [(0, "First.".into()), (1, "Then.".into())]);
+        assert_eq!(
+            texts,
+            [
+                (0, "First.".into(), Some("First.".into())),
+                (1, "Then.".into(), Some("Then.".into())),
+            ]
+        );
 
         let turn_id = turn.id;
         storage
@@ -1275,6 +1389,35 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn provider_round_text_masks_registered_secrets_on_write() {
+        use crate::store::{ProviderRoundStore, SecretStore};
+        let (storage, thread_id) = make_thread().await;
+        storage
+            .registered_secret_values()
+            .replace(vec!["top-secret-token-42".into()]);
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+
+        storage
+            .record_provider_round_reply(
+                turn.id,
+                0,
+                "Using top-secret-token-42 now.".into(),
+                Some("Using top-secret-token-42 now.".into()),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let texts = storage.list_provider_round_text(turn.id).await.unwrap();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].text, "Using [REDACTED_SECRET] now.");
+        assert_eq!(
+            texts[0].emitted_text.as_deref(),
+            Some("Using [REDACTED_SECRET] now.")
         );
     }
 
@@ -1629,6 +1772,69 @@ mod tests {
 
         let updated = storage.get_turn(turn.id).await.unwrap().unwrap();
         assert_eq!(updated.structured_output, Some(output));
+    }
+
+    /// A turn written after another stands after it in written order even
+    /// where its clock read earlier.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turns_keep_the_order_they_were_written_in_when_the_clock_stepped_back() {
+        let (storage, thread_id) = make_thread().await;
+        let first = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .update_turn_state(first.id, TurnState::Completed)
+            .await
+            .unwrap();
+        let second = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        let stepped_back = (first.created_at - chrono::Duration::minutes(30)).to_rfc3339();
+        let second_id = second.id;
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE turns SET created_at = ?1 WHERE id = ?2",
+                    params![stepped_back, second_id.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+        let by_clock: Vec<Uuid> = storage
+            .list_turns_by_thread(thread_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|turn| turn.id)
+            .collect();
+        assert_eq!(by_clock, [second.id, first.id]);
+        assert_eq!(
+            storage
+                .list_turn_ids_in_written_order(thread_id)
+                .await
+                .unwrap(),
+            [first.id, second.id]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_numeric_secret_in_structured_output_stays_valid_json() {
+        let (storage, thread_id) = make_thread().await;
+        storage
+            .registered_secret_values()
+            .replace(vec!["4938102".to_owned()]);
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .update_structured_output(turn.id, &serde_json::json!(4_938_102))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_turn(turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .structured_output,
+            Some(serde_json::json!(
+                swage_core::secret_masking::REDACTED_SECRET
+            )),
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

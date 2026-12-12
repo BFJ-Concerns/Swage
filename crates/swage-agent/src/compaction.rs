@@ -232,21 +232,23 @@ pub async fn compact_with_model(
         ));
     }
 
-    // Tier 2 — Truncate: drop oldest non-system messages.
+    // Tier 2 — Truncate: drop oldest non-system messages. Each cut tries
+    // first to keep the message a summary left, and where that does not
+    // fit, keeps the turn's own request without it.
     let messages_before_tier = messages.len();
-    let messages = truncate(messages, threshold, staying);
-    messages_removed += messages_before_tier.saturating_sub(messages.len());
-    let evaluation = exceeds_threshold_with_model(
-        &messages,
+    let (messages, exceeds) = first_fitting(
+        cuts_keeping_the_turns_request(&messages, staying, |messages, staying| {
+            truncate(messages, threshold, staying)
+        }),
         threshold,
         provider,
         model,
         supplied,
-        native_breach,
+        &mut native_breach,
     )
     .await;
-    native_breach |= evaluation.native_breach;
-    if !evaluation.exceeds {
+    messages_removed += messages_before_tier.saturating_sub(messages.len());
+    if !exceeds {
         let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
         return Ok((
             messages,
@@ -265,18 +267,17 @@ pub async fn compact_with_model(
     // Tier 3 — Aggressive truncate: keep system messages + the latest
     // person's message. All dropped messages are already persisted to storage.
     let messages_before_tier = messages.len();
-    let messages = aggressive_truncate(messages, staying);
-    messages_removed += messages_before_tier.saturating_sub(messages.len());
-    let evaluation = exceeds_threshold_with_model(
-        &messages,
+    let (messages, exceeds) = first_fitting(
+        cuts_keeping_the_turns_request(&messages, staying, aggressive_truncate),
         threshold,
         provider,
         model,
         supplied,
-        native_breach,
+        &mut native_breach,
     )
     .await;
-    if !evaluation.exceeds {
+    messages_removed += messages_before_tier.saturating_sub(messages.len());
+    if !exceeds {
         let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
         return Ok((
             messages,
@@ -300,6 +301,51 @@ pub async fn compact_with_model(
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// The cuts a tier tries, in order: `cut` keeping `staying`, the message a
+/// summary left, and, where there is one, `cut` without it, so that the
+/// turn's own request is never given up to keep it.
+fn cuts_keeping_the_turns_request(
+    messages: &[ChatMessage],
+    staying: Option<Uuid>,
+    cut: impl Fn(Vec<ChatMessage>, Option<Uuid>) -> Vec<ChatMessage>,
+) -> Vec<Vec<ChatMessage>> {
+    let mut cuts = vec![cut(messages.to_vec(), staying)];
+    if staying.is_some() {
+        cuts.push(cut(messages.to_vec(), None));
+    }
+    cuts
+}
+
+/// The first of `cuts` within `threshold`, with `false`; where none is,
+/// the first, with `true`.
+async fn first_fitting(
+    cuts: Vec<Vec<ChatMessage>>,
+    threshold: &CompactionThreshold,
+    provider: &dyn LlmProvider,
+    model: Option<&str>,
+    supplied: SuppliedReasoning,
+    native_breach: &mut bool,
+) -> (Vec<ChatMessage>, bool) {
+    let mut first = None;
+    for cut in cuts {
+        let evaluation = exceeds_threshold_with_model(
+            &cut,
+            threshold,
+            provider,
+            model,
+            supplied,
+            *native_breach,
+        )
+        .await;
+        *native_breach |= evaluation.native_breach;
+        if !evaluation.exceeds {
+            return (cut, false);
+        }
+        first.get_or_insert(cut);
+    }
+    (first.unwrap_or_default(), true)
+}
 
 /// Return a safe byte upper bound for a text-only prompt.
 ///
@@ -702,8 +748,12 @@ fn compaction_record(
 }
 
 /// Remove the oldest non-system messages, keeping the most recent ones that
-/// bring the total below the threshold. System messages are always preserved,
-/// and so is `staying`, the message a summary before it says follows it.
+/// bring the total below the threshold, and never fewer than the latest
+/// request: a cut that would leave the system messages alone keeps it and
+/// lets the next tier decide. System messages are always preserved. So is
+/// `staying`, the message a summary before it says follows it, where the
+/// cut has room for it beside the turn's own request; where it has not, the
+/// turn's own request is the one kept.
 fn truncate(
     messages: Vec<ChatMessage>,
     threshold: &CompactionThreshold,
@@ -749,17 +799,25 @@ fn truncate(
         }
     };
 
+    let target_keep = target_keep.max(1);
+    let opens = opens_conversation(&non_system);
+    let latest = non_system.iter().rposition(&opens);
+    let with_staying = staying_position(&non_system, staying).and_then(|at| {
+        let after = kept_conversation(&non_system[at + 1..], target_keep.saturating_sub(1));
+        let keeps_latest = latest.is_none_or(|latest| {
+            latest == at
+                || after
+                    .iter()
+                    .any(|message| message.id() == non_system[latest].id())
+        });
+        keeps_latest.then(|| {
+            std::iter::once(non_system[at].clone())
+                .chain(after)
+                .collect()
+        })
+    });
     let mut result = system_msgs;
-    match staying_position(&non_system, staying) {
-        Some(at) => {
-            result.push(non_system[at].clone());
-            result.extend(kept_conversation(
-                &non_system[at + 1..],
-                target_keep.saturating_sub(1),
-            ));
-        }
-        None => result.extend(kept_conversation(&non_system, target_keep)),
-    }
+    result.extend(with_staying.unwrap_or_else(|| kept_conversation(&non_system, target_keep)));
     result
 }
 
@@ -770,8 +828,8 @@ fn staying_position(messages: &[ChatMessage], staying: Option<Uuid>) -> Option<u
 }
 
 /// Keep system messages and the latest thing a person said, so the
-/// conversation still opens on a person's message; a conversation with none
-/// keeps its newest message with its tool round.
+/// conversation still opens on a person's message ([`opens_conversation`]);
+/// a conversation with none keeps its newest message with its tool round.
 ///
 /// This is the last-resort tier before declaring the context uncompactable.
 /// It keeps `staying` too, the message a summary before it says follows it.
@@ -780,7 +838,7 @@ fn aggressive_truncate(messages: Vec<ChatMessage>, staying: Option<Uuid>) -> Vec
         messages.into_iter().partition(|m| m.role() == Role::System);
 
     let staying = staying_position(&non_system, staying);
-    let kept = match non_system.iter().rposition(ChatMessage::is_from_person) {
+    let kept = match non_system.iter().rposition(opens_conversation(&non_system)) {
         Some(latest) => staying
             .filter(|&at| at < latest)
             .into_iter()
@@ -799,14 +857,15 @@ fn aggressive_truncate(messages: Vec<ChatMessage>, staying: Option<Uuid>) -> Vec
 /// to it is carried ahead of it, and the suffix gives up a message to make
 /// room when one can go without emptying it.
 fn kept_conversation(messages: &[ChatMessage], keep: usize) -> Vec<ChatMessage> {
+    let opens = opens_conversation(messages);
     let mut start = retained_start(messages, keep);
-    if keep > 1 && opening_person(messages, start).is_some() {
+    if keep > 1 && opening_person(messages, start, &opens).is_some() {
         let shorter = retained_start(messages, keep - 1);
         if shorter < messages.len() {
             start = shorter;
         }
     }
-    opening_person(messages, start)
+    opening_person(messages, start, &opens)
         .map(|index| messages[index].clone())
         .into_iter()
         .chain(messages[start..].iter().cloned())
@@ -818,13 +877,30 @@ fn kept_conversation(messages: &[ChatMessage], keep: usize) -> Vec<ChatMessage> 
 /// down to fit opens where a person spoke — a provider may refuse one that
 /// opens on the model's own turn — and a cut inside a long tool loop keeps
 /// the request that began the loop rather than refusing to cut.
-fn opening_person(messages: &[ChatMessage], start: usize) -> Option<usize> {
-    if start >= messages.len() || messages[start].is_from_person() {
+fn opening_person(
+    messages: &[ChatMessage],
+    start: usize,
+    opens: impl Fn(&ChatMessage) -> bool,
+) -> Option<usize> {
+    if start >= messages.len() || opens(&messages[start]) {
         return None;
     }
-    messages[..start]
-        .iter()
-        .rposition(ChatMessage::is_from_person)
+    messages[..start].iter().rposition(opens)
+}
+
+/// What a conversation cut down to fit opens on: a person's message, or, in
+/// a conversation where every user-role message is delivered material, the
+/// latest of those that is not a tool's result, so that what is sent still
+/// holds a user message for the model to answer.
+fn opens_conversation(messages: &[ChatMessage]) -> impl Fn(&ChatMessage) -> bool + use<> {
+    let anyone_spoke = messages.iter().any(ChatMessage::is_from_person);
+    move |message| {
+        if anyone_spoke {
+            message.is_from_person()
+        } else {
+            message.role() == Role::User && !message.carries_tool_result()
+        }
+    }
 }
 
 /// The person's message that outlives a summary of the messages before
@@ -836,7 +912,7 @@ fn opening_person(messages: &[ChatMessage], start: usize) -> Option<usize> {
 /// whole, unmarked: keeping that message would leave nothing to summarise
 /// where it is the part's only content.
 fn outliving_request(messages: &[ChatMessage], cut: usize) -> Option<usize> {
-    opening_person(messages, cut).or_else(|| {
+    opening_person(messages, cut, ChatMessage::is_from_person).or_else(|| {
         let earlier = &messages[..cut.min(messages.len())];
         let request = earlier.iter().rposition(ChatMessage::is_from_person)?;
         let round = |message: &ChatMessage| {
@@ -2042,6 +2118,144 @@ mod tests {
             assert_eq!(texts[0], "Summary of earlier conversation: summary");
             assert_eq!(texts[1], "read them all", "{texts:?}");
         }
+    }
+
+    /// A turn's own request outranks the earlier request a summary left in
+    /// place: a cut with room for only one keeps the turn's own, not the one
+    /// the summary said follows it.
+    #[tokio::test]
+    async fn the_turns_own_request_outranks_the_message_a_summary_leaves() {
+        let round = |id: &str| {
+            let call = swage_core::ToolCall {
+                call_id: id.into(),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": id}),
+            };
+            vec![
+                ChatMessage::assistant_tool_calls("", vec![call]),
+                ChatMessage::tool_result(id, format!("contents of {id}")),
+            ]
+        };
+        let mut messages = vec![text_msg(Role::User, "read them all")];
+        for id in ["a", "b", "c", "d", "e"] {
+            messages.extend(round(id));
+        }
+        messages.push(text_msg(Role::User, "stop and summarise instead"));
+        let provider = SummaryProvider::new("summary");
+        let outcome = try_summarise(messages, provider.as_ref(), None, None, None).await;
+        let staying = outcome.staying.expect("the interrupted request stays");
+        let kept = truncate(
+            outcome.messages,
+            &CompactionThreshold::MessageCount(2),
+            Some(staying),
+        );
+        let texts: Vec<String> = kept.iter().map(ChatMessage::text_content).collect();
+        assert_eq!(
+            texts,
+            [
+                "Summary of earlier conversation: summary",
+                "stop and summarise instead"
+            ]
+        );
+    }
+
+    /// A cut that leaves no room beside the system messages still keeps the
+    /// latest request, rather than sending the system messages alone.
+    #[test]
+    fn a_cut_with_no_room_keeps_the_latest_request() {
+        let messages = vec![
+            text_msg(Role::System, "rules"),
+            text_msg(Role::User, "first"),
+            text_msg(Role::Assistant, "answer"),
+            text_msg(Role::User, "second"),
+        ];
+        let kept = truncate(messages, &CompactionThreshold::MessageCount(1), None);
+        let texts: Vec<String> = kept.iter().map(ChatMessage::text_content).collect();
+        assert_eq!(texts, ["rules", "second"]);
+    }
+
+    /// A conversation whose every user-role message is delivered material,
+    /// cut down after a summary failed, still opens on a user-role message.
+    #[test]
+    fn a_conversation_of_delivered_material_still_opens_on_a_user_message() {
+        let call = swage_core::ToolCall {
+            call_id: "a".into(),
+            name: "file_read".into(),
+            arguments: serde_json::json!({"path": "a"}),
+        };
+        let messages = vec![
+            text_msg(Role::System, "rules"),
+            text_msg(Role::User, "Delegated agent researcher completed.").with_delivered(true),
+            ChatMessage::assistant_tool_calls("", vec![call]),
+            ChatMessage::tool_result("a", "contents of a"),
+            text_msg(Role::Assistant, "the report is ready"),
+        ];
+        for kept in [
+            truncate(
+                messages.clone(),
+                &CompactionThreshold::MessageCount(3),
+                None,
+            ),
+            aggressive_truncate(messages.clone(), None),
+        ] {
+            let first = kept
+                .iter()
+                .find(|message| message.role() != Role::System)
+                .expect("a message beside the system messages");
+            assert_eq!(first.role(), Role::User, "{kept:?}");
+            assert!(!first.carries_tool_result(), "{kept:?}");
+        }
+    }
+
+    /// Under a token limit, a summary's kept request too large to stand
+    /// beside the turn's own is given up, at whichever tier, rather than
+    /// failing the compaction the turn's own request alone would pass.
+    #[tokio::test]
+    async fn a_kept_request_too_large_for_the_limit_gives_way_to_the_turns_own() {
+        let round = |id: String| {
+            let call = swage_core::ToolCall {
+                call_id: id.clone(),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": id}),
+            };
+            vec![
+                ChatMessage::assistant_tool_calls("", vec![call]),
+                ChatMessage::tool_result(&id, format!("contents of {id}")),
+            ]
+        };
+        let mut messages = vec![text_msg(Role::User, &"read every file ".repeat(1000))];
+        for index in 0..20 {
+            messages.extend(round(format!("f{index}")));
+        }
+        messages.push(text_msg(Role::User, "stop and summarise instead"));
+        let storage = stub_storage();
+        let provider = SummaryProvider::new("summary");
+        let (kept, record) = compact_with_model(
+            messages,
+            &CompactionThreshold::TokenCount(1000),
+            provider.as_ref(),
+            storage.as_ref(),
+            Uuid::new_v4(),
+            None,
+            None,
+            SuppliedReasoning::Sent,
+            false,
+            None,
+        )
+        .await
+        .expect("the turn's own request fits the limit");
+        let texts: Vec<String> = kept.iter().map(ChatMessage::text_content).collect();
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.starts_with("read every file")),
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("stop and summarise instead")
+        );
+        assert!(record.is_some());
     }
 
     #[tokio::test]

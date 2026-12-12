@@ -63,6 +63,7 @@ pub fn session(topic_id: Uuid) -> Session {
         delegated_selection: None,
         metadata: None,
         selected_model_id: None,
+        unmatched_model_choice: None,
         active_workspace_attachment_id: None,
         archived_at: None,
         permission_preset: None,

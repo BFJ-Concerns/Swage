@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { isIntegerField, rangeHint, runtimeControls, scalarInputValue, type RuntimeRefusals } from "../../runtime-settings";
+  import { choiceWords, isIntegerField, rangeHint, runtimeControls, scalarInputValue, type RuntimeRefusals } from "../../runtime-settings";
   import type { SettingsResponse } from "../../types";
   import type { Snippet } from "svelte";
 
   interface Props {
     panel: string;
+    /** The sections of the panel to show, in this order; every section when absent. */
+    sections?: readonly string[];
     settings: SettingsResponse;
     refusals: RuntimeRefusals;
     /** Holds the panel's fields still, as while it checks what they name. */
@@ -13,11 +15,15 @@
     fieldNote?: Snippet<[string]>;
   }
 
-  let { panel, settings = $bindable(), refusals, disabled = false, fieldNote }: Props = $props();
+  let { panel, sections, settings = $bindable(), refusals, disabled = false, fieldNote }: Props = $props();
   const id = $props.id();
-  const controls = $derived(runtimeControls.filter((control) =>
-    control.panel === panel && control.schema["x-settings-levels"].includes("Global"),
-  ));
+  const controls = $derived(runtimeControls
+    .filter((control) =>
+      control.panel === panel
+      && control.schema["x-settings-levels"].includes("Global")
+      && (sections?.includes(control.section) ?? true),
+    )
+    .toSorted((a, b) => (sections ? sections.indexOf(a.section) - sections.indexOf(b.section) : 0)));
 
   // A list field is edited one entry per line; blank lines are not entries.
   function lines(value: unknown): string { return Array.isArray(value) ? value.join("\n") : ""; }
@@ -35,14 +41,14 @@
   {@const values = settings[control.section] as Record<string, unknown>}
   {@const value = values[control.name]}
   {@const describedBy = problem ? `${fieldId}-hint ${fieldId}-error` : `${fieldId}-hint`}
-  <div class="field">
-    <div class="key">
+  <div class="setting">
+    <div class="setting-text">
       <label for={fieldId}>{schema.title}</label>
       <small id={`${fieldId}-hint`}>{rangeHint(schema)}{schema.description}</small>
     </div>
-    <div class="val">
+    <div class="setting-control">
       {#if isIntegerField(schema)}
-        <input id={fieldId} {disabled} type="number" class="text small"
+        <input id={fieldId} {disabled} type="number" class="input small-number"
           aria-label={schema["x-input-label"] ?? schema.title}
           aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
           value={typeof value === "number" ? value : undefined}
@@ -56,20 +62,20 @@
           checked={value === true} onchange={(event) => change(control, event.currentTarget.checked)}
         />
       {:else if schema.type === "array"}
-        <textarea id={fieldId} {disabled} class="text" rows="3"
+        <textarea id={fieldId} {disabled} class="input mono" rows="3"
           aria-label={schema["x-input-label"] ?? schema.title}
           aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
           value={lines(value)} oninput={(event) => change(control, entries(event.currentTarget.value))}
         ></textarea>
       {:else if schema.enum}
-        <select id={fieldId} {disabled} class="text" aria-label={schema["x-input-label"] ?? schema.title}
+        <select id={fieldId} {disabled} class="input" aria-label={schema["x-input-label"] ?? schema.title}
           aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
           value={value ?? ""} onchange={({ currentTarget }) =>
             change(control, scalarInputValue(schema, currentTarget))}>
-          {#each schema.enum as choice (choice)}<option value={choice ?? ""}>{choice ?? "Unset"}</option>{/each}
+          {#each schema.enum as choice (choice)}<option value={choice ?? ""}>{choiceWords(control.path, choice)}</option>{/each}
         </select>
       {:else}
-        <input id={fieldId} {disabled} type="text" class="text" autocomplete="off"
+        <input id={fieldId} {disabled} type="text" class="input" autocomplete="off"
           aria-label={schema["x-input-label"] ?? schema.title}
           aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
           value={typeof value === "string" ? value : ""} placeholder={schema.default || undefined}
@@ -77,8 +83,23 @@
             change(control, scalarInputValue(schema, currentTarget))}
         />
       {/if}
-      {#if problem}<small id={`${fieldId}-error`} role="alert">{problem}</small>{/if}
+      {#if problem}<small class="setting-error" id={`${fieldId}-error`} role="alert">{problem}</small>{/if}
       {@render fieldNote?.(control.path)}
     </div>
   </div>
 {/each}
+
+<style>
+  .input {
+    width: 100%;
+    max-width: 30rem;
+  }
+
+  .small-number {
+    max-width: 10rem;
+  }
+
+  textarea.input {
+    resize: vertical;
+  }
+</style>

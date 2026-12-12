@@ -94,9 +94,9 @@
 </section>
 
 <style>
-  .notice { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; background: var(--accent); color: var(--paper); border: 2px solid var(--ink); font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; }
+  .notice { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; background: var(--accent); color: var(--surface); border: 1px solid var(--rule-strong); font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; }
   .notice.error { background: var(--ink); border-color: var(--accent); }
-  .notice-dismiss { background: var(--paper); color: var(--ink); border: 1px solid var(--paper); padding: 0 8px; font-family: var(--font-mono); font-size: 14px; cursor: pointer; }
+  .notice-dismiss { background: var(--surface); color: var(--ink); border: 1px solid var(--surface); padding: 0 8px; font-family: var(--font-mono); font-size: 14px; cursor: pointer; }
   .section-heading-row, .recovery-export-actions, .opt-row { display: flex; align-items: center; gap: 10px; }
   .section-heading-row { justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   .recovery-export-list { display: grid; gap: 8px; }
@@ -105,6 +105,6 @@
   .recovery-export-row strong { color: var(--ink); font-size: 13px; line-height: 1.3; }
   .recovery-export-row span { color: var(--ink-soft); font-size: 12px; line-height: 1.45; }
   .recovery-export-actions { justify-content: flex-end; }
-  .btn.primary { background: var(--accent); color: var(--paper); border-color: var(--accent); }
+  .btn.primary { background: var(--accent); color: var(--surface); border-color: var(--accent); }
   @media (max-width: 760px) { .recovery-export-row { grid-template-columns: 1fr; } .recovery-export-actions { justify-content: space-between; } }
 </style>

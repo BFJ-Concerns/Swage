@@ -220,6 +220,13 @@ function createMockGateway() {
       return;
     }
 
+    // The app opens on a draft in the general scope, which holds no sessions
+    // here: every session this gateway creates belongs to the topic.
+    if (request.method === "GET" && pathname === "/api/conversations") {
+      writeJson(response, 200, { conversations: [] });
+      return;
+    }
+
     if (
       request.method === "POST"
       && pathname === `/api/topics/${topic.id}/sessions`
@@ -385,13 +392,11 @@ function createMockGateway() {
 }
 
 async function createConversationAndWaitForReply(page, expectedRuntimeText) {
-  // The front door: choose the topic on the start control and start a
-  // session there. Nothing is created until the first message.
-  const start = page.getByRole("region", { name: "Start a session" });
-  await start.getByRole("combobox", { name: "Topic" }).selectOption(topic.id);
-  await start.getByRole("button", { name: "Start", exact: true }).click();
+  // The app opens on a draft: choose the topic it belongs to, then write.
+  // Nothing is created until the first message.
+  await page.getByRole("combobox", { name: "Topic" }).selectOption(topic.id);
   await page
-    .getByPlaceholder("Send a message — Shift+Enter for a new line")
+    .getByPlaceholder("Write a message. Shift+Enter starts a new line.")
     .fill("Hello from smoke");
   await page.getByRole("button", { name: /send/i }).click();
   await page.waitForURL(/\/conversations\/conv-\d+$/);
@@ -448,7 +453,7 @@ async function runElectronSmoke(baseUrl, env) {
     console.log("electron smoke: first window");
     await window.waitForLoadState("domcontentloaded");
     console.log("electron smoke: domcontentloaded");
-    await createConversationAndWaitForReply(window, "REMOTE");
+    await createConversationAndWaitForReply(window, "Remote gateway");
   } finally {
     await electronApp.close();
   }

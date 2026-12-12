@@ -10,7 +10,9 @@ use swage_core::{
 use swage_provider::LlmProvider;
 use swage_storage::store::{ContextSnapshotStore, ThreadStore, ToolCallStore, TurnStore};
 use tokio::sync::{Mutex, mpsc};
+use uuid::Uuid;
 
+use crate::state::AppState;
 use crate::subscription::SubscriptionState;
 use crate::test_support::{MultiRoundMockProvider, make_state_with_tool_provider_and_storage};
 use crate::turn::{TurnInput, cancel_turn, process_turn};
@@ -297,7 +299,7 @@ async fn inspector_snapshot_keeps_attempts_across_provider_failover() {
 }
 
 #[tokio::test]
-async fn inspector_snapshot_settles_an_attempt_when_the_turn_is_cancelled() {
+async fn interrupted_attempt_keeps_partial_serving_evidence() {
     use axum::{Router, body::Body, http::HeaderMap, routing::post};
     use futures::StreamExt;
 
@@ -395,6 +397,7 @@ async fn inspector_snapshot_settles_an_attempt_when_the_turn_is_cancelled() {
         "the interrupted request remains in the turn's record"
     );
     assert_eq!(attempts[0]["outcome"], "interrupted");
+    assert_eq!(attempts[0]["contributed_output"], true);
     assert!(
         attempts[0]["ended_at_ms"].as_u64().unwrap()
             >= attempts[0]["started_at_ms"].as_u64().unwrap()
@@ -443,7 +446,7 @@ impl LlmProvider for InspectorProtocolProvider {
     }
 }
 
-async fn inspector_cross_protocol_failover_report() -> serde_json::Value {
+async fn inspector_cross_protocol_failover_turn() -> (AppState, Uuid, Uuid, serde_json::Value) {
     let primary = InspectorProtocolProvider {
         adapter: Box::new(swage_provider::openai::OpenAiProvider::from_config(
             swage_provider::ProviderConfig::keyless("primary-model", "http://unused.invalid/v1"),
@@ -471,15 +474,32 @@ async fn inspector_cross_protocol_failover_report() -> serde_json::Value {
         initial_backoff: Duration::ZERO,
         max_backoff: Duration::ZERO,
     };
+    let storage = Arc::new(crate::test_support::MockStorage::new());
+    let store: Arc<dyn swage_storage::Storage> = storage.clone();
+    let recording = |provider, id| {
+        crate::completion_record::RecordingProvider::new(
+            Arc::new(provider),
+            Arc::clone(&store),
+            crate::secret::SecretManager::new(Arc::clone(&store)),
+        )
+        .with_provider_id(id)
+    };
     let failover = swage_provider::failover::FailoverProvider::with_defaults(vec![
         Arc::new(swage_provider::retry::RetryProvider::new(
-            primary,
+            recording(primary, "east"),
             retry.clone(),
         )),
-        Arc::new(swage_provider::retry::RetryProvider::new(secondary, retry)),
+        Arc::new(swage_provider::retry::RetryProvider::new(
+            recording(secondary, "west"),
+            retry,
+        )),
     ]);
-    let (state, session_id, storage) =
-        make_state_with_tool_provider_and_storage(Arc::new(failover)).await;
+    let (state, session_id) = crate::test_support::make_state_with_provider_and_root(
+        Arc::new(failover),
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
     let (tx, mut rx) = mpsc::unbounded_channel();
     process_turn(
         &state,
@@ -498,12 +518,14 @@ async fn inspector_cross_protocol_failover_report() -> serde_json::Value {
             _ => None,
         })
         .unwrap();
-    serde_json::from_str(&storage.get_snapshot(turn_id).await.unwrap().unwrap()).unwrap()
+    let report =
+        serde_json::from_str(&storage.get_snapshot(turn_id).await.unwrap().unwrap()).unwrap();
+    (state, session_id, turn_id, report)
 }
 
 #[tokio::test]
 async fn inspector_cross_protocol_failover_identifies_each_attempt() {
-    let report = inspector_cross_protocol_failover_report().await;
+    let (_, _, _, report) = inspector_cross_protocol_failover_turn().await;
     let attempts = report["provider_attempts"].as_array().unwrap();
     assert_eq!(attempts.len(), 2);
     assert_eq!(
@@ -511,6 +533,8 @@ async fn inspector_cross_protocol_failover_identifies_each_attempt() {
         "the primary attempt must identify its provider"
     );
     assert_eq!(attempts[1]["provider"], "anthropic");
+    assert_eq!(attempts[0]["provider_id"], "east");
+    assert_eq!(attempts[1]["provider_id"], "west");
     assert_eq!(attempts[0]["model_id"], "primary-model");
     assert_eq!(attempts[1]["model_id"], "secondary-model");
     assert_eq!(
@@ -528,7 +552,7 @@ async fn inspector_cross_protocol_failover_identifies_each_attempt() {
 
 #[tokio::test]
 async fn inspector_cross_protocol_failover_records_each_request() {
-    let report = inspector_cross_protocol_failover_report().await;
+    let (_, _, _, report) = inspector_cross_protocol_failover_turn().await;
     let requests = report["provider_visible"]["requests"].as_array().unwrap();
     assert_eq!(
         requests.len(),
@@ -544,4 +568,42 @@ async fn inspector_cross_protocol_failover_records_each_request() {
         assert_eq!(attempt["request"], request["request"]);
         assert_eq!(attempt["id"], request["attempt_id"]);
     }
+}
+
+#[tokio::test]
+async fn turn_detail_keeps_the_serving_route_after_the_session_changes_model() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use swage_protocol::client::turn::{TurnPollResponse, TurnServingModel};
+    use tower::ServiceExt;
+
+    let (state, session_id, turn_id, _) = inspector_cross_protocol_failover_turn().await;
+    state
+        .storage
+        .set_session_selected_model(session_id, Some("new-choice".into()))
+        .await
+        .unwrap();
+
+    let response = crate::server::build_router(state)
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/turns/{turn_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: TurnPollResponse =
+        serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(
+        body.serving_models.unwrap(),
+        [TurnServingModel {
+            model_id: "secondary-model".into(),
+            provider: "anthropic".into(),
+            provider_id: Some("west".into()),
+        }]
+    );
 }

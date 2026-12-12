@@ -3,6 +3,7 @@
 //! read makes and removes, so a store this build refuses is left as the
 //! build that made it expects to find it.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,8 @@ use swage_core::StorageError;
 
 use super::release_steps::{self, Release};
 use super::schema;
+
+mod live_wal;
 
 /// What opening a store has to do with it.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,124 +42,127 @@ const SETTLING: Duration = Duration::from_secs(5);
 /// release's, whose step then has nothing to do (`release_steps`), so no
 /// store skips a step that would change its rows.
 ///
-/// How the store is read depends on its log and its log's index, which a
-/// connection still closing removes, the index first: a read that fails, or
-/// that finds them changed once it is done, is made again until they have
-/// stopped changing.
-///
-/// Every read first removes the copies an earlier read of the store was
-/// cut off before removing, whether it then opens the store or refuses
-/// it. A read another process makes at the same time may lose its copy,
-/// and reads again.
+/// Read a live WAL through one SQLite snapshot. If the index is missing
+/// or the journal needs recovery, use a private copy and retry if the
+/// original files change while copying.
 pub(super) fn read(path: &Path, carried: &[Release]) -> Result<Standing, StorageError> {
-    read_settling(path, carried, || {})
+    read_settling(path, carried, SETTLING, || {})
 }
 
-/// [`read`], calling `after_look` once, between the first look at the files
-/// beside the store and the read that look chose.
 fn read_settling(
     path: &Path,
     carried: &[Release],
-    mut after_look: impl FnMut(),
+    settling: Duration,
+    after_look: impl FnOnce(),
 ) -> Result<Standing, StorageError> {
-    discard_reading_copies(path).map_err(|error| {
-        StorageError::ConnectionFailed(format!(
-            "an earlier read's copy of the store at {} could not be removed: {error}",
-            path.display()
-        ))
-    })?;
-    let deadline = Instant::now() + SETTLING;
-    let mut after_look = Some(&mut after_look);
+    let deadline = Instant::now() + settling;
+    let mut after_look = Some(after_look);
     loop {
-        let looked = Reading::of(path)?;
+        let before = store_stamp(path).map_err(|error| look_failed(path, error))?;
         if let Some(after_look) = after_look.take() {
             after_look();
         }
-        let result = looked.standing(path, carried);
-        let failed =
-            matches!(&result, Err(error) if !matches!(error, StorageError::UnknownSchema { .. }));
-        if (!failed && Reading::of(path)? == looked) || Instant::now() >= deadline {
+        if before.main.as_ref().is_some_and(|file| file.len > 0)
+            && before.wal.is_some()
+            && before.journal.as_ref().is_none_or(|file| file.len == 0)
+            && with_suffix(path, "-shm").is_file()
+        {
+            match live_wal::read(path, carried) {
+                Ok(Some(standing)) => return Ok(standing),
+                Err(error @ StorageError::UnknownSchema { .. }) => return Err(error),
+                _ => {} // Retry through a private copy if the index could not be used.
+            }
+        }
+        let result = if before.main.as_ref().is_none_or(|file| file.len == 0) {
+            Ok(Standing::Empty)
+        } else if [&before.wal, &before.journal]
+            .into_iter()
+            .flatten()
+            .any(|file| file.len > 0)
+        {
+            ReadingCopy::make(path).and_then(|copy| of(&copy.open()?, carried))
+        } else {
+            let conn = Connection::open_with_flags(
+                uri(path, "mode=ro&immutable=1"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            );
+            conn.map_err(|error| look_failed(path, error))
+                .and_then(|conn| of(&conn, carried))
+        };
+        let classified = matches!(&result, Ok(_) | Err(StorageError::UnknownSchema { .. }));
+        if store_stamp(path).map_err(|error| look_failed(path, error))? == before && classified {
             return result;
+        }
+        if Instant::now() >= deadline {
+            return Err(StorageError::ConnectionFailed(format!(
+                "the store at {} did not settle while it was being read{}",
+                path.display(),
+                result
+                    .err()
+                    .map_or_else(String::new, |error| format!(": {error}"))
+            )));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// How a store is read without writing, chosen from the files beside it.
+fn look_failed(path: &Path, error: impl std::fmt::Display) -> StorageError {
+    StorageError::ConnectionFailed(format!(
+        "the store at {} could not be looked at: {error}",
+        path.display()
+    ))
+}
+
+pub(super) const WAL: &str = "-wal";
+pub(super) const JOURNAL: &str = "-journal";
+
+/// The files with the store's persistent state. The WAL index is derived
+/// from the log and can change even when no transaction commits.
+#[derive(PartialEq, Eq)]
+pub(super) struct StoreStamp {
+    main: Option<FileStamp>,
+    wal: Option<FileStamp>,
+    journal: Option<FileStamp>,
+}
+
+pub(super) fn store_stamp(path: &Path) -> std::io::Result<StoreStamp> {
+    Ok(StoreStamp {
+        main: file_stamp(path)?,
+        wal: file_stamp(&with_suffix(path, WAL))?,
+        journal: file_stamp(&with_suffix(path, JOURNAL))?,
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
-enum Reading {
-    /// No store, or an empty file.
-    Nothing,
-    /// No write-ahead log waiting: the store is whole in its one file, read
-    /// as immutable.
-    Whole,
-    /// A log waiting beside its index, as a running or killed gateway
-    /// leaves it: read through the index as it lies.
-    ThroughIndex,
-    /// A log waiting with no index, as a store restored from a backup with
-    /// its log may be: SQLite needs the index to read a log without writing,
-    /// so the store and its log are read through a private copy.
-    ThroughCopy,
+pub(super) struct FileStamp {
+    pub(super) len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
 }
 
-impl Reading {
-    fn of(path: &Path) -> Result<Self, StorageError> {
-        let connection_failed = |error: std::io::Error| {
-            StorageError::ConnectionFailed(format!(
-                "the store at {} could not be looked at: {error}",
-                path.display()
-            ))
-        };
-        match std::fs::metadata(path) {
-            Ok(file) if file.len() > 0 => {}
-            Ok(_) => return Ok(Self::Nothing),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::Nothing);
-            }
-            Err(error) => return Err(connection_failed(error)),
-        }
-        if !log_waiting(path).map_err(connection_failed)? {
-            return Ok(Self::Whole);
-        }
-        let index = std::fs::symlink_metadata(with_suffix(path, "-shm"));
-        match index {
-            Ok(_) => Ok(Self::ThroughIndex),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::ThroughCopy),
-            Err(error) => Err(connection_failed(error)),
-        }
-    }
+impl FileStamp {
+    pub(super) fn from_metadata(file: &std::fs::Metadata) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
 
-    fn standing(&self, path: &Path, carried: &[Release]) -> Result<Standing, StorageError> {
-        let connection_failed =
-            |error: &dyn std::fmt::Display| StorageError::ConnectionFailed(error.to_string());
-        let read_only = |access: &str| {
-            Connection::open_with_flags(
-                uri(path, access),
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_URI
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|error| connection_failed(&error))
-        };
-        match self {
-            Self::Nothing => Ok(Standing::Empty),
-            Self::Whole => of(&read_only("mode=ro&immutable=1")?, carried),
-            Self::ThroughIndex => of(&read_only("mode=ro&readonly_shm=1")?, carried),
-            Self::ThroughCopy => {
-                let copy = ReadingCopy::make(path)?;
-                of(&copy.open()?, carried)
-            }
-        }
+        Ok(Self {
+            len: file.len(),
+            modified: file.modified()?,
+            #[cfg(unix)]
+            identity: (file.dev(), file.ino()),
+            #[cfg(unix)]
+            changed: (file.ctime(), file.ctime_nsec()),
+        })
     }
 }
 
-/// Whether the store at `path` has a write-ahead log holding frames. A log
-/// that cannot be looked at is an error, never taken for no log: a read
-/// without it would miss the rows only it holds.
-pub(super) fn log_waiting(path: &Path) -> std::io::Result<bool> {
-    match std::fs::metadata(with_suffix(path, "-wal")) {
-        Ok(log) => Ok(log.len() > 0),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+pub(super) fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    match std::fs::metadata(path) {
+        Ok(file) => FileStamp::from_metadata(&file).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -179,96 +185,88 @@ fn of(conn: &Connection, carried: &[Release]) -> Result<Standing, StorageError> 
     )))
 }
 
-/// A copy of a store and its log in a directory beside it that only this
-/// account can read, under the data root's protections. It is removed when
-/// dropped, and one a read cut off left is removed by the next read of the
-/// store ([`discard_reading_copies`]).
-struct ReadingCopy {
-    directory: PathBuf,
+/// A private snapshot beside the store, removed by the owner on drop.
+pub(super) struct ReadingCopy {
+    directory: tempfile::TempDir,
 }
 
 impl ReadingCopy {
-    fn make(path: &Path) -> Result<Self, StorageError> {
-        let failed = |error: std::io::Error| {
-            StorageError::ConnectionFailed(format!(
-                "the store at {} could not be copied to be read: {error}",
-                path.display()
-            ))
-        };
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = with_suffix(
-            path,
-            &format!("{READING_COPY}{}-{stamp}", std::process::id()),
-        );
-        let mut builder = std::fs::DirBuilder::new();
+    pub(super) fn make(path: &Path) -> Result<Self, StorageError> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut prefix = path.file_name().unwrap_or_default().to_owned();
+        prefix.push(".reading-");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix);
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&directory).map_err(failed)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder
+            .tempdir_in(parent)
+            .map_err(|error| look_failed(path, error))?;
         let copy = Self { directory };
-        std::fs::copy(path, copy.store()).map_err(failed)?;
-        std::fs::copy(
-            with_suffix(path, "-wal"),
-            with_suffix(&copy.store(), "-wal"),
-        )
-        .map_err(failed)?;
+        std::fs::copy(path, copy.store()).map_err(|error| look_failed(path, error))?;
+        for suffix in [WAL, JOURNAL] {
+            let original = with_suffix(path, suffix);
+            match std::fs::copy(original, with_suffix(&copy.store(), suffix)) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(look_failed(path, error)),
+            }
+        }
+        if has_super_journal(&with_suffix(&copy.store(), JOURNAL))
+            .map_err(|error| look_failed(path, error))?
+        {
+            return Err(look_failed(
+                path,
+                "the rollback journal refers to a transaction across databases",
+            ));
+        }
         Ok(copy)
     }
 
-    fn store(&self) -> PathBuf {
-        self.directory.join("store.db")
+    pub(super) fn store(&self) -> PathBuf {
+        self.directory.path().join("store.db")
     }
 
-    fn open(&self) -> Result<Connection, StorageError> {
-        Connection::open(self.store())
-            .map_err(|error| StorageError::ConnectionFailed(error.to_string()))
-    }
-}
-
-impl Drop for ReadingCopy {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
+    pub(super) fn open(&self) -> Result<Connection, StorageError> {
+        Connection::open_with_flags(self.store(), OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|error| look_failed(&self.store(), error))
     }
 }
 
-/// What follows the store's file name in the name of a reading copy's
-/// directory.
-const READING_COPY: &str = ".reading-";
-
-/// Remove every copy a read of the store at `path` made and was cut off
-/// before removing.
-fn discard_reading_copies(path: &Path) -> std::io::Result<()> {
-    let directory = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let mut prefix = path.file_name().unwrap_or_default().to_owned();
-    prefix.push(READING_COPY);
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+/// A super-journal names files outside this snapshot. Recovery could
+/// delete one of those files. Swage's store commits one database at a time.
+fn has_super_journal(path: &Path) -> std::io::Result<bool> {
+    // SQLite's rollback journal footer is a big-endian name length and
+    // checksum followed by the journal magic. Refuse plausible references
+    // without using the path recorded there.
+    const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    for entry in entries {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(prefix.as_encoded_bytes())
-        {
-            match std::fs::remove_dir_all(entry.path()) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
+    let len = file.metadata()?.len();
+    if len < 16 {
+        return Ok(false);
     }
-    Ok(())
+    file.seek(SeekFrom::End(-16))?;
+    let mut name_len = [0; 4];
+    let mut checksum = [0; 4];
+    let mut magic = [0; 8];
+    file.read_exact(&mut name_len)?;
+    file.read_exact(&mut checksum)?;
+    file.read_exact(&mut magic)?;
+    let name_len = u64::from(u32::from_be_bytes(name_len));
+    Ok(magic == MAGIC && name_len > 0 && name_len <= len - 16)
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
@@ -403,6 +401,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn live_wal_schema_reads_tolerate_commits_and_checkpointing() {
+        for (definitions, carried, expected) in [
+            (schema::SCHEMA, &[][..], Ok(Standing::Current)),
+            (
+                ANOTHER_BUILDS,
+                &[release_steps::Release {
+                    version: "0.0.1-test",
+                    definitions: ANOTHER_BUILDS,
+                    step: &release_steps::Step::BY_NAME,
+                }][..],
+                Ok(Standing::ReleaseSchema(0)),
+            ),
+            (ANOTHER_BUILDS, &[][..], Err(())),
+        ] {
+            for checkpoint in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("swage.db");
+                let writer = Connection::open(&path).unwrap();
+                writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+                writer.execute_batch(definitions).unwrap();
+
+                let mut before_read = None;
+                let standing = read_settling(&path, carried, std::time::Duration::ZERO, || {
+                    writer
+                        .execute_batch(
+                            "CREATE TABLE IF NOT EXISTS committed_probe (id INTEGER);
+                         DROP TABLE committed_probe;",
+                        )
+                        .unwrap();
+                    if checkpoint {
+                        writer
+                            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                            .unwrap();
+                    }
+                    before_read = Some(files(directory.path()));
+                });
+
+                match (&expected, standing) {
+                    (Ok(expected), Ok(standing)) => assert_eq!(*expected, standing),
+                    (Err(()), Err(StorageError::UnknownSchema { .. })) => {}
+                    (expected, standing) => panic!("{expected:?}, got {standing:?}"),
+                }
+                assert!(
+                    files(directory.path()) == before_read.unwrap(),
+                    "a WAL snapshot preserves the database and sidecar bytes"
+                );
+            }
+        }
+    }
+
     /// A store whose last connection closes while it is read: SQLite folds
     /// the log into the store, then removes the log's index and the log,
     /// between the read's look at them and its opening of the store, as a
@@ -415,10 +464,12 @@ mod tests {
         let live = Connection::open(&path).unwrap();
         live.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
         live.execute_batch(schema::SCHEMA).unwrap();
-        assert!(super::log_waiting(&path).unwrap());
+        assert!(super::with_suffix(&path, "-wal").exists());
         let mut live = Some(live);
 
-        let standing = read_settling(&path, release_steps::CARRIED, || drop(live.take()));
+        let standing = read_settling(&path, release_steps::CARRIED, super::SETTLING, || {
+            drop(live.take())
+        });
 
         assert_eq!(standing.unwrap(), Standing::Current);
     }
@@ -468,48 +519,126 @@ mod tests {
             .collect()
     }
 
-    /// The copy a read makes of a store and its log is beside the store,
-    /// under the data root's protections, and one a read was cut off before
-    /// removing goes at the next read, whether that opens the store, only
-    /// checks it, or refuses it.
     #[test]
-    fn a_reading_copy_is_made_beside_the_store_and_cleared_by_the_next_read() {
-        for (definitions, opening) in [
-            (schema::SCHEMA, true),
-            (schema::SCHEMA, false),
-            (ANOTHER_BUILDS, true),
-            (ANOTHER_BUILDS, false),
-        ] {
-            let (_directory, path) = store(definitions, true);
-            let root = path.parent().unwrap();
-            std::fs::remove_file(root.join("swage.db-shm")).unwrap();
-            let copy = super::ReadingCopy::make(&path).unwrap();
-            assert_eq!(copy.directory.parent(), Some(root));
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&copy.directory)
-                    .unwrap()
-                    .permissions()
-                    .mode();
-                assert_eq!(mode & 0o777, 0o700, "readable by the account alone");
-            }
-            // As a read cut off leaves it.
-            std::mem::forget(copy);
-            assert_eq!(reading_copies(root).len(), 1);
+    fn a_read_does_not_recover_a_journal_that_names_files_outside_the_copy() {
+        let (_directory, path) = store(ANOTHER_BUILDS, false);
+        let original = path.parent().unwrap();
+        let name = b"another-transaction";
+        let mut journal = name.to_vec();
+        journal.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        let checksum: u32 = name.iter().map(|&byte| u32::from(byte)).sum();
+        journal.extend_from_slice(&checksum.to_be_bytes());
+        journal.extend_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+        std::fs::write(super::with_suffix(&path, "-journal"), journal).unwrap();
+        let before = files(original);
 
-            let refused = definitions == ANOTHER_BUILDS;
-            if opening {
-                assert_eq!(SqliteStorage::open(&path).is_err(), refused);
-            } else {
-                assert_eq!(SqliteStorage::check_known(&path).is_err(), refused);
-            }
+        let result = read_settling(
+            &path,
+            release_steps::CARRIED,
+            std::time::Duration::ZERO,
+            || {},
+        );
+        assert!(
+            matches!(result, Err(StorageError::ConnectionFailed(reason)) if reason.contains("across databases"))
+        );
+        assert_eq!(files(original), before);
+    }
 
-            assert!(
-                reading_copies(root).is_empty(),
-                "the copy is gone (refused: {refused}, opening: {opening})"
+    #[test]
+    fn a_reading_copy_is_private_and_removed_by_its_owner() {
+        let (_directory, path) = store(schema::SCHEMA, true);
+        let root = path.parent().unwrap();
+        let copy = super::ReadingCopy::make(&path).unwrap();
+        assert_eq!(copy.directory.path().parent(), Some(root));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(copy.directory.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        assert_eq!(reading_copies(root).len(), 1);
+        drop(copy);
+        assert!(reading_copies(root).is_empty());
+    }
+
+    #[test]
+    fn a_read_preserves_unrelated_neighbours_and_abandoned_copies_on_refusal() {
+        let (_directory, path) = store(ANOTHER_BUILDS, true);
+        let root = path.parent().unwrap();
+        for name in ["swage.db.reading-notes", "swage.db.reading-123-456"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("kept"), "untouched").unwrap();
+        }
+
+        assert!(matches!(
+            read(&path, release_steps::CARRIED),
+            Err(StorageError::UnknownSchema { .. })
+        ));
+        for name in ["swage.db.reading-notes", "swage.db.reading-123-456"] {
+            assert_eq!(
+                std::fs::read(root.join(name).join("kept")).unwrap(),
+                b"untouched"
             );
         }
+    }
+
+    #[test]
+    fn an_overlapping_read_keeps_the_first_reads_copy() {
+        let (_directory, path) = store(schema::SCHEMA, true);
+        std::fs::remove_file(super::with_suffix(&path, "-shm")).unwrap();
+        let copy = super::ReadingCopy::make(&path).unwrap();
+        assert_eq!(
+            read(&path, release_steps::CARRIED).unwrap(),
+            Standing::Current
+        );
+        assert_eq!(
+            super::of(&copy.open().unwrap(), release_steps::CARRIED).unwrap(),
+            Standing::Current
+        );
+    }
+
+    #[test]
+    fn a_closing_store_that_is_refused_keeps_no_new_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("swage.db");
+        let live = Connection::open(&path).unwrap();
+        live.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        live.execute_batch(ANOTHER_BUILDS).unwrap();
+        let mut live = Some(live);
+        let mut after_close = None;
+
+        let standing = read_settling(&path, release_steps::CARRIED, super::SETTLING, || {
+            drop(live.take());
+            after_close = Some(files(directory.path()));
+        });
+
+        assert!(matches!(standing, Err(StorageError::UnknownSchema { .. })));
+        assert!(
+            files(directory.path()) == after_close.unwrap(),
+            "the read left new or changed files"
+        );
+    }
+
+    #[test]
+    fn an_unsettled_read_returns_an_error_at_its_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("swage.db");
+        let result = read_settling(
+            &path,
+            release_steps::CARRIED,
+            std::time::Duration::ZERO,
+            || {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(ANOTHER_BUILDS).unwrap();
+            },
+        );
+
+        assert!(
+            matches!(result, Err(StorageError::ConnectionFailed(reason)) if reason.contains("did not settle"))
+        );
     }
 
     #[test]

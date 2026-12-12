@@ -383,19 +383,27 @@ number is a non-negative integer.
 A run's limits come from the `budget` given to `workflow_run`:
 `max_agent_calls`, `max_total_tokens`, `reserved_closing_tokens` (part of the
 total, kept back for finishing) and `max_concurrent_agent_calls` (four when
-unset). The host enforces them. When the tokens for ordinary work run out,
-the run winds down: the call that crosses the line throws
-`BudgetWindDownError`, later calls draw on the closing reserve, and a call
-that no allowance covers throws `BudgetExceededError`. A script that wants to
-finish cleanly catches the first of these and spends the reserve on its
-closing step.
+unset). The host enforces them. What a script meets when the tokens run out
+depends on whether a closing reserve was set:
+
+- **With a reserve**, the run winds down when the tokens for ordinary work
+  run out. The call that crosses the line throws `BudgetWindDownError`, later
+  calls draw on the reserve, and a call the reserve cannot cover throws
+  `BudgetExceededError`. A script that wants to finish cleanly catches the
+  first of these and spends the reserve on its closing step.
+- **With no reserve** there is no wind-down and no `BudgetWindDownError`. The
+  first call the remaining tokens cannot cover throws `BudgetExceededError`,
+  and so does every call after it, so the script closes with what it already
+  holds.
 
 The token limit is the run's shared budget: every call draws on it unless
 its model's provider route was given a token budget of its own. Such a route
-is counted apart and winds down apart. When its tokens for ordinary work run
-out, a call on it throws the same `BudgetWindDownError`, later calls on that
-route draw on that route's closing reserve, and calls everywhere else carry
-on as ordinary work.
+is counted apart and runs out apart, by the same rule. Where it has a closing
+reserve of its own, a call on it throws `BudgetWindDownError` when its tokens
+for ordinary work run out, and later calls on that route draw on that
+reserve. Where it has none, calls on it throw `BudgetExceededError` once its
+tokens are spent. Either way calls everywhere else carry on as ordinary
+work.
 
 - **`budgetSnapshot()`** is the journalled reading and the one to branch on:
   a replay returns the figures the first run read, so the branch goes the
@@ -413,10 +421,12 @@ on as ordinary work.
   `winding_down: false` means a route's budget refused the call, and that
   route's `closing_remaining` is what its closing calls may spend.
 - **A balance is `null` when it is not known.** `remaining` is `null` in two
-  cases: the budget has no `max_total_tokens`, or a call on it ended without
-  a full count of its tokens, which `usage_unavailable_calls` counts. That is
-  a worker whose provider reported no usage, or one that failed or was cut
-  short with only part of its spend known. `closing_remaining` is also
+  cases: the budget has no `max_total_tokens`, or it has lost count, because
+  a provider request made under it came back with no token count. Each call
+  that cost it the count is one of its `usage_unavailable_calls`. Tokens a
+  provider did report are counted whatever became of the call afterwards, so
+  a failure, a fallback, a cut-short worker or a resumed run does not lose
+  count where the provider reported its usage. `closing_remaining` is also
   `null` where no reserve was set. Test for `null` before comparing, because
   in a comparison `null` counts as zero. Once a budget with a token limit has
   lost count this way it admits no further calls: each throws
@@ -428,19 +438,38 @@ on as ordinary work.
   where the snapshot's is `null`. A replay sees their final values, so a
   branch on one can go the other way the second time.
 
-A worker that fails, or that the run's end cuts short, has still cost what
-its provider calls used, and that is charged to the budget that admitted it.
+A budget admits and charges attempts. A call usually makes one. It makes
+another when its `fallbackModel` takes over, and when a resumed run
+dispatches again a call that a gateway restart interrupted. Each attempt is
+admitted by the budget of the route its own model is on, as ordinary work or
+as closing work according to whether that budget was winding down when it
+admitted the attempt. The tokens the attempt's provider reported are charged
+there, once, whether the call went on to complete, fail or be cut short by
+the run's end. A script meets this in three places:
+
+- A call whose fallback is on another route spends from two budgets: the
+  first attempt's tokens from the first route's, the fallback's from its own.
+- What was admitted as ordinary work never comes out of a closing reserve,
+  however late it settles, so `closing_remaining` is the closing step's to
+  spend.
+- A fallback is admitted like any other attempt. When its budget refuses it,
+  the call fails as the first model's failure: it throws `AgentCallError`,
+  and the message gives what the first provider said, followed by the
+  budget's refusal. It does not throw `BudgetExceededError` or
+  `BudgetWindDownError` and it starts no wind-down. To tell a spent budget
+  from a failing provider after catching it, read `budgetSnapshot()`.
+
 `workflow_run_account` on a run that has not ended lists each worker's
-record, and the record's `agent_call.usage` says what the worker cost:
+record, and the record's `agent_call.usage` says what the call cost over all
+its attempts, whichever budgets they were charged to:
 
 - `{ availability: "known", input_tokens, output_tokens }` when the
   completed call has full input and output counts.
 - `{ availability: "recorded_spend", tokens, incomplete }` counts input
-  and output together. It can include the first attempt of a call that
-  succeeds on its declared fallback. With
+  and output together, over every attempt the call made. With
   `incomplete: false`, `tokens` is all it spent, and `0` there means it is
-  known to have spent nothing. With `incomplete: true` part of its spend was
-  never reported, and `tokens` is the least it can have spent.
+  known to have spent nothing. With `incomplete: true` a provider request
+  reported no usage, and `tokens` is the least the call can have spent.
 - `{ availability: "unavailable", reason }` when there is no figure. That is
   an unknown cost and not a zero.
 

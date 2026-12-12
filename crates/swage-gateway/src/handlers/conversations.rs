@@ -184,6 +184,7 @@ pub async fn delete_conversation(
     let svc =
         ConversationService::new(state.storage, state.topic_store).with_broadcast(state.broadcast);
     svc.delete_conversation(id).await?;
+    state.turn_ownership.forget_stopped(id);
     Ok(StatusCode::NO_CONTENT)
 }
 

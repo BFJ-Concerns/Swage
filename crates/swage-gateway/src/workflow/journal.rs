@@ -20,7 +20,9 @@ use uuid::Uuid;
 
 use crate::{state::AppState, websocket::ServerEvent};
 
-use super::budget::{RecordedCallSpend, recorded_failed_call_spend};
+use super::budget::{
+    AttemptAdmission, AttemptSpend, CallSpend, RecordedCallSpend, recorded_failed_call_spend,
+};
 
 impl AppState {
     pub(super) async fn create_workflow_journal_intent(
@@ -81,9 +83,10 @@ impl AppState {
         error: &str,
         request: Option<Value>,
         liveness: Option<swage_workflow::WorkerLiveness>,
-        spend: RecordedCallSpend,
+        spend: &CallSpend,
     ) -> Result<(), StorageError> {
-        let mut metadata = serde_json::json!({ "failed_call_spend": spend });
+        let mut metadata = serde_json::json!({});
+        record_worker_spend(&mut metadata, spend);
         if let Some(liveness) = liveness {
             metadata["liveness"] = serde_json::json!(liveness);
         }
@@ -129,52 +132,70 @@ pub(super) async fn settle_agent_call_refusal(
     state: &AppState,
     entry: &WorkflowJournalRecord,
     error: &str,
-) -> Result<RecordedCallSpend, String> {
+    legacy_admission: AttemptAdmission,
+) -> Result<CallSpend, String> {
     let turns = agent_call_attempt_turns(entry)?;
     interrupt_outstanding_rounds(state.storage.as_ref(), turns.into_iter().flatten())
         .await
         .map_err(|problem| problem.to_string())?;
-    let spend = failed_worker_spend(state.storage.as_ref(), entry).await;
+    let spend = worker_call_spend(state.storage.as_ref(), entry, &legacy_admission).await;
     state
         .fail_workflow_worker(
             entry.id,
             error,
             Some(refused_request(entry.request.clone())),
             None,
-            spend,
+            &spend,
         )
         .await
         .map_err(|problem| problem.to_string())?;
     Ok(spend)
 }
 
-/// The attempt record identifies the exact turns this call owns. A turn's
-/// counters are stored as usage arrives, including on turns that fail.
-pub(super) async fn failed_worker_spend(
+pub(super) fn record_worker_spend(metadata: &mut Value, spend: &CallSpend) {
+    metadata["failed_call_spend"] = serde_json::json!(spend.aggregate());
+    metadata["attempt_spend"] = serde_json::json!(spend.attempts);
+}
+
+/// Read the usage of every turn dispatched by this call. Unresolved attempts
+/// cannot have sent a request.
+pub(super) async fn worker_call_spend(
     storage: &dyn Storage,
     entry: &WorkflowJournalRecord,
-) -> RecordedCallSpend {
-    let mut spend = RecordedCallSpend::default();
+    legacy_admission: &AttemptAdmission,
+) -> CallSpend {
+    let mut spend = CallSpend::default();
     let turns = match agent_call_attempt_turns(entry) {
-        Ok(turns) => turns
-            .into_iter()
-            .flatten()
-            .collect::<std::collections::BTreeSet<_>>(),
+        Ok(turns) => turns,
         Err(error) => {
             tracing::warn!(journal_entry_id = %entry.id, %error, "could not read worker attempts for token accounting");
-            return RecordedCallSpend::from_usage(None);
+            spend.attempts.push(AttemptSpend {
+                admission: legacy_admission.clone(),
+                usage: RecordedCallSpend::from_usage(None),
+            });
+            return spend;
         }
     };
-    for turn_id in turns {
-        match worker_turn_spend(storage, turn_id).await {
-            Ok(usage) => {
-                spend = spend.with_attempt(usage);
-            }
+    let mut seen = std::collections::HashSet::new();
+    for (index, turn) in turns.into_iter().enumerate() {
+        let Some(turn_id) = turn.filter(|turn_id| seen.insert(*turn_id)) else {
+            continue;
+        };
+        let admission = entry
+            .dispatch_attempts
+            .as_ref()
+            .and_then(|attempts| attempts.get(index))
+            .and_then(|attempt| attempt.get("budget_admission"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_else(|| legacy_admission.clone());
+        let usage = match worker_turn_spend(storage, turn_id).await {
+            Ok(usage) => usage,
             Err(error) => {
                 tracing::warn!(%turn_id, %error, "could not read worker turn spend");
-                spend.incomplete = true;
+                RecordedCallSpend::from_usage(None)
             }
-        }
+        };
+        spend.attempts.push(AttemptSpend { admission, usage });
     }
     spend
 }
@@ -213,8 +234,6 @@ pub(super) async fn worker_turn_spend(
                                 u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
                             spend.tokens = spend.tokens.saturating_add(tokens);
                             spend.reported_usage = true;
-                            spend.incomplete |=
-                                attempt.outcome != ProviderAttemptOutcome::Succeeded;
                         }
                         None => spend.incomplete = true,
                     }
@@ -227,14 +246,9 @@ pub(super) async fn worker_turn_spend(
     if let Some(turn) = turn
         && let (Some(input), Some(output)) = (turn.input_tokens, turn.output_tokens)
     {
-        return Ok(RecordedCallSpend {
-            incomplete: rounds
-                .iter()
-                .any(|round| round.outcome["outcome"] != "responded"),
-            ..RecordedCallSpend::from_usage(Some(
-                (input.max(0) as u64).saturating_add(output.max(0) as u64),
-            ))
-        });
+        return Ok(RecordedCallSpend::from_usage(Some(
+            (input.max(0) as u64).saturating_add(output.max(0) as u64),
+        )));
     }
     Ok(if rounds.is_empty() {
         RecordedCallSpend::default()
@@ -287,6 +301,7 @@ pub(super) async fn open_agent_call_attempt(
     storage: &dyn Storage,
     journal_entry_id: Uuid,
     cause: WorkflowAttemptCause,
+    budget_admission: Option<&AttemptAdmission>,
 ) -> Result<(), swage_core::StorageError> {
     let opened = WorkflowAgentCallResolution {
         cause,
@@ -297,8 +312,11 @@ pub(super) async fn open_agent_call_attempt(
         thread_id: None,
         turn_id: None,
     };
-    let opened = serde_json::to_value(opened)
+    let mut opened = serde_json::to_value(opened)
         .map_err(|error| swage_core::StorageError::QueryFailed(error.to_string()))?;
+    if let Some(admission) = budget_admission {
+        opened["budget_admission"] = serde_json::json!(admission);
+    }
     let superseded = storage
         .open_workflow_call_attempt(journal_entry_id, opened)
         .await?;

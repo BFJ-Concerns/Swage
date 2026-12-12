@@ -1,3 +1,7 @@
+<!--
+  Signing a Codex provider in to a ChatGPT account. Codex holds the sign-in
+  and refreshes it; this row starts it, shows where it stands, and ends it.
+-->
 <script lang="ts">
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
 
@@ -15,31 +19,33 @@
   let { providerId, saved, state, deviceCode, onbegin, oncheck, oncopy, onend }: Props = $props();
 </script>
 
-<div class="field">
-  <div class="key">ChatGPT account<small>Codex manages the browser or device-code sign-in and refreshes it automatically.</small></div>
-  <div class="val val-stack">
+<div class="setting">
+  <div class="setting-text">ChatGPT account<small>This provider uses a ChatGPT sign-in in place of a key. Codex keeps the sign-in fresh.</small></div>
+  <div class="setting-control stack">
     {#if state?.status === "signed_in"}
-      <span class="credential-status set">Signed in{state.account?.email ? ` as ${state.account.email}` : ""}</span>
-      <button type="button" class="secondary" onclick={() => onend(providerId)}>Sign out</button>
+      <div class="signed-in">
+        <span class="credential-status set">Signed in{state.account?.email ? ` as ${state.account.email}` : ""}</span>
+        <button type="button" class="btn small secondary" onclick={() => onend(providerId)}>Sign out</button>
+      </div>
     {:else}
       {#if state?.status === "signing_in"}
-        <p class="sign-in-guidance">Complete sign-in in the opened tab. Swage checks automatically; use “Check now” to finish immediately.</p>
+        <p class="sign-in-guidance">Finish signing in in the tab that opened. Swage checks every few seconds; “Check now” checks at once.</p>
       {:else if state?.status === "expired"}
-        <p class="sign-in-guidance warning">Your ChatGPT sign-in has expired. Sign in again to use Codex models.</p>
+        <p class="sign-in-guidance warning">The ChatGPT sign-in has expired. Sign in again to use this provider's models.</p>
       {/if}
       <div class="opt-row">
-        <button type="button" class="secondary" disabled={!saved} onclick={() => onbegin(providerId, "browser")}>Sign in with browser</button>
-        <button type="button" class="secondary" disabled={!saved} onclick={() => onbegin(providerId, "device_code")}>Use device code</button>
-        <button type="button" class="secondary" disabled={!saved} onclick={() => oncheck(providerId)}>Check now</button>
+        <button type="button" class="btn small secondary" disabled={!saved} onclick={() => onbegin(providerId, "browser")}>Sign in with browser</button>
+        <button type="button" class="btn small secondary" disabled={!saved} onclick={() => onbegin(providerId, "device_code")}>Use device code</button>
+        <button type="button" class="btn small quiet secondary" disabled={!saved} onclick={() => oncheck(providerId)}>Check now</button>
       </div>
-      {#if !saved}<small>Save settings before signing in.</small>{/if}
+      {#if !saved}<small class="setting-note">Sign-in opens once this provider has been saved, which takes a moment.</small>{/if}
       {#if deviceCode}
         <div class="device-code-instruction">
-          <span>Enter this device code on the verification surface opened in your browser:</span>
+          <span>Enter this code on the page that opened in your browser:</span>
           <div class="opt-row">
-            <label><span class="sr-only">Device code</span><input class="text device-code" readonly value={deviceCode.code} /></label>
-            <button type="button" class="secondary" onclick={oncopy}>Copy code</button>
-            <a href={deviceCode.verificationUrl} target="_blank" rel="noreferrer">Open verification surface</a>
+            <label><span class="sr-only">Device code</span><input class="input mono device-code" readonly value={deviceCode.code} /></label>
+            <button type="button" class="btn small secondary" onclick={oncopy}>Copy code</button>
+            <a href={deviceCode.verificationUrl} target="_blank" rel="noreferrer">Open the page again</a>
           </div>
         </div>
       {/if}
@@ -48,7 +54,22 @@
 </div>
 
 <style>
-  .device-code-instruction { display: grid; gap: 8px; }
-  .device-code { width: 14ch; font-family: var(--font-mono); letter-spacing: 0.08em; }
-  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+  .signed-in,
+  .opt-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .device-code-instruction {
+    display: grid;
+    gap: var(--space-2);
+    font-size: var(--font-body-sm);
+  }
+
+  .device-code {
+    width: 12rem;
+    letter-spacing: 0.12em;
+  }
 </style>
