@@ -1,9 +1,10 @@
 //! The store's schema as one definition: `schema.sql` holds every table,
 //! index, trigger and virtual table, built whole into an empty store and
 //! fingerprinted against an existing one. A store whose fingerprint is
-//! another's is never altered in place: one a carried release made is rebuilt
-//! from this definition with its rows (`release_steps`, `carry`), and any
-//! other is refused (`standing`).
+//! another's is never migrated statement by statement: one a carried
+//! release made is rebuilt from this definition with its rows, and the
+//! rebuilt store replaces its rows in one transaction (`release_steps`,
+//! `carry`); any other is refused with nothing written (`standing`).
 
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
@@ -40,11 +41,12 @@ pub(super) fn is_empty(conn: &Connection) -> Result<bool, StorageError> {
     .map_err(schema_failed)
 }
 
-/// The refusal of a store that neither this definition nor a carried
-/// release's built, naming the release that made it where it is known.
-pub(super) fn unknown_schema(made_by: Option<&str>) -> StorageError {
+/// The refusal of a store whose schema is neither this definition nor a
+/// carried release's, naming the past release whose schema it has where it
+/// is one.
+pub(super) fn unknown_schema(release_schema: Option<&str>) -> StorageError {
     StorageError::UnknownSchema {
-        made_by: made_by.map(str::to_owned),
+        release_schema: release_schema.map(str::to_owned),
     }
 }
 
@@ -83,7 +85,9 @@ pub(super) fn fingerprint_of(definitions: &str) -> Result<Vec<u8>, StorageError>
 /// it, so two stores built from the same text fingerprint alike and any
 /// difference in a definition — a column, a constraint, an index — refuses.
 /// Only SQLite's own `sqlite_` objects are left out, by their exact prefix:
-/// `LIKE` would read the underscore as a wildcard.
+/// `LIKE` would read the underscore as a wildcard. The SHA-256 digest
+/// identifies a store's form, as the release registry names past forms by
+/// it, and stays SHA-256.
 pub(super) fn fingerprint(conn: &Connection) -> Result<Vec<u8>, StorageError> {
     let mut statement = conn
         .prepare(
@@ -298,8 +302,13 @@ mod tests {
             .err()
             .expect("the store lacks a table this build reads");
         assert!(
-            matches!(error, StorageError::UnknownSchema { made_by: None }),
-            "a store no release made is refused without naming one: {error:?}"
+            matches!(
+                error,
+                StorageError::UnknownSchema {
+                    release_schema: None
+                }
+            ),
+            "a store in no release's form is refused without naming one: {error:?}"
         );
     }
 

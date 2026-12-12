@@ -195,6 +195,7 @@ impl OpenAiVoiceProvider {
             &self.base_url,
             self.call_wrapper.as_ref(),
             reqwest::Client::builder,
+            reqwest::redirect::Policy::default,
         )
     }
 
@@ -203,15 +204,20 @@ impl OpenAiVoiceProvider {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ProviderError> {
-        crate::call_wrapper::send(self.call_wrapper.as_ref(), &self.provider, request)
-            .await
-            .map_err(|error| match error {
-                crate::call_wrapper::SendError::Transport(error) => ProviderError::Network {
-                    provider: self.provider.clone(),
-                    message: error.to_string(),
-                },
-                stopped => stopped.into(),
-            })
+        crate::call_wrapper::send(
+            self.call_wrapper.as_ref(),
+            &self.provider,
+            &self.base_url,
+            request,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::call_wrapper::SendError::Transport(error) => ProviderError::Network {
+                provider: self.provider.clone(),
+                message: error.to_string(),
+            },
+            stopped => stopped.into(),
+        })
     }
 
     fn auth_headers(&self) -> HeaderMap {
@@ -264,14 +270,20 @@ impl OpenAiVoiceProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.map_err(read_failure)?;
+            let (body, read_error) = crate::http::read_failure_body(response).await;
+            if let Some(error) = read_error {
+                return Err(read_failure(error, &self.base_url));
+            }
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
-                body,
+                body: crate::call_wrapper::mask_address_credentials(&body, &self.base_url),
             });
         }
 
-        let bytes = response.bytes().await.map_err(read_failure)?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| read_failure(error, &self.base_url))?;
 
         Ok(SpeechResponse {
             audio_bytes: bytes.to_vec(),
@@ -295,11 +307,8 @@ const VOICE_ADAPTER: &str = "openai-voice";
 
 /// A reply that could not be read: stopped by what stands around the call,
 /// or not what the endpoint should have sent.
-fn read_failure(error: reqwest::Error) -> ProviderError {
-    crate::call_wrapper::stopped_in(&error).map_or_else(
-        || ProviderError::InvalidResponse(error.to_string()),
-        Into::into,
-    )
+fn read_failure(error: reqwest::Error, address: &str) -> ProviderError {
+    crate::http::body_read_failure(error, address, ProviderError::InvalidResponse)
 }
 
 /// The transcription request's `multipart/form-data` body, held whole in
@@ -313,7 +322,8 @@ fn transcription_form(
     let invalid_mime = || ProviderError::InvalidRequest {
         message: format!("invalid audio mime type: {mime_type}"),
     };
-    if !mime_type.contains('/') || HeaderValue::from_str(mime_type).is_err() {
+    let media_type: mime_guess::Mime = mime_type.parse().map_err(|_| invalid_mime())?;
+    if media_type.subtype().as_str().is_empty() || HeaderValue::from_str(mime_type).is_err() {
         return Err(invalid_mime());
     }
     let boundary = format!("swage-{}", uuid::Uuid::new_v4().simple());
@@ -381,14 +391,16 @@ impl VoiceProvider for OpenAiVoiceProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let body = crate::http::failure_text(response).await?;
+            let body = crate::http::failure_text(response, &self.base_url).await?;
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
                 body,
             });
         }
 
-        let parsed: OpenAiTranscriptionResponse = response.json().await.map_err(read_failure)?;
+        let parsed: OpenAiTranscriptionResponse =
+            crate::http::reply_json(response, &self.base_url, ProviderError::InvalidResponse)
+                .await?;
         Ok(TranscriptionResponse { text: parsed.text })
     }
 
@@ -486,6 +498,14 @@ mod tests {
             requests
         });
         (base_url, handle)
+    }
+
+    #[test]
+    fn rejects_an_audio_media_type_without_a_subtype() {
+        assert!(matches!(
+            transcription_form("listen", "audio/", b"RIFF"),
+            Err(ProviderError::InvalidRequest { .. })
+        ));
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use swage_protocol::client::workflow::{
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowScript, SessionStore, SqliteStorage,
-    Storage, TopicStore, WorkflowJournalRecord, WorkflowStore,
+    Storage, TopicStore, TurnStore, WorkflowJournalRecord, WorkflowStore,
 };
 use swage_workflow::{AgentCallRequest, AgentCallResult, journal_args_hash};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
@@ -34,8 +34,8 @@ use crate::workflow::resumption::resume_run;
 use crate::workflow::run_projection::get_run;
 use crate::workflow::start::{source_hash, start_inline_run, start_saved_run};
 use crate::workflow::test_support::{
-    ScriptedRecordingProvider, fallback_test_config, scripted_text_output,
-    scripted_text_output_with_usage, terminal_account_of, wait_for_terminal,
+    ScriptedRecordingProvider, dispatch_attempt, fallback_test_config, scripted_text_output,
+    scripted_text_output_with_usage, terminal_account_of, wait_for_terminal, worker_turn,
 };
 
 #[tokio::test]
@@ -52,9 +52,20 @@ async fn declared_model_fallback_keeps_explicit_route_unknown_usage_gate() {
         accounting: Arc::new(Mutex::new(accounting)),
     };
 
-    let explicit = admission.admit(Some("explicit")).await.unwrap_err();
+    let explicit = admission
+        .admit(Some("explicit"), &super::CallSpend::default(), None, None)
+        .await
+        .unwrap_err();
     assert!(explicit.to_string().contains("BudgetUsageUnavailableError"));
-    admission.admit(Some("unconfigured")).await.unwrap();
+    admission
+        .admit(
+            Some("unconfigured"),
+            &super::CallSpend::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -1850,7 +1861,7 @@ async fn budget_snapshot_funds_the_following_closing_segment_from_the_reserve() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn terminal_budget_is_read_back_and_replayed_without_recomputation() {
+async fn finalisation_replaces_an_old_terminal_budget_reading() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let provider = Arc::new(ScriptedRecordingProvider {
@@ -1906,9 +1917,8 @@ async fn terminal_budget_is_read_back_and_replayed_without_recomputation() {
     assert_eq!(terminal.result.as_ref().unwrap()["remaining"], 0);
     let terminal_id = terminal.id;
 
-    // The stored entry deliberately disagrees with the accounting that
-    // produced it. Replay must surface the durable audit reading rather
-    // than derive a replacement from its end-state counters.
+    // The stored entry deliberately disagrees with the engine. Finalisation
+    // must store the engine reading even when no new calls settled.
     storage
         .with_conn(move |connection| {
             connection.execute_batch(&format!(
@@ -1962,7 +1972,7 @@ async fn terminal_budget_is_read_back_and_replayed_without_recomputation() {
     assert!(matches!(
         replayed.result,
         Some(WorkflowJournalResult::TerminalBudget {
-            closing_remaining: Some(99),
+            closing_remaining: Some(0),
             ..
         })
     ));
@@ -1977,71 +1987,133 @@ async fn terminal_budget_is_read_back_and_replayed_without_recomputation() {
     assert_eq!(provider.requests.lock().expect("requests").len(), 3);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn terminal_budget_audit_failure_preserves_the_engine_outcome() {
-    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_ending_write_settles_nothing_until_it_is_written_with_the_old_budget_intent() {
+    let (state, storage) = crate::workflow::test_support::workflow_test_state();
     let topic = storage.general_scope().await.expect("topic");
+    let source = "return { settled: true };";
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: source_hash(source),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    let request = route_test_request("an unfinished worker", Some("alpha"));
+    journal_routed_agent_call(&storage, run.id, 0, &request, "alpha-route", None).await;
+    let old_budget = storage
+        .create_workflow_journal_intent(super::terminal_budget_intent(run.id))
+        .await
+        .expect("terminal intent left by an older gateway");
     storage
         .with_conn(|connection| {
             connection.execute_batch(
                 "CREATE TEMP TRIGGER reject_terminal_budget_completion
                  BEFORE UPDATE OF status ON workflow_journal
-                 WHEN OLD.kind = 'terminal_budget' AND OLD.status = 'started'
-                      AND NEW.status = 'completed'
+                 WHEN OLD.kind = 'terminal_budget' AND NEW.status = 'completed'
                  BEGIN SELECT RAISE(FAIL, 'injected terminal audit failure'); END;",
             )
         })
         .await
-        .expect("install terminal audit failure trigger");
-    let state = AppState::for_test(
-        Arc::clone(&storage) as Arc<dyn Storage>,
-        Arc::clone(&storage) as Arc<dyn TopicStore>,
-        Arc::new(crate::test_support::MockProvider::new(vec![])),
-        swage_config::ResolvedConfig::default(),
-        crate::tool::ToolDispatcher::allow_all(vec![]),
-        None,
-    );
+        .expect("interrupt finalisation after worker settlement");
+
     let mut events = state.broadcast.subscribe();
-    let Json(started) = start_inline_run(
-        State(state.clone()),
-        Path(topic.id),
-        Json(StartInlineWorkflowRunRequest {
-            source: "return { settled: true };".into(),
-            args: Value::Null,
-            budget: None,
-        }),
+    crate::workflow::engine_supervision::launch_existing_run(
+        state.clone(),
+        run.clone(),
+        source.into(),
+        None,
     )
     .await
-    .expect("start run");
-    wait_for_terminal(&state, started.id).await;
-
-    let run = storage
-        .get_workflow_run(started.id)
-        .await
-        .expect("run")
-        .expect("present");
-    assert_eq!(run.state, "completed");
-    assert_eq!(
-        run.final_output,
-        Some(serde_json::json!({ "settled": true }))
-    );
-    let terminal = storage
-        .list_workflow_journal(started.id)
-        .await
-        .expect("journal")
-        .into_iter()
-        .find(|entry| entry.kind == "terminal_budget")
-        .expect("terminal budget intent");
-    assert_eq!(terminal.status, "failed");
-    let event = loop {
-        if let ServerEvent::WorkflowEntryCompleted { event } =
-            events.recv().await.expect("terminal journal broadcast")
-            && event.entry.id == terminal.id
-        {
-            break event;
+    .expect("launch");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::websocket::ServerEvent::WorkflowRunUpdated { run_id })
+                    if run_id == run.id => {}
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(error) => panic!("broadcast closed: {error}"),
+            }
+            let journal = storage.list_workflow_journal(run.id).await.unwrap();
+            if journal.len() == 2 {
+                return;
+            }
         }
-    };
-    assert_eq!(event.entry.status, WorkflowJournalEntryStatus::Failed);
+    })
+    .await
+    .expect("open views are told the ending is still being written");
+    let settling = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(settling.state, "running");
+    assert!(settling.terminal_account.is_none());
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    assert_eq!(journal.len(), 2);
+    assert!(journal.iter().all(|entry| entry.status == "started"));
+
+    storage
+        .with_conn(|connection| {
+            connection.execute_batch("DROP TRIGGER reject_terminal_budget_completion")
+        })
+        .await
+        .expect("restore durable writes");
+    wait_for_terminal(&state, run.id).await;
+
+    let run = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(run.state, "completed");
+    assert_eq!(run.final_output, Some(serde_json::json!({"settled": true})));
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    assert_eq!(journal[0].status, "failed");
+    let terminal = &journal[1];
+    assert_eq!(terminal.id, old_budget.id);
+    assert_eq!(terminal.status, "completed");
+    assert_eq!(terminal.result.as_ref().unwrap()["spent"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumption_refreshes_a_terminal_reading_that_predates_new_worker_spend() {
+    let (state, storage) = crate::workflow::test_support::workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let source = "return null;";
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: source_hash(source),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    let old_budget = storage
+        .create_workflow_journal_intent(super::terminal_budget_intent(run.id))
+        .await
+        .expect("terminal intent");
+    storage
+        .complete_workflow_journal_entry(old_budget.id, serde_json::json!({"spent": 0}))
+        .await
+        .expect("reading left by an interrupted finalisation");
+    journal_routed_agent_call(
+        &storage,
+        run.id,
+        0,
+        &route_test_request("settled after restart", Some("alpha")),
+        "alpha-route",
+        Some(3),
+    )
+    .await;
+    storage
+        .update_workflow_run_state(run.id, "interrupted", None, None, None)
+        .await
+        .unwrap();
+    resume_run(State(state.clone()), Path(run.id))
+        .await
+        .expect("resume");
+    wait_for_terminal(&state, run.id).await;
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    let terminal = journal
+        .iter()
+        .find(|entry| entry.kind == "terminal_budget")
+        .unwrap();
+    assert_eq!(terminal.id, old_budget.id);
+    assert_eq!(terminal.result.as_ref().unwrap()["spent"], 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2426,6 +2498,7 @@ async fn saved_run_winds_down_into_reserve_and_replays_the_boundary() {
             burst.map((handle) => handle.result.catch((error) => error.name))
         );
         const signal = burstResults[3];
+        const liveAfterRefusal = budget.remaining();
         const snapshot = await budgetSnapshot();
         const closing = [
             await agent("closing one", {agent: "gateway"}),
@@ -2435,7 +2508,7 @@ async fn saved_run_winds_down_into_reserve_and_replays_the_boundary() {
         let ceiling = null;
         try { await agent("past full ceiling", {agent: "gateway"}); }
         catch (error) { ceiling = error.name; }
-        return {signal, snapshot, closing, ceiling};
+        return {signal, liveAfterRefusal, snapshot, closing, ceiling};
     "#;
     let (script, _) = storage
         .create_workflow_script(NewWorkflowScript {
@@ -2480,6 +2553,7 @@ async fn saved_run_winds_down_into_reserve_and_replays_the_boundary() {
     );
     let output = detail.run.final_output.as_ref().expect("output");
     assert_eq!(output["signal"], "BudgetWindDownError");
+    assert_eq!(output["liveAfterRefusal"], output["snapshot"]["remaining"]);
     assert_eq!(output["snapshot"]["winding_down"], true);
     assert_eq!(output["snapshot"]["working_remaining"], 0);
     assert_eq!(output["snapshot"]["closing_remaining"], 8);
@@ -2522,7 +2596,11 @@ async fn saved_run_winds_down_into_reserve_and_replays_the_boundary() {
         "replay error: {:?}",
         replayed.error_message
     );
-    assert_eq!(replayed.final_output.as_ref(), Some(output));
+    let mut expected = output.clone();
+    // The already-journalled snapshot replays verbatim. The live read
+    // starts with the closing spend from the first run.
+    expected["liveAfterRefusal"] = serde_json::json!(2);
+    assert_eq!(replayed.final_output, Some(expected));
     assert_eq!(provider.requests.lock().unwrap().len(), 6);
     assert_eq!(
         storage
@@ -3049,12 +3127,13 @@ async fn route_budgets_isolate_admission_and_journal_their_balances() {
         const snapshot = await budgetSnapshot();
         let exhausted; try { await agent("alpha again", { model: "alpha", maxAttempts: 1 }); }
         catch (error) { exhausted = error.name; }
+        const afterRouteRefusal = await budgetSnapshot();
         const beta = await agent("beta", { model: "beta", maxAttempts: 1 });
         const spentAfterRoutes = budget.spent();
         const remainingAfterRoutes = budget.remaining();
         let unknown; try { await agent("unknown", { model: "missing", maxAttempts: 1 }); }
         catch (error) { unknown = error.name; }
-        return {fallback, fallbackSpent, fallbackRemaining, alpha, beta, exhausted, unknown, snapshot, spentAfterRoutes, remainingAfterRoutes};
+        return {fallback, fallbackSpent, fallbackRemaining, alpha, beta, exhausted, unknown, snapshot, afterRouteRefusal, spentAfterRoutes, remainingAfterRoutes};
     "#;
     let Json(started) = start_inline_run(
         State(state.clone()),
@@ -3076,6 +3155,11 @@ async fn route_budgets_isolate_admission_and_journal_their_balances() {
     assert_eq!(output["alpha"], "alpha");
     assert_eq!(output["beta"], "beta", "another route remains admissible");
     assert_eq!(output["exhausted"], "BudgetWindDownError");
+    assert_eq!(output["afterRouteRefusal"]["winding_down"], false);
+    assert_eq!(
+        output["afterRouteRefusal"]["remaining"],
+        output["fallbackRemaining"]
+    );
     assert_eq!(output["fallbackSpent"], 1);
     assert_eq!(output["fallbackRemaining"], 3);
     assert_eq!(output["spentAfterRoutes"], 3);
@@ -3512,7 +3596,7 @@ async fn terminal_budget_charges_cut_short_calls_to_their_admission_partition() 
         })
         .await
         .expect("snapshot intent");
-    let transition = storage
+    storage
         .complete_workflow_journal_entry(
             transition.id,
             serde_json::json!({ "spent": 9, "closing_remaining": 10, "winding_down": true }),
@@ -3525,52 +3609,19 @@ async fn terminal_budget_charges_cut_short_calls_to_their_admission_partition() 
         .list_workflow_journal(run_id)
         .await
         .expect("journal");
-    let accounting = Mutex::new(terminal_budget_accounting_from_journal(&journal, &budget));
-    let termination =
-        crate::workflow::ending::cut_short_termination(&WorkflowRunEnding::Cancelled).unwrap();
-    for (seq, tokens) in [(1, 3), (3, 2)] {
-        let call = journal.iter().find(|entry| entry.seq == seq).unwrap();
-        storage
-            .cut_short_workflow_journal_entry(
+    let settlements = [(1, 3), (3, 2)]
+        .into_iter()
+        .map(|(seq, tokens)| {
+            let call = journal.iter().find(|entry| entry.seq == seq).unwrap();
+            (
                 call.id,
-                serde_json::json!(termination),
-                "run cancelled",
-                Some(serde_json::json!({
-                    "failed_call_spend": super::FailedCallSpend::from_usage(Some(tokens)),
-                })),
+                serde_json::json!({
+                    "failed_call_spend": super::RecordedCallSpend::from_usage(Some(tokens)),
+                }),
             )
-            .await
-            .expect("settle cut-short call");
-    }
-
-    let state = AppState::for_test(
-        storage.clone(),
-        storage.clone(),
-        Arc::new(crate::test_support::MockProvider::new(vec![])),
-        Default::default(),
-        crate::tool::ToolDispatcher::allow_all(vec![]),
-        None,
-    );
-    super::record_terminal_budget(
-        &state,
-        run_id,
-        &budget,
-        &accounting,
-        transition
-            .completed_order
-            .expect("snapshot completion order"),
-    )
-    .await
-    .expect("record terminal budget");
-    let journal = storage
-        .list_workflow_journal(run_id)
-        .await
-        .expect("terminal journal");
-    let reading = journal
-        .iter()
-        .find(|entry| entry.kind == "terminal_budget")
-        .and_then(|entry| entry.result.as_ref())
-        .expect("terminal budget");
+        })
+        .collect();
+    let reading = super::terminal_reading_with_settlements(&journal, &budget, &settlements);
     assert_eq!(reading["spent"], 14);
     assert_eq!(reading["closing_remaining"], 8);
 }
@@ -4174,12 +4225,24 @@ impl swage_provider::LlmProvider for FixedUsageProvider {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_resumed_call_spends_the_route_that_serves_after_a_config_change() {
+async fn a_resumed_call_keeps_prior_spend_when_its_model_moves_to_another_route() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let run_id = empty_journal_run(&storage, topic.id).await;
     let resumed_request = route_test_request("interrupted call", Some("alpha"));
     journal_routed_agent_call(&storage, run_id, 0, &resumed_request, "alpha-route", None).await;
+    // This attempt used the released journal shape, where admission was on
+    // the intent. It reported usage before the gateway went away.
+    let first = storage.list_workflow_journal(run_id).await.unwrap()[0].id;
+    let turn = worker_turn(&storage, topic.id, "interrupted call").await;
+    storage.update_tokens(turn, 3, 0).await.unwrap();
+    dispatch_attempt(
+        storage.as_ref(),
+        first,
+        swage_protocol::client::workflow::WorkflowAttemptCause::First,
+        turn,
+    )
+    .await;
     let budget: WorkflowBudget = serde_json::from_value(serde_json::json!({
         "max_concurrent_agent_calls": 1,
         "per_route": {
@@ -4210,7 +4273,7 @@ async fn a_resumed_call_spends_the_route_that_serves_after_a_config_change() {
         vec![],
         None,
         None,
-        budget,
+        budget.clone(),
         replay,
         Arc::new(AtomicU32::new(1)),
         Arc::default(),
@@ -4227,10 +4290,15 @@ async fn a_resumed_call_spends_the_route_that_serves_after_a_config_change() {
         reply: resumed_reply,
     })
     .expect("resumed command");
-    resumed_receive
+    let result = resumed_receive
         .await
         .expect("resumed reply")
         .expect("resumed result");
+    assert_eq!(result.usage.known_total(), Some(7));
+    let journal = storage.list_workflow_journal(run_id).await.unwrap();
+    let restored = terminal_budget_accounting_from_journal(&journal, &budget);
+    assert_eq!(restored.ledgers["alpha-route"].spent, 3);
+    assert_eq!(restored.ledgers["beta-route"].spent, 4);
     let (exhausted_reply, exhausted_receive) = oneshot::channel();
     tx.send(HostCommand::Agent {
         request: route_test_request("beyond the serving route ceiling", None),
@@ -4252,7 +4320,7 @@ async fn a_resumed_call_spends_the_route_that_serves_after_a_config_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_resumed_fallback_call_spends_the_route_that_served_it() {
+async fn a_resumed_fallback_leaves_unreported_usage_on_the_primary_route() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let run_id = empty_journal_run(&storage, topic.id).await;
@@ -4323,7 +4391,7 @@ async fn a_resumed_fallback_call_spends_the_route_that_served_it() {
 
     let (next_reply, next_receive) = oneshot::channel();
     tx.send(HostCommand::Agent {
-        request: route_test_request("beyond the fallback ceiling", Some("fallback")),
+        request: route_test_request("the serving route is exhausted", Some("fallback")),
         resolved_working_directory: None,
         cancellation: CancellationToken::new(),
         reply: next_reply,
@@ -4333,7 +4401,7 @@ async fn a_resumed_fallback_call_spends_the_route_that_served_it() {
         next_receive
             .await
             .expect("next reply")
-            .expect_err("the serving route is spent to its ceiling")
+            .expect_err("fallback spend reaches the serving route ceiling")
             .to_string(),
         "BudgetExceededError: token limit reached"
     );
@@ -5013,4 +5081,96 @@ async fn unavailable_usage_closes_only_its_configured_route() {
     assert_eq!(terminal["closing_remaining"], 2);
     assert_eq!(terminal["usage_unavailable_calls"], 0);
     assert_eq!(terminal["per_route"], *routes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reported_failure_spend_leaves_the_route_usable_on_run_and_replay() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: StdMutex::new(
+            [
+                vec![
+                    swage_core::StreamChunk::Usage(swage_core::TokenUsage {
+                        input_tokens: 3,
+                        output_tokens: 1,
+                    }),
+                    swage_core::StreamChunk::Error {
+                        message: "pinned failed".into(),
+                    },
+                ],
+                scripted_text_output_with_usage("same route", 1, 0),
+                scripted_text_output_with_usage("shared answer", 2, 1),
+            ]
+            .into(),
+        ),
+        requests: StdMutex::new(Vec::new()),
+    });
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        provider.clone(),
+        fallback_test_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let budget = WorkflowBudget {
+        max_total_tokens: Some(100),
+        per_route: [(
+            "primary-route".into(),
+            WorkflowRouteBudget {
+                max_total_tokens: Some(20),
+                reserved_closing_tokens: Some(5),
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                const routed = { agent: "gateway", model: "pinned" };
+                try { await agent("failure", routed); } catch (_) {}
+                const next = await agent("same route remains usable", routed);
+                await agent("other ledger", { agent: "gateway", model: "fallback" });
+                return { next, remaining: budget.remaining(), snapshot: await budgetSnapshot() };
+            "#
+            .into(),
+            args: Value::Null,
+            budget: Some(budget.clone()),
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_terminal(&state, started.id).await;
+
+    let run = storage.get_workflow_run(started.id).await.unwrap().unwrap();
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    let output = run.final_output.unwrap();
+    assert_eq!(output["next"], "same route");
+    assert_eq!(output["remaining"], 97);
+    let routed = &output["snapshot"]["per_route"]["primary-route"];
+    assert_eq!(routed["spent"], 5);
+    assert_eq!(routed["remaining"], 15);
+    assert_eq!(routed["closing_remaining"], 5);
+    assert_eq!(routed["usage_unavailable_calls"], 0);
+    let journal = storage.list_workflow_journal(started.id).await.unwrap();
+    assert_eq!(
+        journal
+            .iter()
+            .find(|entry| entry.kind == "terminal_budget")
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()["per_route"]["primary-route"],
+        *routed,
+    );
+    let accounting = terminal_budget_accounting_from_journal(&journal, &budget);
+    assert_eq!(
+        terminal_budget_reading(&accounting, &budget)["per_route"]["primary-route"],
+        *routed
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
 }

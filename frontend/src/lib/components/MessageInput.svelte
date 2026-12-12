@@ -1,7 +1,9 @@
 <!--
-  Message input with send/stop toggle — handles text entry and submission.
-  Delegates sends to the streaming store; attaches images to the next message and registers
-  files and folders as the session's reference material through the materials API.
+  The composer: where a message is written, what goes with it, and who it is
+  sent to. Images travel with the next message; files and folders register at
+  once as the session's reference material. While a turn runs the composer
+  still takes a message, which the gateway holds for the next turn, and Stop
+  sits beside it.
 -->
 <script lang="ts">
   import { tick } from "svelte";
@@ -12,12 +14,20 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
   import AgentPicker from "./AgentPicker.svelte";
+  import Icon from "./Icon.svelte";
+  import { stirField } from "../motion/hatching-field";
 
   interface Props {
     // Injected by App.svelte once all stores are wired.
     store?: StreamingStore;
     selectedModelId?: string | null;
     modelOptions?: string[];
+    /** The name each model's listing gives it, by catalogue key; a model without one is shown by its key. */
+    modelNames?: Record<string, string>;
+    /** The conversation's own model where the catalogue no longer offers it. */
+    unavailableModel?: string | null;
+    unmatchedModel?: string | null;
+    switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
     onNavigate?: (path: string) => void;
@@ -31,6 +41,10 @@
     store,
     selectedModelId = null,
     modelOptions = [],
+    modelNames = {},
+    unavailableModel = null,
+    unmatchedModel = null,
+    switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
     onNavigate,
@@ -40,24 +54,38 @@
     sessionId = null,
   }: Props = $props();
 
+  let modelOverride = $state("");
   const hasNoConfiguredModels = $derived(modelCatalogueReady && modelOptions.length === 0);
-  const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels);
+  const offeredOverride = $derived(modelOptions.includes(modelOverride) ? modelOverride : "");
+  const missingModel = $derived(modelOverride ? (offeredOverride ? null : modelOverride) : unavailableModel);
+  const modelChoiceNeeded = $derived(missingModel !== null);
+  const modelSwitchedOff = $derived(missingModel !== null && switchedOffModels.includes(missingModel));
+  const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels || modelChoiceNeeded);
+
+  /** Each model by its listing's name, with its key beside a name two models share. */
+  const modelLabels = $derived.by(() => {
+    const named = modelOptions.map((id) => modelNames[id]).filter(Boolean);
+    return Object.fromEntries(modelOptions.map((id) => {
+      const name = modelNames[id];
+      if (!name) return [id, id];
+      return [id, named.filter((other) => other === name).length > 1 ? `${name} (${id})` : name];
+    })) as Record<string, string>;
+  });
   const stream = $derived(store?.streamFor?.(sessionId));
   const isStreamingHere = $derived(stream?.isStreaming ?? store?.isStreaming ?? false);
   const stopping = $derived(stream?.stopRequested ?? false);
 
   // Local draft content — cleared after every successful send.
   let content = $state("");
-  let modelOverride = $state("");
   const preferredModel = $derived(canSelectAgent
     ? agentDefinitions.find((definition) => definition.id === selectedAgentId)?.model_id
     : undefined);
-  const modelFallback = $derived(preferredModel && modelOptions.includes(preferredModel)
+  const modelFallback = $derived(modelChoiceNeeded ? "" : preferredModel && modelOptions.includes(preferredModel)
     ? preferredModel
     : selectedModelId ?? modelOptions[0] ?? "");
-  const selectedModel = $derived(modelOverride || modelFallback);
+  const selectedModel = $derived(offeredOverride || modelFallback);
   let modelSessionId = $state<string | null | undefined>(undefined);
-  let modelDefaultId = $state<string | null | undefined>(undefined);
+  let modelAgentId = $state<string | undefined>(undefined);
 
   // The composer's attachments. Images are a draft that travels with the
   // next message. Files, and the text files of a chosen folder, register at
@@ -170,10 +198,10 @@
   // The session files register against: the one in view, or one created
   // for them when the composer stands on none.
   async function targetSession(): Promise<string | null> {
+    if (modelUnavailable) return null;
     if (sessionId) return sessionId;
     creatingSession = true;
-    const requestedModel = canSelectAgent && selectedAgentId ? modelOverride : selectedModel;
-    const created = await store?.ensureConversation?.(requestedModel || null, selectedAgentId || null, selectedEffort || null) ?? null;
+    const created = await store?.ensureConversation?.(offeredOverride || null, selectedAgentId || null, selectedEffort || null) ?? null;
     await tick();
     settleCreation(created);
     return created;
@@ -305,11 +333,12 @@
   });
 
   $effect(() => {
-    if (sessionId !== modelSessionId || (!canSelectAgent && selectedModelId !== modelDefaultId) ||
-        (modelOverride && !modelOptions.includes(modelOverride))) {
+    if (sessionId !== modelSessionId || (canSelectAgent && selectedAgentId !== modelAgentId)) {
       modelOverride = "";
       modelSessionId = sessionId;
-      modelDefaultId = selectedModelId;
+      modelAgentId = selectedAgentId;
+    } else if (sessionId && offeredOverride === selectedModelId) {
+      modelOverride = "";
     }
   });
 
@@ -342,14 +371,14 @@
     content;
     if (textarea) {
       textarea.style.height = "auto";
-      // Clamp to the CSS max-height (320px) — overflow-y handles scrolling beyond that.
+      // Clamped to the CSS max-height; the field scrolls beyond that.
       textarea.style.height = `${Math.min(textarea.scrollHeight, 320)}px`;
     }
   });
 
   export function sendRequest(text: string, attachments?: MessageAttachment[]) {
-    const requestedModel = canSelectAgent && selectedAgentId ? modelOverride : selectedModel;
-    const model = requestedModel || null;
+    if (modelUnavailable) return;
+    const model = offeredOverride || null;
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;
     return attachments?.length
@@ -374,6 +403,7 @@
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
     if (!sessionId) creatingSession = true;
     const result = sendRequest(trimmed, attachments);
+    stirField(0.6);
     if (result) {
       sending = true;
       void result.then(async (sentTo) => {
@@ -394,358 +424,324 @@
   }
 </script>
 
-<!--
-  Riso input bar: navy "WRITE" label block on the left, paper-coloured field
-  in the middle, fluoro orange "SEND" block on the right. Translucent orange
-  offset shadow underneath when the bar is active.
--->
-<div class="message-input" class:disabled={!store}>
-  <span class="input-label" aria-hidden="true">Write</span>
-  <!-- Field column: the textarea fills the height, with the model picker
-       parked in a slim toolbar beneath it so the composer stays a clean
-       three-block bar (WRITE · field · SEND) however tall it grows. -->
-  <div class="field">
+{#snippet attachControl(label: string, icon: "attach" | "folder", input: HTMLInputElement | undefined, hint: string)}
+  <button
+    type="button"
+    class="icon-btn"
+    aria-label={label}
+    title={`${label}. ${hint}`}
+    disabled={!store || pendingReads > 0 || modelUnavailable}
+    onclick={() => input?.click()}
+  ><Icon name={icon} /></button>
+{/snippet}
+
+<div class="dock">
+  <div class="composer reactive" class:disabled={!store}>
     <textarea
       bind:this={textarea}
       bind:value={content}
-      placeholder="Send a message — Shift+Enter for a new line"
-      rows="3"
+      placeholder={isStreamingHere ? "Write the next message. It is sent when this turn ends." : "Write a message. Shift+Enter starts a new line."}
+      rows="2"
       onkeydown={handleKeydown}
       onpaste={handlePaste}
       aria-label="Message"
     ></textarea>
-    <div class="attachment-controls">
-      <input
-        bind:this={fileInput}
-        type="file"
-        multiple
-        aria-label="Attach images or files"
-        hidden
-        onchange={(event) => {
-          const files = Array.from(event.currentTarget.files ?? []);
-          event.currentTarget.value = "";
-          void attachFiles(files);
-        }}
-      />
-      <input
-        bind:this={folderInput}
-        type="file"
-        webkitdirectory
-        aria-label="Attach a folder"
-        hidden
-        onchange={(event) => {
-          const files = Array.from(event.currentTarget.files ?? []);
-          event.currentTarget.value = "";
-          void attachFolder(files);
-        }}
-      />
-      <button type="button" disabled={!store || pendingReads > 0 || modelUnavailable} onclick={() => fileInput?.click()}>Attach files</button>
-      <button type="button" disabled={!store || pendingReads > 0 || modelUnavailable} onclick={() => folderInput?.click()}>Attach folder</button>
-      <span class="attachment-hint">Images go with your next message; files and folders stay with this session for the agent to read.</span>
-    </div>
-    {#if pendingReads > 0}<p class="attachment-feedback" role="status">Attaching…</p>{/if}
+    <input
+      bind:this={fileInput}
+      type="file"
+      multiple
+      aria-label="Attach images or files"
+      hidden
+      onchange={(event) => {
+        const files = Array.from(event.currentTarget.files ?? []);
+        event.currentTarget.value = "";
+        void attachFiles(files);
+      }}
+    />
+    <input
+      bind:this={folderInput}
+      type="file"
+      webkitdirectory
+      aria-label="Attach a folder"
+      hidden
+      onchange={(event) => {
+        const files = Array.from(event.currentTarget.files ?? []);
+        event.currentTarget.value = "";
+        void attachFolder(files);
+      }}
+    />
     {#if images.length || materials.length}
       <ul class="attachments" aria-label="Attachments">
         {#each images as image (image)}
-          <li class="attachment attached-image">
-            <img src={image.url} alt={image.name} />
-            <span>{image.name} · with your next message</span>
-            <button type="button" aria-label={`Remove ${image.name}`} onclick={() => { images = images.filter((other) => other !== image); }}>Remove</button>
+          <li class="tag attachment attached-image">
+            <img src={image.url} alt="" />
+            <span>{image.name}<span class="kept-as"> · with your next message</span></span>
+            <button type="button" aria-label={`Remove ${image.name}`} title="Remove" onclick={() => { images = images.filter((other) => other !== image); }}><Icon name="close" size={0.7} /></button>
           </li>
         {/each}
         {#each materials as material (material.id)}
-          <li class="attachment">
-            <span>{material.title} · reference for this session</span>
-            <button type="button" aria-label={`Remove ${material.title}`} onclick={() => removeMaterial(material.id)}>Remove</button>
+          <li class="tag attachment">
+            <Icon name="attach" size={0.75} />
+            <span>{material.title}<span class="kept-as"> · reference for this session</span></span>
+            <button type="button" aria-label={`Remove ${material.title}`} title="Remove" onclick={() => removeMaterial(material.id)}><Icon name="close" size={0.7} /></button>
           </li>
         {/each}
       </ul>
     {/if}
-    {#if attachmentNotice}<p class="attachment-feedback" role="status">{attachmentNotice}</p>{/if}
-    {#if attachmentError}<p class="attachment-feedback" role="alert">{attachmentError}</p>{/if}
-    {#if modelOptions.length > 0 || canSelectAgent}
-      <div class="field-toolbar">
-        {#if canSelectAgent}
-          <AgentPicker definitions={agentDefinitions} bind:selectedAgentId disabled={!store || isStreamingHere} />
-          <label class="toolbar-choice">
-            <span class="toolbar-choice-name" aria-hidden="true">Effort</span>
-            <select class="toolbar-select" bind:value={selectedEffort} aria-label="Effort" disabled={!store || isStreamingHere}>
-              <option value="">Model's default</option>
-              <option value="off">Reasoning off</option>
-              <option value="minimal">Minimal effort</option>
-              <option value="low">Low effort</option>
-              <option value="medium">Medium effort</option>
-              <option value="high">High effort</option>
-              <option value="xhigh">Extra-high effort</option>
-              <option value="max">Maximum effort</option>
-            </select>
-          </label>
-        {/if}
-        {#if modelOptions.length > 0}
-          <label class="toolbar-choice">
-            <span class="toolbar-choice-name" aria-hidden="true">Model</span>
-            <select
-              class="toolbar-select model-select"
-              value={selectedModel}
-              onchange={(event) => { modelOverride = event.currentTarget.value; }}
-              aria-label="Model"
-              disabled={!store || isStreamingHere}
-            >
-              {#each modelOptions as modelId (modelId)}
-                <option value={modelId}>{modelId}</option>
-              {/each}
-            </select>
-          </label>
-        {/if}
-      </div>
-    {/if}
+    {#if pendingReads > 0}<p class="feedback" role="status">Attaching…</p>{/if}
+    {#if attachmentNotice}<p class="feedback" role="status">{attachmentNotice}</p>{/if}
+    {#if attachmentError}<p class="feedback bad" role="alert">{attachmentError}</p>{/if}
     {#if stopError}
-      <p class="stop-notice" role="alert">Stop did not reach the turn: {stopError}</p>
+      <p class="feedback bad" role="alert">Stop did not reach the turn: {stopError}</p>
     {/if}
     {#if topicConfigurationError !== null}
-      <p class="model-guidance configuration-error" role="alert">{topicConfigurationError}</p>
+      <p class="feedback bad model-guidance configuration-error" role="alert">{topicConfigurationError}</p>
+    {:else if modelChoiceNeeded}
+      <p class="feedback bad model-guidance configuration-error" role="alert">
+        {#if missingModel === unmatchedModel}
+          This session's model, {missingModel}, could not be matched to a model in Settings after an upgrade.
+        {:else}
+          The model {missingModel} is {modelSwitchedOff ? "switched off in Settings" : "no longer offered"}.
+        {/if}
+        {hasNoConfiguredModels ? "Switch a model on in Settings to send your message." : "Choose another model to send your message."}
+      </p>
     {:else if hasNoConfiguredModels}
-      <p class="model-guidance">
-        No models are configured. Add a provider in
-        <button type="button" onclick={() => onNavigate?.("/settings/providers")}>Settings</button>.
+      <p class="feedback model-guidance">
+        No model is set up yet, so a message has nowhere to go.
+        <button type="button" class="text-btn" onclick={() => onNavigate?.("/settings/providers")}>Add a provider in Settings</button>
       </p>
     {/if}
-  </div>
 
-  {#if isStreamingHere}
-    <button class="action stop" onclick={stop} disabled={stopping}>
-      {stopping ? "Stopping…" : "Stop"}
-    </button>
-  {:else}
-    <button
-      class="action send"
-      onclick={send}
-      disabled={(!content.trim() && images.length === 0) || !store || modelUnavailable || pendingReads > 0 || sending}
-    >
-      Send
-    </button>
-  {/if}
+    <div class="tools">
+      {@render attachControl("Attach files", "attach", fileInput, "Images go with your next message. Text files stay with the session for the agent to read.")}
+      {@render attachControl("Attach folder", "folder", folderInput, "Its text files stay with the session for the agent to read.")}
+      {#if canSelectAgent}
+        <AgentPicker definitions={agentDefinitions} bind:selectedAgentId disabled={!store || isStreamingHere} />
+        <label class="choice">
+          <span class="choice-name" aria-hidden="true">Effort</span>
+          <select bind:value={selectedEffort} aria-label="Effort" disabled={!store || isStreamingHere}>
+            <option value="">Model's default</option>
+            <option value="off">Reasoning off</option>
+            <option value="minimal">Minimal</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+            <option value="xhigh">Extra high</option>
+            <option value="max">Maximum</option>
+          </select>
+        </label>
+      {/if}
+      {#if modelOptions.length > 0}
+        <label class="choice">
+          <span class="choice-name" aria-hidden="true">Model</span>
+          <select
+            class="model-select"
+            value={selectedModel}
+            onchange={(event) => { modelOverride = event.currentTarget.value; }}
+            aria-label="Model"
+            disabled={!store || isStreamingHere}
+          >
+            {#if modelChoiceNeeded}<option value="" disabled>Choose a model</option>{/if}
+            {#each modelOptions as modelId (modelId)}
+              <option value={modelId}>{modelLabels[modelId] ?? modelId}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+      <span class="actions">
+        {#if isStreamingHere}
+          <button type="button" class="btn small danger action stop" onclick={stop} disabled={stopping} title="Stop this turn">
+            <Icon name="stop" /><span>{stopping ? "Stopping…" : "Stop"}</span>
+          </button>
+          {#if content.trim() || images.length > 0}
+            <button
+              type="button"
+              class="btn small primary reactive action queue"
+              onclick={send}
+              disabled={!store || modelUnavailable || pendingReads > 0 || sending}
+              title="Hold this message and send it when the turn ends"
+            ><span>Queue</span><Icon name="send" /></button>
+          {/if}
+        {:else}
+          <button
+            type="button"
+            class="btn small primary reactive action send"
+            onclick={send}
+            disabled={(!content.trim() && images.length === 0) || !store || modelUnavailable || pendingReads > 0 || sending}
+          ><span>Send</span><Icon name="send" /></button>
+        {/if}
+      </span>
+    </div>
+  </div>
 </div>
 
 <style>
-  .attachment-controls {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 6px 14px;
-    font-size: 0.8rem;
-    flex-wrap: wrap;
+  .dock {
+    padding: 0 var(--space-5) var(--space-4);
   }
 
-  .attachment-hint {
-    color: var(--ink-soft);
+  /* The composer floats over the foot of the page, so it is boxed. */
+  .composer {
+    max-width: 50rem;
+    margin: 0 auto;
+    border: var(--border-strong);
+    border-bottom: 2px solid var(--ink-faint);
+    border-radius: var(--radius);
+    background: var(--surface);
+    transition: border-color 0.25s;
   }
 
-  .attachments {
-    list-style: none;
-    margin: 0;
-    padding: 0 14px 6px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    max-height: 160px;
-    overflow-y: auto;
-    font-size: 0.8rem;
+  .composer:focus-within {
+    border-bottom-color: var(--accent);
   }
 
-  .attachment {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 2px 6px;
-    border: 1px solid var(--rule-soft);
-  }
-
-  .attached-image img {
-    width: 48px;
-    height: 48px;
-    object-fit: contain;
-  }
-
-  .attachment-feedback {
-    white-space: pre-line;
-    margin: 0;
-    padding: 6px 14px;
-    font-size: 0.8rem;
-  }
-
-  .message-input {
-    /* Padding lives on the conversation pane — the bar itself sits flush. */
-    margin: 12px 22px 18px;
-    border: 2px solid var(--ink);
-    background: var(--paper);
-    display: grid;
-    grid-template-columns: 64px 1fr auto;
-    align-items: stretch;
-    position: relative;
-    flex-shrink: 0;
-    isolation: isolate;
-  }
-
-  /* The composer carries its presence through the 2px ink frame alone — no
-     riso offset shadow. The translucent orange offset is reserved for the
-     single active selection / primary action so it keeps meaning rather than
-     reading as texture on every always-on surface (UI audit f-18). */
-
-  .message-input.disabled {
-    opacity: 0.5;
-  }
-
-  /* Left-hand block: navy fill with cream display label. */
-  .input-label {
-    background: var(--ink);
-    color: var(--paper);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-family: var(--font-display);
-    font-size: 18px;
-    line-height: 1;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-  }
-
-  /* Field column: textarea stacked over the optional model toolbar. */
-  .field {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  /* The menus shrink to the field before any of them leaves it, and wrap
-     onto another line where even that is too narrow. */
-  .field-toolbar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    padding: 6px 14px;
-    border-top: 1px dotted var(--rule-soft);
-    gap: 6px 1rem;
-    min-width: 0;
-  }
-
-  /* Each menu is named beside it, so effort and model read apart. */
-  .toolbar-choice {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex: 0 1 auto;
-    min-width: 0;
-  }
-
-  /* Named as the agent picker beside them names itself. */
-  .toolbar-choice-name {
-    flex: none;
-    color: var(--ink-soft);
-    font-family: var(--font-mono);
-    font-size: 0.72rem;
-  }
-
-  .toolbar-select.model-select {
-    max-width: min(34vw, 18rem, 100%);
-  }
-
-  .toolbar-select {
-    min-width: 0;
-    max-width: 100%;
-    flex: 0 1 auto;
-    text-overflow: ellipsis;
-    border: 1px solid var(--rule-soft);
-    background: var(--paper);
-    color: var(--ink-soft);
-    font-family: var(--font-mono);
-    font-size: 0.72rem;
-    letter-spacing: 0.04em;
-    padding: 3px 6px;
-    cursor: pointer;
-  }
-
-  .model-guidance,
-  .stop-notice {
-    margin: 0;
-    padding: 7px 14px;
-    border-top: 1px dotted var(--rule-soft);
-    color: var(--ink-soft);
-    font-family: var(--font-body);
-    font-size: 0.8rem;
-  }
-
-  .configuration-error {
-    overflow-wrap: anywhere;
-    white-space: pre-line;
-  }
-
-  .model-guidance button {
-    border: 0;
-    padding: 0;
-    background: none;
-    color: var(--ink);
-    font: inherit;
-    text-decoration: underline;
-    cursor: pointer;
+  .composer.disabled {
+    opacity: 0.6;
   }
 
   textarea {
-    flex: 1;
-    border: none;
-    background: transparent;
-    padding: 14px 16px;
-    font-family: var(--font-body);
-    font-size: 14px;
-    line-height: 1.55;
-    color: var(--ink);
-    /* Comfortable ~3-line default; grows to max before scrolling (kept in
-       sync with the auto-grow clamp in the script). */
-    min-height: 96px;
+    position: relative;
+    z-index: 1;
+    display: block;
+    width: 100%;
+    min-height: 3.5rem;
     max-height: 320px;
+    padding: 0.75rem 0.95rem 0.25rem;
     resize: none;
-    outline: none;
+    border: 0;
+    background: none;
+    color: var(--ink);
+    font-size: var(--font-reading);
+    line-height: 1.5;
     overflow-y: auto;
   }
 
+  textarea:focus-visible {
+    outline: none;
+  }
+
   textarea::placeholder {
-    color: color-mix(in srgb, var(--ink) 50%, transparent);
-    font-style: italic;
+    color: var(--ink-faint);
   }
 
-  textarea:focus {
-    background: color-mix(in srgb, var(--accent) 4%, transparent);
+  .attachments {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: var(--space-1) 0.8rem var(--space-2);
+    list-style: none;
   }
 
-  /* Right-hand block: fluoro orange fill with cream display label.
-     Stop replaces Send during streaming — same geometry, redder fill. */
-  .action {
-    padding: 0 18px;
-    background: var(--accent);
-    color: var(--paper);
-    font-family: var(--font-display);
-    font-size: 16px;
-    line-height: 1;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    border: none;
-    cursor: pointer;
+  .attachment {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    max-width: 100%;
+  }
+
+  .attachment > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .kept-as {
+    color: var(--ink-mute);
+  }
+
+  .attachment img {
+    width: 1.5rem;
+    height: 1.5rem;
+    object-fit: cover;
+    border-radius: var(--radius);
+  }
+
+  .attachment button {
+    display: inline-flex;
+    color: var(--ink-mute);
+  }
+
+  .attachment button:hover {
+    color: var(--error);
+  }
+
+  .feedback {
+    position: relative;
+    z-index: 1;
+    padding: 0 0.95rem var(--space-2);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+    white-space: pre-line;
+  }
+
+  .feedback.bad {
+    color: var(--error);
+  }
+
+  .tools {
+    position: relative;
+    z-index: 1;
     display: flex;
     align-items: center;
-    border-left: 1px solid color-mix(in srgb, var(--paper) 20%, transparent);
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
+    padding: 0.4rem 0.5rem;
+    border-top: var(--border);
   }
 
-  .action.stop {
-    background: var(--ink);
+  /* Stop, Queue and Send keep the row's right-hand end, on whichever line they fall. */
+  .actions {
+    display: inline-flex;
+    gap: var(--space-2);
+    margin-left: auto;
   }
 
-  .action.send:hover:not(:disabled),
-  .action.stop:hover {
-    filter: brightness(0.92);
+  .choice {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
   }
 
-  .action:disabled {
-    opacity: 0.4;
+  .choice select,
+  .tools :global(.agent-picker select) {
+    max-width: min(30vw, 13rem);
+    min-height: 1.75rem;
+    padding: 0 1.3rem 0 0.4rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    background-color: transparent;
+    color: var(--ink);
+    font-size: var(--font-label-md);
+    text-overflow: ellipsis;
+    cursor: pointer;
+    transition: border-color 0.15s, background-color 0.15s;
+  }
+
+  .choice select:hover:not(:disabled),
+  .tools :global(.agent-picker select:hover:not(:disabled)) {
+    border-color: var(--rule-soft);
+    background-color: var(--surface-2);
+  }
+
+  .choice select:disabled,
+  .tools :global(.agent-picker select:disabled) {
+    opacity: 0.5;
     cursor: not-allowed;
+  }
+
+  @media (max-width: 640px) {
+    .dock {
+      padding: 0 var(--space-2) var(--space-2);
+    }
+
+    .choice-name {
+      display: none;
+    }
   }
 </style>

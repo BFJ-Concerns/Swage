@@ -33,8 +33,9 @@ use crate::manifest::{HostGrant, PluginManifest};
 pub mod reply_control;
 mod settings;
 
-use settings::InvocationSettings;
+pub use provider::AdapterRound;
 pub use settings::SavedPluginSettings;
+use settings::{InvocationSettings, SettingsModel};
 
 /// Where a tool call comes from, as the handler sees it (`sessionId`,
 /// `agentId`, `callId`, `workingDirectory`): the plugin-process contract's
@@ -156,7 +157,19 @@ pub enum PluginError {
     /// call starts a fresh one.
     #[error("the plugin's process exited: {0}")]
     ProcessExited(String),
+    /// The call was for the program that served an earlier call, and the
+    /// isolate has since ended that program: what it kept between the
+    /// calls is gone, so nothing ran.
+    #[error("the plugin's program that served this call's earlier part has ended")]
+    ProgramEnded,
 }
+
+/// One program an isolate loaded: the script as it stood from one load to
+/// the next. An isolate starts a fresh program after a handler throws, is
+/// stopped or reaches a limit, or reads a secret, and whatever the script
+/// kept in its globals ends with the program that held it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramId(u64);
 
 impl From<IsolateError> for PluginError {
     fn from(error: IsolateError) -> Self {
@@ -213,8 +226,13 @@ struct Invocation {
     context_json: String,
     serving: Option<Serving>,
     stop: Option<CancellationToken>,
-    /// Set as the isolate enters the handler, after any reload.
-    entered: Arc<std::sync::atomic::AtomicBool>,
+    /// Set as the isolate enters the handler, after any reload, to the
+    /// program that runs it; zero until then.
+    entered: Arc<std::sync::atomic::AtomicU64>,
+    /// The program the invocation must run in, where it continues what an
+    /// earlier invocation began. An isolate holding no such program
+    /// answers [`PluginError::ProgramEnded`] and loads none.
+    pinned: Option<ProgramId>,
     reply: oneshot::Sender<Result<String, PluginError>>,
 }
 
@@ -238,6 +256,8 @@ struct QueuedInvocation {
 /// A plugin's isolate and the thread it lives on.
 pub struct PluginRuntime {
     settings: InvocationSettings,
+    /// The provider wrappers whose script registered a `reply` handler.
+    wrapper_replies: Vec<String>,
     name: String,
     invocations: mpsc::UnboundedSender<QueuedInvocation>,
     state: Arc<Mutex<PluginRuntimeState>>,
@@ -269,7 +289,7 @@ impl PluginRuntime {
     /// manifest declares, fails the start and leaves no thread behind.
     pub async fn start(manifest: PluginManifest, script: String) -> Result<Arc<Self>, PluginError> {
         let (invocations, mut queue) = mpsc::unbounded_channel::<QueuedInvocation>();
-        let (loaded_tx, loaded_rx) = oneshot::channel::<Result<(), PluginError>>();
+        let (loaded_tx, loaded_rx) = oneshot::channel::<Result<Vec<String>, PluginError>>();
         let state = Arc::new(Mutex::new(PluginRuntimeState::Serving));
         let thread_state = Arc::clone(&state);
         let cancellation = CancellationToken::new();
@@ -294,10 +314,13 @@ impl PluginRuntime {
                 };
                 runtime.block_on(async move {
                     let host_calls = Arc::new(PluginHostCalls::new(&manifest));
+                    // Programs are numbered from one, so zero can stand for
+                    // an invocation no program has entered.
+                    let mut program_id = 1;
                     let mut program =
                         match load_program(&manifest, &script, &host_calls, &thread_cancellation) {
-                            Ok(program) => {
-                                let _ = loaded_tx.send(Ok(()));
+                            Ok((program, provided)) => {
+                                let _ = loaded_tx.send(Ok(provided.provider_wrapper_replies));
                                 Some(program)
                             }
                             Err(error) => {
@@ -332,6 +355,12 @@ impl PluginRuntime {
                                 .send(Err(PluginError::CancelledBeforeStart));
                             continue;
                         }
+                        if let Some(pinned) = invocation.pinned
+                            && (program.is_none() || ProgramId(program_id) != pinned)
+                        {
+                            let _ = invocation.reply.send(Err(PluginError::ProgramEnded));
+                            continue;
+                        }
                         if program.is_none() {
                             match load_program(
                                 &manifest,
@@ -339,8 +368,9 @@ impl PluginRuntime {
                                 &host_calls,
                                 &thread_cancellation,
                             ) {
-                                Ok(fresh) => {
+                                Ok((fresh, _)) => {
                                     program = Some(fresh);
+                                    program_id += 1;
                                     set_state(&thread_state, PluginRuntimeState::Serving);
                                 }
                                 Err(error) => {
@@ -352,7 +382,7 @@ impl PluginRuntime {
                         let live = program.as_mut().expect("the isolate was just built");
                         invocation
                             .entered
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                            .store(program_id, std::sync::atomic::Ordering::SeqCst);
                         live.set_entry_cancellation(stop);
                         host_calls.set_serving(invocation.serving);
                         let mut result = invoke(
@@ -401,9 +431,10 @@ impl PluginRuntime {
                 });
             })
             .map_err(|error| PluginError::Engine(error.to_string()))?;
-        loaded_rx.await.map_err(|_| PluginError::Stopped)??;
+        let wrapper_replies = loaded_rx.await.map_err(|_| PluginError::Stopped)??;
         Ok(Arc::new(Self {
             settings,
+            wrapper_replies,
             name,
             invocations,
             state,
@@ -425,6 +456,12 @@ impl PluginRuntime {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether the script gave the provider wrapper `name` a `reply`
+    /// handler; one that gave none reads no reply.
+    pub fn wrapper_reads_replies(&self, name: &str) -> bool {
+        self.wrapper_replies.iter().any(|wrapper| wrapper == name)
     }
 
     pub fn state(&self) -> PluginRuntimeState {
@@ -477,7 +514,7 @@ impl PluginRuntime {
         context: &InvocationContext,
         host: Arc<dyn PluginHost>,
     ) -> HookInvocation {
-        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let result = self
             .invoke_entering(
                 InvocationKind::Hook,
@@ -486,10 +523,11 @@ impl PluginRuntime {
                 Some(context),
                 Some(host),
                 Arc::clone(&entered),
+                None,
             )
             .await;
         HookInvocation {
-            handler_ran: entered.load(std::sync::atomic::Ordering::SeqCst),
+            handler_ran: entered.load(std::sync::atomic::Ordering::SeqCst) != 0,
             result,
         }
     }
@@ -502,11 +540,14 @@ impl PluginRuntime {
         context: Option<&InvocationContext>,
         host: Option<Arc<dyn PluginHost>>,
     ) -> Result<T, PluginError> {
-        self.invoke_entering(kind, name, input, context, host, Arc::default())
+        self.invoke_entering(kind, name, input, context, host, Arc::default(), None)
             .await
     }
 
-    /// Invoke `name`, setting `entered` as the isolate enters the handler.
+    /// Invoke `name` in the program `pinned` names where it names one,
+    /// setting `entered` to the program that runs the handler as the
+    /// isolate enters it. A call for a session is given that session's
+    /// model's settings, and any other call the shared ones.
     async fn invoke_entering<T: DeserializeOwned>(
         &self,
         kind: InvocationKind,
@@ -514,7 +555,39 @@ impl PluginRuntime {
         input: &impl Serialize,
         context: Option<&InvocationContext>,
         host: Option<Arc<dyn PluginHost>>,
-        entered: Arc<std::sync::atomic::AtomicBool>,
+        entered: Arc<std::sync::atomic::AtomicU64>,
+        pinned: Option<ProgramId>,
+    ) -> Result<T, PluginError> {
+        let settings_model = match context {
+            Some(_) => SettingsModel::OfSession,
+            None => SettingsModel::Unselected,
+        };
+        self.invoke_with_settings(
+            kind,
+            name,
+            input,
+            context,
+            settings_model,
+            host,
+            entered,
+            pinned,
+        )
+        .await
+    }
+
+    /// [`Self::invoke_entering`], with the settings of `settings_model` in
+    /// the sections that vary by model.
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_with_settings<T: DeserializeOwned>(
+        &self,
+        kind: InvocationKind,
+        name: &str,
+        input: &impl Serialize,
+        context: Option<&InvocationContext>,
+        settings_model: SettingsModel<'_>,
+        host: Option<Arc<dyn PluginHost>>,
+        entered: Arc<std::sync::atomic::AtomicU64>,
+        pinned: Option<ProgramId>,
     ) -> Result<T, PluginError> {
         if self.cancellation.is_cancelled() {
             return Err(PluginError::Stopped);
@@ -527,26 +600,26 @@ impl PluginRuntime {
             .and_then(|host| host.invocation_stop())
             .map(|stop| stop.child_token());
         let _stop_on_drop = stop.clone().map(CancellationToken::drop_guard);
-        let model = match &host {
-            Some(host) if context.is_some() && self.settings.varies_by_model() => {
-                host.model().await.ok()
+        let model = match (settings_model, &host) {
+            (SettingsModel::Selected(key), _) => Some(key.to_owned()),
+            (SettingsModel::OfSession, Some(host)) if self.settings.varies_by_model() => {
+                host.model().await.ok().map(|model| model.model)
             }
-            _ => None,
+            (SettingsModel::OfSession | SettingsModel::Unselected, _) => None,
         };
         let request = Invocation {
             kind,
             name: name.to_owned(),
             params_json: serde_json::to_string(input)
                 .map_err(|error| PluginError::Engine(error.to_string()))?,
-            context_json: self
-                .settings
-                .context_json(context, model.as_ref().map(|model| model.model.as_str())),
+            context_json: self.settings.context_json(context, model.as_deref()),
             serving: host.map(|host| Serving {
                 host,
                 caller: tokio::runtime::Handle::current(),
             }),
             stop: stop.clone(),
             entered,
+            pinned,
             reply,
         };
         self.invocations
@@ -576,6 +649,7 @@ impl PluginRuntime {
 struct ProvidedHandlers {
     providers: Vec<String>,
     provider_wrappers: Vec<String>,
+    provider_wrapper_replies: Vec<String>,
     tools: Vec<String>,
     slots: Vec<String>,
     hooks: Vec<String>,
@@ -595,7 +669,7 @@ fn load_program(
     script: &str,
     host_calls: &Arc<PluginHostCalls>,
     cancellation: &CancellationToken,
-) -> Result<Program, PluginError> {
+) -> Result<(Program, ProvidedHandlers), PluginError> {
     let mut program = Program::with_retirement(
         manifest.limits.limits(),
         Some(Arc::clone(host_calls) as Arc<dyn HostCalls>),
@@ -658,7 +732,7 @@ fn load_program(
             )));
         }
     }
-    Ok(program)
+    Ok((program, provided))
 }
 
 async fn invoke(
@@ -734,11 +808,12 @@ fn host_shim(manifest: &PluginManifest) -> String {
             },
             providerWrapper(name, wrapper) {
                 const { request, reply } = wrapper;
-                if (typeof name !== "string" || [request, reply].some(fn => typeof fn !== "function")) {
-                    throw new TypeError("swage.provide.providerWrapper requires a name and request and reply functions");
+                if (typeof name !== "string" || typeof request !== "function"
+                    || (reply !== undefined && typeof reply !== "function")) {
+                    throw new TypeError("swage.provide.providerWrapper requires a name and a request function, and takes a reply function");
                 }
                 wrapperRequests[name] = request;
-                wrapperReplies[name] = reply;
+                if (reply !== undefined) wrapperReplies[name] = reply;
             },
             slot(name, handler) { register(slots, "slot", name, handler); },
             hook(point, handler) { register(hooks, "hook", point, handler); },
@@ -774,14 +849,17 @@ fn host_shim(manifest: &PluginManifest) -> String {
     Object.defineProperty(globalThis, "swage", {
         value: Object.freeze(swage), configurable: false, enumerable: false, writable: false,
     });
-    const run = async (table, what, name, inputJson, contextJson) => {
+    const run = async (table, what, name, inputJson, contextJson, ignoreReply = false) => {
         const handler = table[name];
         if (typeof handler !== "function") {
             const error = new Error(`the plugin provides no ${what} named '${name}'`);
             error.name = "PluginHandlerError";
             throw error;
         }
-        const result = await handler(JSON.parse(inputJson), JSON.parse(contextJson));
+        const input = JSON.parse(inputJson);
+        const unfinished = ignoreReply && input.part.kind === "unfinished";
+        const result = await handler(input, JSON.parse(contextJson));
+        if (unfinished) return "null";
         return JSON.stringify(result === undefined ? null : result);
     };
     Object.defineProperty(globalThis, "__swagePlugin", {
@@ -802,10 +880,11 @@ fn host_shim(manifest: &PluginManifest) -> String {
             providerRequest(name, input, context) { return run(requests, "provider", name, input, context); },
             providerReply(name, input, context) { return run(replies, "provider", name, input, context); },
             wrapperRequest(name, input, context) { return run(wrapperRequests, "provider wrapper", name, input, context); },
-            wrapperReply(name, input, context) { return run(wrapperReplies, "provider wrapper", name, input, context); },
+            wrapperReply(name, input, context) { return run(wrapperReplies, "provider wrapper", name, input, context, true); },
             provided() {
                 return JSON.stringify({
                     providers: Object.keys(models), provider_wrappers: Object.keys(wrapperRequests),
+                    provider_wrapper_replies: Object.keys(wrapperReplies),
                     reply_controls: Object.keys(replyControls),
                     tools: Object.keys(handlers), slots: Object.keys(slots), hooks: Object.keys(hooks),
                 });
@@ -967,7 +1046,53 @@ fn settle_secret_result(
                     ));
                     return;
                 }
-                if mask_json_strings(&mut document, values) {
+                // On a request rewrite, the transport validates these header values
+                // and uses them for the outgoing request. The gateway masks its records
+                // and the header view it passes to any subsequent wrapper.
+                let headers = (kind == InvocationKind::WrapperRequest
+                    && document["action"] == "rewrite")
+                    .then(|| document.as_object_mut()?.remove("headers"))
+                    .flatten();
+                if matches!(
+                    kind,
+                    InvocationKind::WrapperRequest | InvocationKind::WrapperReply
+                ) {
+                    let field = if kind == InvocationKind::WrapperRequest {
+                        "body"
+                    } else {
+                        "bytes"
+                    };
+                    if let Some(encoded) = document[field]["base64"].as_str() {
+                        use base64::Engine as _;
+                        let codec = base64::engine::general_purpose::STANDARD;
+                        if let Ok(bytes) = codec.decode(encoded)
+                            && values.iter().any(|value| {
+                                fn contains(bytes: &[u8], value: &str) -> bool {
+                                    !value.is_empty()
+                                        && bytes
+                                            .windows(value.len())
+                                            .any(|bytes| bytes == value.as_bytes())
+                                }
+                                let encoded =
+                                    serde_json::to_string(value).expect("a string serialises");
+                                contains(&bytes, value)
+                                    || contains(&bytes, &encoded[1..encoded.len() - 1])
+                            })
+                        {
+                            *result = Err(PluginError::Script(
+                                "A wrapper cannot include a secret it read in a body rewrite."
+                                    .into(),
+                            ));
+                            return;
+                        }
+                    }
+                }
+                let masked = mask_json_strings(&mut document, values);
+                let rewrite_headers = headers.is_some();
+                if let Some(headers) = headers {
+                    document["headers"] = headers;
+                }
+                if masked || rewrite_headers {
                     *output = document.to_string();
                 }
             } else {
@@ -1386,7 +1511,10 @@ mod tests {
         for (read, tool) in [(false, true), (true, false), (true, true)] {
             let reply = runtime
                 .provider_reply(
-                    "probe",
+                    AdapterRound {
+                        provider: "probe",
+                        catalogue_key: "probe-model",
+                    },
                     &json!({ "read": read, "tool": tool }),
                     Some(host.clone()),
                 )
@@ -1610,7 +1738,7 @@ mod tests {
             turn_id: None,
         };
 
-        let stopped = runtime
+        let (stopped, _) = runtime
             .wrapper_request("sealed", &request("http://hosted.example/v1/chat"), None)
             .await
             .expect("answers");
@@ -1621,10 +1749,11 @@ mod tests {
             }
         );
 
-        let sent = runtime
+        let (sent, program) = runtime
             .wrapper_request("sealed", &request("https://hosted.example/v1/chat"), None)
             .await
             .expect("answers");
+        assert!(runtime.wrapper_reads_replies("sealed"));
         assert_eq!(
             sent,
             RequestDecision::Rewrite {
@@ -1643,6 +1772,7 @@ mod tests {
                 &part(ReplyPart::Body {
                     bytes: CallBytes::Text("answer".to_owned()),
                 }),
+                program,
                 None,
             )
             .await
@@ -1654,16 +1784,104 @@ mod tests {
             }
         );
         let ended = runtime
-            .wrapper_reply("sealed", &part(ReplyPart::End), None)
+            .wrapper_reply("sealed", &part(ReplyPart::End), program, None)
             .await
             .expect("answers");
         assert_eq!(ended, ReplyDecision::Continue);
     }
 
-    /// A provider adapter has no session, and still reads its plugin's
-    /// saved settings from its context.
+    /// A reply is read only by the program that decided its request: once
+    /// another call's handler throws and the isolate starts afresh, a part
+    /// of the earlier call reaches no handler, and a wrapper that gave no
+    /// `reply` handler reads no reply at all.
     #[tokio::test]
-    async fn a_provider_adapter_reads_the_saved_settings_without_a_session() {
+    async fn a_reply_is_read_only_by_the_program_that_decided_its_request() {
+        use swage_protocol::plugin::provider_call::{
+            CallBytes, ProviderCallReply, ProviderCallRequest, ReplyPart,
+        };
+
+        let manifest = PluginManifest::parse(
+            r#"
+            name = "held-calls"
+            version = "1"
+            description = "Holds each call's state."
+            script = "plugin.js"
+            [[provides.provider_wrappers]]
+            name = "held"
+            [[provides.provider_wrappers]]
+            name = "signed"
+            "#,
+        )
+        .expect("manifest");
+        let runtime = PluginRuntime::start(
+            manifest,
+            r#"const open = Object.create(null);
+            swage.provide.providerWrapper("held", {
+                request(call) {
+                    if (call.body.text === "throw") throw new Error("boom");
+                    open[call.call_id] = true;
+                    return { action: "continue" };
+                },
+                reply({ call_id }) {
+                    if (!open[call_id]) throw new Error("a call this program never saw");
+                    return { action: "continue" };
+                },
+            });
+            swage.provide.providerWrapper("signed", {
+                request() { return { action: "continue" }; },
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let request = |body: &str| ProviderCallRequest {
+            call_id: uuid::Uuid::new_v4(),
+            provider: "hosted".to_owned(),
+            method: "POST".to_owned(),
+            url: "https://hosted.example/v1/chat".to_owned(),
+            headers: std::collections::BTreeMap::new(),
+            body: CallBytes::Text(body.to_owned()),
+            session_id: None,
+            turn_id: None,
+        };
+        let first = request("{}");
+        let (_, program) = runtime
+            .wrapper_request("held", &first, None)
+            .await
+            .expect("answers");
+        runtime
+            .wrapper_request("held", &request("throw"), None)
+            .await
+            .expect_err("throws, and the isolate starts afresh");
+        let read = runtime
+            .wrapper_reply(
+                "held",
+                &ProviderCallReply {
+                    call_id: first.call_id,
+                    part: ReplyPart::End,
+                },
+                program,
+                None,
+            )
+            .await;
+        assert!(matches!(read, Err(PluginError::ProgramEnded)), "{read:?}");
+        // The fresh program serves the next call.
+        let (_, fresh) = runtime
+            .wrapper_request("held", &request("{}"), None)
+            .await
+            .expect("answers");
+        assert_ne!(fresh, program);
+
+        assert!(runtime.wrapper_reads_replies("held"));
+        assert!(!runtime.wrapper_reads_replies("signed"));
+    }
+
+    /// A provider adapter has no session, and still reads its plugin's
+    /// saved settings from its context: the shared values while it lists
+    /// an endpoint's models, and the selected model's in both translations
+    /// of a completion round.
+    #[tokio::test]
+    async fn an_adapter_translates_under_the_selected_models_settings_and_lists_under_the_shared() {
         let manifest = PluginManifest::parse(
             r#"
             name = "probe"
@@ -1691,7 +1909,10 @@ mod tests {
                     id, name: id + settings.catalogue.suffix, context_window: null,
                 })),
                 request: (input, context) => ({ input, context }),
-                reply: () => ({}),
+                reply: (body, { settings }) => ({
+                    output: [{ kind: "text", content: body.text + settings.catalogue.suffix }],
+                    finish_reason: "stop", provider_stop_reason: null, usage: null,
+                }),
             });"#
                 .to_owned(),
         )
@@ -1708,7 +1929,7 @@ mod tests {
             overrides: std::collections::BTreeMap::from([(
                 swage_protocol::client::plugin::PluginSettingsDimension::Model,
                 std::collections::BTreeMap::from([(
-                    "m1".into(),
+                    "fast".into(),
                     std::collections::BTreeMap::from([(
                         "catalogue".into(),
                         std::collections::BTreeMap::from([(
@@ -1768,15 +1989,37 @@ mod tests {
             metadata: None,
             tool_definitions: Vec::new(),
         };
+        // The catalogue key selects the values, not the endpoint's own name
+        // for the model, and both translations of a round are given the
+        // same ones.
+        let round = |catalogue_key| AdapterRound {
+            provider: "probe",
+            catalogue_key,
+        };
         let answer = runtime
-            .provider_request("probe", "m1", &request, None)
+            .provider_request(round("fast"), "m1", &request, None)
             .await
             .unwrap();
         assert_eq!(answer["input"]["messages"], json!(request.messages));
+        assert_eq!(answer["input"]["model"], "m1");
         assert_eq!(
             answer["context"],
-            json!({"settings": {"catalogue": {"suffix": "-saved"}}})
+            json!({"settings": {"catalogue": {"suffix": "-override"}}})
         );
+        let text = |reply: swage_protocol::plugin::provider::ProviderReply| {
+            serde_json::to_value(&reply.output[0]).unwrap()["content"].clone()
+        };
+        let reply = runtime
+            .provider_reply(round("fast"), &json!({ "text": "read" }), None)
+            .await
+            .unwrap();
+        assert_eq!(text(reply), "read-override");
+        // A key nobody saved values under is given the shared ones.
+        let reply = runtime
+            .provider_reply(round("m1"), &json!({ "text": "read" }), None)
+            .await
+            .unwrap();
+        assert_eq!(text(reply), "read-saved");
     }
 
     #[tokio::test]

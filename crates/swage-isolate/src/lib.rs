@@ -28,9 +28,14 @@
 //! program ended, the caller knows what the program was.
 //!
 //! The isolate is built and used on one thread: V8 isolates do not move
-//! between threads, so a [`Program`] is not `Send`. The gateway already gives
-//! each workflow run a thread of its own; a context assembly runs on the
-//! thread that composes the turn. The engine schedules its own housekeeping
+//! between threads, so a [`Program`] is not `Send`. That thread is the
+//! program's own. The engine counts the stack a program may use down from the
+//! top of the thread it is entered on, so a program entered beneath a caller's
+//! frames starts with part of its allowance spent, and beneath enough of them
+//! the engine aborts the process at the program's first script. The gateway
+//! gives each workflow run and each plugin a thread; a caller with a short
+//! program to run in the middle of other work, such as a turn composing its
+//! context, runs it through [`on_engine_thread`]. The engine schedules its own housekeeping
 //! through a tokio runtime, so a program built outside one carries a
 //! runtime of its own — entered for each call into the engine, never driven,
 //! which is enough for synchronous use ([`Program::execute`]) and no more: a
@@ -62,6 +67,26 @@ use buffers::BufferBudget;
 /// embeds.
 pub fn engine_version() -> String {
     format!("v8-{}", v8::VERSION_STRING)
+}
+
+/// Run `work` on a thread of its own and return what it returns, so that a
+/// program built, used and dropped inside it has the whole of the engine's
+/// stack allowance whatever its caller's stack holds. The caller waits for
+/// it. No tokio runtime is current on that thread, so a program built there
+/// carries its own and takes synchronous use only.
+///
+/// A panic in `work` continues in the caller.
+pub fn on_engine_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, IsolateError> {
+    std::thread::scope(|scope| {
+        let engine = std::thread::Builder::new()
+            .name("swage-isolate".into())
+            .spawn_scoped(scope, work)
+            .map_err(|error| IsolateError::Engine(error.to_string()))?;
+        match engine.join() {
+            Ok(value) => Ok(value),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
 }
 
 /// The least heap a program may be given: below it the engine cannot finish
@@ -419,9 +444,15 @@ impl Watch {
     fn watch(&self, limits: IsolateLimits, cancellation: Option<&CancellationToken>) {
         while !self.stopped.load(Ordering::Acquire) {
             self.cancel_if_stopped(cancellation);
-            let busy_since = *self.busy_since.lock().expect("busy lock");
-            if busy_since.is_some_and(|since| since.elapsed() > limits.continuous_execution) {
-                self.terminate(Termination::TimeLimit);
+            {
+                // Hold the busy lock until termination so a call that went
+                // idle while the watchdog slept cannot be terminated as
+                // over-time, and so a real time-limit termination is visible
+                // to `outcome` once `idle` returns.
+                let busy_since = self.busy_since.lock().expect("busy lock");
+                if busy_since.is_some_and(|since| since.elapsed() > limits.continuous_execution) {
+                    self.terminate(Termination::TimeLimit);
+                }
             }
             std::thread::sleep(WATCH_TICK);
         }
@@ -1496,5 +1527,40 @@ mod tests {
             error.to_string().starts_with("TypeError: after the door"),
             "{error}"
         );
+    }
+
+    /// A call that returns `Ok` is never left with a time-limit termination
+    /// racing behind `idle`: either the watchdog saw it still busy and
+    /// `outcome` returned `Terminated(TimeLimit)`, or `idle` cleared the
+    /// busy timestamp first and the watchdog left the isolate alone.
+    #[test]
+    fn a_returned_call_is_never_left_with_a_time_limit_termination() {
+        let mut program = Program::new(
+            IsolateLimits {
+                continuous_execution: Duration::from_millis(20),
+                ..limits()
+            },
+            None,
+            None,
+        )
+        .expect("isolate");
+        for call in 0..100 {
+            match program.execute("test", format!("'{call}'")) {
+                Ok(_) => {
+                    assert_eq!(program.termination(), None, "call {call}");
+                }
+                Err(IsolateError::Terminated(Termination::TimeLimit)) => break,
+                Err(other) => panic!("unexpected error on call {call}: {other:?}"),
+            }
+        }
+        std::thread::sleep(WATCH_TICK * 2);
+        if program.termination().is_none() {
+            assert_eq!(
+                program
+                    .execute_for_string("test", "'still-alive'".to_owned())
+                    .expect("idle isolate survives"),
+                "still-alive"
+            );
+        }
     }
 }

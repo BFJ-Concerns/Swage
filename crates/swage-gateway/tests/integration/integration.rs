@@ -30,7 +30,7 @@ use swage_provider::LlmProvider;
 use swage_storage::{
     SqliteStorage,
     model::{NewThread, NewTurn, TurnState},
-    store::{ProviderRoundStore, SessionStore, ThreadStore, TurnStore},
+    store::{ProviderRoundStore, SessionStore, ThreadStore, ToolCallStore, TurnStore},
 };
 
 use crate::support::{CapturingProvider, live_http_json, scratch_tempdir, start_live_server};
@@ -148,13 +148,17 @@ type WsStream = futures::stream::SplitStream<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 >;
 
-/// Connect to a conversation's WebSocket endpoint and split into writer/reader.
+/// Attach a view to a conversation and split its socket into writer/reader,
+/// read past the frame that says the view holds the conversation.
 async fn connect_ws(addr: SocketAddr, conversation_id: &str) -> (WsSink, WsStream) {
     let url = format!("ws://{addr}/api/conversations/{conversation_id}/ws");
     let (ws, _) = tokio_tungstenite::connect_async(&url)
         .await
         .expect("WebSocket connection should succeed");
-    ws.split()
+    let (sink, mut stream) = ws.split();
+    let attached = ws_recv(&mut stream).await;
+    assert_eq!(attached["type"], "attached", "{attached}");
+    (sink, stream)
 }
 
 /// Send a JSON payload over the WebSocket.
@@ -806,8 +810,7 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
         )
         .await
         .unwrap()
-        .turn_id
-        .unwrap();
+        .turn_id;
     // The reply and the turn's settled state are separate writes, and the
     // history below asserts both: wait for the turn to settle. The bound
     // catches a hang, not a slow host.
@@ -824,7 +827,7 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
     })
     .await
     .expect("the fixture turn should settle");
-    assert_eq!(settled.state, "completed", "{settled:?}");
+    assert_eq!(settled.state.as_str(), "completed", "{settled:?}");
     assert_eq!(settled.assistant_response.as_deref(), Some("fixture reply"));
 
     let history = client
@@ -844,7 +847,7 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
     let call = history
         .messages
         .iter()
-        .flat_map(|message| &message.tool_calls)
+        .flat_map(|message| message.tool_calls())
         .next()
         .expect("history should include the echo call");
     assert_eq!(call.call_id, "history-echo");
@@ -951,7 +954,18 @@ async fn credential_matching_event_type_preserves_websocket_completion() {
     .await
     .expect("the completion event should arrive");
     assert_eq!(streamed, "literal [REDACTED_SECRET] came back");
-    assert_eq!(client.poll_turn(turn_id).await.unwrap().state, "completed");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let poll = client.poll_turn(turn_id).await.unwrap();
+            if poll.state.has_ended() {
+                assert_eq!(poll.state.as_str(), "completed");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the completion audit should settle");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -978,12 +992,12 @@ async fn credential_matching_turn_status_preserves_poll_and_list_responses() {
         .submit_turn(conversation.id, None, "Run the fixture", None)
         .await
         .unwrap();
-    let turn_id = submission.turn_id.unwrap();
+    let turn_id = submission.turn_id;
 
     let poll = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let poll = client.poll_turn(turn_id).await.unwrap();
-            if poll.state == "completed" {
+            if poll.state.as_str() == "completed" {
                 break poll;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1014,7 +1028,7 @@ async fn credential_matching_turn_status_preserves_poll_and_list_responses() {
         ("completed", "completed")
     );
     assert_eq!(listed.turns[0].assistant_response, poll.assistant_response);
-    assert_eq!(submission.status, "pending");
+    assert_eq!(submission.status.as_str(), "pending");
 }
 
 /// Full conversation lifecycle through HTTP and WebSocket.
@@ -1255,7 +1269,13 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
         .find(|m| m["content"] == "write the file")
         .expect("the request stays in the conversation");
     assert_eq!(request["turn_state"], "interrupted", "{body}");
-    let calls = request["tool_calls"].as_array().unwrap();
+    let calls: Vec<&Value> = request["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| &part["call"])
+        .collect();
     let status_of = |call_id: &str| {
         calls
             .iter()
@@ -1265,6 +1285,144 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
     };
     assert_eq!(status_of("call-write"), "success");
     assert_eq!(status_of("call-shell"), "interrupted");
+}
+
+struct WaitingTool(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl swage_gateway::tool::Tool for WaitingTool {
+    fn name(&self) -> &str {
+        "wait"
+    }
+
+    fn description(&self) -> &str {
+        "Waits until cancelled."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(
+        &self,
+        _params: Value,
+        _context: &dyn swage_tool::context::ToolContext,
+    ) -> Result<Value, swage_core::ToolError> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_audits_why_the_turn_and_its_running_tool_were_interrupted() {
+    let tool_started = Arc::new(tokio::sync::Notify::new());
+    let (chunks, receiver) = tokio::sync::mpsc::channel(10);
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(ChannelProvider::new("channel-model", vec![receiver])),
+        swage_config::ResolvedConfig::default(),
+        swage_gateway::tool::ToolDispatcher::allow_all([
+            Arc::new(WaitingTool(tool_started.clone())) as Arc<dyn swage_gateway::tool::Tool>,
+        ]),
+        None,
+    );
+    let router = build_router(state.clone());
+    let (addr, _server) = start_live_server(router.clone()).await;
+    let (status, body) = http(&router, "POST", "/api/conversations").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session_id = body["id"].as_str().unwrap();
+    let (mut write, mut read) = connect_ws(addr, session_id).await;
+    ws_send(
+        &mut write,
+        json!({"type": "send_message", "content": "Keep working"}),
+    )
+    .await;
+    chunks
+        .send(StreamChunk::ToolUse {
+            call_id: "wait-1".into(),
+            name: "wait".into(),
+            arguments: json!({}),
+        })
+        .await
+        .unwrap();
+    chunks
+        .send(StreamChunk::Done {
+            finish_reason: None,
+        })
+        .await
+        .unwrap();
+    drop(chunks);
+    ws_recv_uncorrelated_request(&mut read, "Keep working").await;
+    tokio::time::timeout(Duration::from_secs(5), tool_started.notified())
+        .await
+        .expect("the tool reached execution");
+    let thread = storage
+        .list_by_session(session_id.parse().unwrap())
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Processing);
+
+    let call = storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(call.status.is_none());
+
+    swage_gateway::shutdown::shutdown_active_turns(&state).await;
+
+    let reason = "The gateway shut down while the turn was running.";
+    let ended = storage.get_turn(turn.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, TurnState::Interrupted);
+    assert_eq!(ended.failure_message.as_deref(), Some(reason));
+    let (status, audit) = http(
+        &router,
+        "GET",
+        &format!(
+            "/api/operator/audit-events?entity_kind=turn&entity_id={}",
+            turn.id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = audit["events"].as_array().unwrap();
+    let interrupted = events
+        .iter()
+        .find(|event| {
+            event["event_kind"] == "state_transition"
+                && event["metadata"]["to_state"] == "interrupted"
+        })
+        .expect("the audit contains the interruption");
+    assert_eq!(interrupted["metadata"]["from_state"], "processing");
+    assert_eq!(interrupted["metadata"]["reason"], reason);
+
+    let (status, audit) = http(
+        &router,
+        "GET",
+        &format!(
+            "/api/operator/audit-events?entity_kind=tool_call&entity_id={}",
+            call.id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let [event] = audit["events"].as_array().unwrap().as_slice() else {
+        panic!("expected a single settlement event for the call: {audit}");
+    };
+    assert_eq!(event["metadata"]["status"], "interrupted");
+    assert_eq!(event["metadata"]["reason"], reason);
+    assert_eq!(
+        event["metadata"]["result"],
+        swage_storage::store::INTERRUPTED_TOOL_RESULT
+    );
 }
 
 /// Proves: cancellation aborts the LLM stream, a cancelled event is sent,
@@ -1359,6 +1517,25 @@ async fn stream_cancellation_preserves_partial_response() {
         .into_iter()
         .find(|turn| turn.state == TurnState::Cancelled)
         .expect("cancelled turn");
+    let (status, audit) = http(
+        &router,
+        "GET",
+        &format!(
+            "/api/operator/audit-events?entity_kind=turn&entity_id={}",
+            cancelled_turn.id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        audit["events"].as_array().unwrap().iter().any(|event| {
+            event["event_kind"] == "state_transition"
+                && event["metadata"]["to_state"] == "cancelled"
+                && event["metadata"]["reason"] == "A cancellation request stopped the turn."
+        }),
+        "{audit}"
+    );
+
     let rounds = storage
         .list_provider_rounds_by_turn(cancelled_turn.id)
         .await
@@ -1705,14 +1882,15 @@ async fn queued_messages_reach_real_sockets_in_turn_order_and_stay_in_their_sess
 ///   tool-calls-schema, sqlite-tool-call-store,
 ///   api-tool-calls
 ///
-/// Proves: the HTTP API response for conversation detail includes a tool_calls
-/// field on assistant messages. This is the persistence half of the activity
-/// display — after a surface refresh, tool calls must be visible from the HTTP
-/// response, not just from live WebSocket events.
+/// Proves: the HTTP API response for conversation detail carries each
+/// reply's parts. This is the persistence half of the activity display —
+/// after a surface refresh, a reply's text and tool calls must be visible
+/// from the HTTP response, not just from live WebSocket events.
 ///
-/// Verifies that assistant messages always include the tool_calls field.
+/// Verifies that a text-only reply carries its parts, and no tool call
+/// among them.
 #[tokio::test(flavor = "multi_thread")]
-async fn conversation_history_includes_tool_calls_field() {
+async fn conversation_history_carries_each_replys_parts() {
     let provider = MockProvider::new(vec![
         StreamChunk::Delta {
             content: "Done.".into(),
@@ -1750,11 +1928,14 @@ async fn conversation_history_includes_tool_calls_field() {
         .find(|m| m["role"] == "assistant")
         .expect("assistant message should exist");
 
-    // Tool-dispatch tests require tool_calls on assistant messages.
-    // For a text-only response, the field should be present (empty array).
+    // A reply always says how it is drawn: a text-only reply carries its
+    // text as its one part.
+    let parts = assistant_msg["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a reply must carry its parts; got: {assistant_msg}"));
     assert!(
-        assistant_msg.get("tool_calls").is_some(),
-        "assistant messages must include tool_calls field; got: {assistant_msg}"
+        parts.iter().all(|part| part["type"] == "text"),
+        "a text-only reply carries no tool call; got: {assistant_msg}"
     );
 }
 
@@ -1881,11 +2062,15 @@ async fn tool_execution_round_trip_with_persistence() {
         .find(|m| m["role"] == "assistant")
         .expect("assistant message should exist after turn");
 
-    // Tool calls should persist in conversation history.
-    let tool_calls = assistant_msg
-        .get("tool_calls")
-        .and_then(|v| v.as_array())
-        .expect("tool_calls should be an array on assistant messages");
+    // Tool calls should persist in conversation history, among the reply's
+    // parts.
+    let tool_calls: Vec<&Value> = assistant_msg["parts"]
+        .as_array()
+        .expect("a reply must carry its parts")
+        .iter()
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| &part["call"])
+        .collect();
 
     // When tools were actually invoked, the array should contain the calls.
     // For text-only turns, it should be empty — but the field must exist.

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import { createClassComponent } from "svelte/legacy";
@@ -7,10 +8,20 @@ import { makeAgentDefinition } from "./fixtures/agent-definitions";
 
 type MountedComponent = ReturnType<typeof mount>;
 
+function configurationFacts(detail: HTMLElement) {
+  return Array.from(detail.querySelectorAll("dt"), (term) => [
+    term.textContent,
+    term.nextElementSibling?.textContent?.trim(),
+  ]);
+}
+
 describe("AgentDefinitionsPanel", () => {
   let component: MountedComponent | undefined;
+  let destroyLegacyComponent: (() => void) | undefined;
 
   afterEach(() => {
+    destroyLegacyComponent?.();
+    destroyLegacyComponent = undefined;
     if (component) unmount(component);
     component = undefined;
     document.body.replaceChildren();
@@ -25,16 +36,18 @@ describe("AgentDefinitionsPanel", () => {
     component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId: "topic-1" } });
     await tick();
 
-    expect(document.body.textContent).toContain("Loading agent definitions");
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading agents…");
     rejectRequest?.(new Error("registry unavailable"));
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
 
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain("registry unavailable");
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("registry unavailable");
+    expect(document.querySelector('[role="status"]')).toBeNull();
   });
 
   it("lists effective definitions with source labels and opens complete details", async () => {
     const topicWinner = makeAgentDefinition("shared", "topic", {
       display_name: "Primary researcher",
+      description: "Researches historical claims.",
       instructions: "Use primary sources.",
       model_id: "research/model",
       tool_permissions: { allow: ["web_search"] },
@@ -53,24 +66,36 @@ describe("AgentDefinitionsPanel", () => {
     component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId: "topic-1" } });
     await vi.waitFor(() => expect(document.body.textContent).toContain("Standard assistant"));
 
-    const sourceLabels = Array.from(document.querySelectorAll(".definition-list .source"), (label) => label.textContent);
-    expect(sourceLabels).toEqual(["Built-in default", "This topic", "Global"]);
-    expect(document.body.textContent).toContain(topicWinner.display_name);
-
-    const topicResearcher = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.includes("Primary researcher"),
+    const buttons = document.querySelectorAll<HTMLButtonElement>(
+      '[role="list"][aria-label="Effective agent definitions"] button',
     );
+    expect(buttons).toHaveLength(3);
+    const [standardAssistant, topicResearcher, sharedHelper] = buttons;
+    expect(standardAssistant).toHaveAccessibleName("Standard assistant Built in");
+    expect(topicResearcher).toHaveAccessibleName("Primary researcher This topic Researches historical claims.");
+    expect(sharedHelper).toHaveAccessibleName("Shared helper Every topic");
+    expect(standardAssistant).toHaveAttribute("aria-pressed", "true");
+    expect(topicResearcher).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelector('article[aria-label="Standard assistant configuration"]')).not.toBeNull();
+
     flushSync(() => topicResearcher?.click());
 
-    const detail = document.querySelector('[aria-label="Primary researcher configuration"]');
-    expect(detail?.textContent).toContain("Use primary sources.");
-    expect(detail?.textContent).toContain("research/model");
-    expect(detail?.textContent).toContain("web_search");
-    expect(detail?.textContent).toContain("citations, analysis");
-    expect(detail?.textContent).toContain('"required"');
-    expect(detail?.textContent).toContain("Output retries4");
-    expect(detail?.querySelector("button, input, select, textarea")).toBeNull();
-    expect(detail?.textContent).not.toContain("variant");
+    expect(standardAssistant).toHaveAttribute("aria-pressed", "false");
+    expect(topicResearcher).toHaveAttribute("aria-pressed", "true");
+    expect(document.querySelector('article[aria-label="Standard assistant configuration"]')).toBeNull();
+    const detail = document.querySelector<HTMLElement>('article[aria-label="Primary researcher configuration"]');
+    if (!detail) throw new Error("Expected the selected agent's configuration");
+    expect(configurationFacts(detail)).toEqual([
+      ["What it is for", "Researches historical claims."],
+      ["Instructions", "Use primary sources."],
+      ["Model", "research/model"],
+      ["Tool permissions", JSON.stringify({ allow: ["web_search"] }, null, 2)],
+      ["Skills", "citations, analysis"],
+      ["Output schema", JSON.stringify({ type: "object", required: ["answer"] }, null, 2)],
+      ["Output retries", "4"],
+    ]);
+    expect(detail.querySelector("button, input, select, textarea")).toBeNull();
+    expect(detail.textContent).not.toContain("variant");
   });
 
   it("renders absent optional configuration explicitly", async () => {
@@ -80,10 +105,31 @@ describe("AgentDefinitionsPanel", () => {
     component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId: "topic-1" } });
     await vi.waitFor(() => expect(document.body.textContent).toContain("Minimal"));
 
-    const detail = document.querySelector('[aria-label="Minimal configuration"]');
-    expect(detail?.textContent).toContain("Use the configured default");
-    expect(detail?.textContent).toContain("None");
-    expect(detail?.textContent?.match(/Not set/g)?.length).toBe(4);
+    const detail = document.querySelector<HTMLElement>('article[aria-label="Minimal configuration"]');
+    if (!detail) throw new Error("Expected the first agent's configuration");
+    expect(configurationFacts(detail)).toEqual([
+      ["Instructions", "None of its own"],
+      ["Model", "The default model"],
+      ["Tool permissions", "The install's own"],
+      ["Skills", "None"],
+      ["Output schema", "None"],
+      ["Output retries", "The default"],
+    ]);
+  });
+
+  it.each([
+    { topicId: "topic-1", scope: "this topic" },
+    { topicId: null, scope: "sessions without a topic" },
+  ])("explains an empty agent inventory for $scope", async ({ topicId, scope }) => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ definitions: [] }), { status: 200 }),
+    );
+    component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId } });
+    await tick();
+
+    const region = document.querySelector('section[aria-label="Agent definitions"]');
+    await vi.waitFor(() => expect(region?.textContent?.trim()).toBe(`No agents are defined for ${scope}.`));
+    expect(region?.querySelector("button, article, [role='status'], [role='alert']")).toBeNull();
   });
 
   it("lists the general scope's definitions when no topic is selected", async () => {
@@ -109,6 +155,7 @@ describe("AgentDefinitionsPanel", () => {
       target: document.body,
       props: { topicId: "topic-1" },
     });
+    destroyLegacyComponent = () => panel.$destroy();
     await vi.waitFor(() => expect(document.body.textContent).toContain("First topic agent"));
 
     panel.$set({ topicId: "topic-2" });
@@ -117,6 +164,5 @@ describe("AgentDefinitionsPanel", () => {
     expect(fetchSpy).toHaveBeenNthCalledWith(1, "/api/topics/topic-1/agent-definitions", { method: "GET" });
     expect(fetchSpy).toHaveBeenNthCalledWith(2, "/api/topics/topic-2/agent-definitions", { method: "GET" });
     expect(document.body.textContent).not.toContain("First topic agent");
-    panel.$destroy();
   });
 });

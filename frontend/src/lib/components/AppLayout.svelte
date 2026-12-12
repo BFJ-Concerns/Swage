@@ -1,41 +1,39 @@
 <!--
   The application shell.
 
-  The front door is the recent-sessions list with the session-start control
-  beneath it. Once a session is in view — selected from the list, deep-linked,
-  or about to start — the top bar carries the surfaces the session offers:
-  its conversation, its work surfaces, the shared library, the operator view,
-  and settings. The conversation is ambient: it renders beside the work
-  surfaces rather than being a place to navigate to, so moving between them
-  keeps the same channel and history.
+  A rail of places runs down the left edge: Sessions, Activity, Schedules and
+  Settings. Sessions is where work happens: every session is listed in an
+  index beside the one in view, and a session's surfaces open in a pane
+  beside its conversation, so neither is a place to navigate to. Activity and
+  Schedules span every session. Settings has its own index of pages.
 
-  A session's topic (or the general scope) is shown in the bar as context,
-  with a link to that topic's settings; it is never a gate the user passes
-  through to reach their work.
+  A session's topic (or the general scope) is context it carries, shown with
+  the session and linked to that topic's settings; it is never a gate the
+  person passes through to reach their work.
 -->
 <script lang="ts">
+  import { fieldClearing } from "../motion/hatching-field";
   import { untrack } from "svelte";
   import ConversationChannel from "./ConversationChannel.svelte";
-  import ConversationList from "./ConversationList.svelte";
   import HostSandboxNotice from "./HostSandboxNotice.svelte";
-  import OperatorDashboard from "./OperatorDashboard.svelte";
+  import Icon, { type IconName } from "./Icon.svelte";
+  import ActivityPage from "./ActivityPage.svelte";
+  import SessionIndex from "./SessionIndex.svelte";
+  import SettingsIndex from "./SettingsIndex.svelte";
   import SurfacesPane from "./SurfacesPane.svelte";
   import SurfaceLibrary from "./SurfaceLibrary.svelte";
   import SettingsPage from "./SettingsPage.svelte";
+  import SchedulesPage from "./SchedulesPage.svelte";
   import WorkflowRunView from "./WorkflowRunView.svelte";
-  import RecentSessions from "./RecentSessions.svelte";
-  import SessionStart from "./SessionStart.svelte";
   import TopicSettingsPage from "./TopicSettingsPage.svelte";
-  import ThemeToggle from "./ThemeToggle.svelte";
   import WorkflowRunDetail from "./WorkflowRunDetail.svelte";
   import { openSharedWorkSurfaceChannel } from "../api/work-surface";
   import { ApiError } from "../api/error";
   import { fetchWorkflowRun } from "../api/workflow-runs";
   import { conversationThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
-  import type { Route, SettingsTab } from "../router";
+  import type { Route } from "../router";
   import type { DesktopRuntimeInfo } from "../runtime";
-  import type { ThemeMode } from "../theme";
   import type { ConnectionStore } from "../stores/connection";
   import type { ConversationStore } from "../stores/conversations";
   import type { TopicStore } from "../stores/topics";
@@ -44,7 +42,7 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
 
-  type Surface = "conversation" | "operator" | "surfaces";
+  type PlaceId = "sessions" | "activity" | "schedules" | "settings";
 
   interface Props {
     conversationStore: ConversationStore;
@@ -55,22 +53,19 @@
     // the first message creates it. Null when no start is pending.
     pendingStart?: { topicId: string | null; agentId: string | null } | null;
     onStartSession?: (choice: { topicId: string | null; agentId: string | null }) => void;
-    onCreateTopic?: (name: string) => Promise<void>;
-    // The definitions offered for the scope chosen on the front door; the
-    // parent reloads them when that choice changes.
-    startAgentDefinitions?: EffectiveAgentDefinitionResponse[];
-    onStartScopeChange?: (topicId: string | null) => void;
-    // Leave the open session and return to the recent-sessions list.
-    onOpenSessions?: () => void;
+    // Creates a topic and returns its id.
+    onCreateTopic?: (name: string) => Promise<string>;
     onRetry: () => void;
-    activeSurface: Surface;
+    // Whether the session's surfaces are open beside its conversation.
+    surfacesOpen?: boolean;
+    onSetSurfacesOpen?: (open: boolean) => void;
     surfacesStore?: SurfacesStore;
-    onSelectSurface: (next: Surface) => void;
     desktopRuntime?: DesktopRuntimeInfo | null;
-    themeMode?: ThemeMode;
     displayPreferences?: DisplayPreferences;
-    onSelectTheme?: (mode: ThemeMode) => void;
     modelOptions?: string[];
+    /** The name each model's listing gives it, by catalogue key. */
+    modelNames?: Record<string, string>;
+    switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
     defaultModelId?: string | null;
@@ -90,18 +85,15 @@
     pendingStart = null,
     onStartSession,
     onCreateTopic,
-    startAgentDefinitions = [],
-    onStartScopeChange,
-    onOpenSessions,
     onRetry,
-    activeSurface,
+    surfacesOpen = false,
+    onSetSurfacesOpen,
     surfacesStore,
-    onSelectSurface,
     desktopRuntime,
-    themeMode = "system",
     displayPreferences,
-    onSelectTheme,
     modelOptions = [],
+    modelNames = {},
+    switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
     defaultModelId = null,
@@ -113,16 +105,19 @@
     onNewConversation,
   }: Props = $props();
 
+  const PLACES: readonly { id: Exclude<PlaceId, "settings">; label: string; icon: IconName }[] = [
+    { id: "sessions", label: "Sessions", icon: "sessions" },
+    { id: "activity", label: "Activity", icon: "activity" },
+    { id: "schedules", label: "Schedules", icon: "schedules" },
+  ];
+
   const currentTopic = $derived(topicStore?.currentTopic ?? null);
+  const topics = $derived(topicStore?.topics ?? []);
   const activeConversation = $derived(conversationStore.activeConversation);
-  // A session is in view when one is selected or about to start; only with
-  // neither does the front door own the body.
-  const inScope = $derived(activeConversation !== null || pendingStart !== null);
-  const scopeName = $derived(currentTopic?.name ?? "General");
 
   // The agent the composer starts the next session under. Seeded from the
-  // front door's choice, and reset when the scope changes so an agent from
-  // another scope never lingers.
+  // pending start, and reset when the scope changes so an agent from another
+  // scope never lingers.
   let selectedAgentId = $state(untrack(() => pendingStart?.agentId ?? ""));
   let selectedAgentTopicId = $state<string | null | undefined>(undefined);
   $effect(() => {
@@ -140,19 +135,12 @@
     }
   });
   // A new pending start (not the one seeded above) brings its own agent
-  // choice; the user's later change in the composer is left alone.
+  // choice; the person's later change in the composer is left alone.
   let seededStart = untrack(() => pendingStart);
   $effect(() => {
     if (pendingStart === seededStart) return;
     seededStart = pendingStart;
     if (pendingStart) selectedAgentId = pendingStart.agentId ?? "";
-  });
-
-  // The scope chosen on the front door, bound into the start control so its
-  // agent list follows the choice.
-  let startTopicId = $state("");
-  $effect(() => {
-    onStartScopeChange?.(startTopicId || null);
   });
 
   const workflowRunId = $derived(route?.workflowRunId ?? null);
@@ -218,14 +206,8 @@
       channel.close();
     };
   });
+
   const settingsTab = $derived(route?.settingsTab ?? null);
-  // Every install settings page, in the order the navigation lists them.
-  const SETTINGS_PAGES: readonly (readonly [SettingsTab, string])[] = [
-    ["providers", "Providers"], ["generation", "Generation"], ["agents", "Agents"], ["commands", "Commands"],
-    ["skills", "Skills"], ["security", "Security"], ["automation", "Automation"], ["voice", "Voice"],
-    ["channels", "Channels"], ["memory", "Memory"], ["plugins", "Plugins"], ["turn-graph", "Turn graph"],
-    ["devices", "Devices"], ["recovery", "Recovery"], ["display", "Display"], ["account", "Account"],
-  ];
   const settingsTopicSlug = $derived(route?.settingsTopicSlug ?? null);
   const settingsTopicTab = $derived(route?.settingsTopicTab ?? null);
   const settingsMode = $derived(settingsTab !== null || settingsTopicSlug !== null);
@@ -233,294 +215,527 @@
   const libraryMode = $derived(route?.library ?? false);
   const settingsTopic = $derived(
     settingsTopicSlug
-      ? (topicStore?.topics ?? []).find((topic) => topic.slug === settingsTopicSlug) ?? null
+      ? topics.find((topic) => topic.slug === settingsTopicSlug) ?? null
       : null,
   );
+  const place = $derived<PlaceId>(settingsMode ? "settings" : route?.place ?? "sessions");
 
   // The surface the URL names, if any: the pane opens it and keeps the
-  // address in step when the user opens another.
+  // address in step when the person opens another.
   const routedSurfaceId = $derived(route?.surfaceId ?? null);
   const openingConversation = $derived(
     Boolean(route?.conversationId && route.conversationId !== activeConversation?.id),
   );
+  const showSurfaces = $derived(
+    place === "sessions" && surfacesOpen && Boolean(activeConversation) && !workflowRunId && !libraryMode && !openingConversation,
+  );
 
-  function returnToThread(): void {
-    if (activeConversation) openSurfaceRoute(null);
-    else onNavigate?.("/");
+  // On a narrow window the index is a drawer over the page.
+  let indexOpen = $state(false);
+  $effect(() => {
+    // Arriving anywhere closes the drawer: the person chose where to go.
+    void route?.path;
+    indexOpen = false;
+  });
+
+  /** The address of the session in view, or of a new one. */
+  function sessionPath(surfaceId: string | null = null): string {
+    return activeConversation
+      ? conversationThreadPath(activeConversation.id, conversationStore.activeThreadId ?? null, surfaceId)
+      : "/";
   }
 
-  function selectSurface(next: Surface): void {
-    if (workflowRunId || libraryMode || settingsMode) {
-      returnToThread();
-    }
-    onSelectSurface(next);
+  function goToPlace(next: PlaceId): void {
+    if (next === "settings") onNavigate?.("/settings/providers");
+    else if (next === "sessions") onNavigate?.(sessionPath());
+    else onNavigate?.(`/${next}`);
   }
 
   function openSurfaceRoute(surfaceId: string | null): void {
-    if (!activeConversation) return;
-    onNavigate?.(conversationThreadPath(
-      activeConversation.id, conversationStore.activeThreadId ?? null, surfaceId,
-    ));
-  }
-
-  function openLibrary(): void {
-    onNavigate?.("/library");
+    if (activeConversation) onNavigate?.(sessionPath(surfaceId));
   }
 
   function openTopicSettings(): void {
-    if (!currentTopic) return;
-    onNavigate?.(`/settings/topic/${encodeURIComponent(currentTopic.slug)}/overview`);
+    if (currentTopic) onNavigate?.(`/settings/topic/${encodeURIComponent(currentTopic.slug)}/overview`);
   }
 
-  function isSurfaceActive(surface: Surface): boolean {
-    return !settingsMode && !libraryMode && !workflowRunId && activeSurface === surface;
+  /** Starts a new session in the topic the person chose for it. */
+  function chooseDraftTopic(topicId: string | null): void {
+    onStartSession?.({ topicId, agentId: null });
+  }
+
+  async function createTopicForDraft(name: string): Promise<void> {
+    if (!onCreateTopic) return;
+    chooseDraftTopic(await onCreateTopic(name));
+  }
+
+  async function createTopicInSettings(name: string): Promise<void> {
+    if (!onCreateTopic) return;
+    const id = await onCreateTopic(name);
+    const created = (topicStore?.topics ?? []).find((topic) => topic.id === id);
+    if (created) onNavigate?.(`/settings/topic/${encodeURIComponent(created.slug)}/overview`);
   }
 </script>
 
-<div class="app-layout">
-<HostSandboxNotice />
-{#if inScope || settingsMode}
-  <header class="topbar">
-    <button type="button" class="sessions-btn" onclick={() => onOpenSessions?.()}>All sessions</button>
-    {#if !openingConversation}
-      <span class="scope" aria-label="Session scope">
-        {#if currentTopic}<span class="scope-label">Topic</span>{/if}
-        {#if currentTopic}
-          <button type="button" class="scope-name" onclick={openTopicSettings} title="Topic settings">{scopeName}</button>
-        {:else}
-          <span class="scope-name">{scopeName}</span>
+<div class="shell" class:has-index={place === "sessions" || place === "settings"} class:has-surfaces={showSurfaces} class:index-open={indexOpen}>
+  <a class="skip-link" href="#main">Skip to the main content</a>
+
+  <nav class="spine" aria-label="Places">
+    <svg class="brand" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+      <path d="M2 2h7a4 4 0 008 0h7v9l-3.5 2.5L24 16v8H2z" />
+      <path class="brand-mark" d="M7 18.5h7" stroke-width="2" />
+    </svg>
+    <ul class="places">
+      {#each PLACES as entry (entry.id)}
+        <li>
+          <button
+            type="button"
+            class="place pressable"
+            aria-current={place === entry.id ? "page" : undefined}
+            onclick={() => goToPlace(entry.id)}
+          >
+            <Icon name={entry.icon} size={1.0625} />
+            <span>{entry.label}</span>
+          </button>
+        </li>
+      {/each}
+    </ul>
+    <ul class="places foot">
+      <li>
+        <button
+          type="button"
+          class="place pressable"
+          aria-current={place === "settings" ? "page" : undefined}
+          onclick={() => goToPlace("settings")}
+        >
+          <Icon name="settings" size={1.0625} />
+          <span>Settings</span>
+        </button>
+      </li>
+    </ul>
+    {#if desktopRuntime}
+      <p class="runtime" title={desktopRuntime.managedGateway ? "This app started the gateway and stops it on exit." : "This app is connected to a gateway started elsewhere."}>
+        {desktopRuntime.managedGateway ? "Own gateway" : "Remote gateway"}
+      </p>
+    {/if}
+  </nav>
+
+  {#if place === "sessions"}
+    <aside class="index">
+      <SessionIndex
+        {topics}
+        activeSessionId={activeConversation?.id ?? null}
+        onNewSession={() => onNewConversation?.()}
+        onSelectSession={(id) => void conversationStore.selectConversation(id)}
+        onOpenWorkflowRun={(id) => onNavigate?.(`/workflow-runs/${encodeURIComponent(id)}`)}
+      />
+    </aside>
+  {:else if place === "settings"}
+    <aside class="index">
+      <SettingsIndex
+        tab={settingsTab}
+        {topics}
+        topicSlug={settingsTopicSlug}
+        {onNavigate}
+        onCreateTopic={onCreateTopic ? createTopicInSettings : undefined}
+      />
+    </aside>
+  {/if}
+  {#if indexOpen}
+    <button type="button" class="index-scrim" aria-label="Close the list" onclick={() => (indexOpen = false)}></button>
+  {/if}
+
+  <div class="page" id="main" tabindex="-1">
+    {#if place === "sessions" || place === "settings"}
+      <div class="narrow-bar">
+        <button type="button" class="btn quiet small" aria-expanded={indexOpen} onclick={() => (indexOpen = !indexOpen)}>
+          <Icon name="menu" /><span>{place === "sessions" ? "Session list" : "Settings pages"}</span>
+        </button>
+      </div>
+    {/if}
+    <HostSandboxNotice />
+
+    {#if settingsMode || retainSettingsDraft}
+      <!-- A settings draft that failed to save outlives the page that held it, so its notice can still be shown. -->
+      <div class:settings-body={settingsMode} class:reading-band={settingsMode} use:fieldClearing>
+        {#if settingsTab || retainSettingsDraft}
+          <SettingsPage
+            active={settingsTab !== null}
+            bind:retainDraft={retainSettingsDraft}
+            tab={settingsTab ?? undefined}
+            topicId={currentTopic?.id ?? null}
+            {topics}
+            memoryPage={route?.settingsMemoryPage ?? null}
+            provider={route?.settingsProvider ?? null}
+            {settingsRevision}
+            {onSettingsSaved}
+            {onNavigate}
+          />
         {/if}
-      </span>
+        {#if settingsTopicSlug}
+          <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} onTopicsChanged={() => topicStore?.loadTopics()} />
+        {/if}
+      </div>
     {/if}
-    <nav aria-label="Surface">
-      <button aria-pressed={isSurfaceActive("conversation")} class:active={isSurfaceActive("conversation")} onclick={() => selectSurface("conversation")}>Conversation</button>
-      <button aria-pressed={isSurfaceActive("surfaces")} class:active={isSurfaceActive("surfaces")} onclick={() => selectSurface("surfaces")}>Surfaces</button>
-      <button aria-pressed={libraryMode} class:active={libraryMode} onclick={openLibrary}>Library</button>
-      <button aria-pressed={isSurfaceActive("operator")} class:active={isSurfaceActive("operator")} onclick={() => selectSurface("operator")}>Operator</button>
-      <button aria-pressed={settingsMode} class:active={settingsMode} onclick={() => onNavigate?.("/settings/providers")}>Settings</button>
-    </nav>
-    <span class="topbar-end">
-      {#if desktopRuntime}<span class="runtime">{desktopRuntime.managedGateway ? "MANAGED" : "REMOTE"}</span>{/if}
-      {#if onSelectTheme}<ThemeToggle mode={themeMode} onSelect={onSelectTheme} />{/if}
-    </span>
-  </header>
-{/if}
 
-{#if settingsMode || retainSettingsDraft}
-  <!-- The settings window chrome lives here; the surfaces own their content only. -->
-  <div class:settings-window={settingsMode}>
-    {#if settingsMode}
-      <header class="settings-chrome">
-        <h2>Settings</h2>
-        <nav aria-label="Settings sections">
-          {#each SETTINGS_PAGES as [page, label] (page)}
-            <button class:active={settingsTab === page} onclick={() => onNavigate?.(`/settings/${page}`)}>{label}</button>
-          {/each}
-          {#each topicStore?.topics ?? [] as topic (topic.id)}
-            <button
-              class="topic-tab"
-              class:active={settingsTopicSlug === topic.slug}
-              onclick={() => onNavigate?.(`/settings/topic/${encodeURIComponent(topic.slug)}/overview`)}
-            >
-              {topic.name}
-            </button>
-          {/each}
-        </nav>
-        <button class="close" onclick={returnToThread} aria-label="Close settings">×</button>
-      </header>
-    {/if}
-    <div class:settings-body={settingsMode}>
-      {#if settingsTab || retainSettingsDraft}
-        <SettingsPage
-          active={settingsTab !== null}
-          bind:retainDraft={retainSettingsDraft}
-          tab={settingsTab ?? undefined}
-          topicId={currentTopic?.id ?? null}
-          topics={topicStore?.topics ?? []}
-          memoryPage={route?.settingsMemoryPage ?? null}
-          provider={route?.settingsProvider ?? null}
-          {settingsRevision}
-          {onSettingsSaved}
-          {onNavigate}
-        />
-      {/if}
-      {#if settingsTopicSlug}
-        <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} onTopicsChanged={() => topicStore?.loadTopics()} />
-      {/if}
-    </div>
-  </div>
-{/if}
-
-{#if !settingsMode}
-{#if workflowRunId}
-  <!-- A run addressed directly by URL owns the body: its terminal account
-       and detailed journal are the complete record of the visit. -->
-  <main class="workflow-run">
-    {#if !inScope}
-      <button type="button" class="back-btn" onclick={() => onNavigate?.("/")}>All sessions</button>
-    {/if}
-    <WorkflowRunView
-      {onNavigate}
-      detail={workflowRunDetail}
-      loadState={workflowRunLoadState}
-      errorMessage={workflowRunError}
-    />
-    <WorkflowRunDetail
-      {onNavigate}
-      detail={workflowRunDetail}
-      loadState={workflowRunLoadState}
-      errorMessage={workflowRunError}
-    />
-  </main>
-{:else if libraryMode}
-  <!-- The shared library's catalogue: what is saved, described and tagged,
-       reachable from any session or from the front door. -->
-  <main class="library">
-    {#if !inScope}
-      <button type="button" class="back-btn" onclick={() => onNavigate?.("/")}>All sessions</button>
-    {/if}
-    {#if surfacesStore}
-      <SurfaceLibrary
-        store={surfacesStore}
-        sessionId={activeConversation?.id ?? null}
-        topics={topicStore?.topics ?? []}
-        onClose={returnToThread}
-        onSurfaceAdded={(surfaceId) => {
-          onSelectSurface("surfaces");
-          openSurfaceRoute(surfaceId);
-        }}
-      />
-    {/if}
-  </main>
-{:else if openingConversation}
-  <main class="opening-session"><p role="status">Opening conversation…</p></main>
-{:else if !inScope}
-  <!--
-    The front door: the control that starts a new session — with a topic, or
-    without — then every scope's recent sessions, so a growing list never
-    pushes the start control down the page.
-  -->
-  <main class="landing">
-    <div class="landing-bar">
-      <button type="button" onclick={openLibrary}>Library</button>
-      <button type="button" onclick={() => onNavigate?.("/settings/providers")}>Settings</button>
-      {#if onSelectTheme}<ThemeToggle mode={themeMode} onSelect={onSelectTheme} />{/if}
-    </div>
-    <div class="landing-start">
-      <SessionStart
-        topics={topicStore?.topics ?? []}
-        agentDefinitions={startAgentDefinitions}
-        bind:selectedTopicId={startTopicId}
-        onStart={(choice) => onStartSession?.(choice)}
-        {onCreateTopic}
-      />
-    </div>
-    <RecentSessions
-      topics={topicStore?.topics ?? []}
-      onSelectSession={(id) => void conversationStore.selectConversation(id)}
-      onOpenWorkflowRun={(id) => onNavigate?.(`/workflow-runs/${encodeURIComponent(id)}`)}
-    />
-  </main>
-{:else if activeSurface === "operator"}
-  <main class="operator"><OperatorDashboard {onNavigate} /></main>
-{:else if activeSurface === "surfaces"}
-  <!--
-    The work surface carries the control channel: the same channel markup and
-    the same store instances as the conversation surface, so moving between
-    surfaces keeps the conversation running rather than leaving it behind.
-  -->
-  <main class="surfaces-surface">
-    <div class="work">
-      {#if surfacesStore && activeConversation}
-        <SurfacesPane
-          store={surfacesStore}
-          sessionId={activeConversation.id}
-          {routedSurfaceId}
-          onOpenSurface={openSurfaceRoute}
-          onOpenLibrary={openLibrary}
-        />
+    {#if place === "activity"}
+      <main class="scroll-page reading-band" use:fieldClearing><ActivityPage {onNavigate} /></main>
+    {:else if place === "schedules"}
+      <main class="scroll-page reading-band" use:fieldClearing><SchedulesPage topicId={currentTopic?.id ?? null} {topics} {onNavigate} /></main>
+    {:else if place === "sessions"}
+      {#if workflowRunId}
+        <!-- A run addressed directly by URL owns the page: its account and
+             its journal are the complete record of the visit. -->
+        <main class="scroll-page reading-band workflow-run" use:fieldClearing>
+          <WorkflowRunView
+            {onNavigate}
+            detail={workflowRunDetail}
+            loadState={workflowRunLoadState}
+            errorMessage={workflowRunError}
+          />
+          <WorkflowRunDetail
+            {onNavigate}
+            detail={workflowRunDetail}
+            loadState={workflowRunLoadState}
+            errorMessage={workflowRunError}
+          />
+        </main>
+      {:else if libraryMode}
+        <!-- The shared library's catalogue: what is saved, described and
+             tagged, reached from a session's surfaces. -->
+        <main class="scroll-page reading-band" use:fieldClearing>
+          {#if surfacesStore}
+            <SurfaceLibrary
+              store={surfacesStore}
+              sessionId={activeConversation?.id ?? null}
+              {topics}
+              onClose={() => onNavigate?.(sessionPath())}
+              onSurfaceAdded={(surfaceId) => {
+                onSetSurfacesOpen?.(true);
+                openSurfaceRoute(surfaceId);
+              }}
+            />
+          {/if}
+        </main>
+      {:else if openingConversation}
+        <main class="opening"><p role="status">Opening the conversation…</p></main>
       {:else}
-        <p class="no-session">Surfaces belong to a session: send the first message to start one, then its surfaces open here.</p>
+        <main class="conversation reading-band" use:fieldClearing>
+          <ConversationChannel
+            {conversationStore}
+            {connectionStore}
+            {streamingStore}
+            {onRetry}
+            {displayPreferences}
+            {modelOptions}
+            {modelNames}
+            {switchedOffModels}
+            {modelCatalogueReady}
+            {topicConfigurationError}
+            {defaultModelId}
+            {agentDefinitions}
+            bind:selectedAgentId
+            {onNavigate}
+            {topics}
+            {currentTopic}
+            onChooseDraftTopic={chooseDraftTopic}
+            onCreateTopic={onCreateTopic ? createTopicForDraft : undefined}
+            onOpenTopicSettings={openTopicSettings}
+            {surfacesOpen}
+            onSetSurfacesOpen={surfacesStore ? onSetSurfacesOpen : undefined}
+            surfaces={surfacesStore?.surfaces ?? []}
+          />
+        </main>
       {/if}
-    </div>
-    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
-  </main>
-{:else}
-  <main class="conversation">
-    <aside><ConversationList store={conversationStore} {onNewConversation} /></aside>
-    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
-  </main>
-{/if}
-{/if}
+    {/if}
+  </div>
+
+  {#if showSurfaces && surfacesStore && activeConversation}
+    <!-- The session's surfaces sit beside its conversation, so working on
+         one never leaves the other behind. -->
+    <aside class="surfaces" aria-label="Surfaces">
+      <SurfacesPane
+        store={surfacesStore}
+        sessionId={activeConversation.id}
+        {routedSurfaceId}
+        onOpenSurface={openSurfaceRoute}
+        onOpenLibrary={() => onNavigate?.("/library")}
+        onClose={() => onSetSurfacesOpen?.(false)}
+      />
+    </aside>
+  {/if}
 </div>
 
 <style>
-  .app-layout { height: 100%; display: flex; flex-direction: column; overflow: auto; }
-  .topbar {
-    display: flex;
-    flex: none;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem 1rem;
-    padding: .75rem;
-    border-bottom: 1px solid var(--ink);
+  .shell {
+    /* Above the background field, which is drawn behind every pane. */
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: 4rem minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    height: 100%;
   }
-  .topbar-end { display: flex; align-items: center; gap: 1rem; margin-left: auto; }
-  .runtime { font-family: var(--font-mono); font-size: var(--font-label-sm); letter-spacing: 0.12em; color: var(--ink-soft); }
-  .scope {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 0.4rem;
-    font-family: var(--font-mono);
-    font-size: var(--font-label-sm);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-    min-width: 0;
-  }
-  .scope-name { color: var(--ink); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 14rem; }
-  button.scope-name { background: none; border: none; padding: 0; font: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; text-decoration: underline dotted; }
-  button.scope-name:hover { color: var(--ink-orange); }
-  .landing { height: 100vh; overflow: auto; display: flex; flex-direction: column; gap: 24px; padding-bottom: 40px; }
-  .landing-bar { display: flex; justify-content: flex-end; align-items: center; gap: .75rem; margin: .75rem .75rem 0; }
-  .landing-start { padding: 0 40px; }
-  .library { height: 100vh; overflow: auto; }
-  .back-btn { margin: .75rem; }
-  nav { display: flex; gap: .5rem; flex-wrap: wrap; }
-  .settings-window { height: calc(100vh - 4rem); display: flex; flex-direction: column; overflow: hidden; }
-  .settings-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
-  .settings-chrome { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; padding: .75rem; border-bottom: 1px solid var(--ink); }
-  .settings-chrome h2 { margin: 0; font-size: 1rem; }
-  /* However many topics there are, the navigation scrolls within a third of
-     the window and the page body keeps the rest. */
-  .settings-chrome nav { max-height: 33vh; overflow-y: auto; }
-  .settings-chrome .topic-tab { border-left: 1px dotted var(--rule-soft); padding-left: .5rem; }
-  .settings-chrome .topic-tab ~ .topic-tab { border-left: none; padding-left: 0; }
-  button.active { font-weight: bold; }
-  .conversation { grid-template-columns: minmax(16rem, 25%) minmax(0, 1fr); }
-  .conversation, .surfaces-surface { display: grid; flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); }
-  .conversation aside { overflow: auto; border-right: 1px solid var(--ink); }
-  /* The work takes the wide column; its docked conversation stays available. */
-  .surfaces-surface { grid-template-columns: minmax(0, 1fr) minmax(20rem, 33%); }
-  .surfaces-surface .work { min-width: 0; overflow: auto; border-right: 1px solid var(--ink); }
-  .opening-session { padding: 1rem; }
-  .no-session { padding: 1rem; color: var(--ink-soft); }
-  .operator { min-width: 0; overflow: auto; }
 
-  /* Phone-sized viewports: the bar wraps onto lines rather than clipping at
-     the right edge, and the two-column surfaces stack so every pane and
-     every control stays reachable. */
-  @media (max-width: 720px) {
-    .topbar { padding: .5rem; }
-    .topbar-end { margin-left: 0; width: 100%; justify-content: space-between; }
-    .scope-name { max-width: 9rem; }
-    .landing-start { padding: 0 16px; }
-    .conversation,
-    .surfaces-surface {
-      grid-template-columns: 1fr;
-      grid-template-rows: auto minmax(0, 1fr);
+  .shell.has-index {
+    grid-template-columns: 4rem 17rem minmax(0, 1fr);
+  }
+
+  .shell.has-index.has-surfaces {
+    grid-template-columns: 4rem 17rem minmax(22rem, 1fr) minmax(24rem, 42%);
+  }
+
+  .skip-link {
+    position: absolute;
+    left: var(--space-3);
+    top: -4rem;
+    z-index: 200;
+    padding: var(--space-2) var(--space-3);
+    border: var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+  }
+
+  .skip-link:focus {
+    top: var(--space-3);
+  }
+
+  /* ---- The spine: places in the product ------------------------------------- */
+
+  .spine {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--space-4);
+    padding: var(--space-3) 0;
+    border-right: var(--border);
+    /* The spine is labels from top to bottom, so it is solid. */
+    background: var(--ground);
+    min-height: 0;
+  }
+
+  .brand {
+    width: 1.625rem;
+    height: 1.625rem;
+    flex: none;
+    color: var(--ink);
+  }
+
+  .brand-mark {
+    stroke: var(--accent);
+  }
+
+  .places {
+    display: grid;
+    width: 100%;
+    list-style: none;
+  }
+
+  .places.foot {
+    margin-top: auto;
+  }
+
+  .place {
+    display: grid;
+    justify-items: center;
+    gap: 0.3rem;
+    width: 100%;
+    padding: 0.6rem 0;
+    color: var(--ink-mute);
+    transition: color 0.2s, background 0.2s;
+  }
+
+  .place span {
+    font-size: var(--font-label-sm);
+    line-height: 1;
+  }
+
+  .place:hover {
+    color: var(--ink);
+  }
+
+  .place[aria-current="page"] {
+    color: var(--ink);
+    background: var(--surface-3);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .runtime {
+    padding: 0 0.25rem;
+    font-size: var(--font-label-sm);
+    line-height: 1.2;
+    text-align: center;
+    color: var(--ink-mute);
+  }
+
+  /* ---- The index: sessions, or the pages of Settings ------------------------ */
+
+  .index {
+    min-height: 0;
+    border-right: var(--border);
+  }
+
+  .index-scrim {
+    display: none;
+  }
+
+  /* ---- The page -------------------------------------------------------------- */
+
+  .page {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    /* Outside a page's band of solid ground the background field shows. */
+  }
+
+  .page:focus {
+    outline: none;
+  }
+
+  .narrow-bar {
+    display: none;
+  }
+
+  .settings-body {
+    --band: 60rem;
+  }
+
+  .scroll-page {
+    --band: 72rem;
+  }
+
+  .settings-body,
+  .scroll-page {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .conversation {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .opening {
+    padding: var(--space-6);
+    color: var(--ink-mute);
+  }
+
+  .surfaces {
+    min-width: 0;
+    min-height: 0;
+    border-left: var(--border);
+    background: var(--ground);
+    overflow: hidden;
+  }
+
+  /* A window too narrow for three columns stacks the surfaces under the conversation. */
+  @media (max-width: 1180px) {
+    .shell.has-index.has-surfaces {
+      grid-template-columns: 4rem 17rem minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
     }
-    .conversation aside,
-    .surfaces-surface .work { border-right: none; border-bottom: 1px solid var(--ink); max-height: 24dvh; }
+
+    .shell.has-surfaces .spine,
+    .shell.has-surfaces .index {
+      grid-row: 1 / span 2;
+    }
+
+    .surfaces {
+      grid-column: 3;
+      border-left: none;
+      border-top: var(--border);
+    }
+  }
+
+  /* Narrower still: the index becomes a drawer, and the spine a bar along the bottom. */
+  @media (max-width: 860px) {
+    .shell,
+    .shell.has-index,
+    .shell.has-index.has-surfaces {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr) auto;
+    }
+
+    .shell.has-surfaces {
+      grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) auto;
+    }
+
+    .spine,
+    .shell.has-surfaces .spine {
+      grid-row: -2;
+      grid-column: 1;
+      flex-direction: row;
+      justify-content: center;
+      gap: 0;
+      padding: 0;
+      border-right: none;
+      border-top: var(--border);
+    }
+
+    .brand,
+    .runtime {
+      display: none;
+    }
+
+    .places,
+    .places.foot {
+      display: flex;
+      width: auto;
+      margin: 0;
+    }
+
+    .place {
+      width: 4.75rem;
+    }
+
+    .place[aria-current="page"] {
+      box-shadow: inset 0 2px 0 var(--accent);
+    }
+
+    .index,
+    .shell.has-surfaces .index {
+      position: fixed;
+      inset: 0 auto 3.25rem 0;
+      z-index: 60;
+      width: min(20rem, 86vw);
+      translate: -105% 0;
+      background: var(--ground);
+      transition: translate 0.25s var(--ease-out);
+      visibility: hidden;
+    }
+
+    .index-open .index {
+      translate: 0 0;
+      visibility: visible;
+    }
+
+    .index-scrim {
+      display: block;
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: var(--scrim);
+    }
+
+    .narrow-bar {
+      display: flex;
+      padding: var(--space-2) var(--space-3);
+      border-bottom: var(--rule);
+      background: var(--ground);
+    }
+
+    .page {
+      grid-row: 1;
+    }
+
+    .surfaces {
+      grid-column: 1;
+      grid-row: 2;
+    }
   }
 </style>

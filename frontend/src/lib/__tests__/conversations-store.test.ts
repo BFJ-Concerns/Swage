@@ -106,6 +106,26 @@ describe("loadConversations", () => {
     ]);
   });
 
+  it("updates the open conversation when the gateway records its first model", async () => {
+    const store = createConversationStore();
+    const detail = {
+      ...makeDetail("conv-1"),
+      messages: [{ role: "user" as const, content: "First turn", timestamp: "2026-01-01T00:00:01Z" }],
+    };
+    vi.mocked(api.listConversations).mockResolvedValueOnce([makeSummary(detail.id)]);
+    vi.mocked(api.getConversation).mockResolvedValueOnce(detail);
+    await store.loadConversations("proj-1");
+    await store.selectConversation(detail.id);
+
+    vi.mocked(api.listConversations).mockResolvedValueOnce([
+      { ...makeSummary(detail.id), selected_model_id: "first-model" },
+    ]);
+    await store.refreshConversations!();
+
+    expect(store.activeConversation?.selected_model_id).toBe("first-model");
+    expect(store.activeConversation?.messages).toEqual(detail.messages);
+  });
+
   it("sets isLoading true during fetch and false after", async () => {
     const store = createConversationStore();
     let loadingDuringFetch = false;
@@ -457,7 +477,7 @@ describe("durable local updates", () => {
         content: "Summarise the inbox.",
         timestamp: "2026-01-01T00:05:00Z",
         turn_state: "pending",
-        tool_calls: [],
+        parts: [{ type: "text", text: "Summarise the inbox." }],
       },
       "conv-1",
     );
@@ -490,7 +510,7 @@ describe("durable local updates", () => {
         origin: "user",
         content: "Summarise the inbox. [rewritten]",
         submitted_content: original.content,
-        tool_calls: [],
+        parts: [{ type: "text", text: "Summarise the inbox. [rewritten]" }],
       }, "conv-1");
 
       expect(store.activeConversation!.messages).toMatchObject([{
@@ -578,7 +598,7 @@ describe("durable local updates", () => {
         content: "Delegated agent worker completed: done.",
         timestamp: "2026-01-01T00:09:00Z",
         turn_state: null,
-        tool_calls: [],
+        parts: [{ type: "text", text: "Delegated agent worker completed: done." }],
       },
       "conv-2",
     );
@@ -602,7 +622,7 @@ describe("durable local updates", () => {
     store.appendRecordedMessage({
       id: "refusal-notice", position: 0, thread_id: "thread-1", turn_id: "refused-turn",
       role: "user", origin: "platform", content: "The model refused this request.",
-      timestamp: "2026-01-01T00:01:00Z", turn_state: "refused", tool_calls: [],
+      timestamp: "2026-01-01T00:01:00Z", turn_state: "refused", parts: [{ type: "text", text: "The model refused this request." }],
     }, "conv-1");
 
     expect(store.activeConversation!.messages.at(-1)?.id).toBe("refusal-notice");
@@ -627,8 +647,9 @@ describe("durable local updates", () => {
       timestamp: "2026-01-01T00:01:00Z",
       turn_state: "completed",
       turn_id: "turn-1",
-      tool_calls: [
-        {
+      parts: [{
+        type: "tool_call",
+        call: {
           call_id: "call-1",
           tool: "file_read",
           arguments: {},
@@ -638,12 +659,12 @@ describe("durable local updates", () => {
           truncated: false,
           total_bytes: 8,
         },
-      ],
+      }],
     });
 
     expect(store.activeConversation!.messages.at(-1)).toMatchObject({
       content: "",
-      tool_calls: [expect.objectContaining({ call_id: "call-1" })],
+      parts: [{ type: "tool_call", call: expect.objectContaining({ call_id: "call-1" }) }],
     });
     expect(store.conversations).toEqual([
       makeSummary("conv-2", "2026-01-01T00:00:30Z"),
@@ -955,12 +976,12 @@ describe("threads and branches", () => {
       const request = {
         id: "branch-request", thread_id: "branch-3", turn_id: "turn-3", position: 1,
         role: "user" as const, origin: "user" as const, content: "A fresh request",
-        timestamp: "2026-01-01T00:00:03Z", turn_state: "completed" as const, tool_calls: [],
+        timestamp: "2026-01-01T00:00:03Z", turn_state: "completed" as const, parts: [{ type: "text" as const, text: "A fresh request" }],
       };
       const reply = {
         id: "branch-reply", thread_id: "branch-3", turn_id: "turn-3", position: 2,
         role: "assistant" as const, origin: "assistant" as const, content: "A fresh reply",
-        timestamp: "2026-01-01T00:00:04Z", turn_state: "completed" as const, tool_calls: [],
+        timestamp: "2026-01-01T00:00:04Z", turn_state: "completed" as const, parts: [{ type: "text" as const, text: "A fresh reply" }],
       };
       const response = Promise.withResolvers<Awaited<ReturnType<typeof api.getThread>>>();
       vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
@@ -1156,6 +1177,25 @@ describe("live transcript settlement", () => {
 });
 
 describe("queued thread replies", () => {
+  it("returns a restored input ahead of later arrivals", async () => {
+    const first = { id: "first", thread_id: "main", origin: "user" as const,
+      content: "first", queued_at: "2026-12-10T17:00:00Z", attachments: [] };
+    const second = { ...first, id: "second", content: "second" };
+    vi.mocked(api.getConversation).mockResolvedValue({
+      ...makeDetail("conv-queue"), root_thread_id: "main", queued: [first],
+    });
+    const conversations = createConversationStore();
+    await conversations.selectConversation("conv-queue");
+    const stream = createStreamingStore({ conversationStore: conversations });
+
+    stream.handleServerEvent({ type: "queue_drained", session_id: "conv-queue",
+      turn_id: "stopped", thread_id: "main", queued_ids: [first.id] });
+    stream.handleServerEvent({ type: "message_queued", session_id: "conv-queue", queued: second });
+    stream.handleServerEvent({ type: "queue_restored", session_id: "conv-queue", inputs: [first] });
+
+    expect(conversations.activeConversation?.queued?.map(input => input.id)).toEqual(["first", "second"]);
+  });
+
   it("keeps queued branch replies out of Main and resets the destination for the following turn", async () => {
     vi.mocked(api.getConversation).mockResolvedValue({ ...makeDetail("conv-queue"), root_thread_id: "main-thread" });
     const conversations = createConversationStore();

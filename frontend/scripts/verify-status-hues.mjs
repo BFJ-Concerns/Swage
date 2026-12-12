@@ -8,7 +8,7 @@
   The status badge paints six semantic registers (calm / in-motion /
   wants-a-human / not-yet / elsewhere / trouble). This script is the arbiter of
   their colour values: it reads the ACTUAL --status-*-hue tokens (plus --ink,
-  --paper, --error, --accent) out of riso.css for both themes and checks two
+  --ground, --surface, --error, --accent) out of tokens.css for both themes and checks two
   things the eye cannot be trusted to judge:
 
     1. WCAG 2.1 contrast — every register's text/glyph and the shared primary
@@ -37,7 +37,7 @@ import { dirname, resolve } from "node:path";
 // ---- Thresholds (documented, tunable) --------------------------------------
 
 // A spot hue this close to a reserved role would start to read as that role.
-// Set in the spirit of the riso palette's own role separations (~18 ΔE00).
+// Set in the spirit of the palette's own role separations (~18 ΔE00).
 const MIN_DELTA_E_VS_ROLE = 15; // spot hue vs --accent, and --error vs --accent
 const MIN_DELTA_E_VS_ERROR = 12; // spot hue vs --error (must not read as trouble)
 const MIN_DELTA_E_SUCCESS_VS_REGISTER = 12; // confirmation feedback vs status registers
@@ -159,7 +159,7 @@ function deltaE00(rgbA, rgbB) {
   );
 }
 
-// ---- riso.css token parsing ------------------------------------------------
+// ---- tokens.css token parsing ------------------------------------------------
 
 /** Strip /* *\/ block comments so declaration parsing is clean. */
 function stripComments(css) {
@@ -214,8 +214,10 @@ function resolveHex(name, theme, root, seen = new Set()) {
 }
 
 // ---- The registers and how each is measured --------------------------------
-// treatment 'stamp'   → solid fill of the hue, text is --paper (measure paper/fill)
-// treatment 'outline' → transparent, line + text are the hue (measure hue/paper)
+// treatment 'stamp'   → solid fill of the hue, text is --surface (measure surface/fill)
+// treatment 'outline' → transparent, line + text are the hue; a badge sits on the
+//                       page or on a raised area (measure hue/ground and
+//                       hue/surface, and hold the lower)
 const REGISTERS = [
   { key: "calm", token: "--status-calm-hue", treatment: "stamp" },
   { key: "in-motion", token: "--status-in-motion-hue", treatment: "outline" },
@@ -230,15 +232,15 @@ const REGISTERS = [
 const SPOT_KEYS = new Set(["in-motion", "wants-a-human", "not-yet", "elsewhere"]);
 
 /**
- * Read riso.css and measure every register in both themes. Returns a plain
+ * Read tokens.css and measure every register in both themes. Returns a plain
  * object (ok + failures + rows) so the vitest suite can assert on it.
  */
 export function measure(cssPath) {
   const css = readFileSync(cssPath, "utf8");
   const root = parseSelectorDecls(css, ":root");
   const themes = {
-    light: parseSelectorDecls(css, ".theme-riso"),
-    dark: parseSelectorDecls(css, ".theme-cyanotype"),
+    light: parseSelectorDecls(css, ".theme-light"),
+    dark: parseSelectorDecls(css, ".theme-dark"),
   };
 
   const failures = [];
@@ -246,19 +248,20 @@ export function measure(cssPath) {
   const rows = [];
 
   for (const [scheme, theme] of Object.entries(themes)) {
-    const paper = hexToRgb(resolveHex("--paper", theme, root));
+    const ground = hexToRgb(resolveHex("--ground", theme, root));
+    const surface = hexToRgb(resolveHex("--surface", theme, root));
     const accent = hexToRgb(resolveHex("--accent", theme, root));
-    const primaryFillInk = hexToRgb(resolveHex("--primary-fill-ink", theme, root));
+    const onAccent = hexToRgb(resolveHex("--on-accent", theme, root));
     const error = hexToRgb(resolveHex("--error", theme, root));
     const success = hexToRgb(resolveHex("--success", theme, root));
 
-    const primaryFillContrast = contrastRatio(primaryFillInk, accent);
-    if (primaryFillContrast < AA_SMALL_TEXT) {
+    const onAccentContrast = contrastRatio(onAccent, accent);
+    if (onAccentContrast < AA_SMALL_TEXT) {
       failures.push(
-        `[${scheme}] --primary-fill-ink: contrast ${primaryFillContrast.toFixed(2)} < ${AA_SMALL_TEXT} (text on --accent)`,
+        `[${scheme}] --on-accent: contrast ${onAccentContrast.toFixed(2)} < ${AA_SMALL_TEXT} (text on --accent)`,
       );
     }
-    rows.push({ scheme, register: "--primary-fill-ink on --accent", contrast: primaryFillContrast });
+    rows.push({ scheme, register: "--on-accent on --accent", contrast: onAccentContrast });
 
     // Resolve each register's representative hue for this scheme.
     const hues = {};
@@ -267,9 +270,11 @@ export function measure(cssPath) {
     for (const reg of REGISTERS) {
       const hue = hues[reg.key];
       // Contrast on the backing this register actually paints.
-      const contrast =
-        reg.treatment === "stamp" ? contrastRatio(paper, hue) : contrastRatio(hue, paper);
-      const backing = reg.treatment === "stamp" ? "text on fill" : "line on paper";
+      const onGround = contrastRatio(hue, ground);
+      const onSurface = contrastRatio(hue, surface);
+      const contrast = reg.treatment === "stamp" ? onSurface : Math.min(onGround, onSurface);
+      const backing =
+        reg.treatment === "stamp" ? "text on fill" : onSurface < onGround ? "line on surface" : "line on ground";
       const aaPass = contrast >= AA_SMALL_TEXT;
       if (!aaPass) {
         failures.push(
@@ -355,8 +360,8 @@ function formatReport(result) {
     }
     const ea = result.rows.find((x) => x.scheme === scheme && x.errorVsAccent != null);
     lines.push(`  --error vs --accent: ΔE00 ${ea.errorVsAccent.toFixed(1)}`);
-    const primary = result.rows.find((x) => x.scheme === scheme && x.register === "--primary-fill-ink on --accent");
-    lines.push(`  --primary-fill-ink on --accent: ${primary.contrast.toFixed(2)}:1`);
+    const primary = result.rows.find((x) => x.scheme === scheme && x.register === "--on-accent on --accent");
+    lines.push(`  --on-accent on --accent: ${primary.contrast.toFixed(2)}:1`);
     for (const r of result.rows.filter((x) => x.scheme === scheme && x.successVsRegister != null)) {
       lines.push(`  ${r.register}: ΔE00 ${r.successVsRegister.toFixed(1)}`);
     }
@@ -374,10 +379,10 @@ function formatReport(result) {
   return lines.join("\n");
 }
 
-// Resolve riso.css relative to this script so it runs from any cwd.
+// Resolve tokens.css relative to this script so it runs from any cwd.
 export const RISO_CSS_PATH = resolve(
   dirname(fileURLToPath(import.meta.url)),
-  "../src/lib/styles/riso.css",
+  "../src/lib/styles/tokens.css",
 );
 
 // Run the CLI only when invoked directly (`node scripts/verify-status-hues.mjs`),

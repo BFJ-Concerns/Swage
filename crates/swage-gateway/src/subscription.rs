@@ -164,6 +164,7 @@ impl SubscriptionState {
             | ServerEvent::QueuedMessageSent { .. }
             | ServerEvent::RequestRecorded { .. }
             | ServerEvent::MessagesRemoved { .. }
+            | ServerEvent::QueueRestored { .. }
             | ServerEvent::QueueDrained { .. } => true,
 
             // Surface and library updates and the work-surface lag signal are
@@ -209,7 +210,11 @@ impl SubscriptionState {
             | ServerEvent::WorkflowRunCompleted { .. } => true,
 
             // Baseline events are always delivered — subscription cannot suppress them.
-            ServerEvent::Subscribed { .. }
+            ServerEvent::Attached { .. }
+            | ServerEvent::TurnReplayStarted { .. }
+            | ServerEvent::TurnReplayEnded { .. }
+            | ServerEvent::Heartbeat
+            | ServerEvent::Subscribed { .. }
             | ServerEvent::Token { .. }
             | ServerEvent::Error { .. }
             | ServerEvent::TurnFailed { .. }

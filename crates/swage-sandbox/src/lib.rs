@@ -16,6 +16,9 @@ mod config;
 pub mod egress;
 mod environment;
 mod fallback;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
+mod held_file;
 pub mod ipc;
 mod landlock;
 mod process;
@@ -84,6 +87,7 @@ pub use environment::{
     constructed_environment,
 };
 pub use fallback::FallbackSandbox;
+pub use held_file::HeldFile;
 pub use process::{ChildProcessManager, cleanup_failed_startup_process};
 pub use sandbox::{Sandbox, ToolCallResult};
 pub use socket::SocketManager;

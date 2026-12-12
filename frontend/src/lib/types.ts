@@ -133,6 +133,9 @@ export type ConversationThreadDetail = Omit<WireConversationThreadDetail, "messa
   messages: MessageView[];
 };
 
+import type { MessagePart } from "./message-parts";
+export type { MessagePart } from "./message-parts";
+
 export type ToolCallView = Omit<
   WireToolCallView,
   "arguments" | "result" | "status" | "duration_ms" | "total_bytes" | "parent_call_id" | "summary"
@@ -151,7 +154,7 @@ export type ToolCallView = Omit<
 
 export type MessageView = Omit<
   WireMessageView,
-  "id" | "position" | "client_id" | "role" | "tool_calls" | "thread_id" | "turn_id" | "origin"
+  "id" | "position" | "client_id" | "role" | "parts" | "thread_id" | "turn_id" | "origin"
 > & {
   // Absent on a message appended locally before the gateway has recorded
   // it; only a recorded message can be branched from.
@@ -167,7 +170,10 @@ export type MessageView = Omit<
   // reply — where the role says which of the two it is.
   origin?: MessageOrigin;
   model?: string | null;
-  tool_calls?: ToolCallView[];
+  // The message as it is drawn: its text and the tool calls it carries, in
+  // the order they happened. Absent on a row appended locally that is its
+  // text alone.
+  parts?: MessagePart[];
 };
 // -------------------------------------------------------------------------
 // Materials and attachments
@@ -221,6 +227,10 @@ export type KnownServerEventType = KnownServerEvent["type"];
 
 // Runtime event recognition must cover every kind in the generated union.
 const serverEventKinds = {
+  attached: true,
+  turn_replay_started: true,
+  turn_replay_ended: true,
+  heartbeat: true,
   subscribed: true,
   token: true,
   tool_start: true,
@@ -256,6 +266,7 @@ const serverEventKinds = {
   approval_decision_error: true,
   message_queued: true,
   queue_drained: true,
+  queue_restored: true,
   queued_message_sent: true,
   request_recorded: true,
   turn_failed: true,

@@ -259,19 +259,81 @@ impl ModelEndpointConfig {
         Sourced::first(self.capabilities.output_limit, self.listed.output_limit)
     }
 
-    /// The effort a turn on the model asks for when its caller and session
-    /// name none: the model's own default, else its listing's.
-    pub fn default_effort_in_force(&self) -> Option<Sourced<swage_core::Effort>> {
-        Sourced::first(self.default_effort, self.listed.default_effort)
+    /// The effort a turn on the model asks for on `protocol` when its
+    /// caller and session name none: the model's own default, else its
+    /// listing's. A listing whose effort control is a switch gives its
+    /// default as on or off, not as a level, so that default stands only
+    /// where the control served is that switch; where named levels serve
+    /// the model instead, the listing named none of them, and a turn
+    /// leaves the depth to the model.
+    pub fn default_effort_in_force(
+        &self,
+        protocol: &Protocol,
+    ) -> Option<Sourced<swage_core::Effort>> {
+        Sourced::first(self.default_effort, self.listed_default_effort(protocol))
+    }
+
+    /// The default effort the model's listing gives that a turn on
+    /// `protocol` takes where the model's own row names none
+    /// ([`Self::default_effort_in_force`]).
+    pub fn listed_default_effort(&self, protocol: &Protocol) -> Option<swage_core::Effort> {
+        let served = self.served_effort(protocol);
+        self.listed.default_effort.filter(|&level| {
+            if self.listed.effort == Some(swage_core::EffortCapability::Switch) {
+                served == swage_core::EffortCapability::Switch
+            } else {
+                // Keep the listed source when the protocol cannot carry
+                // effort at all. Where named choices exist, an inherited
+                // default must be one of those choices.
+                let choices = served.choices();
+                choices.levels.is_empty() || choices.serves(level)
+            }
+        })
+    }
+
+    /// What the model's effort control offers someone choosing its effort
+    /// on `protocol`, with the default its listing gives
+    /// ([`swage_core::EffortChoices`]).
+    pub fn effort_choices(&self, protocol: &Protocol) -> swage_core::EffortChoices {
+        swage_core::EffortChoices {
+            listed_default: self.listed_default_effort(protocol),
+            ..self.served_effort(protocol).choices()
+        }
     }
 
     /// The effort control the model declares: its own setting, else its
-    /// listing's. `None` leaves it to what the protocol documents.
-    pub fn declared_effort(&self) -> Option<swage_core::EffortCapability> {
+    /// listing's. `None` leaves it to what the protocol documents, which is
+    /// `documented`. A listing that says only that the model reasons
+    /// ([`Self::listing_says_only_that_it_reasons`]) declares nothing over
+    /// documented levels.
+    pub fn declared_effort(
+        &self,
+        documented: Option<&swage_core::EffortCapability>,
+    ) -> Option<swage_core::EffortCapability> {
+        if let Some(documented) = documented
+            && self.listing_says_only_that_it_reasons()
+        {
+            return Some(documented.clone());
+        }
         self.capabilities
             .effort
             .clone()
             .or_else(|| self.listed.effort.clone())
+    }
+
+    /// Whether the effort control in force is a listing's switch that
+    /// names no field to put it in: the word of a listing that says the
+    /// model reasons and nothing of its levels. It is the model's control
+    /// only where nothing documents levels for the model's id.
+    fn listing_says_only_that_it_reasons(&self) -> bool {
+        self.capabilities.effort.is_none()
+            && self.listed.effort == Some(swage_core::EffortCapability::Switch)
+            && self
+                .capabilities
+                .effort_parameters
+                .as_ref()
+                .or(self.listed.effort_parameters.as_ref())
+                .is_none_or(|parameters| parameters.switch.is_none())
     }
 
     /// Where a request on `protocol` puts the model's effort level and
@@ -318,9 +380,10 @@ impl ModelEndpointConfig {
     /// weighing its declaration (own, else listed) against what the
     /// adapter puts in a request.
     pub fn served_effort(&self, protocol: &Protocol) -> swage_core::EffortCapability {
+        let documented = protocol.documented_effort_capability(&self.model_id);
         protocol.served_effort_capability(
             &self.model_id,
-            self.declared_effort(),
+            self.declared_effort(documented.as_ref()),
             self.effort_parameters(protocol).as_ref(),
         )
     }
@@ -1307,6 +1370,20 @@ impl ResolvedConfig {
             .unwrap_or("")
     }
 
+    /// The effort a turn on catalogue `model` asks for when its caller and
+    /// session name none ([`ModelEndpointConfig::default_effort_in_force`]),
+    /// on the protocol of the provider that serves it; where that provider
+    /// is not configured, only the model's own default.
+    pub fn model_default_effort(
+        &self,
+        model: &ModelEndpointConfig,
+    ) -> Option<Sourced<swage_core::Effort>> {
+        match self.providers.entries.get(&model.provider_id) {
+            Some(provider) => model.default_effort_in_force(&provider.protocol),
+            None => Sourced::first(model.default_effort, None),
+        }
+    }
+
     pub fn default_provider_endpoint(&self) -> Option<&ProviderEndpointConfig> {
         let model = self.models.default_model()?;
         self.providers.entries.get(&model.provider_id)
@@ -1666,6 +1743,110 @@ mod tests {
         );
     }
 
+    /// A listing that says only that a model reasons gives a switch to a
+    /// model Swage documents no levels for, and leaves a model whose
+    /// levels Swage knows those levels; a listing that names a switch's
+    /// field, or an owner's switch, still decides.
+    #[test]
+    fn a_listing_saying_only_that_a_model_reasons_leaves_its_documented_levels() {
+        use swage_core::EffortCapability;
+        use swage_protocol::client::settings::{ParameterPlacement, RequestParameter};
+
+        let reasons = |model_id: &str| ModelEndpointConfig {
+            model_id: model_id.into(),
+            listed: ListedCapabilities {
+                reasons: Some(true),
+                effort: Some(EffortCapability::Switch),
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let documented = crate::effort_control::openai_effort_capability();
+        for protocol in [
+            Protocol::OpenAi,
+            Protocol::OpenRouter,
+            Protocol::OpenAiResponses,
+        ] {
+            assert_eq!(
+                reasons("gpt-5").served_effort(&protocol),
+                documented,
+                "{protocol:?}"
+            );
+        }
+        assert_eq!(
+            reasons("glm-4.6").served_effort(&Protocol::OpenRouter),
+            EffortCapability::Switch
+        );
+        // On Chat Completions a switch needs a field to go in.
+        assert_eq!(
+            reasons("glm-4.6").served_effort(&Protocol::OpenAi),
+            EffortCapability::None
+        );
+
+        let mut named_field = reasons("gpt-5");
+        named_field.listed.effort_parameters = Some(EffortParameters {
+            level: None,
+            switch: Some(RequestParameter {
+                key: "enable_thinking".into(),
+                placement: ParameterPlacement::ChatTemplateKwargs,
+            }),
+            off_level: None,
+        });
+        assert_eq!(
+            named_field.served_effort(&Protocol::OpenAi),
+            EffortCapability::Switch
+        );
+        let mut owners = reasons("gpt-5");
+        owners.capabilities.effort = Some(EffortCapability::Switch);
+        assert_eq!(
+            owners.served_effort(&Protocol::OpenRouter),
+            EffortCapability::Switch
+        );
+    }
+
+    /// A listing that says reasoning starts on or off gives that as the
+    /// switch's position, so it is the turn's default only where the switch
+    /// is what serves the model; where documented levels serve it instead,
+    /// the listing named none of them, and an owner's default still stands.
+    #[test]
+    fn a_listing_switch_default_is_never_sent_as_a_level() {
+        use swage_core::{Effort, EffortCapability};
+
+        let starts = |model_id: &str, default: Effort| ModelEndpointConfig {
+            model_id: model_id.into(),
+            listed: ListedCapabilities {
+                reasons: Some(true),
+                effort: Some(EffortCapability::Switch),
+                default_effort: Some(default),
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        for default in [Effort::SWITCH_ON, Effort::Off] {
+            for protocol in [Protocol::OpenRouter, Protocol::OpenAiResponses] {
+                assert_eq!(
+                    starts("gpt-5", default).default_effort_in_force(&protocol),
+                    None,
+                    "{protocol:?} {default:?}"
+                );
+            }
+            assert_eq!(
+                starts("glm-4.6", default)
+                    .default_effort_in_force(&Protocol::OpenRouter)
+                    .map(|default| default.value),
+                Some(default)
+            );
+        }
+        let mut owners = starts("gpt-5", Effort::SWITCH_ON);
+        owners.default_effort = Some(Effort::Low);
+        assert_eq!(
+            owners
+                .default_effort_in_force(&Protocol::OpenRouter)
+                .map(|default| default.value),
+            Some(Effort::Low)
+        );
+    }
+
     /// Each value a model is served with comes from its own setting, else
     /// what its provider's listing declares, else the protocol's default,
     /// and says which; clearing the own setting falls back to the listing.
@@ -1708,7 +1889,7 @@ mod tests {
         );
         assert_eq!(model.output_limit_in_force().unwrap().value, 32_768);
         assert_eq!(
-            model.default_effort_in_force().unwrap().value,
+            model.default_effort_in_force(&chat).unwrap().value,
             Effort::Medium
         );
         let images = model.reads_images(&chat);
@@ -1752,7 +1933,10 @@ mod tests {
                 source: CapabilitySource::Model
             })
         );
-        assert_eq!(own.default_effort_in_force().unwrap().value, Effort::High);
+        assert_eq!(
+            own.default_effort_in_force(&chat).unwrap().value,
+            Effort::High
+        );
         assert_eq!(own.reads_images(&chat).source, CapabilitySource::Model);
         assert!(own.supports_tools(&chat).answer);
         assert_eq!(
@@ -1940,6 +2124,30 @@ mod tests {
         );
 
         assert!(resolve_provider_route(&models, &providers, Some("absent")).is_none());
+    }
+
+    #[test]
+    fn an_owner_effort_control_excludes_a_listed_default_it_cannot_serve() {
+        let model = ModelEndpointConfig {
+            capabilities: ModelCapabilitiesConfig {
+                effort: Some(swage_core::EffortCapability::Levels {
+                    levels: vec![swage_core::Effort::Low],
+                    can_disable: false,
+                }),
+                ..Default::default()
+            },
+            listed: crate::ListedCapabilities {
+                effort: Some(swage_core::EffortCapability::Levels {
+                    levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                    can_disable: false,
+                }),
+                default_effort: Some(swage_core::Effort::High),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(model.effort_choices(&Protocol::OpenAi).listed_default, None);
+        assert!(model.default_effort_in_force(&Protocol::OpenAi).is_none());
     }
 
     #[test]

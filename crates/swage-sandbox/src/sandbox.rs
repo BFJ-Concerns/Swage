@@ -4,6 +4,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use swage_core::SandboxError;
+use swage_tool::call_stop::CallStop;
+use tokio::sync::Mutex;
+
+use crate::egress::EgressProxy;
+use crate::socket::SocketManager;
 
 /// Result of a tool call dispatched to a sandboxed agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,7 +17,7 @@ pub struct ToolCallResult {
     pub output: Value,
     /// Execution time in milliseconds.
     pub duration_ms: u64,
-    /// Error description if the tool failed.
+    /// Error description if the call failed or was cancelled.
     pub error: Option<String>,
 }
 
@@ -62,6 +67,16 @@ pub trait Sandbox: Send + Sync {
         &self,
         tool_name: &str,
         params: Value,
+    ) -> Result<ToolCallResult, SandboxError> {
+        self.execute_tool_with_stop(tool_name, params, None).await
+    }
+
+    /// Dispatch with the running turn's Stop signal, if one exists.
+    async fn execute_tool_with_stop(
+        &self,
+        tool_name: &str,
+        params: Value,
+        stop: Option<&CallStop>,
     ) -> Result<ToolCallResult, SandboxError>;
 
     /// Terminate the agent process and clean up resources.
@@ -70,6 +85,31 @@ pub trait Sandbox: Send + Sync {
     /// period, then forcefully terminates if needed. Idempotent — succeeds
     /// silently if the agent has already terminated.
     async fn shutdown(&self) -> Result<(), SandboxError>;
+}
+
+/// Retain the child handle while waiting so a cancelled shutdown can retry.
+pub(crate) async fn shutdown_process(
+    process: &Mutex<Option<crate::process::ChildProcessManager>>,
+    grace_period: std::time::Duration,
+) -> Result<(), SandboxError> {
+    let mut process = process.lock().await;
+    if let Some(child) = process.as_mut() {
+        child.graceful_shutdown(grace_period).await?;
+        process.take();
+    }
+    Ok(())
+}
+
+/// Release the IPC socket and egress proxy even if the process failed to stop.
+pub(crate) async fn finish_shutdown(
+    process: impl Future<Output = Result<(), SandboxError>>,
+    socket: &Mutex<Option<SocketManager>>,
+    egress: &Mutex<Option<EgressProxy>>,
+) -> Result<(), SandboxError> {
+    let result = process.await;
+    drop(socket.lock().await.take());
+    drop(egress.lock().await.take());
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -81,6 +121,90 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_process_stop_still_removes_the_ipc_and_egress_sockets() {
+        use std::sync::Arc;
+
+        use crate::egress::{
+            EgressConnection, EgressPolicy, EgressRecorder, EgressRequest, EgressSetup,
+            EgressVerdict,
+        };
+
+        struct UnusedEgress;
+
+        #[async_trait]
+        impl EgressPolicy for UnusedEgress {
+            async fn decide(&self, _: &EgressRequest) -> EgressVerdict {
+                unreachable!("no egress connections")
+            }
+        }
+
+        #[async_trait]
+        impl EgressRecorder for UnusedEgress {
+            async fn record(&self, _: EgressConnection) -> Result<(), String> {
+                unreachable!("no egress connections")
+            }
+        }
+
+        let (socket, _listener) = SocketManager::create("swage-stop-test").unwrap();
+        let proxy = EgressProxy::start(EgressSetup {
+            policy: Arc::new(UnusedEgress),
+            recorder: Arc::new(UnusedEgress),
+        })
+        .unwrap();
+        let socket_path = socket.path().to_owned();
+        let proxy_path = proxy.socket_path().to_owned();
+        let socket = Mutex::new(Some(socket));
+        let proxy = Mutex::new(Some(proxy));
+        assert!(socket_path.exists() && proxy_path.exists());
+        let error = finish_shutdown(
+            async {
+                Err(SandboxError::SpawnFailed {
+                    message: "wait failed".into(),
+                })
+            },
+            &socket,
+            &proxy,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("wait failed"));
+        assert!(!socket_path.exists() && !proxy_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_shutdown_keeps_the_child_available_to_stop_again() {
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .stdout(Stdio::piped());
+        let mut child = crate::process::ChildProcessManager::spawn(command).unwrap();
+        let stdout = child.take_stdout().unwrap();
+        let ready = BufReader::new(stdout).lines().next_line().await.unwrap();
+        assert_eq!(ready.as_deref(), Some("ready"));
+        let process = Mutex::new(Some(child));
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                shutdown_process(&process, Duration::from_secs(10)),
+            )
+            .await
+            .is_err()
+        );
+        assert!(process.lock().await.as_mut().unwrap().is_running());
+        shutdown_process(&process, Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert!(process.lock().await.is_none());
+    }
 
     // -- Serde round-trip -----------------------------------------------------
 

@@ -27,15 +27,16 @@ fn effective_agent_response_maps_each_source_scope() {
     }
 
     assert_eq!(
-        effective_agent_definition_response(effective(None, true)).source_scope,
+        effective_agent_definition_response(effective(None, true), None).source_scope,
         EffectiveAgentDefinitionSourceScope::BuiltIn
     );
     assert_eq!(
-        effective_agent_definition_response(effective(None, false)).source_scope,
+        effective_agent_definition_response(effective(None, false), None).source_scope,
         EffectiveAgentDefinitionSourceScope::Global
     );
     assert_eq!(
-        effective_agent_definition_response(effective(Some(Uuid::new_v4()), false)).source_scope,
+        effective_agent_definition_response(effective(Some(Uuid::new_v4()), false), None)
+            .source_scope,
         EffectiveAgentDefinitionSourceScope::Topic
     );
 }

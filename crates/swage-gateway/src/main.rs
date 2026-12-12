@@ -106,6 +106,11 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
 
 #[tokio::main]
 async fn main() {
+    // Before any client is built, so every outbound connection takes it.
+    if let Err(error) = swage_gateway::outbound_tls::install() {
+        eprintln!("swage: {error}");
+        std::process::exit(1);
+    }
     let args: Vec<_> = std::env::args_os().collect();
     if args
         .get(1)
@@ -165,13 +170,6 @@ async fn main() {
                 _ => (None, None),
             },
             _ => (None, None),
-        };
-        let (port, host) = match swage_gateway::cli::install::with_saved_defaults(port, host) {
-            Ok(bind) => bind,
-            Err(error) => {
-                eprintln!("Error: {error}");
-                std::process::exit(1);
-            }
         };
         swage_gateway::startup::run_gateway(port, host).await;
         return;

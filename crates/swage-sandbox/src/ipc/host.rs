@@ -1,503 +1,553 @@
-//! Host-side IPC connection.
-//!
-//! Manages message exchange between the host process and a sandboxed agent.
-//! Handles request-response correlation, timeout enforcement, and the
-//! lifecycle handshake (wait for ready, send shutdown).
+//! Host-side exchanges on the sandbox socket.
+
+use std::{sync::Arc, time::Duration};
 
 use serde_json::Value;
 use swage_core::SandboxError;
+use swage_tool::call_stop::{CallStop, CutOff};
+use tokio::{sync::Mutex, time::Instant};
 use uuid::Uuid;
 
-use crate::config::SandboxConfig;
-use crate::ipc::message::{ErrorCategory, IpcMessage, ToolCallResult};
-use crate::ipc::transport::IpcTransport;
+use crate::ipc::in_flight::InFlightToolCall;
+use crate::ipc::message::{IpcMessage, TOOL_CALL_CANCELLED};
+use crate::ipc::transport::{IpcTransport, frame_too_large};
+use crate::sandbox::ToolCallResult;
 
-// ---------------------------------------------------------------------------
-// HostConnection
-// ---------------------------------------------------------------------------
+pub(crate) async fn execute_tool(
+    transport: &Arc<Mutex<Option<IpcTransport>>>,
+    timeout: Duration,
+    tool_name: &str,
+    parameters: Value,
+    stop: Option<&CallStop>,
+) -> Result<ToolCallResult, SandboxError> {
+    let deadline = Instant::now() + timeout;
+    let mut guard = by_deadline(deadline, Arc::clone(transport).lock_owned()).await?;
+    let socket = guard.as_mut().ok_or_else(|| SandboxError::Unavailable {
+        message: "no active agent connection — call spawn_agent first".into(),
+    })?;
 
-/// Host-side view of the IPC channel to a sandboxed agent process.
-///
-/// Wraps an `IpcTransport` and adds:
-/// - lifecycle handshakes (`wait_for_ready`, `send_shutdown`)
-/// - request-response correlation with timeout enforcement
-/// - `ErrorMessage` → `SandboxError` conversion
-pub struct HostConnection {
-    transport: IpcTransport,
-    config: SandboxConfig,
+    // The child sends the previous reply before reading the next request.
+    // Drain it first so two large frames cannot block each other.
+    while socket.has_abandoned_tool_calls() {
+        let reply = by_deadline(deadline, socket.receive()).await??;
+        if !discard_abandoned(socket, &reply) {
+            return Err(ipc_error(format!(
+                "unexpected reply to abandoned call: {reply:?}"
+            )));
+        }
+    }
+
+    // Recovery of the preceding exchange has its own bounded wait. Give
+    // the new request its full exchange budget once the socket is ready.
+    let deadline = Instant::now() + timeout;
+    let request_id = Uuid::new_v4().to_string();
+    if !socket.queue(&IpcMessage::ToolCallRequest {
+        request_id: request_id.clone(),
+        tool_name: tool_name.into(),
+        parameters,
+    })? {
+        return Err(frame_too_large());
+    }
+    let mut call = InFlightToolCall::new(guard, request_id.clone());
+    let mut attended = stop.map(CallStop::attend);
+    let exchange = async {
+        by_deadline(deadline, call.send()).await??;
+        receive_response(call.transport(), deadline).await
+    };
+    let reply = if let Some(attended) = &mut attended {
+        tokio::select! {
+            biased;
+            answer_by = attended.raised() => {
+                if !call.request_sent() {
+                    return Err(ipc_error(attended.cut_off(CutOff::NotStarted, tool_name).to_string()));
+                }
+                let cancelled = async {
+                    call.cancel().await?;
+                    receive_response(call.transport(), answer_by).await
+                };
+                match by_deadline(answer_by, cancelled).await.and_then(|result| result) {
+                    Ok(IpcMessage::ToolCallResult { request_id: id, error: Some(error), .. })
+                        if id == request_id && error == TOOL_CALL_CANCELLED =>
+                    {
+                        call.settle();
+                        return Err(ipc_error(attended.cut_off(CutOff::Started, tool_name).to_string()));
+                    }
+                    Ok(reply) => Ok(reply),
+                    Err(error) => {
+                        tracing::warn!(%error, %request_id, "sandbox call did not answer Stop");
+                        attended.cut_off(CutOff::Started, tool_name);
+                        return Err(error);
+                    }
+                }
+            }
+            reply = exchange => reply,
+        }
+    } else {
+        exchange.await
+    }?;
+
+    match reply {
+        IpcMessage::ToolCallResult {
+            request_id: received,
+            output,
+            duration_ms,
+            error,
+        } => {
+            if received != request_id {
+                return Err(SandboxError::IpcError {
+                    message: format!("request ID mismatch: sent {request_id}, got {received}"),
+                });
+            }
+            call.settle();
+            if let Some(attended) = attended {
+                attended.answered();
+            }
+            Ok(ToolCallResult {
+                output,
+                duration_ms,
+                error,
+            })
+        }
+        IpcMessage::ErrorMessage {
+            request_id: received,
+            description,
+            ..
+        } => {
+            if let Some(received) = received {
+                if received != request_id {
+                    return Err(ipc_error(format!(
+                        "request ID mismatch: sent {request_id}, got {received}"
+                    )));
+                }
+                call.settle();
+                if let Some(attended) = attended {
+                    attended.answered();
+                }
+            }
+            Err(ipc_error(description))
+        }
+        other => Err(SandboxError::IpcError {
+            message: format!("unexpected message during tool dispatch: {other:?}"),
+        }),
+    }
 }
 
-impl HostConnection {
-    /// Create a new host connection over the given transport.
-    pub fn new(transport: IpcTransport, config: &SandboxConfig) -> Self {
-        Self {
-            transport,
-            config: config.clone(),
+pub(crate) async fn shutdown(
+    transport: &mut IpcTransport,
+    grace_period: Duration,
+) -> Result<(), SandboxError> {
+    let deadline = Instant::now() + grace_period;
+    by_deadline(deadline, transport.send(&IpcMessage::Shutdown)).await??;
+    match receive_response(transport, deadline).await? {
+        IpcMessage::ShutdownAck => Ok(()),
+        IpcMessage::ErrorMessage { description, .. } => Err(SandboxError::IpcError {
+            message: format!("agent error during shutdown: {description}"),
+        }),
+        other => Err(SandboxError::IpcError {
+            message: format!("expected ShutdownAck, got: {other:?}"),
+        }),
+    }
+}
+
+fn ipc_error(message: impl Into<String>) -> SandboxError {
+    SandboxError::IpcError {
+        message: message.into(),
+    }
+}
+
+async fn by_deadline<T>(
+    deadline: Instant,
+    operation: impl std::future::Future<Output = T>,
+) -> Result<T, SandboxError> {
+    let timeout = || ipc_error("timeout waiting for IPC message");
+    tokio::pin!(operation);
+    let before_deadline = std::future::poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            std::task::Poll::Ready(Err(timeout()))
+        } else {
+            operation.as_mut().poll(cx).map(Ok)
+        }
+    });
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => Err(timeout()),
+        result = before_deadline => result,
+    }
+}
+
+async fn receive_response(
+    transport: &mut IpcTransport,
+    deadline: Instant,
+) -> Result<IpcMessage, SandboxError> {
+    loop {
+        let response = by_deadline(deadline, transport.receive()).await??;
+        if !discard_abandoned(transport, &response) {
+            return Ok(response);
+        }
+    }
+}
+
+fn discard_abandoned(transport: &mut IpcTransport, response: &IpcMessage) -> bool {
+    let request_id = match response {
+        IpcMessage::ToolCallResult { request_id, .. } => Some(request_id),
+        IpcMessage::ErrorMessage { request_id, .. } => request_id.as_ref(),
+        _ => None,
+    };
+    request_id.is_some_and(|id| transport.take_abandoned_tool_call(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::message::ErrorCategory;
+    use serde_json::json;
+    use tokio::net::UnixStream;
+
+    async fn request_id(agent: &mut IpcTransport) -> String {
+        match agent.receive_timeout(Duration::from_secs(2)).await.unwrap() {
+            IpcMessage::ToolCallRequest { request_id, .. } => request_id,
+            other => panic!("expected a request, got {other:?}"),
         }
     }
 
-    /// Block until the agent sends a `Ready` signal.
-    ///
-    /// Times out after `config.tool_call_timeout`, which represents the
-    /// host's patience for agent-side operations (startup included).
-    pub async fn wait_for_ready(&mut self) -> Result<(), SandboxError> {
-        let msg = self
-            .transport
-            .receive_timeout(self.config.tool_call_timeout)
-            .await?;
-
-        match msg {
-            IpcMessage::Ready => Ok(()),
-            IpcMessage::ErrorMessage { description, .. } => Err(SandboxError::IpcError {
-                message: format!("agent reported error during startup: {description}"),
-            }),
-            other => Err(SandboxError::IpcError {
-                message: format!("expected Ready signal, got unexpected message: {other:?}"),
-            }),
-        }
-    }
-
-    /// Dispatch a tool call to the agent and wait for the result.
-    ///
-    /// Generates a unique `request_id`, sends `ToolCallRequest`, and waits
-    /// for a matching `ToolCallResult` within `config.tool_call_timeout`.
-    /// An `ErrorMessage` response is converted to `SandboxError`.
-    pub async fn send_tool_call(
-        &mut self,
-        tool_name: &str,
-        params: Value,
-    ) -> Result<ToolCallResult, SandboxError> {
-        let request_id = Uuid::new_v4().to_string();
-
-        self.transport
-            .send(&IpcMessage::ToolCallRequest {
-                request_id: request_id.clone(),
-                tool_name: tool_name.into(),
-                parameters: params,
-            })
-            .await?;
-
-        let deadline = tokio::time::Instant::now() + self.config.tool_call_timeout;
-        loop {
-            let response = match self
-                .transport
-                .receive_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
-                .await
-            {
-                Ok(response) => response,
-                Err(error) => {
-                    self.transport.abandon_tool_call(request_id.clone());
-                    self.transport
-                        .send(&IpcMessage::ToolCallCancel { request_id })
-                        .await?;
-                    return Err(error);
+    #[tokio::test]
+    async fn only_a_matching_error_settles_the_call() {
+        for matching in [false, true] {
+            let (host, agent) = UnixStream::pair().unwrap();
+            let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
+            let mut agent = IpcTransport::new(agent);
+            let (reply, id) = tokio::join!(
+                execute_tool(&host, Duration::from_secs(2), "missing", json!({}), None),
+                async {
+                    let id = request_id(&mut agent).await;
+                    agent
+                        .send(&IpcMessage::ErrorMessage {
+                            request_id: Some(if matching {
+                                id.clone()
+                            } else {
+                                "unrelated".into()
+                            }),
+                            category: ErrorCategory::ToolExecution,
+                            description: "unknown tool".into(),
+                        })
+                        .await
+                        .unwrap();
+                    id
                 }
-            };
-
-            match response {
-                IpcMessage::ToolCallResult {
-                    request_id: resp_id,
-                    output,
-                    duration_ms,
-                    error,
-                } => {
-                    if resp_id != request_id {
-                        if self.transport.take_abandoned_tool_call(&resp_id) {
-                            continue;
-                        }
-                        return Err(SandboxError::IpcError {
-                            message: format!(
-                                "request ID mismatch: sent {request_id}, received {resp_id}"
-                            ),
-                        });
-                    }
-                    return Ok(ToolCallResult {
-                        output,
-                        duration_ms,
-                        error,
-                    });
-                }
-                IpcMessage::ErrorMessage { description, .. } => {
-                    return Err(SandboxError::IpcError {
-                        message: description,
-                    });
-                }
-                other => {
-                    return Err(SandboxError::IpcError {
-                        message: format!("unexpected response to ToolCallRequest: {other:?}"),
-                    });
-                }
+            );
+            let error = reply.unwrap_err().to_string();
+            let guard = host.lock().await;
+            assert_eq!(
+                guard.as_ref().unwrap().has_abandoned_tool_calls(),
+                !matching
+            );
+            if matching {
+                assert!(error.contains("unknown tool"), "{error}");
+                assert!(
+                    agent
+                        .receive_timeout(Duration::from_millis(20))
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert!(error.contains("ID mismatch"), "{error}");
+                assert!(
+                    matches!(agent.receive().await.unwrap(), IpcMessage::ToolCallCancel { request_id } if request_id == id)
+                );
             }
         }
     }
 
-    /// Send a `ToolCallRequest` and return the generated `request_id`.
-    ///
-    /// Lower-level variant of `send_tool_call` for callers that need to
-    /// implement their own response loop with `receive_any`.
-    pub async fn begin_tool_call(
-        &mut self,
-        tool_name: &str,
-        params: Value,
-    ) -> Result<String, SandboxError> {
-        let request_id = Uuid::new_v4().to_string();
-        self.transport
-            .send(&IpcMessage::ToolCallRequest {
-                request_id: request_id.clone(),
-                tool_name: tool_name.into(),
-                parameters: params,
-            })
-            .await?;
-        Ok(request_id)
-    }
-
-    /// Receive the next message from the agent, using `tool_call_timeout`.
-    ///
-    /// Call in a loop after `begin_tool_call` to wait for the result and
-    /// handle other messages received during the call.
-    pub async fn receive_any(&mut self) -> Result<IpcMessage, SandboxError> {
-        self.transport
-            .receive_timeout(self.config.tool_call_timeout)
-            .await
-    }
-
-    /// Send an `ErrorMessage` to the agent.
-    ///
-    /// Used when the host needs to report an error for an in-flight request.
-    pub async fn send_error_response(
-        &mut self,
-        request_id: Option<String>,
-        category: ErrorCategory,
-        description: String,
-    ) -> Result<(), SandboxError> {
-        self.transport
-            .send(&IpcMessage::ErrorMessage {
-                request_id,
-                category,
-                description,
-            })
-            .await
-    }
-
-    /// Send a `Shutdown` signal and wait for the agent to acknowledge.
-    ///
-    /// The agent is expected to send `ShutdownAck` before terminating.
-    /// Times out after `config.shutdown_grace_period`.
-    pub async fn send_shutdown(&mut self) -> Result<(), SandboxError> {
-        self.transport.send(&IpcMessage::Shutdown).await?;
-
-        let ack = self
-            .transport
-            .receive_timeout(self.config.shutdown_grace_period)
-            .await?;
-
-        match ack {
-            IpcMessage::ShutdownAck => Ok(()),
-            IpcMessage::ErrorMessage { description, .. } => Err(SandboxError::IpcError {
-                message: format!("agent error during shutdown: {description}"),
-            }),
-            other => Err(SandboxError::IpcError {
-                message: format!("expected ShutdownAck, got: {other:?}"),
-            }),
+    #[tokio::test]
+    async fn an_attended_stop_keeps_a_reply_that_won_and_reports_a_cut_off() {
+        for finished in [true, false] {
+            let (host, agent) = UnixStream::pair().unwrap();
+            let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
+            let mut agent = IpcTransport::new(agent);
+            let stop = CallStop::default();
+            let (reply, ()) = tokio::join!(
+                execute_tool(
+                    &host,
+                    Duration::from_secs(2),
+                    "file_write",
+                    json!({}),
+                    Some(&stop)
+                ),
+                async {
+                    let id = request_id(&mut agent).await;
+                    assert!(stop.raise().is_some());
+                    assert!(
+                        matches!(agent.receive().await.unwrap(), IpcMessage::ToolCallCancel { request_id } if request_id == id)
+                    );
+                    agent
+                        .send(&IpcMessage::ToolCallResult {
+                            request_id: id,
+                            output: json!({"written": finished}),
+                            duration_ms: 1,
+                            error: (!finished).then(|| TOOL_CALL_CANCELLED.to_owned()),
+                        })
+                        .await
+                        .unwrap();
+                }
+            );
+            if finished {
+                assert_eq!(reply.unwrap().output, json!({"written": true}));
+                assert_eq!(stop.reported_cut_off(), None);
+            } else {
+                assert!(reply.is_err());
+                assert_eq!(stop.reported_cut_off(), Some(CutOff::Started));
+            }
+            assert!(
+                !host
+                    .lock()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .has_abandoned_tool_calls()
+            );
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use serde_json::json;
-    use swage_core::SandboxError;
-    use tokio::net::UnixStream;
-
-    use super::HostConnection;
-    use crate::config::SandboxConfig;
-    use crate::ipc::message::{ErrorCategory, IpcMessage};
-    use crate::ipc::transport::IpcTransport;
-
-    fn default_config() -> SandboxConfig {
-        SandboxConfig::builder()
-            .working_directory(std::env::temp_dir())
-            .tool_call_timeout(Duration::from_secs(5))
-            .shutdown_grace_period(Duration::from_secs(2))
-            .build()
-            .unwrap()
-    }
-
-    // --- wait_for_ready: receives Ready signal ---
 
     #[tokio::test]
-    async fn wait_for_ready_succeeds_on_ready_signal() {
-        let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let config = default_config();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-        let mut agent_transport = IpcTransport::new(agent_stream);
-
-        agent_transport.send(&IpcMessage::Ready).await.unwrap();
-
-        host.wait_for_ready().await.unwrap();
+    async fn a_socket_fault_during_stop_keeps_the_ipc_error() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
+        let mut agent = IpcTransport::new(agent);
+        let stop = CallStop::default();
+        let (reply, ()) = tokio::join!(
+            execute_tool(
+                &host,
+                Duration::from_secs(2),
+                "echo",
+                json!({}),
+                Some(&stop)
+            ),
+            async {
+                let id = request_id(&mut agent).await;
+                assert!(stop.raise().is_some());
+                assert!(matches!(
+                    agent.receive().await.unwrap(),
+                    IpcMessage::ToolCallCancel { request_id } if request_id == id
+                ));
+                drop(agent);
+            },
+        );
+        let error = reply.unwrap_err().to_string();
+        assert!(error.contains("connection closed"), "{error}");
+        assert_eq!(stop.reported_cut_off(), Some(CutOff::Started));
     }
 
     #[tokio::test]
-    async fn wait_for_ready_times_out_on_no_signal() {
-        // Keep agent end alive but silent.
-        let (host_stream, _agent) = UnixStream::pair().unwrap();
-        let config = SandboxConfig::builder()
-            .working_directory(std::env::temp_dir())
-            // Very short startup timeout so the test runs quickly.
-            .tool_call_timeout(Duration::from_millis(80))
-            .shutdown_grace_period(Duration::from_secs(2))
-            .build()
-            .unwrap();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
+    async fn stopping_a_partial_send_never_finishes_the_request_frame() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
+        let mut agent = IpcTransport::new(agent);
+        let stop = CallStop::default();
+        let dispatch = execute_tool(
+            &host,
+            Duration::from_secs(5),
+            "echo",
+            json!({"text": "x".repeat(900_000)}),
+            Some(&stop),
+        );
+        tokio::pin!(dispatch);
+        // A large request cannot finish writing while the peer is idle.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut dispatch)
+                .await
+                .is_err()
+        );
+        assert!(stop.raise().is_some());
+        assert!(dispatch.await.is_err());
 
-        let result = host.wait_for_ready().await;
-        assert!(result.is_err(), "expected timeout error");
+        assert_eq!(stop.reported_cut_off(), Some(CutOff::NotStarted));
+        assert!(host.lock().await.is_none());
+        let error = agent.receive().await.unwrap_err().to_string();
+        assert!(error.contains("before the IPC frame delimiter"), "{error}");
     }
 
-    // --- send_tool_call: request-response correlation ---
-
     #[tokio::test]
-    async fn send_tool_call_returns_matching_result() {
-        let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let config = default_config();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-        let mut agent_transport = IpcTransport::new(agent_stream);
-
-        let host_handle =
-            tokio::spawn(
-                async move { host.send_tool_call("echo", json!({"text": "hello"})).await },
-            );
-
-        // Agent receives the request and sends a result.
-        let msg = agent_transport.receive().await.unwrap();
-        let request_id = match &msg {
-            IpcMessage::ToolCallRequest { request_id, .. } => request_id.clone(),
-            other => panic!("expected ToolCallRequest, got {other:?}"),
+    async fn a_stop_can_keep_a_reply_after_the_ordinary_exchange_deadline() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
+        let mut agent = IpcTransport::new(agent);
+        let stop = CallStop::default();
+        let dispatch = execute_tool(
+            &host,
+            Duration::from_millis(100),
+            "echo",
+            json!({}),
+            Some(&stop),
+        );
+        tokio::pin!(dispatch);
+        let id = tokio::select! {
+            result = &mut dispatch => panic!("dispatch ended before Stop: {result:?}"),
+            id = request_id(&mut agent) => id,
         };
-        agent_transport
+        // Both the ordinary deadline and the Stop are ready when the host
+        // next runs. The Stop's deadline governs the reply.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(stop.raise().is_some());
+        tokio::time::resume();
+        let (reply, ()) = tokio::join!(dispatch, async {
+            assert!(
+                matches!(agent.receive().await.unwrap(), IpcMessage::ToolCallCancel { request_id } if request_id == id)
+            );
+            agent
+                .send(&IpcMessage::ToolCallResult {
+                    request_id: id,
+                    output: json!("finished"),
+                    duration_ms: 100,
+                    error: None,
+                })
+                .await
+                .unwrap();
+        });
+        assert_eq!(reply.unwrap().output, "finished");
+        assert_eq!(stop.reported_cut_off(), None);
+    }
+
+    #[tokio::test]
+    async fn draining_an_abandoned_exchange_leaves_the_next_call_its_own_deadline() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let mut socket = IpcTransport::new(host);
+        socket.abandon_tool_call("previous".into());
+        let host = Arc::new(Mutex::new(Some(socket)));
+        let mut agent = IpcTransport::new(agent);
+        let dispatch = execute_tool(&host, Duration::from_millis(500), "echo", json!({}), None);
+        tokio::pin!(dispatch);
+        tokio::select! {
+            biased;
+            result = &mut dispatch => panic!("dispatch ended before the abandoned reply: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(350)).await;
+        tokio::time::resume();
+        agent
             .send(&IpcMessage::ToolCallResult {
-                request_id,
-                output: json!("hello"),
-                duration_ms: 12,
+                request_id: "previous".into(),
+                output: json!("abandoned"),
+                duration_ms: 0,
                 error: None,
             })
             .await
             .unwrap();
-
-        let result = host_handle.await.unwrap().unwrap();
-        assert_eq!(result.output, json!("hello"));
-        assert_eq!(result.duration_ms, 12);
-        assert!(result.error.is_none());
-    }
-
-    #[tokio::test]
-    async fn send_tool_call_propagates_error_in_result() {
-        let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let config = default_config();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-        let mut agent_transport = IpcTransport::new(agent_stream);
-
-        let host_handle =
-            tokio::spawn(async move { host.send_tool_call("fail_tool", json!({})).await });
-
-        let msg = agent_transport.receive().await.unwrap();
-        let request_id = match &msg {
-            IpcMessage::ToolCallRequest { request_id, .. } => request_id.clone(),
-            other => panic!("expected ToolCallRequest, got {other:?}"),
+        let id = tokio::select! {
+            result = &mut dispatch => panic!("dispatch ended before the next reply: {result:?}"),
+            id = request_id(&mut agent) => id,
         };
-        // Agent returns an error result (tool ran but failed).
-        agent_transport
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(350)).await;
+        tokio::time::resume();
+        agent
             .send(&IpcMessage::ToolCallResult {
-                request_id,
-                output: serde_json::Value::Null,
-                duration_ms: 3,
-                error: Some("tool not found".into()),
+                request_id: id,
+                output: json!("current"),
+                duration_ms: 0,
+                error: None,
             })
             .await
             .unwrap();
-
-        let result = host_handle.await.unwrap().unwrap();
-        assert_eq!(result.error.unwrap(), "tool not found");
+        assert_eq!(dispatch.await.unwrap().output, "current");
     }
 
     #[tokio::test]
-    async fn send_tool_call_converts_error_message_to_sandbox_error() {
-        let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let config = default_config();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-        let mut agent_transport = IpcTransport::new(agent_stream);
-
-        let host_handle =
-            tokio::spawn(async move { host.send_tool_call("badtool", json!({})).await });
-
-        let msg = agent_transport.receive().await.unwrap();
-        let request_id = match &msg {
-            IpcMessage::ToolCallRequest { request_id, .. } => Some(request_id.clone()),
-            other => panic!("expected ToolCallRequest, got {other:?}"),
-        };
-        // Agent responds with an IPC-level error.
-        agent_transport
-            .send(&IpcMessage::ErrorMessage {
-                request_id,
-                category: ErrorCategory::ToolExecution,
-                description: "execution context unavailable".into(),
-            })
-            .await
-            .unwrap();
-
-        let result = host_handle.await.unwrap();
-        assert!(result.is_err(), "ErrorMessage should become SandboxError");
-        match result.unwrap_err() {
-            SandboxError::IpcError { message } => {
-                assert!(message.contains("execution context unavailable"));
-            }
-            other => panic!("expected IpcError, got {other:?}"),
-        }
-    }
-
-    // --- send_shutdown: lifecycle handshake ---
-
-    #[tokio::test]
-    async fn send_shutdown_waits_for_ack() {
-        let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let config = default_config();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-        let mut agent_transport = IpcTransport::new(agent_stream);
-
-        let host_handle = tokio::spawn(async move { host.send_shutdown().await });
-
-        // Agent receives Shutdown and acknowledges.
-        let msg = agent_transport.receive().await.unwrap();
-        assert!(matches!(msg, IpcMessage::Shutdown));
-        agent_transport
-            .send(&IpcMessage::ShutdownAck)
-            .await
-            .unwrap();
-
-        host_handle.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn send_shutdown_times_out_when_no_ack() {
-        let (host_stream, _agent) = UnixStream::pair().unwrap();
-        let config = SandboxConfig::builder()
-            .working_directory(std::env::temp_dir())
-            .tool_call_timeout(Duration::from_secs(5))
-            .shutdown_grace_period(Duration::from_millis(80))
-            .build()
-            .unwrap();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-
-        let result = host.send_shutdown().await;
+    async fn dropping_a_partial_send_releases_the_transport_lock() {
+        let (host, _idle_peer) = UnixStream::pair().unwrap();
+        let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
+        let dispatch = execute_tool(
+            &host,
+            Duration::from_secs(5),
+            "echo",
+            json!({"text": "x".repeat(900_000)}),
+            None,
+        );
         assert!(
-            result.is_err(),
-            "expected timeout error when no ShutdownAck"
+            tokio::time::timeout(Duration::from_millis(20), dispatch)
+                .await
+                .is_err()
+        );
+        let guard = tokio::time::timeout(Duration::from_secs(1), host.lock())
+            .await
+            .unwrap();
+        assert!(
+            guard.is_none(),
+            "an unfinished request must release the socket"
         );
     }
 
-    // --- begin_tool_call: sends request, returns request_id ----------------
-
     #[tokio::test]
-    async fn begin_tool_call_sends_request_and_returns_request_id() {
-        let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let config = default_config();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-        let mut agent_transport = IpcTransport::new(agent_stream);
-
-        let returned_id = host
-            .begin_tool_call("bash", serde_json::json!({"cmd": "ls"}))
+    async fn buffered_replies_cannot_be_accepted_after_the_deadline() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let mut host = IpcTransport::new(host);
+        let mut agent = IpcTransport::new(agent);
+        agent.send(&IpcMessage::ShutdownAck).await.unwrap();
+        let error = receive_response(&mut host, Instant::now())
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(error.to_string().contains("timeout"));
+        assert!(matches!(
+            host.receive().await.unwrap(),
+            IpcMessage::ShutdownAck
+        ));
+    }
 
-        assert!(!returned_id.is_empty(), "request_id should be non-empty");
+    #[tokio::test]
+    async fn shutdown_waits_for_ack_after_abandoned_replies() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let mut host = IpcTransport::new(host);
+        let mut agent = IpcTransport::new(agent);
+        host.abandon_tool_call("cancelled".into());
+        host.abandon_tool_call("missing".into());
+        let (result, ()) = tokio::join!(shutdown(&mut host, Duration::from_secs(5)), async {
+            assert!(matches!(
+                agent.receive().await.unwrap(),
+                IpcMessage::Shutdown
+            ));
+            agent
+                .send(&IpcMessage::ToolCallResult {
+                    request_id: "cancelled".into(),
+                    output: json!(null),
+                    duration_ms: 10,
+                    error: Some("tool call cancelled".into()),
+                })
+                .await
+                .unwrap();
+            agent
+                .send(&IpcMessage::ErrorMessage {
+                    request_id: Some("missing".into()),
+                    category: ErrorCategory::ToolExecution,
+                    description: "unknown tool".into(),
+                })
+                .await
+                .unwrap();
+            agent.send(&IpcMessage::ShutdownAck).await.unwrap();
+        });
+        result.unwrap();
+    }
 
-        let msg = agent_transport.receive().await.unwrap();
-        match msg {
-            IpcMessage::ToolCallRequest {
-                request_id,
-                tool_name,
-                parameters,
-            } => {
-                assert_eq!(
-                    request_id, returned_id,
-                    "agent request_id must match returned id"
-                );
-                assert_eq!(tool_name, "bash");
-                assert_eq!(parameters["cmd"], "ls");
+    #[tokio::test]
+    async fn failed_cancel_write_leaves_the_original_receive_error() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
+        let mut agent = IpcTransport::new(agent);
+        let (result, ()) = tokio::join!(
+            execute_tool(&host, Duration::from_secs(5), "echo", json!({}), None),
+            async move {
+                assert!(matches!(
+                    agent.receive().await.unwrap(),
+                    IpcMessage::ToolCallRequest { .. }
+                ));
+                drop(agent);
             }
-            other => panic!("expected ToolCallRequest, got {other:?}"),
-        }
-    }
-
-    // --- receive_any: receives the next available message -------------------
-
-    #[tokio::test]
-    async fn receive_any_returns_next_message() {
-        let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let config = default_config();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-        let mut agent_transport = IpcTransport::new(agent_stream);
-
-        // Agent sends a message before the host calls receive_any.
-        agent_transport.send(&IpcMessage::Ready).await.unwrap();
-
-        let msg = host.receive_any().await.unwrap();
-        assert!(matches!(msg, IpcMessage::Ready));
-    }
-
-    #[tokio::test]
-    async fn receive_any_times_out_on_idle_socket() {
-        let (host_stream, _agent) = UnixStream::pair().unwrap();
-        let config = SandboxConfig::builder()
-            .working_directory(std::env::temp_dir())
-            .tool_call_timeout(Duration::from_millis(80)) // very short for test speed
-            .shutdown_grace_period(Duration::from_secs(2))
-            .build()
-            .unwrap();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-
-        let result = host.receive_any().await;
-        assert!(
-            result.is_err(),
-            "receive_any should time out on idle socket"
         );
-    }
-
-    // --- send_error_response: sends ErrorMessage to agent -------------------
-
-    #[tokio::test]
-    async fn send_error_response_sends_error_message() {
-        let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let config = default_config();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-        let mut agent_transport = IpcTransport::new(agent_stream);
-
-        host.send_error_response(
-            Some("req-77".into()),
-            ErrorCategory::Protocol,
-            "unexpected message".into(),
-        )
-        .await
-        .unwrap();
-
-        let msg = agent_transport.receive().await.unwrap();
-        match msg {
-            IpcMessage::ErrorMessage {
-                request_id,
-                category,
-                description,
-            } => {
-                assert_eq!(request_id, Some("req-77".into()));
-                assert_eq!(category, ErrorCategory::Protocol);
-                assert_eq!(description, "unexpected message");
-            }
-            other => panic!("expected ErrorMessage, got {other:?}"),
-        }
+        // The cancellation attempt releases the transport after the failure.
+        drop(host.lock().await);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("connection closed"), "{error}");
     }
 }

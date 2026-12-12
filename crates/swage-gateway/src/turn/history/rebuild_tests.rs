@@ -439,3 +439,739 @@ async fn assistantless_delegated_round_follows_the_delegated_task() {
         "tool round at {round_index} precedes delegated task at {task_index}"
     );
 }
+
+async fn turn_in(storage: &MockStorage, thread_id: Uuid) -> swage_storage::model::Turn {
+    turn_in_state(storage, thread_id, swage_storage::TurnState::Completed).await
+}
+
+async fn turn_in_state(
+    storage: &MockStorage,
+    thread_id: Uuid,
+    state: swage_storage::TurnState,
+) -> swage_storage::model::Turn {
+    use swage_storage::store::TurnStore;
+    storage
+        .create_turn(swage_storage::model::NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap()
+}
+
+async fn user_row(
+    storage: &MockStorage,
+    thread_id: Uuid,
+    turn_id: Uuid,
+    origin: swage_storage::MessageOrigin,
+    content: &str,
+) {
+    storage
+        .append_message(AppendMessage {
+            client_id: None,
+            thread_id,
+            attachments: Vec::new(),
+            turn_id: Some(turn_id),
+            role: Role::User,
+            origin,
+            delivered: origin == swage_storage::MessageOrigin::Platform,
+            content: content.into(),
+            agent_id: "gateway".into(),
+        })
+        .await
+        .unwrap();
+}
+
+/// The times `message` says its turn began, in the words it carries them.
+fn times_in(message: &ChatMessage) -> Vec<String> {
+    message
+        .content()
+        .iter()
+        .filter(|part| swage_context::turn_time::turn_time_in(part).is_some())
+        .map(|part| match part {
+            swage_core::ContentPart::Text { text } => text.trim().to_owned(),
+            swage_core::ContentPart::ImageUrl { .. } => unreachable!(),
+        })
+        .collect()
+}
+
+/// Every message a turn was sent carries the time it began, so that
+/// whichever a compaction or a cut keeps still says it; a platform notice
+/// carries none, as the one a vetoed message leaves stands for a turn that
+/// never ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_message_a_turn_was_sent_carries_its_time_and_a_notice_none() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let drained = turn_in(&storage, thread_id).await;
+    user_row(
+        &storage,
+        thread_id,
+        drained.id,
+        MessageOrigin::User,
+        "first",
+    )
+    .await;
+    user_row(
+        &storage,
+        thread_id,
+        drained.id,
+        MessageOrigin::User,
+        "second",
+    )
+    .await;
+    let vetoed = turn_in(&storage, thread_id).await;
+    user_row(
+        &storage,
+        thread_id,
+        vetoed.id,
+        MessageOrigin::Platform,
+        "a notice",
+    )
+    .await;
+    let next = turn_in(&storage, thread_id).await;
+    user_row(&storage, thread_id, next.id, MessageOrigin::User, "third").await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    let time = |turn: &swage_storage::model::Turn| {
+        vec![swage_context::turn_time::turn_time_text(turn.created_at)]
+    };
+    let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+    assert_eq!(
+        times,
+        [time(&drained), time(&drained), Vec::new(), time(&next)],
+        "{rebuilt:?}"
+    );
+    // The notice is delivered material, which a cut never keeps in place of
+    // the person's request.
+    let from_person: Vec<bool> = rebuilt.iter().map(ChatMessage::is_from_person).collect();
+    assert_eq!(from_person, [true, true, false, true]);
+}
+
+/// A turn that retries an earlier attempt's input, sent nothing of its
+/// own, dates that input with its own time in place of the attempt's while
+/// it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_dates_the_input_it_reuses_with_its_own_time() {
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let attempt = turn_in(&storage, thread_id).await;
+    user_row(
+        &storage,
+        thread_id,
+        attempt.id,
+        swage_storage::MessageOrigin::Workflow,
+        "answer",
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let retry = turn_in_state(&storage, thread_id, swage_storage::TurnState::Processing).await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(
+        times_in(&rebuilt[0]),
+        [swage_context::turn_time::turn_time_text(retry.created_at)]
+    );
+}
+
+/// The input a retry reused keeps the retry's time once later turns
+/// follow, since the history sent after the retry said so; a turn refused
+/// before its input was recorded was sent nothing and dates nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retrys_time_stays_on_its_input_after_a_later_turn() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let attempt = turn_in(&storage, thread_id).await;
+    user_row(
+        &storage,
+        thread_id,
+        attempt.id,
+        MessageOrigin::Workflow,
+        "answer",
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let retry = turn_in(&storage, thread_id).await;
+    storage
+        .append_message(AppendMessage {
+            client_id: None,
+            thread_id,
+            attachments: Vec::new(),
+            turn_id: Some(retry.id),
+            role: Role::Assistant,
+            origin: MessageOrigin::Workflow,
+            delivered: false,
+            content: "answered".into(),
+            agent_id: "gateway".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let next = turn_in(&storage, thread_id).await;
+    user_row(&storage, thread_id, next.id, MessageOrigin::User, "again").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let _refused = turn_in(&storage, thread_id).await;
+    let latest = turn_in(&storage, thread_id).await;
+    user_row(&storage, thread_id, latest.id, MessageOrigin::User, "later").await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+    let time = |turn: &swage_storage::model::Turn| {
+        vec![swage_context::turn_time::turn_time_text(turn.created_at)]
+    };
+    assert_eq!(
+        times,
+        [time(&retry), Vec::new(), time(&next), time(&latest)],
+        "{rebuilt:?}"
+    );
+}
+
+/// A turn whose message was vetoed retried nothing: the notice it leaves
+/// is its own, so the person's earlier message keeps its own time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vetoed_latest_turn_redates_nothing() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let asked = turn_in(&storage, thread_id).await;
+    user_row(&storage, thread_id, asked.id, MessageOrigin::User, "first").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let vetoed = turn_in(&storage, thread_id).await;
+    user_row(
+        &storage,
+        thread_id,
+        vetoed.id,
+        MessageOrigin::Platform,
+        "a notice",
+    )
+    .await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+    assert_eq!(
+        times,
+        [
+            vec![swage_context::turn_time::turn_time_text(asked.created_at)],
+            Vec::new(),
+        ],
+        "{rebuilt:?}"
+    );
+}
+
+/// `turn` as begun at `began`, whatever the clock said when it was created.
+async fn began_at(
+    storage: &MockStorage,
+    turn: &swage_storage::model::Turn,
+    began: chrono::DateTime<chrono::Utc>,
+) -> swage_storage::model::Turn {
+    let mut db = storage.db.lock().await;
+    let stored = db.turns.get_mut(&turn.id).expect("turn");
+    stored.created_at = began;
+    stored.clone()
+}
+
+async fn row(
+    storage: &MockStorage,
+    thread_id: Uuid,
+    turn_id: Uuid,
+    role: Role,
+    origin: swage_storage::MessageOrigin,
+    delivered: bool,
+    content: &str,
+) {
+    storage
+        .append_message(AppendMessage {
+            client_id: None,
+            thread_id,
+            attachments: Vec::new(),
+            turn_id: Some(turn_id),
+            role,
+            origin,
+            delivered,
+            content: content.into(),
+            agent_id: "gateway".into(),
+        })
+        .await
+        .unwrap();
+}
+
+fn time_of(turn: &swage_storage::model::Turn) -> Vec<String> {
+    vec![swage_context::turn_time::turn_time_text(turn.created_at)]
+}
+
+/// A brief the platform composed as a turn's input, as the memory curator
+/// sends one, was sent like any other input: an earlier brief keeps the time
+/// its turn began once a later turn follows, where a notice carries none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_the_platform_sent_as_input_keeps_its_turns_time() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let first = turn_in(&storage, thread_id).await;
+    row(
+        &storage,
+        thread_id,
+        first.id,
+        Role::User,
+        MessageOrigin::Platform,
+        false,
+        "curate the first period",
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        first.id,
+        Role::Assistant,
+        MessageOrigin::Assistant,
+        false,
+        "curated",
+    )
+    .await;
+    let second = turn_in(&storage, thread_id).await;
+    let second = began_at(
+        &storage,
+        &second,
+        first.created_at + chrono::Duration::hours(1),
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        second.id,
+        Role::User,
+        MessageOrigin::Platform,
+        false,
+        "curate the second period",
+    )
+    .await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+    assert_eq!(
+        times,
+        [time_of(&first), Vec::new(), time_of(&second)],
+        "{rebuilt:?}"
+    );
+}
+
+/// Material delivered to a retry as it began is not the retry's input: the
+/// retry still dates the input it reuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_delivered_to_a_retry_leaves_it_dating_the_input_it_reuses() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let attempt = turn_in_state(&storage, thread_id, swage_storage::TurnState::Failed).await;
+    row(
+        &storage,
+        thread_id,
+        attempt.id,
+        Role::User,
+        MessageOrigin::Workflow,
+        false,
+        "answer",
+    )
+    .await;
+    let retry = turn_in_state(&storage, thread_id, swage_storage::TurnState::Processing).await;
+    let retry = began_at(
+        &storage,
+        &retry,
+        attempt.created_at + chrono::Duration::minutes(2),
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        retry.id,
+        Role::User,
+        MessageOrigin::Delegation,
+        true,
+        "Delegated agent researcher completed: three sources.",
+    )
+    .await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    assert_eq!(times_in(&rebuilt[0]), time_of(&retry), "{rebuilt:?}");
+}
+
+/// Which input a retry reused is read from the order the conversation was
+/// written in, so a clock that stepped back between the attempt and its
+/// retry still dates the attempt's input, and not an earlier message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_begun_on_a_clock_that_stepped_back_dates_the_input_it_reused() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let earlier = turn_in(&storage, thread_id).await;
+    row(
+        &storage,
+        thread_id,
+        earlier.id,
+        Role::User,
+        MessageOrigin::User,
+        false,
+        "first",
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        earlier.id,
+        Role::Assistant,
+        MessageOrigin::Assistant,
+        false,
+        "first answer",
+    )
+    .await;
+    let attempt = turn_in_state(&storage, thread_id, swage_storage::TurnState::Failed).await;
+    let attempt = began_at(
+        &storage,
+        &attempt,
+        earlier.created_at + chrono::Duration::hours(1),
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        attempt.id,
+        Role::User,
+        MessageOrigin::Workflow,
+        false,
+        "answer",
+    )
+    .await;
+    // The clock stepped back half an hour before the retry began.
+    let retry = turn_in(&storage, thread_id).await;
+    let retry = began_at(
+        &storage,
+        &retry,
+        attempt.created_at - chrono::Duration::minutes(30),
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        retry.id,
+        Role::Assistant,
+        MessageOrigin::Assistant,
+        false,
+        "answered",
+    )
+    .await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+    assert_eq!(
+        times,
+        [time_of(&earlier), Vec::new(), time_of(&retry), Vec::new()],
+        "{rebuilt:?}"
+    );
+}
+
+/// A retry stopped before it wrote its reply left no row, but the rounds it
+/// ran go back to the model after the input it reused and before the turn
+/// that followed it, and that input keeps the retry's time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_stopped_before_its_reply_still_replays_its_rounds() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let attempt = turn_in_state(&storage, thread_id, swage_storage::TurnState::Failed).await;
+    row(
+        &storage,
+        thread_id,
+        attempt.id,
+        Role::User,
+        MessageOrigin::Workflow,
+        false,
+        "read the file",
+    )
+    .await;
+    let retry = turn_in_state(&storage, thread_id, swage_storage::TurnState::Interrupted).await;
+    let retry = began_at(
+        &storage,
+        &retry,
+        attempt.created_at + chrono::Duration::minutes(1),
+    )
+    .await;
+    let call = storage
+        .create_tool_call(NewToolCall {
+            execution: None,
+            turn_id: retry.id,
+            agent_id: "gateway".into(),
+            call_id: "call-read".into(),
+            tool: "file_read".into(),
+            arguments: "{}".into(),
+            result: None,
+            model_result: None,
+            status: None,
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round: 1,
+            position: 0,
+            parent_call_id: None,
+            display_summary: None,
+        })
+        .await
+        .unwrap();
+    storage
+        .update_tool_call_result(
+            call.id, "contents", "contents", "success", 1, false, None, None, None,
+        )
+        .await
+        .unwrap();
+    let next = turn_in(&storage, thread_id).await;
+    let next = began_at(
+        &storage,
+        &next,
+        attempt.created_at + chrono::Duration::minutes(2),
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        next.id,
+        Role::User,
+        MessageOrigin::Workflow,
+        false,
+        "now summarise it",
+    )
+    .await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
+    assert_eq!(times_in(&rebuilt[0]), time_of(&retry));
+    assert_eq!(
+        rebuilt[1].raised_call_ids().collect::<Vec<_>>(),
+        ["call-read"],
+        "{rebuilt:?}"
+    );
+    assert!(rebuilt[2].carries_tool_result(), "{rebuilt:?}");
+    assert_eq!(times_in(&rebuilt[3]), time_of(&next));
+}
+
+/// A turn that failed before its input was written, as a delegated child's
+/// can before its brief is stored, was sent nothing and dates nothing, even
+/// as the latest turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_failed_before_its_input_redates_nothing() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let asked = turn_in(&storage, thread_id).await;
+    row(
+        &storage,
+        thread_id,
+        asked.id,
+        Role::User,
+        MessageOrigin::Delegation,
+        false,
+        "Delegated Task\n\nfirst",
+    )
+    .await;
+    let failed = turn_in_state(&storage, thread_id, swage_storage::TurnState::Failed).await;
+    began_at(
+        &storage,
+        &failed,
+        asked.created_at + chrono::Duration::minutes(5),
+    )
+    .await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    assert_eq!(times_in(&rebuilt[0]), time_of(&asked), "{rebuilt:?}");
+}
+
+/// A retry still running with nothing of its own written yet, as a fallback
+/// is when it first assembles its request, is the turn being sent: it dates
+/// the input it reuses even when the clock stepped back before it began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_retry_begun_on_a_clock_that_stepped_back_dates_the_input_it_reuses() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let earlier = turn_in(&storage, thread_id).await;
+    row(
+        &storage,
+        thread_id,
+        earlier.id,
+        Role::User,
+        MessageOrigin::User,
+        false,
+        "first",
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        earlier.id,
+        Role::Assistant,
+        MessageOrigin::Assistant,
+        false,
+        "first answer",
+    )
+    .await;
+    let attempt = turn_in_state(&storage, thread_id, swage_storage::TurnState::Failed).await;
+    let attempt = began_at(
+        &storage,
+        &attempt,
+        earlier.created_at + chrono::Duration::hours(1),
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        attempt.id,
+        Role::User,
+        MessageOrigin::Workflow,
+        false,
+        "answer",
+    )
+    .await;
+    let retry = turn_in_state(&storage, thread_id, swage_storage::TurnState::Processing).await;
+    let retry = began_at(
+        &storage,
+        &retry,
+        attempt.created_at - chrono::Duration::minutes(30),
+    )
+    .await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+    assert_eq!(
+        times,
+        [time_of(&earlier), Vec::new(), time_of(&retry)],
+        "{rebuilt:?}"
+    );
+}
+
+/// A retry that ended with no row of its own, its clock stepped back
+/// before it began, still replays its rounds after the input it reused and
+/// dates that input, not the earlier exchange: turns stand in the order
+/// they were written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_retry_begun_on_a_clock_that_stepped_back_replays_after_its_input() {
+    use swage_storage::MessageOrigin;
+    for ended in [
+        swage_storage::TurnState::Interrupted,
+        swage_storage::TurnState::Failed,
+    ] {
+        let storage = MockStorage::new();
+        let thread_id = Uuid::new_v4();
+        let earlier = turn_in(&storage, thread_id).await;
+        row(
+            &storage,
+            thread_id,
+            earlier.id,
+            Role::User,
+            MessageOrigin::User,
+            false,
+            "first",
+        )
+        .await;
+        row(
+            &storage,
+            thread_id,
+            earlier.id,
+            Role::Assistant,
+            MessageOrigin::Assistant,
+            false,
+            "first answer",
+        )
+        .await;
+        let attempt = turn_in_state(&storage, thread_id, swage_storage::TurnState::Failed).await;
+        let attempt = began_at(
+            &storage,
+            &attempt,
+            earlier.created_at + chrono::Duration::hours(1),
+        )
+        .await;
+        row(
+            &storage,
+            thread_id,
+            attempt.id,
+            Role::User,
+            MessageOrigin::Workflow,
+            false,
+            "read the file",
+        )
+        .await;
+        let retry = turn_in_state(&storage, thread_id, ended.clone()).await;
+        let retry = began_at(
+            &storage,
+            &retry,
+            attempt.created_at - chrono::Duration::minutes(30),
+        )
+        .await;
+        storage
+            .create_tool_call(NewToolCall {
+                execution: None,
+                turn_id: retry.id,
+                agent_id: "gateway".into(),
+                call_id: "call-read".into(),
+                tool: "file_read".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 1,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+
+        let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+            .await
+            .unwrap();
+        let texts: Vec<String> = rebuilt.iter().map(ChatMessage::text_content).collect();
+        assert_eq!(rebuilt.len(), 5, "{ended:?}: {rebuilt:?}");
+        assert!(texts[0].starts_with("first"), "{ended:?}: {texts:?}");
+        assert!(
+            texts[2].starts_with("read the file"),
+            "{ended:?}: {texts:?}"
+        );
+        assert_eq!(
+            rebuilt[3].raised_call_ids().collect::<Vec<_>>(),
+            ["call-read"],
+            "{ended:?}: {rebuilt:?}"
+        );
+        let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+        assert_eq!(
+            [&times[0], &times[2]],
+            [&time_of(&earlier), &time_of(&retry)],
+            "{ended:?}: {rebuilt:?}"
+        );
+    }
+}

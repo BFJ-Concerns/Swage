@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use swage_core::{CompactToolReplay, StorageError, tool_result_reference};
+use swage_core::StorageError;
 
 use crate::model::{InboundAudit, NewThread, Thread, ThreadBranch, ThreadState, TurnState};
 use crate::sqlite::SqliteStorage;
@@ -125,8 +125,7 @@ fn reaches_settlement_at(
     Ok(last_reply.is_some_and(|reply| reply < retained) && account <= retained)
 }
 
-/// Queued requests record the batch as joined input and its individual
-/// messages in order. A cut through the batch can only keep its prefix.
+/// [`crate::branch_copy::retained_batch_input`] over stored rows.
 fn retained_input(
     messages: &[&BranchMessage],
     inbound_audit: Option<&str>,
@@ -134,33 +133,20 @@ fn retained_input(
     let inputs: Vec<_> = messages
         .iter()
         .filter(|message| message.role == "user" && !message.delivered)
+        .map(|message| (message.content.as_str(), message.origin == "user"))
         .collect();
-    if inputs.is_empty() {
-        return Ok((None, None));
-    }
-    let canonical_input = inputs
-        .iter()
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let to_sql =
+        |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     let audit = inbound_audit
-        .map(|audit| {
-            let mut audit: InboundAudit = serde_json::from_str(audit)?;
-            audit.canonical_input.clone_from(&canonical_input);
-            // Rewrites are indexed by person-authored input. The aggregate hook
-            // names cannot be attributed to a particular retained message.
-            audit.submitted_inputs.truncate(
-                inputs
-                    .iter()
-                    .filter(|message| message.origin == "user")
-                    .count(),
-            );
-            audit.modified_by_hooks.clear();
-            serde_json::to_string(&audit)
-        })
+        .map(serde_json::from_str::<InboundAudit>)
         .transpose()
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    Ok((Some(canonical_input), audit))
+        .map_err(to_sql)?;
+    let (input, audit) = crate::branch_copy::retained_batch_input(&inputs, audit);
+    let audit = audit
+        .map(|audit| serde_json::to_string(&audit))
+        .transpose()
+        .map_err(to_sql)?;
+    Ok((input, audit))
 }
 
 /// Copy the replay records whose round had returned by the cut. A missing
@@ -180,8 +166,8 @@ fn copy_round_reasoning_for_branch(
         params![source_turn_id, child_turn_id, through],
     )?;
     conn.execute(
-        "INSERT INTO provider_round_text (turn_id, round, text, recorded_at)
-         SELECT ?2, round, text, recorded_at FROM provider_round_text
+        "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, emitted_text)
+         SELECT ?2, round, text, recorded_at, emitted_text FROM provider_round_text
          WHERE turn_id = ?1 AND (?3 IS NULL OR recorded_at <= ?3)",
         params![source_turn_id, child_turn_id, through],
     )?;
@@ -267,23 +253,7 @@ fn copy_tool_calls_for_branch(
         // branch's copy. Calls with only a raw result stay out of model history.
         let record_id = Uuid::new_v4();
         let model_result = source_model_result.map(|stored| {
-            let (account, envelope) = match stored.rsplit_once('\n') {
-                Some((account, envelope)) => (Some(account), envelope),
-                None => (None, stored.as_str()),
-            };
-            let Ok(mut replay) = serde_json::from_str::<CompactToolReplay>(envelope) else {
-                return stored;
-            };
-            replay.full_result_ref = Some(tool_result_reference(
-                child_turn_id,
-                &call_id,
-                Some(record_id),
-            ));
-            let envelope = replay.to_stable_json();
-            match account {
-                Some(account) => format!("{account}\n{envelope}"),
-                None => envelope,
-            }
+            crate::branch_copy::branch_model_replay(stored, child_turn_id, &call_id, record_id)
         });
 
         conn.execute(
@@ -401,38 +371,42 @@ impl std::error::Error for StrError {}
 // ThreadStore
 // ---------------------------------------------------------------------------
 
+pub(super) fn insert_thread(
+    conn: &rusqlite::Connection,
+    thread: NewThread,
+) -> rusqlite::Result<Thread> {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    // New threads always start idle; callers transition state explicitly.
+    let state = ThreadState::Idle;
+
+    conn.execute(
+        "INSERT INTO threads (id, session_id, agent_id, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        params![
+            id.to_string(),
+            thread.session_id.to_string(),
+            &thread.agent_id,
+            state.to_string(),
+            &now_str,
+        ],
+    )?;
+
+    Ok(Thread {
+        id,
+        session_id: thread.session_id,
+        agent_id: thread.agent_id,
+        state,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
 #[async_trait]
 impl ThreadStore for SqliteStorage {
     async fn create(&self, thread: NewThread) -> Result<Thread, StorageError> {
-        self.with_conn(|conn| {
-            let id = Uuid::new_v4();
-            let now = Utc::now();
-            let now_str = now.to_rfc3339();
-            // New threads always start idle; callers transition state explicitly.
-            let state = ThreadState::Idle;
-
-            conn.execute(
-                "INSERT INTO threads (id, session_id, agent_id, state, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![
-                    id.to_string(),
-                    thread.session_id.to_string(),
-                    &thread.agent_id,
-                    state.to_string(),
-                    &now_str,
-                ],
-            )?;
-
-            Ok(Thread {
-                id,
-                session_id: thread.session_id,
-                agent_id: thread.agent_id,
-                state,
-                created_at: now,
-                updated_at: now,
-            })
-        })
-        .await
+        self.with_conn(|conn| insert_thread(conn, thread)).await
     }
 
     async fn get(&self, id: Uuid) -> Result<Option<Thread>, StorageError> {
@@ -584,9 +558,16 @@ impl ThreadStore for SqliteStorage {
     }
 
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError> {
-        self.with_conn(|conn| {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            crate::sqlite::turn_queue::record_discarded_api_requests(
+                &tx,
+                crate::sqlite::turn_queue::QueueRemoval::Thread,
+                id,
+            )?;
             let affected =
-                conn.execute("DELETE FROM threads WHERE id = ?1", params![id.to_string()])?;
+                tx.execute("DELETE FROM threads WHERE id = ?1", params![id.to_string()])?;
+            tx.commit()?;
             Ok(affected > 0)
         })
         .await
@@ -1480,6 +1461,17 @@ mod tests {
             child_turns[0].failure_message.as_deref(),
             Some("the provider's stream broke")
         );
+        let events = crate::AuditStore::list_audit_events_filtered(
+            &storage,
+            crate::model::AuditEventFilter {
+                entity_kind: Some("turn".into()),
+                entity_id: Some(child_turns[0].id.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(events.is_empty(), "the copy never ran: {events:?}");
     }
 
     /// How a turn's started call stands when the turn ends.
@@ -1909,7 +1901,7 @@ mod tests {
             let calls = storage.list_tool_calls_by_turn(copied.id).await.unwrap();
             assert_eq!(calls.len(), 2);
             for call in &calls {
-                let envelope: CompactToolReplay =
+                let envelope: swage_core::CompactToolReplay =
                     serde_json::from_str(call.model_result.as_deref().unwrap()).unwrap();
                 let reference =
                     swage_core::parse_tool_result_reference(&envelope.full_result_ref.unwrap())
@@ -2155,7 +2147,13 @@ mod tests {
             .await
             .unwrap();
         storage
-            .record_provider_round_reply(turn.id, 0, "early round".into(), vec![reasoning.clone()])
+            .record_provider_round_reply(
+                turn.id,
+                0,
+                "early round".into(),
+                Some("early round".into()),
+                vec![reasoning.clone()],
+            )
             .await
             .unwrap();
         storage
@@ -2193,7 +2191,13 @@ mod tests {
             .await
             .unwrap();
         storage
-            .record_provider_round_reply(turn.id, 2, "late round".into(), vec![reasoning])
+            .record_provider_round_reply(
+                turn.id,
+                2,
+                "late round".into(),
+                Some("late round".into()),
+                vec![reasoning],
+            )
             .await
             .unwrap();
         storage
@@ -2386,6 +2390,7 @@ mod tests {
             parent_turn.id,
             2,
             "Looking.".into(),
+            Some("".into()),
             vec![reasoning.clone()],
         )
         .await
@@ -2432,10 +2437,10 @@ mod tests {
         assert_eq!(
             child_text
                 .iter()
-                .map(|kept| (kept.round, kept.text.as_str()))
+                .map(|kept| (kept.round, kept.text.as_str(), kept.emitted_text.as_deref()))
                 .collect::<Vec<_>>(),
-            [(2, "Looking.")],
-            "the branch keeps the text that round's reasoning came with"
+            [(2, "Looking.", Some(""))],
+            "the branch keeps the text and emitted_text that round's reasoning came with"
         );
 
         let child_messages = storage
@@ -2650,7 +2655,7 @@ mod tests {
         let copied = copied_call.model_result.clone().expect("copied replay");
         let (copied_account, envelope) = copied.rsplit_once('\n').expect("account kept");
         assert_eq!(copied_account, account);
-        let replay: CompactToolReplay = serde_json::from_str(envelope).unwrap();
+        let replay: swage_core::CompactToolReplay = serde_json::from_str(envelope).unwrap();
         assert!(replay.delivered, "the delivered flag survives the branch");
         assert_eq!(
             replay.full_result_ref,

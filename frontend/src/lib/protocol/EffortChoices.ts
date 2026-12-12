@@ -25,4 +25,12 @@ levels: Array<Effort>,
  * back means "on" unless it is `off`, and is shown as the level that
  * was asked for wherever a level must be shown: no level is served.
  */
-switch_on?: Effort | null, };
+switch_on?: Effort | null,
+/**
+ * The default effort the model's listing gives, where a turn on the
+ * model takes it when nothing else names one. Unset where the listing
+ * gives none, or gives a reasoning switch's on or off that the control
+ * serving the model does not take; a reader of the listing's own value
+ * would otherwise show a level the listing never named.
+ */
+listed_default?: Effort | null, };

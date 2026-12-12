@@ -1,7 +1,7 @@
 import type { OfferedReplyControl } from "../protocol/OfferedReplyControl";
 import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
 import type { PluginSummary } from "../protocol/PluginSummary";
-import type { ProviderCallPlacement } from "../protocol/ProviderCallPlacement";
+import type { PluginListResponse } from "../protocol/PluginListResponse";
 import type { ReplyControlOutcome } from "../protocol/ReplyControlOutcome";
 import * as generated from "../protocol/client";
 
@@ -12,13 +12,12 @@ export async function listPlugins(): Promise<PluginSummary[]> {
 }
 
 /**
- * The wrappers placed around every call the install makes to a provider,
- * as the gateway read them when it started, each with why it cannot serve
- * where it cannot.
+ * The installed plugins, and the wrappers placed around every call the
+ * install makes to a provider as the gateway read them when it started,
+ * each with why it cannot serve where it cannot: one reading of both.
  */
-export async function listProviderCallWrappers(): Promise<ProviderCallPlacement> {
-  const response = await generated.listPlugins();
-  return response.provider_calls;
+export async function readPluginListing(): Promise<PluginListResponse> {
+  return generated.listPlugins();
 }
 
 /**

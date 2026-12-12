@@ -16,9 +16,21 @@ import type { SessionsConfig } from "./SessionsConfig";
 import type { ToolConfig } from "./ToolConfig";
 import type { VoiceConfig } from "./VoiceConfig";
 
-export type SettingsResponse = { providers: { [key in string]: ProviderSettings }, default_provider: string, models: { [key in string]: ModelSettings },
+export type SettingsResponse = { providers: { [key in string]: ProviderSettings },
+/**
+ * How many models each provider's saved listing names as last read,
+ * those that answer no chat and so are never offered included. A
+ * provider whose listing has not been read from its endpoint has none.
+ */
+listed_model_counts: { [key in string]: number }, default_provider: string, models: { [key in string]: ModelSettings },
 /**
  * What each catalogue entry offers someone choosing its effort, as the
  * configured provider serves it.
  */
-model_effort_choices: { [key in string]: EffortChoices }, default_model: string, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };
+model_effort_choices: { [key in string]: EffortChoices }, default_model: string,
+/**
+ * Whether `default_model` is the one Swage chose from what is offered,
+ * the owner having chosen none. Swage chooses again when what is
+ * offered no longer includes it.
+ */
+default_model_automatic: boolean, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };

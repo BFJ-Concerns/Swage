@@ -3,7 +3,8 @@
 //! gateway and Settings wrote beside its store, as that release wrote them:
 //! an upgrade between releases keeps a data root's configuration, so a
 //! change that refuses one of them, or reads it as saying something else,
-//! fails here.
+//! fails here. Each fixture comes from a Settings save and a local provider
+//! listing read using the tagged gateway. The files are copied as written.
 
 #![allow(clippy::unwrap_used)]
 
@@ -23,14 +24,13 @@ fn data_root_as(version: &str) -> tempfile::TempDir {
     root
 }
 
-#[test]
-fn the_configuration_release_0_0_2_wrote_loads_as_it_was_set() {
-    let root = data_root_as("0.0.2");
+fn assert_release_configuration_loads(version: &str) {
+    let root = data_root_as(version);
 
     let config = swage_config::load_running_config_from(root.path())
-        .unwrap_or_else(|error| panic!("0.0.2's config.toml loads: {error:?}"));
+        .unwrap_or_else(|error| panic!("{version}'s config.toml loads: {error:?}"));
     let listings = swage_config::ModelListings::load(root.path())
-        .unwrap_or_else(|problem| panic!("0.0.2's model-listings.json loads: {problem}"));
+        .unwrap_or_else(|problem| panic!("{version}'s model-listings.json loads: {problem}"));
 
     assert_eq!(config.providers.default, "local");
     let provider = &config.providers.entries["local"];
@@ -59,4 +59,14 @@ fn the_configuration_release_0_0_2_wrote_loads_as_it_was_set() {
             .context_window,
         Some(32768)
     );
+}
+
+#[test]
+fn the_configuration_release_0_0_2_wrote_loads_as_it_was_set() {
+    assert_release_configuration_loads("0.0.2");
+}
+
+#[test]
+fn the_configuration_release_0_0_3_wrote_loads_as_it_was_set() {
+    assert_release_configuration_loads("0.0.3");
 }

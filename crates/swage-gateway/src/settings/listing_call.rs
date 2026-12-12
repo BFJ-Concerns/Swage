@@ -14,18 +14,40 @@ pub(super) struct ListingCall {
     provider_id: String,
     /// The endpoint by its origin alone, as an error names it.
     endpoint: String,
+    /// The provider's configured address, whose keys are masked in what a
+    /// wrapper reads and in what a failure reply says.
+    address: String,
     wrapper: Option<Arc<dyn CallWrapper>>,
 }
 
 impl ListingCall {
+    /// The listing of `provider`'s models, read from the address its
+    /// configured one gives for its protocol.
+    pub(super) fn for_provider(
+        provider_id: &str,
+        provider: &swage_config::ProviderEndpointConfig,
+        wrapper: Option<Arc<dyn CallWrapper>>,
+    ) -> Result<Self, ApiError> {
+        Ok(Self::new(
+            provider_id,
+            &super::listing_url(provider)?,
+            provider.request_base_url(),
+            wrapper,
+        ))
+    }
+
+    /// The listing read from `url`, built from the provider's configured
+    /// `address`.
     pub(super) fn new(
         provider_id: &str,
         url: &reqwest::Url,
+        address: &str,
         wrapper: Option<Arc<dyn CallWrapper>>,
     ) -> Self {
         Self {
             provider_id: provider_id.to_owned(),
             endpoint: super::endpoint_origin(url),
+            address: address.to_owned(),
             wrapper,
         }
     }
@@ -34,15 +56,17 @@ impl ListingCall {
         &self.endpoint
     }
 
-    /// The client `builder` describes for requests to `url`, made to follow
-    /// no redirect where a wrapper stands around the listing.
+    /// The client `builder` describes for requests to `url`, following
+    /// redirects as `follows` decides, and none where a wrapper stands
+    /// around the listing.
     pub(super) fn client(
         &self,
         url: &reqwest::Url,
         builder: impl Fn() -> reqwest::ClientBuilder,
+        follows: impl Fn() -> reqwest::redirect::Policy,
     ) -> Result<reqwest::Client, ApiError> {
         swage_provider::http::build_client_for(url.as_str(), || {
-            swage_provider::http::under_wrapper(self.wrapper.as_ref(), builder())
+            swage_provider::http::under_wrapper(self.wrapper.as_ref(), builder(), follows())
         })
         .map_err(|reason| {
             ApiError::validation(format!(
@@ -57,12 +81,27 @@ impl ListingCall {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ApiError> {
-        swage_provider::call_wrapper::send(self.wrapper.as_ref(), &self.provider_id, request)
-            .await
-            .map_err(|error| match error {
-                SendError::Stopped(stopped) => self.stopped(&stopped.reason),
-                SendError::Transport(error) => self.failed(error),
-            })
+        swage_provider::call_wrapper::send(
+            self.wrapper.as_ref(),
+            &self.provider_id,
+            &self.address,
+            request,
+        )
+        .await
+        .map_err(|error| match error {
+            SendError::Stopped(stopped) | SendError::ReplyStopped(stopped) => {
+                self.stopped(&stopped.reason)
+            }
+            SendError::Redirect { status, .. } => ApiError::validation(format!(
+                "model discovery at {} returned a redirect (HTTP {status})",
+                self.endpoint
+            )),
+            SendError::Withdrawn { .. } => ApiError::validation(format!(
+                "model discovery at {} was withdrawn before it was sent",
+                self.endpoint
+            )),
+            SendError::Transport(error) => self.failed(error),
+        })
     }
 
     /// A reply that could not be read: stopped part-way, or not a listing.
@@ -81,13 +120,15 @@ impl ListingCall {
     /// stands around the call reads it whole, and may stop the call there.
     pub(super) async fn failed_status(&self, response: reqwest::Response) -> ApiError {
         let status = response.status();
-        match swage_provider::http::failure_text(response).await {
-            Err(stopped) => self.stopped(&stopped.reason),
-            Ok(_) => ApiError::validation(format!(
-                "model discovery at {} returned HTTP {status}",
-                self.endpoint
-            )),
+        if swage_provider::http::reply_is_wrapped(&response)
+            && let Err(stopped) = swage_provider::http::failure_text(response, &self.address).await
+        {
+            return self.stopped(&stopped.reason);
         }
+        ApiError::validation(format!(
+            "model discovery at {} returned HTTP {status}",
+            self.endpoint
+        ))
     }
 
     fn failed(&self, error: reqwest::Error) -> ApiError {
@@ -199,8 +240,19 @@ mod tests {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Probe);
 
         let failing = reqwest::Url::parse(&format!("{base_url}/fail")).unwrap();
-        let call = ListingCall::new("hosted", &failing, Some(Arc::clone(&wrapper)));
-        let client = call.client(&failing, reqwest::Client::builder).unwrap();
+        let call = ListingCall::new(
+            "hosted",
+            &failing,
+            failing.as_str(),
+            Some(Arc::clone(&wrapper)),
+        );
+        let client = call
+            .client(
+                &failing,
+                reqwest::Client::builder,
+                reqwest::redirect::Policy::default,
+            )
+            .unwrap();
         let response = call.send(client.get(failing)).await.unwrap();
         let error = call.failed_status(response).await;
         assert!(
@@ -209,11 +261,154 @@ mod tests {
         );
 
         let moved = reqwest::Url::parse(&format!("{base_url}/moved")).unwrap();
-        let call = ListingCall::new("hosted", &moved, Some(wrapper));
-        let client = call.client(&moved, reqwest::Client::builder).unwrap();
-        let response = call.send(client.get(moved)).await.unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        let call = ListingCall::new("hosted", &moved, moved.as_str(), Some(wrapper));
+        let client = call
+            .client(
+                &moved,
+                reqwest::Client::builder,
+                reqwest::redirect::Policy::default,
+            )
+            .unwrap();
+        let error = call.send(client.get(moved)).await.unwrap_err();
+        assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
         assert_eq!(*redirected.lock().unwrap(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unwrapped_listing_failure_does_not_drain_the_body() {
+        use futures::StreamExt;
+
+        let endpoint = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                let chunks = futures::stream::iter([Ok::<_, std::convert::Infallible>(
+                    Bytes::from_static(b"endpoint failure"),
+                )])
+                .chain(futures::stream::pending());
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::body::Body::from_stream(chunks),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let call = ListingCall::new("hosted", &url, url.as_str(), None);
+        let client = call
+            .client(
+                &url,
+                reqwest::Client::builder,
+                reqwest::redirect::Policy::default,
+            )
+            .unwrap();
+        let response = call.send(client.get(url)).await.unwrap();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            call.failed_status(response),
+        )
+        .await
+        .expect("listing failure settles before the body ends");
+        assert!(error.to_string().contains("HTTP 500"));
+        server.abort();
+    }
+
+    /// Keeps each body part its reply's reader is handed.
+    #[derive(Debug, Default)]
+    struct Reading(Arc<Mutex<Vec<String>>>);
+
+    struct ReadingReader(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl CallWrapper for Reading {
+        async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+            Ok(Admitted {
+                reply: Some(Box::new(ReadingReader(Arc::clone(&self.0)))),
+                ..Admitted::default()
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ReplyReader for ReadingReader {
+        async fn head(
+            &mut self,
+            _status: reqwest::StatusCode,
+            _headers: &HeaderMap,
+        ) -> Result<Bytes, CallStopped> {
+            Ok(Bytes::new())
+        }
+        async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&bytes).into_owned());
+            Ok(bytes)
+        }
+        async fn end(&mut self) -> Result<Bytes, CallStopped> {
+            Ok(Bytes::new())
+        }
+    }
+
+    /// A key in the path or query of a provider's configured address
+    /// reaches no wrapper, whichever listing its protocol reads, though the
+    /// endpoint's failure reply repeats the address it was sent to and the
+    /// key alone.
+    #[tokio::test]
+    async fn a_key_in_a_listings_address_reaches_no_wrapper() {
+        const KEY: &str = "sk-discovery-0123456789abcdef";
+        let endpoint = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                format!("no listing at {uri} for key {KEY}"),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        for protocol in [
+            swage_config::Protocol::OpenAi,
+            swage_config::Protocol::Anthropic,
+            swage_config::Protocol::Google,
+        ] {
+            for address in [
+                format!("{origin}/proxy/{KEY}/v1"),
+                format!("{origin}/v1?api_key={KEY}"),
+            ] {
+                let provider = swage_config::ProviderEndpointConfig {
+                    protocol: protocol.clone(),
+                    base_url: Some(address.clone()),
+                    ..swage_config::ProviderEndpointConfig::default()
+                };
+                let wrapper = Reading::default();
+                let seen = Arc::clone(&wrapper.0);
+                let call = ListingCall::for_provider("hosted", &provider, Some(Arc::new(wrapper)))
+                    .unwrap();
+                let url = super::super::listing_url(&provider).unwrap();
+                let client = call
+                    .client(
+                        &url,
+                        reqwest::Client::builder,
+                        reqwest::redirect::Policy::default,
+                    )
+                    .unwrap();
+                let response = call.send(client.get(url)).await.unwrap();
+                let error = call.failed_status(response).await;
+                let seen = seen.lock().unwrap().join("");
+                assert!(
+                    seen.contains("no listing at /"),
+                    "{protocol:?} {address}: {seen}"
+                );
+                assert!(!seen.contains(KEY), "{protocol:?} {address}: {seen}");
+                assert!(!error.to_string().contains(KEY), "{error}");
+            }
+        }
         server.abort();
     }
 }

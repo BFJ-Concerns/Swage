@@ -13,7 +13,9 @@ export type ProviderCallRequest = {
  */
 call_id: string,
 /**
- * The provider the request is for, by the name Settings lists it under.
+ * The provider the request is for, by its configured id: the key it
+ * has under `providers` in `config.toml`, which Settings shows beside
+ * its name.
  */
 provider: string,
 /**
@@ -21,16 +23,21 @@ provider: string,
  */
 method: string,
 /**
- * Where the request is about to go: the whole URL, its query included,
- * without a user name or password and without a fragment.
+ * The endpoint origin, consisting of the scheme, host and port.
+ * The path, query, user information and fragment are withheld.
  */
 url: string,
 /**
  * The request's headers as the gateway built them, by lower-case name,
- * without any that carries the provider's credential. A header whose
- * value is not text is left out.
+ * without any that carries the provider's credential. A header that
+ * appears more than once is handed once, its values joined with `, `
+ * in the order they appear. A value that is not text is left out.
  */
-headers: { [key in string]: string }, body: CallBytes,
+headers: { [key in string]: string },
+/**
+ * The request body with known transport credential values masked.
+ */
+body: CallBytes,
 /**
  * The session the call serves, where it serves one.
  */

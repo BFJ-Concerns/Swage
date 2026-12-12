@@ -13,7 +13,7 @@ CREATE TABLE turn_queue (
     delivery_targets TEXT NOT NULL DEFAULT '[]',
     schedule_run_id TEXT REFERENCES schedule_runs(id) ON DELETE CASCADE,
     attended    INTEGER NOT NULL CHECK (attended IN (0, 1)),
-    unattended_only INTEGER NOT NULL CHECK (unattended_only IN (0, 1) AND NOT (unattended_only AND attended)),
+    own_turn INTEGER NOT NULL CHECK (own_turn IN (0, 1)),
     client_id   TEXT,
     requested_model TEXT,
     turn_options TEXT,
@@ -27,7 +27,7 @@ CREATE TABLE turn_input_accounts (
     seq            INTEGER NOT NULL,
     source         TEXT NOT NULL,
     turn_id        TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
-    outcome        TEXT NOT NULL CHECK (outcome IN ('awaiting', 'admitted', 'refused')),
+    outcome        TEXT NOT NULL CHECK (outcome IN ('awaiting', 'admitted', 'refused', 'requeued')),
     UNIQUE (batch_turn_id, seq)
 );
 
@@ -93,11 +93,21 @@ CREATE TABLE sessions (
     dispatch_bounds_json TEXT NOT NULL DEFAULT '{}',
     delegated_selection_json TEXT,
     active_workspace_attachment_id TEXT REFERENCES workspace_attachments(id) ON DELETE SET NULL,
+    -- The catalogue key of the session's model. A key and never an alias: an
+    -- alias can come to name another model, and a key names the one model
+    -- it was the key of.
     selected_model_id TEXT,
     origin_kind TEXT NOT NULL DEFAULT 'direct',
     origin_source_id TEXT,
     archived_at TEXT,
-    permission_preset TEXT
+    permission_preset TEXT,
+    -- A model chosen for the session by a name that was no one model's:
+    -- an alias no offered model had, or one that several had. It is kept as
+    -- it was given, for the person to read, and is never looked up in the
+    -- catalogue, so it cannot come to name a model nobody chose. Choosing a
+    -- model for the session clears it.
+    unmatched_model_choice TEXT,
+    CHECK (unmatched_model_choice IS NULL OR selected_model_id IS NULL)
 );
 
 CREATE INDEX idx_sessions_topic_id ON sessions(topic_id);
@@ -232,6 +242,8 @@ CREATE TABLE turns (
     isolation_kind TEXT,
     isolation_detail TEXT,
     failure_message TEXT,
+    -- Provider refusals and truncated replies have their own transcript accounts.
+    provider_ending_reason TEXT,
     branch_source_turn_id TEXT,
     step_failure_notices TEXT NOT NULL DEFAULT '[]'
 );
@@ -552,9 +564,48 @@ CREATE INDEX idx_thread_branches_parent_thread_id ON thread_branches(parent_thre
 
 CREATE INDEX idx_messages_turn_id ON messages(turn_id);
 
+-- The transition captures the explanation held by the turn at settlement.
+-- Some runtimes deliver an explanation after the state has been settled.
+-- Keep that as a later event under the same turn.
 CREATE TRIGGER trg_turns_state_audit
-    AFTER UPDATE OF state ON turns
-    WHEN OLD.state <> NEW.state
+    AFTER UPDATE OF state, failure_message ON turns
+    WHEN OLD.state <> NEW.state OR (
+        NEW.state IN ('failed', 'interrupted')
+        AND OLD.failure_message IS NULL AND NEW.failure_message IS NOT NULL
+    )
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (SELECT session_id FROM threads WHERE id = NEW.thread_id),
+            'turn',
+            NEW.id,
+            CASE WHEN OLD.state <> NEW.state THEN 'state_transition' ELSE 'ending_reason_recorded' END,
+            CASE WHEN OLD.state <> NEW.state THEN 'turn state ' || OLD.state || ' -> ' || NEW.state
+                 ELSE 'turn ending reason recorded' END,
+            json_patch(
+                json_object(
+                    'from_state', OLD.state,
+                    'to_state', NEW.state,
+                    'thread_id', NEW.thread_id,
+                    'agent_id', NEW.agent_id
+                ),
+                json_object('reason', CASE
+                    WHEN NEW.state IN ('failed', 'interrupted') THEN NEW.failure_message
+                    WHEN NEW.state IN ('refused', 'incomplete') THEN NEW.provider_ending_reason
+                    WHEN NEW.state = 'cancelled' THEN 'A cancellation request stopped the turn.'
+                END)
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+-- A queued input refused during admission can acquire a turn that is
+-- already failed. Branch copies describe an existing ending.
+CREATE TRIGGER trg_turns_insert_failed_audit
+    AFTER INSERT ON turns
+    WHEN NEW.state = 'failed' AND NEW.failure_message IS NOT NULL AND NEW.branch_source_turn_id IS NULL
     BEGIN
         INSERT INTO audit_events (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
@@ -564,12 +615,12 @@ CREATE TRIGGER trg_turns_state_audit
             'turn',
             NEW.id,
             'state_transition',
-            'turn state ' || OLD.state || ' -> ' || NEW.state,
+            'turn recorded as ' || NEW.state,
             json_object(
-                'from_state', OLD.state,
                 'to_state', NEW.state,
                 'thread_id', NEW.thread_id,
-                'agent_id', NEW.agent_id
+                'agent_id', NEW.agent_id,
+                'reason', NEW.failure_message
             ),
             strftime('%Y-%m-%dT%H:%M:%fZ','now')
         );
@@ -1293,12 +1344,15 @@ CREATE TABLE provider_round_reasoning (
 -- The text a round that kept reasoning or called tools settled its reply on,
 -- so that a later request can put that text back in the round it came in,
 -- beside the reasoning that came with it, rather than only in the turn's
--- reply.
+-- reply. `emitted_text` is the reply text sent to views since the previous
+-- recorded round (empty when held back until a later round or turn end, NULL
+-- when carried from a release that did not record delivery order).
 CREATE TABLE provider_round_text (
     turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
     round INTEGER NOT NULL,
     text TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
+    emitted_text TEXT,
     PRIMARY KEY (turn_id, round)
 );
 
@@ -1420,6 +1474,14 @@ CREATE TRIGGER trg_tool_calls_settled_audit
                 'display_summary', NEW.display_summary,
                 'arguments', NEW.arguments,
                 'result', NEW.result,
+                -- The call's outcome can be unknown even when the reason
+                -- its turn cut it off is known.
+                'reason', CASE WHEN NEW.status = 'interrupted' THEN (
+                    SELECT CASE
+                        WHEN state IN ('interrupted', 'failed') THEN failure_message
+                        WHEN state IN ('refused', 'incomplete') THEN provider_ending_reason
+                    END FROM turns WHERE id = NEW.turn_id
+                ) END,
                 'truncated', NEW.truncated <> 0,
                 'admitted_as', CASE WHEN NEW.admitted_tool IS NULL THEN NULL
                     ELSE json_object(

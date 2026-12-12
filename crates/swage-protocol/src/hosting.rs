@@ -301,6 +301,14 @@ pub enum RunKind {
 #[ts(optional_fields = nullable)]
 pub struct RunSummary {
     pub kind: RunKind,
+    #[serde(flatten)]
+    pub record: RunRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct RunRecord {
     pub id: Uuid,
     pub status: RunStatus,
     pub title: String,
@@ -312,25 +320,31 @@ pub struct RunSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
-pub struct RunDetailResponse {
-    pub run: RunSummary,
-    pub detail: RunDetail,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunDetailResponse {
+    UserTurn {
+        run: RunRecord,
+        detail: TurnRunDetail,
+    },
+    DelegatedTurn {
+        run: RunRecord,
+        detail: TurnRunDetail,
+    },
+    ScheduleRun {
+        run: RunRecord,
+        detail: ScheduleRunDetail,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
-#[serde(untagged)]
-pub enum RunDetail {
-    Turn(TurnRunDetail),
-    ScheduleRun(ScheduleRunDetail),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct TurnRunDetail {
     pub thread_id: Uuid,
     pub agent_id: String,
     pub user_input: Option<String>,
     pub assistant_response: Option<String>,
+    pub failure_message: Option<String>,
     pub parent_turn_id: Option<Uuid>,
     #[ts(optional, type = "number | null")]
     pub input_tokens: Option<i64>,
@@ -344,6 +358,7 @@ pub struct TurnRunDetail {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct ScheduleRunDetail {
     pub schedule_id: Uuid,
@@ -357,6 +372,51 @@ pub struct ScheduleRunDetail {
     pub error_message: Option<String>,
     pub expression: String,
     pub session_policy: schedule::SessionPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct OperatorUsageQuery {
+    pub session_id: Option<Uuid>,
+    pub schedule_id: Option<Uuid>,
+    pub run_kind: Option<RunKind>,
+    pub run_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct UsageAggregate {
+    pub scope: String,
+    pub id: String,
+    pub run_count: usize,
+    #[ts(type = "number")]
+    pub input_tokens: i64,
+    #[ts(type = "number")]
+    pub output_tokens: i64,
+    #[ts(type = "number")]
+    pub cost_microcents: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct RunUsage {
+    pub kind: RunKind,
+    pub id: String,
+    pub session_id: Option<Uuid>,
+    #[ts(type = "number")]
+    pub input_tokens: i64,
+    #[ts(type = "number")]
+    pub output_tokens: i64,
+    #[ts(type = "number")]
+    pub cost_microcents: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct OperatorUsageResponse {
+    pub run: Option<RunUsage>,
+    pub session: Option<UsageAggregate>,
+    pub schedule: Option<UsageAggregate>,
 }
 
 /// One event of the local audit record, as recorded.
@@ -477,6 +537,17 @@ pub enum EffectiveAgentDefinitionSourceScope {
     Topic,
 }
 
+/// The model choices and default available to a conversation in this scope.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationModelCatalogue {
+    /// Offered catalogue keys and their display names.
+    pub offered: std::collections::BTreeMap<String, String>,
+    pub switched_off: Vec<String>,
+    pub default_model: Option<String>,
+    pub configuration_error: Option<String>,
+}
+
 /// An agent definition available when creating a session in one topic.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -497,6 +568,7 @@ pub struct EffectiveAgentDefinitionResponse {
     /// Whether the picker offers it for a new session; a platform agent that
     /// runs only where the platform runs it is listed but not offered.
     pub selectable: bool,
+    pub model_catalogue: Option<ConversationModelCatalogue>,
     pub source_scope: EffectiveAgentDefinitionSourceScope,
 }
 
@@ -548,6 +620,8 @@ pub struct HostingSurface {
     run_list_query: RunListQuery,
     run_list: RunListResponse,
     run_detail: RunDetailResponse,
+    operator_usage_query: OperatorUsageQuery,
+    operator_usage: OperatorUsageResponse,
     audit_events: AuditEventListResponse,
     agent_definition_scope: AgentDefinitionScopeQuery,
     agent_definition_list: AgentDefinitionListResponse,

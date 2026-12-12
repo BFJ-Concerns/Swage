@@ -13,6 +13,7 @@ import type { ConversationDetail } from "../types";
 import type { StreamingStore } from "../stores/streaming";
 
 vi.mock("../api/conversations");
+vi.mock("../api/materials", () => ({ listSessionMaterials: vi.fn(async () => []) }));
 
 type MountedComponent = ReturnType<typeof mount>;
 
@@ -23,6 +24,9 @@ function makeStreamingStore(isStreaming = false): StreamingStore {
     },
     get activeTurnGeneration() {
       return 0;
+    },
+    get parts() {
+      return [];
     },
     get streamedContent() {
       return "";
@@ -69,6 +73,10 @@ describe("MessageInput", () => {
     store?: StreamingStore,
     props: {
       modelOptions?: string[];
+      modelNames?: Record<string, string>;
+      unavailableModel?: string | null;
+      selectedModelId?: string | null;
+      sessionId?: string | null;
       modelCatalogueReady?: boolean;
       canSelectAgent?: boolean;
       onNavigate?: (path: string) => void;
@@ -83,7 +91,13 @@ describe("MessageInput", () => {
   }
 
   function textarea(): HTMLTextAreaElement {
-    return document.querySelector("textarea") as HTMLTextAreaElement;
+    return document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+  }
+
+  function button(name: string): HTMLButtonElement | undefined {
+    return Array.from(document.querySelectorAll("button")).find(
+      (control) => (control.getAttribute("aria-label") ?? control.textContent?.trim()) === name,
+    );
   }
 
   function setTextareaValue(value: string): void {
@@ -105,14 +119,14 @@ describe("MessageInput", () => {
     const store = createStreamingStore({ conversationStore: conversations, connectionStore: { sendMessage: vi.fn() }, stopTurn });
     component = mount(MessageInput, { target: document.body, props: { store, sessionId: "external" } });
     flushSync();
-    const stop = document.querySelector<HTMLButtonElement>(".action.stop");
+    const stop = button("Stop");
     expect(stop?.textContent?.trim()).toBe("Stop");
     flushSync(() => stop!.click());
     expect(stopTurn).toHaveBeenCalledWith("external");
     flushSync(() => store.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" }, "external"));
     expect(conversations.activeConversation?.messages[0].turn_state).toBe("cancelled");
-    expect(document.querySelector(".action.stop")).toBeNull();
-    expect(document.querySelector(".action.send")).not.toBeNull();
+    expect(button("Stop")).toBeUndefined();
+    expect(button("Send")).toBeDefined();
   });
 
   it("trims whitespace before sending", () => {
@@ -121,7 +135,7 @@ describe("MessageInput", () => {
     setTextareaValue("   Hello, Swage   ");
 
     flushSync(() => {
-      (document.querySelector(".action.send") as HTMLButtonElement).click();
+      button("Send")!.click();
     });
 
     expect(store.startTurn).toHaveBeenCalledWith("Hello, Swage", null, null, null);
@@ -133,7 +147,7 @@ describe("MessageInput", () => {
     setTextareaValue("   \n  ");
 
     flushSync(() => {
-      (document.querySelector(".action.send") as HTMLButtonElement).click();
+      button("Send")!.click();
     });
 
     expect(store.startTurn).not.toHaveBeenCalled();
@@ -184,13 +198,12 @@ describe("MessageInput", () => {
       onNavigate,
     });
 
-    expect(document.querySelector(".model-guidance")?.textContent).toContain(
-      "No models are configured",
+    const addProvider = button("Add a provider in Settings")!;
+    expect(addProvider.closest("p")?.textContent?.trim()).toBe(
+      "No model is set up yet, so a message has nowhere to go. Add a provider in Settings",
     );
 
-    flushSync(() => {
-      (document.querySelector(".model-guidance button") as HTMLButtonElement).click();
-    });
+    flushSync(() => addProvider.click());
 
     expect(onNavigate).toHaveBeenCalledWith("/settings/providers");
   });
@@ -202,7 +215,7 @@ describe("MessageInput", () => {
     });
     setTextareaValue("Cannot send this");
 
-    const sendButton = document.querySelector(".action.send") as HTMLButtonElement;
+    const sendButton = button("Send")!;
     expect(sendButton.disabled).toBe(true);
 
     flushSync(() => {
@@ -227,7 +240,8 @@ describe("MessageInput", () => {
     setTextareaValue("Use the selected model");
 
     const picker = document.querySelector('[aria-label="Model"]') as HTMLSelectElement;
-    expect(document.querySelector(".model-guidance")).toBeNull();
+    expect(button("Add a provider in Settings")).toBeUndefined();
+    expect(document.querySelector('[role="alert"]')).toBeNull();
     expect(Array.from(picker.options, (option) => option.value)).toEqual([
       "provider/model-a",
       "provider/model-b",
@@ -236,7 +250,7 @@ describe("MessageInput", () => {
     flushSync(() => {
       picker.value = "provider/model-b";
       picker.dispatchEvent(new Event("change", { bubbles: true }));
-      (document.querySelector(".action.send") as HTMLButtonElement).click();
+      button("Send")!.click();
     });
 
     expect(store.startTurn).toHaveBeenCalledWith(
@@ -245,6 +259,54 @@ describe("MessageInput", () => {
       null,
       null,
     );
+  });
+
+  it("names each model as its listing does and sends its catalogue key", () => {
+    const store = mountComponent(undefined, {
+      modelOptions: ["local/coder", "other/coder", "remote/plain"],
+      modelNames: { "local/coder": "Local Coder", "other/coder": "Local Coder" },
+      modelCatalogueReady: true,
+    });
+    const picker = document.querySelector('[aria-label="Model"]') as HTMLSelectElement;
+    expect(Array.from(picker.options, (option) => [option.value, option.textContent])).toEqual([
+      ["local/coder", "Local Coder (local/coder)"],
+      ["other/coder", "Local Coder (other/coder)"],
+      ["remote/plain", "remote/plain"],
+    ]);
+
+    setTextareaValue("Use the named model");
+    flushSync(() => {
+      picker.value = "other/coder";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      button("Send")!.click();
+    });
+    expect(store.startTurn).toHaveBeenCalledWith("Use the named model", "other/coder", null, null);
+  });
+
+  it("asks for another model when the conversation's own has gone, and sends only once one is chosen", () => {
+    const store = mountComponent(undefined, {
+      modelOptions: ["provider/model-a", "provider/model-b"],
+      selectedModelId: "provider/model-a",
+      unavailableModel: "provider/gone",
+      sessionId: "conversation",
+      modelCatalogueReady: true,
+    });
+    setTextareaValue("Carry on");
+    const send = button("Send")!;
+    expect(send.disabled).toBe(true);
+    expect(document.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      "The model provider/gone is no longer offered. Choose another model to send your message.",
+    );
+    const picker = document.querySelector('[aria-label="Model"]') as HTMLSelectElement;
+    expect(picker.value).toBe("");
+
+    flushSync(() => {
+      picker.value = "provider/model-b";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    flushSync(() => send.click());
+    expect(store.startTurn).toHaveBeenCalledWith("Carry on", "provider/model-b", null, null);
   });
 
   it("names the effort and model menus beside each, so neither is taken for the other", () => {
@@ -256,19 +318,20 @@ describe("MessageInput", () => {
     const effort = document.querySelector('[aria-label="Effort"]') as HTMLSelectElement;
     const model = document.querySelector('[aria-label="Model"]') as HTMLSelectElement;
 
-    expect(effort.closest("label")?.textContent).toContain("Effort");
+    expect(effort.closest("label")?.querySelector("span")?.textContent).toBe("Effort");
     expect(effort.closest("label")?.textContent).not.toContain("provider/model-a");
-    expect(model.closest("label")?.textContent).toContain("Model");
+    expect(model.closest("label")?.querySelector("span")?.textContent).toBe("Model");
     expect(effort.options[0].textContent).toBe("Model's default");
   });
 
   it("lets the named menus shrink and wrap within the field rather than run under Send", () => {
     const css = compile(messageInputSource, { generate: "client", css: "external" }).css!.code;
-    const rule = (selector: string) => css.match(new RegExp(`${selector.replace(/\./g, "\\.")}(?:\\.svelte-[a-z0-9]+)?\\s*\\{([^}]+)\\}`))![1];
-    expect(rule(".field-toolbar")).toMatch(/flex-wrap:\s*wrap/);
-    expect(rule(".toolbar-choice")).toMatch(/min-width:\s*0/);
-    expect(rule(".toolbar-select")).toMatch(/min-width:\s*0/);
-    expect(rule(".toolbar-select")).toMatch(/max-width:\s*100%/);
+    expect(css).toMatch(/\.tools\.svelte-[\w-]+\s*\{[^}]*flex-wrap:\s*wrap;/);
+    expect(css).toMatch(/\.choice\.svelte-[\w-]+\s*\{[^}]*min-width:\s*0;/);
+    expect(css).toMatch(
+      /\.choice\.svelte-[\w-]+ select:where\(\.svelte-[\w-]+\),[^{}]*\{[^}]*max-width:\s*min\(30vw, 13rem\);/,
+    );
+    expect(css).toMatch(/\.actions\.svelte-[\w-]+\s*\{[^}]*margin-left:\s*auto;/);
   });
 
   it("forwards the rendered effort selection when starting a conversation", () => {
@@ -294,12 +357,12 @@ describe("MessageInput", () => {
     flushSync(() => {
       picker.value = "max";
       picker.dispatchEvent(new Event("change", { bubbles: true }));
-      (document.querySelector(".action.send") as HTMLButtonElement).click();
+      button("Send")!.click();
     });
 
     expect(store.startTurn).toHaveBeenCalledWith(
       "Use maximum effort",
-      "provider/model-a",
+      null,
       null,
       "max",
     );
@@ -328,14 +391,48 @@ describe("MessageInput", () => {
 
     expect((document.querySelector('[aria-label="Effort"]') as HTMLSelectElement).value).toBe("");
     setTextareaValue("Use the new session default");
-    (document.querySelector(".action.send") as HTMLButtonElement).click();
+    button("Send")!.click();
+    // An open session runs on its own model unless another is chosen.
     expect(store.startTurn).toHaveBeenCalledWith(
       "Use the new session default",
-      "provider/model-a",
+      null,
       null,
       null,
     );
     input.$destroy();
+  });
+
+  it("holds a draft when its explicitly chosen model leaves the catalogue", () => {
+    const store = makeStreamingStore();
+    const input = createClassComponent({
+      component: MessageInput, target: document.body, props: {
+        store, modelOptions: ["default", "picked"], selectedModelId: "default", switchedOffModels: [] as string[],
+        modelCatalogueReady: true,
+      },
+    });
+    try {
+      flushSync();
+      const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!;
+      picker.value = "picked";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      flushSync();
+      input.$set({ modelOptions: ["default"], switchedOffModels: ["picked"] });
+      flushSync();
+      setTextareaValue("Keep this draft");
+      expect(document.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+        "The model picked is switched off in Settings. Choose another model to send your message.",
+      );
+      const send = button("Send")!;
+      expect(send.disabled).toBe(true);
+      expect(store.startTurn).not.toHaveBeenCalled();
+      picker.value = "default";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      flushSync();
+      send.click();
+      expect(store.startTurn).toHaveBeenCalledWith("Keep this draft", "default", null, null);
+    } finally {
+      input.$destroy();
+    }
   });
 
   it("follows a changed session default while retaining a manual choice within that session", () => {
@@ -360,8 +457,8 @@ describe("MessageInput", () => {
       flushSync();
       expect(picker.value).toBe("global");
       setTextareaValue("New default");
-      flushSync(() => (document.querySelector(".action.send") as HTMLButtonElement).click());
-      expect(store.startTurn).toHaveBeenCalledWith("New default", "global", null, null);
+      flushSync(() => button("Send")!.click());
+      expect(store.startTurn).toHaveBeenCalledWith("New default", null, null, null);
     } finally {
       input.$destroy();
     }
@@ -373,7 +470,7 @@ describe("MessageInput", () => {
     setTextareaValue("Refocus me");
 
     flushSync(() => {
-      (document.querySelector(".action.send") as HTMLButtonElement).click();
+      button("Send")!.click();
     });
 
     const input = textarea();
@@ -385,8 +482,8 @@ describe("MessageInput", () => {
   it("renders a stop button while streaming and cancels on click", () => {
     const store = mountComponent(makeStreamingStore(true));
 
-    const stopButton = document.querySelector(".action.stop") as HTMLButtonElement;
-    expect(stopButton).not.toBeNull();
+    const stopButton = button("Stop")!;
+    expect(stopButton).toBeDefined();
 
     flushSync(() => {
       stopButton.click();
@@ -395,14 +492,32 @@ describe("MessageInput", () => {
     expect(store.cancelTurn).toHaveBeenCalledOnce();
   });
 
+  it("offers Queue alongside Stop when a running turn has a text draft", () => {
+    const store = mountComponent(makeStreamingStore(true));
+    flushSync();
+    expect(textarea().placeholder).toBe("Write the next message. It is sent when this turn ends.");
+    expect(button("Stop")).toBeDefined();
+    expect(button("Send")).toBeUndefined();
+    expect(button("Queue")).toBeUndefined();
+
+    setTextareaValue("   Follow up after this turn   ");
+    flushSync(() => button("Queue")!.click());
+
+    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("Follow up after this turn", null, null, null);
+    expect(store.cancelTurn).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("");
+    expect(button("Queue")).toBeUndefined();
+    expect(button("Stop")).toBeDefined();
+  });
+
   it("says why a refused Stop did not reach the turn and keeps Stop offered", async () => {
     const streaming = makeStreamingStore(true);
     vi.mocked(streaming.cancelTurn).mockRejectedValue(new Error("the gateway could not be reached"));
     mountComponent(streaming);
 
-    flushSync(() => document.querySelector<HTMLButtonElement>(".action.stop")!.click());
-    await vi.waitFor(() => expect(document.querySelector('.stop-notice[role="alert"]')?.textContent)
-      .toContain("the gateway could not be reached"));
-    expect(document.querySelector(".action.stop")).not.toBeNull();
+    flushSync(() => button("Stop")!.click());
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent?.trim())
+      .toBe("Stop did not reach the turn: the gateway could not be reached"));
+    expect(button("Stop")).toBeDefined();
   });
 });

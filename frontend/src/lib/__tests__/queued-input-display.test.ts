@@ -1,14 +1,25 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import MessageDisplay from "../components/MessageDisplay.svelte";
 import { createConversationStore } from "../stores/conversations";
 import { createStreamingStore } from "../stores/streaming";
 import * as api from "../api/conversations";
+import { listReplyControls } from "../api/plugins";
 import { makeConversationDetail } from "./fixtures/conversations";
 import type { MessageView } from "../protocol/MessageView";
+import type { ToolCallView } from "../protocol/ToolCallView";
+import { callsOf } from "../message-parts";
 
 vi.mock("../api/conversations", () => ({ getConversation: vi.fn(), listBranches: vi.fn(), getThread: vi.fn() }));
+vi.mock("../api/plugins", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../api/plugins")>(),
+  listReplyControls: vi.fn(),
+}));
+
+beforeEach(() => {
+  vi.mocked(listReplyControls).mockResolvedValue([]);
+});
 
 let component: ReturnType<typeof mount> | undefined;
 afterEach(() => {
@@ -30,25 +41,42 @@ async function openConversation(messages: ReturnType<typeof makeConversationDeta
   return { conversation, streaming, connection };
 }
 
+function messageRows(label: string) {
+  return document.querySelectorAll(`article[aria-label="${label}"]`);
+}
+
+function messageHeading(row: Element | undefined) {
+  return row?.querySelector("header")?.textContent?.trim().replace(/\s+/g, " ");
+}
+
+function turnContextButtons() {
+  return Array.from(document.querySelectorAll("button")).filter((button) => button.textContent?.trim() === "Turn context");
+}
+
 describe("queued input display", () => {
   it.each([false, true])("shows a queued branch stream only on its destination while switching views (tokens: %s)", async (tokens) => {
     const { conversation, streaming } = await openConversation();
     vi.mocked(api.getThread).mockResolvedValue({ id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [] });
     flushSync(() => streaming.handleServerEvent({ type: "queue_drained", thread_id: "branch-1", session_id: "conv-1", turn_id: "branch-turn", queued_ids: [] }));
-    if (!tokens) expect(document.querySelector(".message.streaming"), "Main must not show the branch's generating bubble").toBeNull();
-    flushSync(() => streaming.handleServerEvent({ type: "token", content: "branch reply" }, "conv-1"));
+    expect(messageRows("Assistant message"), "Main must not show the branch's generating bubble").toHaveLength(0);
+    const branchToken = () => streaming.handleServerEvent({ type: "token", content: "branch reply" }, "conv-1");
+    if (tokens) flushSync(branchToken);
     expect(document.body.textContent, "Main must not show branch tokens").not.toContain("branch reply");
     await conversation.selectThread!("branch-1");
     flushSync();
-    expect(document.querySelector(".message.streaming")).not.toBeNull();
+    expect(Array.from(messageRows("Assistant message"), messageHeading)).toEqual(["Assistant writing"]);
+    if (!tokens) {
+      expect(document.body.textContent).not.toContain("branch reply");
+      flushSync(branchToken);
+    }
     expect(document.body.textContent).toContain("branch reply");
     await conversation.selectThread!(null);
     flushSync();
-    expect(document.querySelector(".message.streaming")).toBeNull();
+    expect(messageRows("Assistant message")).toHaveLength(0);
     expect(document.body.textContent).not.toContain("branch reply");
     flushSync(() => streaming.handleServerEvent({ type: "turn_complete", turn_id: "branch-turn" }, "conv-1"));
     flushSync(() => streaming.handleServerEvent({ type: "queue_drained", thread_id: "root-1", session_id: "conv-1", turn_id: "main-turn", queued_ids: [] }));
-    expect(document.querySelector(".message.streaming")).not.toBeNull();
+    expect(Array.from(messageRows("Assistant message"), messageHeading)).toEqual(["Assistant writing"]);
     flushSync(() => streaming.handleServerEvent({ type: "token", content: "main reply" }, "conv-1"));
     expect(document.body.textContent).toContain("main reply");
     await conversation.selectThread!("branch-1");
@@ -62,7 +90,7 @@ describe("queued input display", () => {
     const rows: MessageView[] = contents.map((content, index) => ({
       id: `recorded-${index}`, position: index, thread_id: "root-1", turn_id: "drained-turn",
       role: "user", origin: "user", content, attachments: [],
-      timestamp: "2026-10-04T20:24:30.049508158Z", turn_state: null, tool_calls: [],
+      timestamp: "2026-10-04T20:24:30.049508158Z", turn_state: null, parts: [{ type: "text", text: content }],
     }));
     expect(() => flushSync(() => {
       for (const message of rows) streaming.handleServerEvent({ type: "message_appended", session_id: "conv-1", message });
@@ -76,6 +104,27 @@ describe("queued input display", () => {
     expect(document.querySelectorAll('[aria-label="Assistant message"]')).toHaveLength(1);
   });
 
+  it("opens the tool call group in a reply started by draining the queue", async () => {
+    const { streaming } = await openConversation();
+    flushSync(() => {
+      streaming.handleServerEvent({ type: "queue_drained", thread_id: "root-1", session_id: "conv-1", turn_id: "queued-turn", queued_ids: [] });
+      streaming.handleServerEvent({ type: "tool_start", call_id: "call-1", tool: "shell", arguments: { command: "echo ok" } }, "conv-1");
+    });
+    const [reply] = messageRows("Assistant message");
+    const group = reply?.querySelector<HTMLButtonElement>('button[aria-label="Tool calls. running shell. Show the calls"]');
+    expect(group).toBeDefined();
+    expect(group?.getAttribute("aria-expanded")).toBe("false");
+    const callsId = group!.getAttribute("aria-controls")!;
+    expect(document.getElementById(callsId)).toBeNull();
+
+    flushSync(() => group!.click());
+    expect(group?.getAttribute("aria-expanded")).toBe("true");
+    expect(group?.getAttribute("aria-label")).toBe("Tool calls. running shell. Hide the calls");
+    const calls = document.getElementById(callsId)?.querySelectorAll("button");
+    expect(calls).toHaveLength(1);
+    expect(calls?.[0]?.textContent).toContain("shell");
+  });
+
   it("keeps the first ping visible when the second identical send queues", async () => {
     const { streaming, connection } = await openConversation();
     streaming.startTurn("ping");
@@ -83,9 +132,11 @@ describe("queued input display", () => {
     flushSync(() => streaming.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: {
       id: "second-ping", client_id: connection.sendMessage.mock.calls[1][5], content: "ping", origin: "user", attachments: [], thread_id: "root-1", queued_at: "2026-10-04T20:25:00Z",
     }}));
-    const contents = (label: string) => Array.from(document.querySelectorAll(`[aria-label="${label}"]`)).map(row => row.querySelector(".message-content")?.textContent?.trim());
-    expect({ messages: contents("Your message"), queued: contents("Queued message"), labelled: document.body.textContent?.includes("You · queued") })
-      .toEqual({ messages: ["ping"], queued: ["ping"], labelled: true });
+    expect(Array.from(messageRows("Your message"), (row) => row.querySelector(".message-content")?.textContent?.trim())).toEqual(["ping"]);
+    const [held] = messageRows("Queued message");
+    expect(messageRows("Queued message")).toHaveLength(1);
+    expect(held?.querySelector(".message-content")?.textContent?.trim()).toBe("ping");
+    expect(messageHeading(held)).toBe("You held for the next turn");
   });
 
   it("gives a request that failed before any reply its recorded identity and cause", async () => {
@@ -95,7 +146,7 @@ describe("queued input display", () => {
     const recorded: MessageView = {
       id: "recorded", client_id: clientId, position: 0, thread_id: "root-1", turn_id: "refused-turn", role: "user", origin: "user",
       content: "the plan", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed",
-      tool_calls: [], failure_message: "config error: unreadable agent config",
+      parts: [{ type: "text", text: "the plan" }], failure_message: "config error: unreadable agent config",
     };
     flushSync(() => {
       streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: recorded }, "conv-1");
@@ -104,17 +155,17 @@ describe("queued input display", () => {
     const rows = Array.from(document.querySelectorAll('[aria-label="Your message"]'));
     expect(rows.map((row) => row.querySelector(".message-content")?.textContent?.trim())).toEqual(["the plan"]);
     expect(document.body.textContent).toContain("config error: unreadable agent config");
-    expect(document.querySelectorAll("button.context-link")).toHaveLength(1);
+    expect(turnContextButtons()).toHaveLength(1);
   });
 
   it("reconciles a recorded request with the row a reopened view loaded, and takes its ended turn's account", async () => {
     const loaded: MessageView = {
       id: "recorded", thread_id: "root-1", turn_id: "sent-turn", position: 0, role: "user", origin: "user",
-      content: "check the build", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
+      content: "check the build", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", parts: [{ type: "text", text: "check the build" }],
     };
     vi.mocked(api.getConversation).mockResolvedValue(makeConversationDetail({
       root_thread_id: "root-1",
-      messages: [{ ...loaded, role: "user", client_id: loaded.client_id ?? undefined, tool_calls: [] }],
+      messages: [{ ...loaded, role: "user", client_id: loaded.client_id ?? undefined, parts: [{ type: "text", text: loaded.content }] }],
     }));
     vi.mocked(api.listBranches).mockResolvedValue([]);
     const conversation = createConversationStore();
@@ -124,12 +175,13 @@ describe("queued input display", () => {
     flushSync();
 
     // The client that sent it is another tab; this one only knows the row.
-    const failedCall = { call_id: "call-1", tool: "shell", arguments: {}, result: "exit 1", status: "error", truncated: false } as MessageView["tool_calls"][number];
+    const failedCall = { call_id: "call-1", tool: "shell", arguments: {}, result: "exit 1", status: "error", truncated: false } as ToolCallView;
     flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: "the-sending-tab",
-      ...loaded, turn_state: "failed", tool_calls: [failedCall], failure_message: "provider error: upstream returned 500",
+      ...loaded, turn_state: "failed", parts: [{ type: "text", text: loaded.content }, { type: "tool_call", call: failedCall }],
+      failure_message: "provider error: upstream returned 500",
     } }, "conv-1"));
     const [row] = conversation.activeConversation!.messages;
-    expect({ id: row!.id, turn_state: row!.turn_state, failure_message: row!.failure_message, calls: row!.tool_calls?.map((c) => c.call_id) })
+    expect({ id: row!.id, turn_state: row!.turn_state, failure_message: row!.failure_message, calls: callsOf(row!.parts ?? []).map((c) => c.call_id) })
       .toEqual({ id: "recorded", turn_state: "failed", failure_message: "provider error: upstream returned 500", calls: ["call-1"] });
     expect(document.body.textContent).toContain("provider error: upstream returned 500");
   });
@@ -141,7 +193,7 @@ describe("queued input display", () => {
     const before = conversation.activeConversation!.messages[0]!.turn_state;
     flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: clientId,
       id: "recorded", thread_id: "root-1", turn_id: "live-turn", position: 0, role: "user", origin: "user", content: "my [redacted] plan",
-      attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "processing", tool_calls: [],
+      attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "processing", parts: [{ type: "text", text: "my [redacted] plan" }],
     } }, "conv-1"));
     const [row] = conversation.activeConversation!.messages;
     expect({ id: row!.id, content: row!.content, turn_state: row!.turn_state })
@@ -153,7 +205,7 @@ describe("queued input display", () => {
     streaming.startTurn("mine");
     flushSync(() => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: "someone-else",
       id: "theirs", thread_id: "root-1", turn_id: "their-turn", position: 0, role: "user", origin: "user", content: "theirs",
-      attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed", tool_calls: [],
+      attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "failed", parts: [{ type: "text", text: "theirs" }],
     } }, "conv-1"));
     expect(conversation.activeConversation?.messages.map(({ content, turn_id }) => ({ content, turn_id })))
       .toEqual([{ content: "mine", turn_id: undefined }, { content: "theirs", turn_id: "their-turn" }]);
@@ -183,14 +235,14 @@ describe("queued input display", () => {
       // Another view's request, still running, joins as the gateway records it.
       streaming.handleServerEvent({ type: "message_appended", session_id: "conv-1", message: {
         id: "theirs", thread_id: "root-1", turn_id: "turn-3", role: "user", origin: "user", content: "theirs", position: 2,
-        attachments: [], timestamp: "2026-10-04T20:26:00Z", turn_state: "processing", tool_calls: [],
+        attachments: [], timestamp: "2026-10-04T20:26:00Z", turn_state: "processing", parts: [{ type: "text", text: "theirs" }],
       } }, "conv-1");
     });
     vi.useRealTimers();
     const sent = conversation.activeConversation!.messages.find((message) => message.content === "second")!;
     const recorded = () => streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: { client_id: sent.client_id,
       id: "second-row", position: 1, thread_id: "root-1", turn_id: "turn-2", role: "user", origin: "user", content: "second",
-      attachments: [], timestamp: "2026-10-04T20:27:00Z", turn_state: "failed", failure_message: "refused", tool_calls: [],
+      attachments: [], timestamp: "2026-10-04T20:27:00Z", turn_state: "failed", failure_message: "refused", parts: [{ type: "text", text: "second" }],
     } }, "conv-1");
     flushSync(() => {
       if (recordedFirst) recorded();
@@ -210,7 +262,7 @@ describe("queued input display", () => {
     flushSync(() => streaming.handleServerEvent({
       type: "request_recorded", session_id: "conv-1", message: {
         id: "theirs", thread_id: "root-1", turn_id: "turn-3", role: "user", origin: "user", content: "theirs",
- position: 2,        timestamp: "2026-10-04T20:26:00Z", turn_state: "cancelled", tool_calls: [],
+ position: 2,        timestamp: "2026-10-04T20:26:00Z", turn_state: "cancelled", parts: [{ type: "text", text: "theirs" }],
       },
     }, "conv-1"));
     expect(states()?.slice(1).map(({ turn_state }) => turn_state)).toEqual(["completed", "failed", "cancelled"]);
@@ -221,7 +273,7 @@ describe("queued input display", () => {
     const { streaming } = await openConversation();
     const row: MessageView = {
       id: "recorded", thread_id: "root-1", turn_id: "queued-turn", position: 0, role: "user", origin: "user",
-      content: "RAW queued request", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
+      content: "RAW queued request", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", parts: [{ type: "text", text: "RAW queued request" }],
     };
     flushSync(() => {
       streaming.handleServerEvent({ type: "queued_message_sent", session_id: "conv-1", queued_id: "held", message: row }, "conv-1");
@@ -235,23 +287,25 @@ describe("queued input display", () => {
     flushSync(() => {
       streaming.handleServerEvent({ type: "error", code: "invalid_config", message: "config error: unreadable agent config" }, "conv-1");
       streaming.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: {
-        ...row, content: "CANONICAL queued request", turn_state: "failed", failure_message: "config error: unreadable agent config",
+        ...row, content: "CANONICAL queued request", parts: [{ type: "text", text: "CANONICAL queued request" }],
+        turn_state: "failed", failure_message: "config error: unreadable agent config",
       } }, "conv-1");
     });
     expect(streaming.isStreaming).toBe(false);
     expect(shown()).toEqual(["CANONICAL queued request"]);
     expect(document.body.textContent).toContain("config error: unreadable agent config");
-    expect(document.querySelectorAll("button.context-link")).toHaveLength(1);
+    expect(turnContextButtons()).toHaveLength(1);
   });
 
   it("drops a queued message an inbound hook vetoed, keeping the refusal notice", async () => {
     const { streaming } = await openConversation();
     const row: MessageView = {
       id: "vetoed", thread_id: "root-1", turn_id: "queued-turn", position: 0, role: "user", origin: "user",
-      content: "the refused text", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", tool_calls: [],
+      content: "the refused text", attachments: [], timestamp: "2026-10-04T20:25:00Z", turn_state: "pending", parts: [{ type: "text", text: "the refused text" }],
     };
     const notice: MessageView = {
       ...row, id: "notice", origin: "platform", content: "Your message was refused before it reached the agent.",
+      parts: [{ type: "text", text: "Your message was refused before it reached the agent." }],
       turn_state: "failed", failure_message: "config error: a plugin hook vetoed the inbound message",
     };
     flushSync(() => {
@@ -277,7 +331,7 @@ describe("queued input display", () => {
     const message: MessageView = {
       id: "recorded", thread_id: "root-1", turn_id: "next-turn", position: 0, role: "user",
       origin: "user", content: queued.content, timestamp: queued.queued_at,
-      turn_state: "pending", tool_calls: [],
+      turn_state: "pending", parts: [{ type: "text", text: queued.content }],
     };
     flushSync(() => streaming.handleServerEvent({
       type: "queued_message_sent", session_id: "conv-1", queued_id: queued.id, message: { ...message, client_id: clientId },
@@ -299,7 +353,7 @@ describe("queued input display", () => {
     const { conversation, streaming } = await openConversation();
     vi.mocked(api.getThread).mockResolvedValue({
       id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle",
-      messages: [{ id: "ancestor", thread_id: "branch-1", role: "user", content: "Previous message", timestamp: "2026-10-04T20:24:00Z", turn_state: null, tool_calls: [] }],
+      messages: [{ id: "ancestor", thread_id: "branch-1", role: "user", content: "Previous message", timestamp: "2026-10-04T20:24:00Z", turn_state: null, parts: [{ type: "text", text: "Previous message" }] }],
     });
     streaming.startTurn("First question");
     flushSync(() => {
@@ -332,7 +386,7 @@ describe("queued input display", () => {
     expect(conversation.activeConversation?.messages.filter((row) => row.content === "follow up")).toHaveLength(0);
     expect(document.querySelectorAll('[aria-label="Queued message"]')).toHaveLength(1);
     expect(document.body.textContent?.match(/follow up/g)).toHaveLength(1);
-    expect(document.body.textContent).toContain("You · queued");
+    expect(messageHeading(messageRows("Queued message")[0])).toBe("You held for the next turn");
     flushSync(() => streaming.handleServerEvent({ type: "token", content: "running reply" }, "conv-1"));
     expect(document.body.textContent).toContain("running reply");
   });
@@ -343,7 +397,7 @@ describe("recorded turn endings", () => {
   const request = {
     id: "recorded-request", position: 1, thread_id: "root-1", turn_id: "old-turn",
     role: "user", origin: "user", content: "Run the command",
-    timestamp, turn_state: "awaiting_approval", tool_calls: [],
+    timestamp, turn_state: "awaiting_approval", parts: [{ type: "text", text: "Run the command" }],
   } satisfies MessageView;
 
   it("places a request missing at reload before the reply the view already received", async () => {
@@ -380,6 +434,7 @@ describe("recorded turn endings", () => {
     const notice = {
       ...recorded, client_id: undefined, id: "failure-notice", position: 2, origin: "platform",
       content: "The provider could not complete this response.",
+      parts: [{ type: "text", text: "The provider could not complete this response." }],
     } satisfies MessageView;
     const reconcile = () => streaming.handleServerEvent({
       type: "request_recorded", session_id: "conv-1", message: recorded,
@@ -411,7 +466,7 @@ describe("recorded turn endings", () => {
       streaming.handleServerEvent({ type: "tool_start", call_id: tool.call_id, tool: tool.tool, arguments: tool.arguments }, "conv-1");
       streaming.handleServerEvent({ type: "cancelled", turn_id: "old-turn" }, "conv-1");
     });
-    expect(document.body.textContent).not.toContain("Cancelled before a reply");
+    expect(document.body.textContent).not.toContain("Stopped before a reply.");
 
     flushSync(() => {
       streaming.handleServerEvent({
@@ -420,18 +475,22 @@ describe("recorded turn endings", () => {
       streaming.handleServerEvent({
         type: "message_appended", session_id: "conv-1", message: {
           ...request, id: "stored-reply", position: 2, role: "assistant", origin: "assistant", content: "Partial",
-          timestamp: "2026-10-04T20:26:00Z", turn_state: "cancelled", tool_calls: [tool],
+          timestamp: "2026-10-04T20:26:00Z", turn_state: "cancelled",
+          parts: [{ type: "tool_call", call: tool }, { type: "text", text: "Partial" }],
         },
       }, "conv-1");
     });
     expect(conversation.activeConversation?.messages.map((row) => row.id)).toEqual(["recorded-request", "stored-reply"]);
-    expect(conversation.activeConversation?.messages[1]?.tool_calls?.[0]?.status).toBe("cancelled");
+    expect(callsOf(conversation.activeConversation?.messages[1]?.parts ?? [])[0]?.status).toBe("cancelled");
     expect(streaming.pendingApproval).toBeNull();
     expect(streaming.streamFor?.("conv-1").isStreaming).toBe(false);
     expect(streaming.streamedContent).toBe("");
     expect(streaming.activeToolCalls).toEqual([]);
-    expect(document.body.textContent).toContain("Response cancelled");
-    expect(document.body.textContent).not.toContain("Cancelled before a reply");
+    const [reply] = messageRows("Assistant message");
+    expect(messageRows("Assistant message")).toHaveLength(1);
+    expect(reply?.textContent).toContain("Partial");
+    expect(reply?.textContent).toContain("Stopped before the reply was finished.");
+    expect(document.body.textContent).not.toContain("Stopped before a reply.");
   });
 
   it("keeps a newer unacknowledged send separate from an older turn's ending", async () => {
@@ -469,9 +528,10 @@ describe("recorded turn endings", () => {
     streaming.handleServerEvent({ type: "token", content: "Partial" }, "conv-1");
     const recovered = makeConversationDetail({ root_thread_id: "root-1", messages: [
       { ...request, role: "user", turn_state: "completed", client_id: clientId },
-      { ...request, id: "recorded-reply", role: "assistant", origin: "assistant", content: "Partial reply", turn_state: "completed" },
+      { ...request, id: "recorded-reply", role: "assistant", origin: "assistant", content: "Partial reply",
+        parts: [{ type: "text", text: "Partial reply" }], turn_state: "completed" },
       { ...request, id: "next-request", turn_id: "next-turn", role: "user", content: "Queued input",
-        turn_state: "failed", failure_message: "Model not available" },
+        parts: [{ type: "text", text: "Queued input" }], turn_state: "failed", failure_message: "Model not available" },
     ] });
     flushSync(() => {
       conversation.replaceActiveConversationIfCurrent?.(recovered);
@@ -479,7 +539,8 @@ describe("recorded turn endings", () => {
     });
     expect(streaming.streamedContent).toBe("");
     expect(streaming.streamFor?.("conv-1").isStreaming).toBe(false);
-    expect(document.querySelectorAll(".assistant-content")).toHaveLength(1);
+    expect(messageRows("Assistant message")).toHaveLength(1);
+    expect(messageRows("Assistant message")[0]?.textContent).toContain("Partial reply");
     expect(document.body.textContent).toContain("Model not available");
   });
 });

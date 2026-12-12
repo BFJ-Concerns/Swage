@@ -66,14 +66,48 @@ impl GatewayService {
         command
     }
 
+    /// Restart the service, once `admit` has found nothing to refuse: it
+    /// runs before any service command, so a restart it refuses leaves the
+    /// running gateway as it is.
+    ///
+    /// `data_root` is the root the service's gateway runs on, where it is
+    /// known: while the replacement is carrying that root's store forward,
+    /// the restart waits for it rather than report a failure that goes on.
     pub(super) async fn restart(
         &self,
         args: &RestartArgs,
         previous: &RuntimeMetadata,
         metadata_path: &Path,
+        admit: impl FnOnce() -> Result<(), ClientError>,
+        data_root: Option<&Path>,
     ) -> Result<(), ClientError> {
-        self.restart_with(args, previous, metadata_path, &Systemd, &HttpHealthProbe)
+        let store_carrying = || data_root.is_some_and(crate::startup::data_root_carry_in_progress);
+        self.restart_with(
+            args,
+            previous,
+            metadata_path,
+            admit,
+            store_carrying,
+            &Systemd,
+            &HttpHealthProbe,
+        )
+        .await
+    }
+
+    /// The service's main process, where it has one.
+    async fn main_pid(&self, manager: &impl ServiceManager) -> Option<u32> {
+        let output = manager
+            .output(
+                self,
+                &["show", "--property=MainPID", "--value", "--", &self.unit],
+            )
             .await
+            .ok()?;
+        let pid = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .ok()?;
+        (output.status.success() && pid != 0).then_some(pid)
     }
 
     async fn restart_with(
@@ -81,6 +115,8 @@ impl GatewayService {
         args: &RestartArgs,
         previous: &RuntimeMetadata,
         metadata_path: &Path,
+        admit: impl FnOnce() -> Result<(), ClientError>,
+        store_carrying: impl Fn() -> bool,
         manager: &impl ServiceManager,
         probe: &impl HealthProbe,
     ) -> Result<(), ClientError> {
@@ -95,6 +131,7 @@ impl GatewayService {
                 self.unit
             )));
         }
+        admit()?;
         let output = manager
             .output(self, &["restart", "--", &self.unit])
             .await
@@ -108,11 +145,21 @@ impl GatewayService {
                 ),
             });
         }
+        // A replacement process of the service's own, other than the one
+        // restarted, carrying the store.
+        let carrying = async || {
+            store_carrying()
+                && self
+                    .main_pid(manager)
+                    .await
+                    .is_some_and(|pid| pid != previous.pid)
+        };
         let address = wait_for_restarted_gateway_with(
             metadata_path,
             previous.pid,
             RESTART_HEALTH_TIMEOUT,
             probe,
+            carrying,
         )
         .await
         .map_err(|reason| ClientError::GatewayRestartFailed {
@@ -143,17 +190,46 @@ async fn wait_for_restarted_gateway(
     previous_pid: u32,
     timeout: Duration,
 ) -> Result<String, String> {
-    wait_for_restarted_gateway_with(metadata_path, previous_pid, timeout, &HttpHealthProbe).await
+    wait_for_restarted_gateway_with(
+        metadata_path,
+        previous_pid,
+        timeout,
+        &HttpHealthProbe,
+        async || false,
+    )
+    .await
 }
 
+/// [`wait_for_restarted_gateway`], waiting as long as `carrying` says the
+/// replacement is carrying its store forward, and `timeout` again once it
+/// has finished: a carry can outlast any fixed wait, and the replacement
+/// serves only once it is done.
 async fn wait_for_restarted_gateway_with(
     metadata_path: &Path,
     previous_pid: u32,
     timeout: Duration,
     probe: &impl HealthProbe,
+    carrying: impl AsyncFn() -> bool,
 ) -> Result<String, String> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    let mut told = false;
+    // Whether a carry seen running has yet to be given its wait afterwards.
+    let mut carry_ended_unwaited = false;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            if carrying().await {
+                if !told {
+                    eprintln!(
+                        "The restarted gateway is carrying its store forward; waiting for it to finish..."
+                    );
+                    told = true;
+                }
+                carry_ended_unwaited = true;
+                deadline = tokio::time::Instant::now() + timeout;
+            } else if std::mem::take(&mut carry_ended_unwaited) {
+                deadline = tokio::time::Instant::now() + timeout;
+            }
+        }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
                 "no new gateway process recorded a healthy address within {} seconds",
@@ -284,7 +360,13 @@ mod tests {
         };
         let previous = RuntimeMetadata::new(1, "http://127.0.0.1:9".into());
         let error = service
-            .restart(&args, &previous, Path::new("/nonexistent/metadata.json"))
+            .restart(
+                &args,
+                &previous,
+                Path::new("/nonexistent/metadata.json"),
+                || Ok(()),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("without CLI overrides"));
@@ -386,6 +468,8 @@ mod tests {
                 &restart_args(),
                 &RuntimeMetadata::new(42, "http://unused".into()),
                 Path::new("/nonexistent/metadata.json"),
+                || Ok(()),
+                || false,
                 &manager,
                 &Probe {
                     healthy: true,
@@ -402,6 +486,41 @@ mod tests {
             manager.calls.borrow()[0],
             ["restart", "--", "swage.service"]
         );
+    }
+
+    /// A restart this build would refuse, such as one whose data root holds
+    /// a store it will not open, is refused before any service command.
+    #[tokio::test]
+    async fn a_refused_admission_runs_no_service_command() {
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: false,
+        };
+        let manager = manager(true, 42);
+        let error = service
+            .restart_with(
+                &restart_args(),
+                &RuntimeMetadata::new(42, "http://unused".into()),
+                Path::new("/nonexistent/metadata.json"),
+                || {
+                    Err(ClientError::GatewayRestartRefused {
+                        reason: "Swage will not open the store".into(),
+                    })
+                },
+                || false,
+                &manager,
+                &Probe {
+                    healthy: true,
+                    delay: Duration::ZERO,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::GatewayRestartRefused { reason } if reason.contains("will not open the store")),
+            "{error}"
+        );
+        assert!(manager.calls.borrow().is_empty());
     }
 
     #[tokio::test]
@@ -425,6 +544,8 @@ mod tests {
                     &args,
                     &RuntimeMetadata::new(42, "http://unused".into()),
                     Path::new("/nonexistent/metadata.json"),
+                    || Ok(()),
+                    || false,
                     &manager,
                     &Probe {
                         healthy: false,
@@ -461,6 +582,7 @@ mod tests {
                     healthy: true,
                     delay: Duration::from_secs(2),
                 },
+                async || false,
             ),
         )
         .await;
@@ -489,9 +611,46 @@ mod tests {
                 healthy: false,
                 delay: Duration::ZERO,
             },
+            async || false,
         )
         .await;
         assert!(result.is_err(), "an unhealthy replacement was admitted");
+    }
+
+    /// A replacement still carrying its store when the wait runs out is
+    /// waited for, and the restart reports it once it serves.
+    #[tokio::test]
+    async fn a_replacement_carrying_its_store_is_waited_for_past_the_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("metadata.json");
+        let writer = {
+            let path = path.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                RuntimeMetadata::new(43, "http://unused".into())
+                    .save_to(&path)
+                    .unwrap();
+            })
+        };
+        let carrying = {
+            let path = path.clone();
+            async move || !path.exists()
+        };
+
+        let found = wait_for_restarted_gateway_with(
+            &path,
+            42,
+            Duration::from_millis(50),
+            &Probe {
+                healthy: true,
+                delay: Duration::ZERO,
+            },
+            carrying,
+        )
+        .await;
+
+        writer.await.unwrap();
+        assert_eq!(found.unwrap(), "http://unused");
     }
 
     async fn serve_health() -> String {

@@ -131,6 +131,7 @@ async fn agent_caller_compacts_with_the_counting_and_summarising_provider() {
                 parent_turn_id: None,
                 existing_turn_id: None,
                 cancellation_token: CancellationToken::new(),
+                provider_withdrawal: None,
             },
             events,
         )

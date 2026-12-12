@@ -187,6 +187,18 @@ pub struct PluginTurnReply {
 /// record says why. A message that also carries the model's own `reasoning`
 /// cannot take supplied reasoning: clear `reasoning` to supply it in its
 /// place.
+///
+/// A user message may carry `delivered: true`, in either shape: it is
+/// material delivered to the agent, such as a delegated agent's result or
+/// a notice, and not someone's message to it. A message the step received
+/// carries the mark where the host holds it, and keeps it when handed back
+/// as it came. A step marks a user message it writes that nobody sent the
+/// agent, such as reference material it placed in the conversation, and
+/// leaves a request unmarked. When the conversation is cut down to fit,
+/// it opens on an unmarked user message, kept ahead of the latest messages
+/// where the cut falls after it, and on a marked one only where no user
+/// message is unmarked; a summary keeps such a message as the request it
+/// serves. The mark is refused on a message under another role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     untagged,
@@ -207,6 +219,9 @@ pub enum StepMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         supplied_reasoning: Option<String>,
+        #[serde(default, skip_serializing_if = "crate::provider::message::is_false")]
+        #[ts(optional, as = "Option<_>")]
+        delivered: bool,
     },
 }
 

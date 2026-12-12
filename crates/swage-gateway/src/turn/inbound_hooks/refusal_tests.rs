@@ -102,6 +102,12 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
     let root = tempfile::tempdir().unwrap();
     let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
 
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .set_default_model_id("vetoed-model".into());
+
     let (tx, _rx) = mpsc::unbounded_channel();
     let refusal = process_turn(
         &state,
@@ -140,6 +146,10 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
             .to_string()
             .contains("message_inbound: not this one")
     );
+    assert!(
+        detail.selected_model_id.is_none(),
+        "the vetoed turn cannot pin its model"
+    );
     assert!(state.occupied_sessions().await.is_empty());
 }
 
@@ -164,6 +174,7 @@ async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
         session.id,
         thread.id,
         TurnInput::text("the refused text"),
+        None,
     )
     .await
     .expect("queued");
@@ -214,7 +225,7 @@ async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
         .occupy_session(session.id, CancellationToken::new())
         .await;
     for text in ["keep this", "the refused text", "and this"] {
-        crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text(text))
+        crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text(text), None)
             .await
             .expect("queued");
     }
@@ -357,9 +368,15 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
     state
         .occupy_session(session.id, CancellationToken::new())
         .await;
-    crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text("keep this"))
-        .await
-        .expect("queued");
+    crate::turn_queue::queue_input(
+        &state,
+        session.id,
+        thread.id,
+        TurnInput::text("keep this"),
+        None,
+    )
+    .await
+    .expect("queued");
     for (text, run) in [("the refused brief", &runs[0]), ("a kept brief", &runs[1])] {
         crate::turn_queue::queue_input_with_attribution(
             &state,
@@ -372,6 +389,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
             Vec::new(),
             crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
             Vec::new(),
+            None,
         )
         .await
         .expect("queued");
@@ -705,7 +723,7 @@ impl Hook for PausingInboundRefusal {
 }
 
 #[tokio::test]
-async fn stop_during_inbound_refusal_keeps_the_recorded_cancelled_request() {
+async fn stop_during_inbound_refusal_leaves_the_unadmitted_request_out_of_history() {
     let (mut state, session_id) = make_state_with_session(vec![]).await;
     let reached = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -747,31 +765,20 @@ async fn stop_during_inbound_refusal_keeps_the_recorded_cancelled_request() {
     .get_conversation(session_id)
     .await
     .unwrap();
-    let [message] = conversation.messages.as_slice() else {
-        panic!("the reopened conversation must keep one request");
-    };
-    assert_eq!(message.content, "cancel this request");
-    assert_eq!(
-        message.turn_state,
-        Some(swage_protocol::client::conversation::TurnState::Cancelled)
-    );
-    assert_eq!(message.client_id, Some(client_id));
-    assert_eq!(message.failure_message, None);
-    let stored = state
-        .storage
-        .get_message(message.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        stored.history,
-        swage_storage::MessageHistory::TranscriptOnly
-    );
+    assert!(conversation.messages.is_empty());
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let turn_id = events
+        .iter()
+        .find_map(|event| match event {
+            ServerEvent::Cancelled { turn_id } => Some(*turn_id),
+            _ => None,
+        })
+        .expect("the view hears that the turn stopped");
+    let stored = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(stored.state, swage_storage::TurnState::Cancelled);
     assert!(
-        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
-            event,
-            ServerEvent::RequestRecorded { message: recorded, .. }
-                if recorded.client_id == Some(client_id) && recorded.id == message.id
-        ))
+        !events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::RequestRecorded { .. }))
     );
 }

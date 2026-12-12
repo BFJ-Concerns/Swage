@@ -22,10 +22,12 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::budget::{FailedCallSpend, RouteAdmission, journal_entry_uses_fallback_budget};
+use super::budget::{
+    AttemptAdmission, AttemptSpend, CallReservations, CallSpend, RecordedCallSpend, RouteAdmission,
+};
 use super::journal::{
-    failed_worker_spend, interrupt_outstanding_rounds, open_agent_call_attempt,
-    provider_round_wire, recorded_dispatch_attempts,
+    interrupt_outstanding_rounds, open_agent_call_attempt, provider_round_wire,
+    recorded_dispatch_attempts, worker_call_spend,
 };
 
 use crate::state::AppState;
@@ -181,13 +183,19 @@ async fn execute_workflow_agent_turn(
     admitted_workflow_model: crate::turn::WorkflowTurnModel,
     reuse_persisted_input: bool,
     cause: WorkflowAttemptCause,
+    budget_admission: Option<&AttemptAdmission>,
 ) -> Result<WorkflowTurnAttempt, WorkflowHostError> {
     // The attempt is opened with its cause before the turn exists, so the
     // record says why a worker was dispatched even if nothing ever resolves
     // what it ran with.
-    open_agent_call_attempt(state.storage.as_ref(), journal_entry_id, cause)
-        .await
-        .map_err(|error| format!("failed to open the agent call attempt: {error}"))?;
+    open_agent_call_attempt(
+        state.storage.as_ref(),
+        journal_entry_id,
+        cause,
+        budget_admission,
+    )
+    .await
+    .map_err(|error| format!("failed to open the agent call attempt: {error}"))?;
     let _ = state
         .broadcast
         .send(ServerEvent::WorkflowRunUpdated { run_id });
@@ -406,7 +414,7 @@ async fn run_ephemeral_agent_call_with_admission(
     request: AgentCallRequest,
     resolved_working_directory: Option<ResolvedWorkerPlacement>,
     cancellation: CancellationToken,
-    route_admission: Option<&RouteAdmission>,
+    attempt_budget: Option<&mut WorkerBudget<'_>>,
     admission: Option<AgentCallAdmission>,
     captured_model: Option<&str>,
 ) -> Result<AgentCallResult, WorkflowHostError> {
@@ -430,6 +438,7 @@ async fn run_ephemeral_agent_call_with_admission(
     let AgentCallAdmission {
         config: call_config,
         primary_model,
+        refusal,
         continuation_selected_model,
         ..
     } = match admission {
@@ -597,6 +606,20 @@ async fn run_ephemeral_agent_call_with_admission(
                         session_ref.thread_id, session_ref.session_id
                     )
                 })?;
+            if request.worker.is_some()
+                && request.effort.is_none()
+                && session
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("effort"))
+                    .is_none()
+            {
+                state
+                    .storage
+                    .set_session_metadata_key(session.id, "effort", Value::Null)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             (session.id, thread.id, Some(persisted_skills))
         }
         None => {
@@ -628,8 +651,8 @@ async fn run_ephemeral_agent_call_with_admission(
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            if let Some(effort) = request.effort {
-                metadata["effort"] = serde_json::json!(effort);
+            if request.worker.is_some() || request.effort.is_some() {
+                metadata["effort"] = serde_json::json!(request.effort);
             }
             if let Some(skills) = request.skills.as_ref() {
                 let topic = state
@@ -743,6 +766,7 @@ async fn run_ephemeral_agent_call_with_admission(
     let admitted_model = crate::turn::WorkflowTurnModel {
         catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
         key: primary_model,
+        refusal,
         source,
     };
     let primary = execute_workflow_agent_turn(
@@ -762,6 +786,7 @@ async fn run_ephemeral_agent_call_with_admission(
         admitted_model,
         false,
         cause,
+        attempt_budget.as_ref().map(|budget| budget.primary),
     )
     .await?;
     let emitted_output = primary
@@ -798,9 +823,11 @@ async fn run_ephemeral_agent_call_with_admission(
                     primary.observations.schema_exhaustion,
                 ));
             }
-            if let Some(message) = &primary.observations.provider_failure
-                && fallback_is_eligible(FallbackFailure::Provider, emitted_output, dispatched_tool)
-            {
+            if let Some(message) = &primary.observations.provider_failure {
+                if !fallback_is_eligible(FallbackFailure::Provider, emitted_output, dispatched_tool)
+                {
+                    return Err(format!("AgentCallError: provider failed: {message}").into());
+                }
                 Some((
                     format!("AgentCallError: provider failed before output: {message}"),
                     FallbackFailure::Provider,
@@ -818,8 +845,8 @@ async fn run_ephemeral_agent_call_with_admission(
             }
         }
     };
-    let final_attempt = match primary_error {
-        None => primary,
+    let (final_attempt, primary_spend) = match primary_error {
+        None => (primary, RecordedCallSpend::default()),
         Some((error, failure)) => {
             let Some(fallback_model) = request
                 .session
@@ -829,24 +856,54 @@ async fn run_ephemeral_agent_call_with_admission(
             else {
                 return Err(error.into());
             };
-            let fallback_key = crate::turn::resolve_requested_turn_model(&call_config, &fallback_model)
+            let fallback_key = resolve_call_model(&call_config, &fallback_model, request.worker.is_some())
                 .map_err(|fallback_error| {
                     format!(
                         "AgentCallError: selected model failed before output ({error}); declared fallback {fallback_model:?} is unavailable: {fallback_error}"
                     )
                 })?;
-            if let Some(admission) = route_admission
-                && let Some(route) = swage_config::resolve_provider_route(
+            let fallback_admission = if let Some(budget) = attempt_budget {
+                let route = swage_config::resolve_provider_route(
                     &call_config.models,
                     &call_config.providers,
                     Some(&fallback_key),
-                )
-            {
-                admission.admit(Some(route.provider_id)).await?;
-            }
+                );
+                let pending =
+                    read_worker_spend(state, run_id, journal_entry_id, budget.legacy, None).await;
+                let admitted = budget
+                    .routes
+                    .admit(
+                        route.map(|route| route.provider_id),
+                        &pending,
+                        budget.already_charged,
+                        Some(budget.reservations),
+                    )
+                    .await
+                    .map_err(|refusal| {
+                        format!(
+                            "{error}; declared fallback {fallback_model:?} was refused: {refusal}"
+                        )
+                    })?;
+                Some(admitted)
+            } else {
+                None
+            };
             // Catalogue resolution fails before input is persisted; a
             // provider failure occurs after the prompt is in the thread.
             let reuse_persisted_input = matches!(failure, FallbackFailure::Provider);
+            let primary_spend = if reuse_persisted_input
+                && let Some(turn) = latest_turn(state, thread_id).await?
+            {
+                match super::journal::worker_turn_spend(state.storage.as_ref(), turn.id).await {
+                    Ok(spend) => spend,
+                    Err(error) => {
+                        tracing::warn!(turn_id = %turn.id, %error, "could not read primary attempt's token usage");
+                        RecordedCallSpend::from_usage(None)
+                    }
+                }
+            } else {
+                RecordedCallSpend::default()
+            };
             let fallback = execute_workflow_agent_turn(
                 state,
                 run_id,
@@ -864,12 +921,14 @@ async fn run_ephemeral_agent_call_with_admission(
                 crate::turn::WorkflowTurnModel {
                     catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
                     key: Some(fallback_key.clone()),
+                    refusal: None,
                     source: "request",
                 },
                 reuse_persisted_input,
                 WorkflowAttemptCause::ProviderFallback {
                     primary_failure: error.clone(),
                 },
+                fallback_admission.as_ref(),
             )
             .await?;
             fallback.outcome.as_ref().map_err(|fallback_error| {
@@ -884,7 +943,7 @@ async fn run_ephemeral_agent_call_with_admission(
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            fallback
+            (fallback, primary_spend)
         }
     };
     let turn = latest_turn(state, thread_id)
@@ -903,6 +962,9 @@ async fn run_ephemeral_agent_call_with_admission(
                 &turn,
                 final_attempt.observations.schema_exhaustion,
             ));
+        }
+        if let Some(message) = final_attempt.observations.provider_failure {
+            return Err(format!("AgentCallError: provider failed: {message}").into());
         }
         return Err(format!(
             "AgentCallError: agent turn {} {}",
@@ -948,26 +1010,33 @@ async fn run_ephemeral_agent_call_with_admission(
         .and_then(|snapshot| snapshot.pointer("/provider_visible/effective_model/provider_id"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let usage = match (turn.input_tokens, turn.output_tokens) {
+        (Some(input), Some(output)) => WorkflowCallUsage::Known {
+            input_tokens: input.max(0) as u64,
+            output_tokens: output.max(0) as u64,
+        },
+        // A missing count leaves the total unknown, including when the
+        // provider reported only one side of the pair.
+        _ => WorkflowCallUsage::Unavailable {
+            reason: WorkflowUsageUnavailableReason::ProviderReportedNoUsage,
+        },
+    };
+    let usage = if primary_spend.incomplete || primary_spend.reported_usage {
+        let spend = RecordedCallSpend::from_call_usage(&usage).with_attempt(primary_spend);
+        if spend.reported_usage {
+            WorkflowCallUsage::RecordedSpend {
+                tokens: spend.tokens,
+                incomplete: spend.incomplete,
+            }
+        } else {
+            usage
+        }
+    } else {
+        usage
+    };
     Ok(AgentCallResult {
         output,
-        usage: match (turn.input_tokens, turn.output_tokens) {
-            // A provider that reported nothing leaves an unavailable record.
-            // Absence is not zero spend: a worker that ran and reported no
-            // usage did not cost nothing, and the record says so.
-            (None, None) => WorkflowCallUsage::Unavailable {
-                reason: WorkflowUsageUnavailableReason::ProviderReportedNoUsage,
-            },
-            (Some(input), Some(output)) => WorkflowCallUsage::Known {
-                input_tokens: input.max(0) as u64,
-                output_tokens: output.max(0) as u64,
-            },
-            // Half a pair is not a known total. Reporting the present side
-            // beside a fabricated zero for the absent one would be the same
-            // absence-as-zero lie in a narrower place.
-            _ => WorkflowCallUsage::Unavailable {
-                reason: WorkflowUsageUnavailableReason::ProviderReportedNoUsage,
-            },
-        },
+        usage,
         working_directory: resolved_working_directory.map(|placement| placement.path),
         served_model,
         provider_route,
@@ -1005,8 +1074,27 @@ impl From<String> for AgentCallRouteError {
 pub(super) struct AgentCallAdmission {
     config: Box<swage_config::ResolvedConfig>,
     pub(super) primary_model: Option<String>,
+    refusal: Option<GatewayError>,
     pub(super) route: Option<String>,
     continuation_selected_model: bool,
+}
+
+/// Held workers resolve their primary and fallback names when opened.
+fn resolve_call_model(
+    config: &swage_config::ResolvedConfig,
+    model: &str,
+    held_worker: bool,
+) -> Result<String, GatewayError> {
+    if !held_worker {
+        return crate::turn::resolve_requested_turn_model(config, model);
+    }
+    if config.models.entries.contains_key(model) {
+        return Ok(model.to_owned());
+    }
+    Err(GatewayError::ValidationError(format!(
+        "unknown model '{model}': it is {}. Start a new worker with an offered model.",
+        crate::turn::model_unavailable_reason(&config.models, model)
+    )))
 }
 
 pub(super) async fn resolve_agent_admission(
@@ -1018,20 +1106,37 @@ pub(super) async fn resolve_agent_admission(
 ) -> Result<AgentCallAdmission, AgentCallRouteError> {
     let (mut config, selected_model) =
         resolve_agent_call_config(state, topic_id, catalogue_scope, request).await?;
-    let explicit = pinned_model.or(request.model.as_deref());
-    let primary = if let Some(key) = pinned_model {
-        if !config.models.entries.contains_key(key) {
-            return Err(AgentCallRouteError::Refused(format!(
-                "AgentCallError: captured workflow model '{key}' is no longer configured"
-            )));
-        }
+    let selected_model = selected_model
+        .as_deref()
+        .filter(|key| !key.trim().is_empty());
+    if let (Some(captured), Some(selected)) = (pinned_model, selected_model)
+        && captured != selected
+    {
+        return Err(AgentCallRouteError::Refused(format!(
+            "AgentCallError: the captured model '{captured}' differs from the worker's model '{selected}'. Start a new worker with an offered model."
+        )));
+    }
+    let stored_key = selected_model.or(pinned_model);
+    let primary = if let Some(key) = stored_key {
+        crate::turn::ensure_model_offered(
+            &config.models,
+            key,
+            "The workflow worker's pinned model",
+            "Start a new worker with an offered model.",
+        )?;
         Ok(Some(key.to_owned()))
+    } else if let Some(model) = request.model.as_deref() {
+        resolve_call_model(&config, model, request.worker.is_some()).map(Some)
+    } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
+        let model = &config.models.default;
+        let reason = crate::turn::model_unavailable_reason(&config.models, model);
+        Err(GatewayError::ValidationError(format!(
+            "unknown model '{model}': the workflow call's configured model is {reason}. Name an offered model on the call or update the agent's model."
+        )))
     } else {
-        explicit
-            .map(|model| crate::turn::resolve_requested_turn_model(&config, model))
-            .transpose()
+        Ok(None)
     };
-    let (choice, primary_model) = match primary {
+    let (choice, primary_model, refusal) = match primary {
         Ok(key) => {
             config = crate::turn::effective_session_config(config, key.as_deref());
             if request.worker.is_none() {
@@ -1043,28 +1148,28 @@ pub(super) async fn resolve_agent_admission(
                     .default_model()
                     .map(|_| config.models.default.clone())
             });
-            (key.clone(), key)
+            (key.clone(), key, None)
         }
         Err(error) => {
             let Some(fallback) = declared_fallback_model(request)
-                .filter(|_| pinned_model.is_none())
-                .and_then(|model| crate::turn::resolve_requested_turn_model(&config, model).ok())
+                .filter(|_| pinned_model.is_none() && fallback_failure(&error).is_some())
+                .and_then(|model| {
+                    resolve_call_model(&config, model, request.worker.is_some()).ok()
+                })
             else {
                 return Err(AgentCallRouteError::from(error));
             };
-            (Some(fallback), None)
+            (Some(fallback), None, Some(error))
         }
     };
     let route =
         swage_config::resolve_provider_route(&config.models, &config.providers, choice.as_deref())
             .map(|route| route.provider_id.to_owned());
-    let continuation_selected_model = request.session.is_some()
-        && selected_model.as_deref().is_some_and(|model| {
-            crate::turn::resolve_model_catalogue_entry(&config.models, model).is_some()
-        });
+    let continuation_selected_model = request.session.is_some() && selected_model.is_some();
     Ok(AgentCallAdmission {
         config: Box::new(config),
         primary_model,
+        refusal,
         route,
         continuation_selected_model,
     })
@@ -1103,6 +1208,11 @@ async fn resolve_agent_call_config(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("session {} no longer exists", session_ref.session_id))?;
+            if let Some(refusal) = crate::turn::unmatched_model_refusal(&session) {
+                return Err(AgentCallRouteError::Refused(format!(
+                    "AgentCallError: {refusal}"
+                )));
+            }
             (
                 session.agent_id,
                 session.selected_model_id,
@@ -1121,23 +1231,22 @@ async fn resolve_agent_call_config(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config =
-        crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id, None)
-            .await
-            .map_err(|error| error.to_string())?;
+    let mut config = crate::turn::load_session_config(state, &topic.location(), &agent_id)
+        .map_err(|error| error.to_string())?;
     if let Some(scope) = catalogue_scope {
         let scoped = super::staffing::scoped_catalogue_config(state, scope)
             .await
             .map_err(|error| error.message().to_owned())?;
         crate::turn::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
     }
+    config = crate::turn::apply_stored_agent_definition(state, config, &agent_id, topic_id, None)
+        .await?;
     if let Some(task_id) = task_id {
         let definition =
             crate::service::resolve_task_definition(state.storage.as_ref(), &task_id).await?;
         config = crate::turn::apply_task_definition(config, &definition)
             .map_err(|error| error.to_string())?;
     }
-    let config = crate::turn::effective_session_config(config, selected_model.as_deref());
     Ok((config, selected_model))
 }
 
@@ -1159,9 +1268,14 @@ async fn check_agent_effort_floor(
             .and_then(|session| session.metadata),
         None => None,
     };
+    let pinned_no_effort = serde_json::json!({"effort": null});
     let requested = crate::turn::requested_effort(
         request.effort,
-        continued_session_metadata.as_ref(),
+        if request.worker.is_some() {
+            Some(&pinned_no_effort)
+        } else {
+            continued_session_metadata.as_ref()
+        },
         None,
         config,
     )
@@ -1178,6 +1292,9 @@ async fn check_agent_effort_floor(
                 (swage_core::EffortControl::Omitted, _) => {
                     Some(format!("model '{model}' takes no effort control"))
                 }
+                // Every level is at or above `off`, so that floor admits a
+                // switch whichever way it is served.
+                (_, None) if floor == swage_core::Effort::Off => None,
                 (_, None) => Some(format!(
                     "model '{model}' takes no effort level: {requested} switches its reasoning on at its own depth"
                 )),
@@ -1223,6 +1340,14 @@ impl Drop for LiveWorker<'_> {
     }
 }
 
+pub(super) struct WorkerBudget<'a> {
+    pub(super) routes: &'a RouteAdmission,
+    pub(super) primary: &'a AttemptAdmission,
+    pub(super) legacy: &'a AttemptAdmission,
+    pub(super) reservations: &'a mut CallReservations,
+    pub(super) already_charged: Option<&'a CallSpend>,
+}
+
 pub(super) async fn complete_agent_entry(
     state: &AppState,
     run_id: Uuid,
@@ -1233,10 +1358,10 @@ pub(super) async fn complete_agent_entry(
     request: AgentCallRequest,
     resolved_working_directory: Option<ResolvedWorkerPlacement>,
     cancellation: CancellationToken,
-    route_admission: &RouteAdmission,
+    mut budget: WorkerBudget<'_>,
     admission: Option<AgentCallAdmission>,
     captured_model: Option<&str>,
-) -> (Result<AgentCallResult, WorkflowHostError>, FailedCallSpend) {
+) -> (Result<AgentCallResult, WorkflowHostError>, CallSpend) {
     let entry_id = entry.id;
     state
         .active_workflow_workers
@@ -1270,11 +1395,13 @@ pub(super) async fn complete_agent_entry(
         request,
         resolved_working_directory,
         cancellation,
-        Some(route_admission),
+        Some(&mut budget),
         admission,
         captured_model,
     )
     .await;
+    let spend =
+        read_worker_spend(state, run_id, entry_id, budget.legacy, result.as_ref().ok()).await;
     let liveness = workflow_worker_liveness(state, entry_id);
     let result = async {
         let mut result = result?;
@@ -1311,51 +1438,70 @@ pub(super) async fn complete_agent_entry(
     {
         tracing::warn!(journal_entry_id = %entry_id, %error, "could not persist workflow worker liveness");
     }
-    match result {
-        Ok(result) => {
+    let result = match result {
+        Ok(mut result) => {
+            let total = spend.aggregate();
+            if total.reported_usage
+                && (total.incomplete || result.usage.known_total() != Some(total.tokens))
+            {
+                result.usage = WorkflowCallUsage::RecordedSpend {
+                    tokens: total.tokens,
+                    incomplete: total.incomplete,
+                };
+            }
             let mut journal_result =
                 serde_json::to_value(&result).expect("agent result serialises");
             if result.provider_route.is_none() {
-                // An absent served route settles on the fallback ledger.
-                // Older results with a null route rely on the intent instead.
                 journal_result["ledger"] = serde_json::json!(WorkflowBudgetLedger::Fallback);
             }
-            let settled = state
+            journal_result["attempt_spend"] = serde_json::json!(spend.attempts);
+            state
                 .complete_workflow_journal_entry(entry_id, journal_result)
                 .await
                 .map(|_| result)
-                .map_err(|error| WorkflowHostError::Message(error.to_string()));
-            (settled, FailedCallSpend::default())
+                .map_err(|error| WorkflowHostError::Message(error.to_string()))
         }
-        Err(error) if cancelled => {
-            // The engine settles calls it cuts short when the run ends.
-            (Err(error), FailedCallSpend::default())
+        Err(error) => Err(error),
+    };
+    // If success could not be recorded, persist the failure with the spend
+    // already read from its turns. The charge also survives a second write failure.
+    if let Err(error) = &result
+        && !cancelled
+        && let Err(problem) = state
+            .fail_workflow_worker(entry_id, &error.to_string(), None, liveness, &spend)
+            .await
+    {
+        tracing::warn!(journal_entry_id = %entry_id, %problem, "could not settle failed workflow worker");
+    }
+    (result, spend)
+}
+
+async fn read_worker_spend(
+    state: &AppState,
+    run_id: Uuid,
+    entry_id: Uuid,
+    admission: &AttemptAdmission,
+    result: Option<&AgentCallResult>,
+) -> CallSpend {
+    match state.storage.list_workflow_journal(run_id).await {
+        Ok(journal) => {
+            if let Some(entry) = journal.iter().find(|entry| entry.id == entry_id) {
+                return worker_call_spend(state.storage.as_ref(), entry, admission).await;
+            }
         }
         Err(error) => {
-            let spend = match state.storage.list_workflow_journal(run_id).await {
-                Ok(journal) => match journal.iter().find(|record| record.id == entry_id) {
-                    Some(record) => failed_worker_spend(state.storage.as_ref(), record).await,
-                    None => FailedCallSpend::from_usage(None),
-                },
-                Err(problem) => {
-                    tracing::warn!(journal_entry_id = %entry_id, %problem, "could not read worker journal for token accounting");
-                    FailedCallSpend::from_usage(None)
-                }
-            };
-            if let Err(problem) = state
-                .fail_workflow_worker(entry_id, &error.to_string(), None, liveness, spend)
-                .await
-            {
-                tracing::warn!(journal_entry_id = %entry_id, %problem, "could not settle failed workflow worker");
-            }
-            let fallback_spend =
-                if journal_entry_uses_fallback_budget(entry, &route_admission.budget) {
-                    spend
-                } else {
-                    FailedCallSpend::default()
-                };
-            (Err(error), fallback_spend)
+            tracing::warn!(journal_entry_id = %entry_id, %error, "could not read worker attempts for token accounting")
         }
+    }
+    let usage = result.map_or_else(
+        || RecordedCallSpend::from_usage(None),
+        |result| RecordedCallSpend::from_call_usage(&result.usage),
+    );
+    CallSpend {
+        attempts: vec![AttemptSpend {
+            admission: admission.clone(),
+            usage,
+        }],
     }
 }
 

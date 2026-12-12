@@ -81,12 +81,6 @@ impl<'a> ConfigChangeCaller<'a> {
     pub(crate) fn audit_fields(&self) -> (&'a str, Option<Uuid>) {
         (self.source, self.session_id)
     }
-
-    /// The caller [`audit_fields`](Self::audit_fields) gave, as a change
-    /// finished on a task of its own attributes it.
-    pub(crate) fn from_audit_fields(source: &'a str, session_id: Option<Uuid>) -> Self {
-        Self { source, session_id }
-    }
 }
 
 /// One configuration change, ready to record.

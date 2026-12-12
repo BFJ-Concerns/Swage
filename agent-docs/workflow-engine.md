@@ -55,10 +55,43 @@ returns `WorkflowEngineError::Terminated` and the gateway records
 A script may open with `export const meta = { ... };` to declare portable
 metadata. Fields: `name` (string), `description` (string), `task` (string —
 opaque identity grouping runs of the same task), `argumentSchema` (JSON Schema
-governing the workflow's arguments). Named starts of saved or carried workflows and the succession slot
-validate against the schema. Inline starts and children started by
-`workflow(name, args)` skip schema validation. The header is parsed at save time and
-never exposed to the caged runtime.
+governing the workflow's arguments). Every start validates its arguments
+against the schema with `check_workflow_arguments` before its call is
+journalled: named starts of saved or carried workflows, inline starts (the
+inline source's own `argumentSchema`, `workflow/start.rs`), children
+started by `workflow(name, args)` (`workflow/child_run.rs`) and the
+succession slot. On an update (`update_workflow_script`) the header is read
+only when the update carries `source`; its `description` then overrides
+the supplied one. The header is parsed at save time and never exposed to
+the caged runtime.
+
+### Worker model roles
+
+`meta.modelRoles` maps a role name to a `ModelRole` (`swage-workflow/src/model_role.rs`, unknown
+fields refused): `defaultModel` (required; Settings catalogue key or unique
+alias), `overrideFrom` (optional RFC 6901 JSON Pointer into the original
+arguments) and `when` (optional JSON Schema matched against the original
+arguments; omitted means every run).
+
+Before the script runs, `capture_models` (`workflow/staffing.rs`) skips each
+role whose `when` does not match, takes the value at `overrideFrom` when
+present (it must be a non-blank string, or the start is refused) and
+`defaultModel` otherwise, and resolves it against the catalogue
+(`resolve_requested_turn_model`; catalogue keys before unique aliases). A
+role that does not resolve refuses the start with
+"model role '<name>': <reason>". Resolved keys are stored in the run's
+`models.roles`, apart from the arguments, and reused on resume; each child
+run captures its own roles. A saved graph workflow resolves against the
+calling turn's catalogue and records the turn's selected key as
+`models.inherited`, used by calls with no model; a start whose inherited key
+is no longer configured is refused.
+
+`workerModel(role)` returns a captured key and is defined before the
+defaults header is evaluated, so the header may call it. A name that is not
+a string or not captured throws `InvalidAgentOptionError`
+("no configured worker model for '<name>' at run start"). The bindings are
+read as `run.models` in the run detail response and as `metadata.models` in
+the `workflow_run` start event.
 
 ### Defaults header
 
@@ -78,7 +111,7 @@ override, but `undefined` at the call site falls back to the default.
 | `close(worker)` | `Promise<void>` | Closes a held worker. Repeated calls with the same JS worker object are no-ops. |
 | `wait({ watches?, timerMs? })` | `Promise<WakeResult>` | Races handle completions against a journalled timer. Returns `{wake: "completion", handle, value/error}` or `{wake: "timer"}`. |
 | `workflow(name, args?)` | `Promise<Value>` | Child workflow call. Only present when `capabilities.composition` is true. |
-| `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present when `capabilities.delivery` is true. |
+| `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present when `capabilities.delivery` is true, which the script's `delivery_grant` (`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`: an array of targets, each with `kind` `webhook` (`url`, optional `secret_ref`) or `surface` (`surface_id`, a surface in the run's topic), and a `name`) makes it. `payload` is `{content: string, metadata?: Value}`; `options` is `{target?: string}`, the `name` of a granted target, defaulting to the first granted `webhook` target. A target not granted rejects with `DeliveryNotGrantedError` (`workflow_delivery::capability_from_grant`). Resolves to `{delivered: bool, target: string, effect_seq: number}`. |
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
 | `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once an agent holding the `workflow_hold` tool answers; see *Decision holds*. |
@@ -86,11 +119,11 @@ override, but `undefined` at the call site falls back to the default.
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
-| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The `per_route` map is empty without explicit route budgets. |
+| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The top-level fields are the fallback ledger's; each configured route's balance is its entry in `per_route`, which is empty without explicit route budgets. |
 | `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
 | `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present when `capabilities.captured_sources` is true. |
 | `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching (replay sees end-state values). |
-| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `budgetSnapshot().remaining`: counted to the closing limit once a wind-down begins, and `undefined` without a fallback ceiling or with fallback usage unavailable. A route's is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
+| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `budgetSnapshot().remaining`: counted to that ledger's closing limit once it winds down, and `undefined` without a fallback ceiling or with fallback usage unavailable. A configured route's wind-down does not move it; a route's balance is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
 | `phase(title)` | — | Records via `host.record("phase", ...)`. |
 
@@ -141,6 +174,10 @@ attempt. Continuations use a persisted selection, including a selected
 fallback, when present. An ordinary `agentStart()` worker with neither
 can follow a changed configured default. Held workers resolve their model
 when opened.
+
+A fallback attempt is admitted against the ledger for the fallback model's
+own route before it runs. A refusal there fails the call with the requested
+model's failure and not with a budget error (*Attempt attribution*).
 
 ### Effort floor
 
@@ -279,8 +316,11 @@ out and fails the run — it is never swallowed as a `null` worker slot.
 `ScriptCapabilities { delivery: bool, composition: bool, captured_sources: bool }`.
 Child runs have `composition: false` and receive separate copies of the
 parent's budget settings. `workflow(name, args)` waits while the child
-is running and returns output on completion. A child observed in
-`parked` state causes the call to reject with `WorkflowCompositionError`.
+is `running`, `parked` or `interrupted` and returns its output on
+completion; a child that ends any other way rejects the call with
+`WorkflowCompositionError`. A replaying parent relaunches an interrupted
+child, and ends one owed an ending (see Cancellation) rather than
+waiting on it.
 `delivery` and `captured_sources` default to `false` and are controlled by
 their respective workflow grants.
 
@@ -289,36 +329,51 @@ their respective workflow grants.
 Every host call that could produce a different result on replay is
 journalled as a write-ahead intent — with one deliberate exception:
 `budget.spent()` and `budget.remaining()` are live synchronous reads of
-a reading the command loop refreshes as each agent call settles and as a
-wind-down begins, not journalled commands. `budget.spent()` adds the settled
-spend of the fallback ledger and every configured route ledger.
+a reading the command loop refreshes as each agent call settles and as the
+fallback ledger's wind-down begins, not journalled commands.
+`budget.spent()` adds the settled spend of the fallback ledger and every
+configured route ledger.
 `budget.remaining()` is the fallback ledger's unused allowance, the figure
 `budgetSnapshot()` gives as its top-level `remaining`. A route's unused
 allowance is never added into it and is read from that route's entry in
 `per_route`.
 
-Both readings count down to `max_total_tokens` until a wind-down begins and
-to the closing limit from then on. The reading that begins the wind-down is
-already on the closing side: a `budgetSnapshot()` that begins one returns the
-closing allowance in `remaining` and in `closing_remaining`, with
+Both readings follow the fallback ledger's wind-down and no other. They
+count down to the top-level `max_total_tokens` until that ledger winds down
+and to its closing limit from then on. The reading that begins the wind-down
+is already on the closing side: a `budgetSnapshot()` that begins one returns
+the closing allowance in `remaining` and in `closing_remaining`, with
 `working_remaining: 0`, and `budget.remaining()` gives that figure from then
-on, as it does after an agent call refused with `BudgetWindDownError`. A
-working call that settles after the wind-down raises the closing limit by
-what it spent, so it leaves `remaining` where it was.
+on, as it does after an agent call on the fallback ledger is refused with
+`BudgetWindDownError`. A working call that settles after the wind-down raises
+the closing limit by what it spent, so it leaves `remaining` where it was.
+
+A configured route's wind-down refuses its call with the same
+`BudgetWindDownError` and moves neither reading: `budget.remaining()`, and
+the snapshot's top-level `remaining`, `working_remaining`,
+`closing_remaining` and `winding_down`, stay where the fallback ledger has
+them. The route's balance is read from its entry in `per_route`
+(*Per-route budgets*).
 
 `budget.remaining()` is `undefined` in two cases: the run has no top-level
-`max_total_tokens`, or a call on the fallback ledger settled with its usage
-unavailable. In the second the ledger's spend is missing that call's tokens,
-and the read gives no figure in place of one that is too high. The snapshot
-gives `remaining: null` in the same two cases and counts the second in
-`usage_unavailable_calls`.
+`max_total_tokens`, or the fallback ledger's usage is unavailable, because an
+attempt it admitted sent a provider request that reported no usage (*Attempt
+attribution*). The ledger's spend is then missing tokens, and the read gives
+no figure in place of one that is too high. A call that failed, fell back,
+was cut short or was dispatched again does not make usage unavailable where
+its providers reported what they spent. The snapshot gives `remaining: null`
+in the same two cases and counts the second in `usage_unavailable_calls`.
+Unavailable usage on a route's ledger leaves `budget.remaining()` as it was
+and makes that route's `per_route` balances `null`.
 
 The live reads exist for informational display. Branching on them is unsafe
 because replay sees end-state values: a resumed run starts them from all
-the spend its journal holds, and from any wind-down recorded there, before
-the script has replayed a single call. The journalled route for budget reads is
-`budgetSnapshot()`, which records the reading so replay returns the same
-values the original run saw.
+the spend its journal holds, and from any fallback wind-down recorded there,
+before the script has replayed a single call. A script branches on
+`budgetSnapshot()`, the journalled read: its `budget` entry records the
+whole reading, `per_route` included, and replay returns that recorded
+reading in place of a fresh one, so the branch goes the way it went in the
+original run.
 
 1. **Intent** — `create_workflow_journal_intent` creates a row in status
    `started`.
@@ -338,7 +393,7 @@ deterministic and independent of scheduler timing.
 
 ### Replay matching
 
-Journal entries store `args_hash` — SHA-256 of the canonical JSON
+Journal entries store `args_hash` — SHA-384 of the canonical JSON
 serialisation of the request (computed by `journal_args_hash`). On
 replay, the current request's hash is compared against the recorded
 entry's hash. A mismatch produces `NondeterministicReplayError`, which
@@ -381,7 +436,7 @@ rank, preserving the original interleaving for deterministic scripts.
 | `worker_placement` | Worker placement and `workerPlacements()` | Records placement operations and the run's worktree listing. |
 | `captured_sources` | `capturedSources()` | Records the source-list reading. |
 | `budget` | `budgetSnapshot()` | Recorded reading replayed, not re-read, to preserve branch determinism. |
-| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
+| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. The completed entry names the ledger that wound down, `{"kind":"fallback"}` or `{"kind":"provider_route","provider_route":"…"}`, which the error does not. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
 
 ### Effect recovery
 
@@ -416,9 +471,11 @@ Each entry in `per_route` names a provider entry and carries its own
 | `max_total_tokens` | `Option<u64>` | Token ceiling for calls resolved to this provider entry. |
 | `reserved_closing_tokens` | `Option<u64>` | Closing reserve for this route. Requires `max_total_tokens` on the same entry and cannot exceed it. |
 
-Every agent call is admitted against the ledger governing its resolved
-provider route. Routes without a `per_route` entry share the top-level
-ledger. Declared fallbacks are checked against the ledger for their route.
+Every attempt of an agent call is admitted against the ledger governing the
+provider route its model resolves to. Routes without a `per_route` entry
+share the top-level ledger. A declared fallback and a re-dispatch are
+attempts of their own, admitted and charged as *Attempt attribution*
+describes.
 
 An explicit route ledger checks settled spend without reserving tokens per
 call. If admission finds `spent >= max_total_tokens - reserved_closing_tokens`
@@ -428,18 +485,38 @@ and a closing reserve is configured, it records `wind_down`, latches
 `closing_limit`. `budgetSnapshot()` reports explicit route balances without
 latching their wind-down.
 
-When a provider reports no usage, the ledger adds no tokens,
-increments `usage_unavailable_calls` and reports unknown balances.
-Explicit route ledgers and a capped top-level ledger refuse later new
-calls. An uncapped top-level ledger can still admit them. The refusal
-throws `AgentCallError` with a message starting
-`BudgetUsageUnavailableError:`. Exhausting a ledger with no closing allowance left
-refuses new calls with `BudgetExceededError`.
+A route's wind-down is that route's alone. Calls on other routes and on the
+fallback ledger are admitted as before, and the fallback readings do not
+move: `budget.remaining()` and the snapshot's top-level `remaining`,
+`working_remaining`, `closing_remaining` and `winding_down` describe the
+fallback ledger whichever route has wound down. The refusal's error does not
+say which ledger raised it. A `budgetSnapshot()` taken after the refusal that
+reads `winding_down: false` shows it was a route's, and the completed
+`wind_down` journal entry names the ledger.
+
+A ledger is charged the usage that providers reported for the attempts it
+admitted, whether the call completed, failed or was cut short (*Attempt
+attribution*). When a provider request of one of those attempts reported no
+usage, the ledger adds the tokens that are known, counts the call in
+`usage_unavailable_calls` and reports unknown balances. Explicit route
+ledgers and a capped top-level ledger then refuse later new calls. An
+uncapped top-level ledger can still admit them. The refusal throws
+`AgentCallError` with a message starting `BudgetUsageUnavailableError:`.
+
+An exhausted ledger refuses new calls with `BudgetExceededError`: once its
+closing allowance is spent where it has a closing reserve, and as soon as
+its ceiling is reached where it has none, since such a ledger never winds
+down (*Wind-down trigger*).
 
 `budgetSnapshot()` reports balances for explicit routes in its `per_route`
 map. Each entry reports `{spent, remaining,
-closing_remaining, usage_unavailable_calls}`. The terminal budget record
-written at run completion carries the same per-route shape.
+closing_remaining, usage_unavailable_calls}` for that route's ledger alone:
+the top-level `spent` leaves route spend out, and `budget.spent()` is the
+one figure that adds every ledger's. `closing_remaining` is what the route's
+closing calls may still spend, before its wind-down and after. `remaining`
+and `closing_remaining` are `null` while the route's usage is unavailable.
+The terminal budget record written at run completion carries the same
+per-route shape.
 
 Validation at `start_run` (`validate_budget`): a `per_route` key must not be
 blank, and `reserved_closing_tokens` on a route requires `max_total_tokens`
@@ -478,6 +555,18 @@ Once `winding_down` is true, new agent calls are admitted against
 `closing_limit`. If `closing_limit - (spent + closing_reserved) <
 reservation`, the call is refused with `BudgetExceededError`.
 
+A ledger with no `reserved_closing_tokens`, or with a reserve of zero, has
+no closing partition and never winds down. No `wind_down` entry is written
+for it, `BudgetWindDownError` is never thrown for it, and a reading of it
+never shows `winding_down: true`. Once it is exhausted, each new call on it
+is refused with `BudgetExceededError` and recorded as a failed `agent_call`
+entry: on the top-level ledger when a per-call reservation no longer fits
+under `max_total_tokens`, and on a route's ledger when settled spend has
+reached that route's `max_total_tokens`. The rule is applied to each ledger
+separately. A route with no reserve of its own does not wind down on the
+top-level reserve, and a route with one winds down whether or not the
+top-level ledger has any.
+
 ### In-flight working calls after wind-down
 
 Working-partition calls admitted before wind-down that settle after it
@@ -490,11 +579,73 @@ reaches the recorded wind-down transition. The `replayed_working_credit`
 field accumulates this spend and is folded into `closing_limit` when
 wind-down latches.
 
-Replay constructs `closing_limit` from
-`completed_agent_tokens_before(replay, transition_seq) +
-reserved_closing_tokens + replayed_working_credit`, scanning the journal
-for completed agent-call token counts before the transition — not from
-the live `accounting.spent` counter.
+Replay constructs the shared ledger's `closing_limit` from
+`fallback_agent_usage_before(replay, transition_seq) +
+reserved_closing_tokens + replayed_working_credit` (`workflow/budget.rs`),
+not from the live `accounting.spent` counter. `working_usage` scans the
+journal's `agent_call` entries for the ledger's working spend: each settled
+attempt's recorded charges (`completed` entries from their `result`,
+`failed` entries from their `terminal_metadata`), and for an entry with
+none, before the transition, its recorded usage (a `completed` call's
+`usage`, a `failed` call's recorded spend). A route's own wind-down
+rebuilds its `closing_limit` the same way from that route's spend.
+
+### Attempt attribution
+
+A call is dispatched as one or more attempts, each listed in the dispatch
+record's `attempts` with its cause (*Dispatch record*): `first`,
+`provider_fallback`, `after_interruption` or `after_provider_failure`. A
+budget admits and charges the attempt, not the call.
+
+- **Ledger.** An attempt belongs to the ledger for the route its own model
+  resolves to: that route's `per_route` ledger, or the fallback ledger where
+  the route has none. A declared fallback on another route belongs to that
+  route's ledger, and so does a re-dispatch made after the catalogue has
+  moved the call's model to another route.
+- **Admission.** An attempt on a ledger that has not yet admitted the call
+  is admitted afresh and can be refused. A re-dispatch on the route the
+  journal records for the call stands on the admission already recorded: it
+  is not refused, and it does not count again towards `max_agent_calls`.
+- **Partition.** An attempt is a working attempt or a closing attempt
+  according to whether its ledger was winding down when the ledger admitted
+  it, and it keeps that standing until it settles. A re-dispatch that stands
+  on a recorded admission has that admission's partition. A working attempt
+  that settles after the wind-down raises `closing_limit` by what it spent
+  (*In-flight working calls after wind-down*). A closing attempt's spend
+  counts against `closing_limit`. Spend is never credited to a working
+  allowance the attempt did not draw on.
+- **Charge.** The usage a provider reported for an attempt is charged once,
+  to the ledger and partition that admitted that attempt. A later attempt
+  adds to what earlier attempts were charged and replaces none of it, so a
+  call served by its fallback, or by a second dispatch, still carries what
+  its earlier attempts spent, each share on its own ledger.
+
+The charge does not depend on which attempt served the call or on how the
+call ended. A call that completed, failed, was cut short by the run's end,
+or whose completion could not be written to the journal charges the same
+tokens to the same ledgers, and a resumed run that rebuilds its ledgers from
+the journal arrives at the same charges.
+
+Usage a provider reported is known spend, whatever became of the attempt
+afterwards: an attempt that reported usage and then failed, was interrupted
+or gave way to a fallback is charged those tokens and leaves the ledger's
+count whole. A ledger loses count only where a provider request went out
+and reported no usage. It then counts that call in
+`usage_unavailable_calls`, once however many of the call's requests on that
+ledger went unreported, and a call with unreported requests on two ledgers
+is counted on each. A request that was never sent spent nothing and is a
+known zero.
+
+A declared fallback that its ledger refuses does not turn the call's failure
+into a budget error. The refusal can be an exhausted ledger or one whose
+usage is unavailable. The call fails with `AgentCallError`, and the message
+gives the requested model's provider failure first and the refusal after it,
+as it does when the fallback model is unavailable or itself fails. No
+`BudgetExceededError` or `BudgetWindDownError` reaches the script from a
+fallback's admission. The refusal latches no wind-down and writes no
+`wind_down` entry, and the first attempt's spend stays charged to the ledger
+that admitted it. A provider's failure is the worker's own and is never
+rewritten as budget exhaustion.
 
 ### Token accounting
 
@@ -560,17 +711,27 @@ state update — the run is dormant, not finished.
 ### Resumption
 
 The wake loop (`spawn_workflow_wake_loop`) runs on a 5-second tick
-(`WORKFLOW_WAKE_TICK`). Each pass calls `resumable_workflow_runs`, which
-lists:
+(`WORKFLOW_WAKE_TICK`). Each pass (`resume_owed_workflow_runs`) first ends
+every `parked` run owed an ending, due or not, then takes the runs
+`resumable_workflow_runs` lists:
 
 - All `interrupted` runs.
 - All `parked` runs whose `wake_at ≤ now`.
 
-Each resumable run goes through `resume_workflow_run_record`:
+Each run owed an ending is ended with it; every other goes through
+`resume_workflow_run_record`:
 
 1. Compare-and-swap state transition to `running`
    (`try_transition_workflow_run_state`).
-2. `launch_existing_run` replays the journal and continues execution.
+2. `relaunch_existing_run` replays the journal and continues execution. A
+   relaunch that fails before its engine starts returns the run to
+   `interrupted` for the next pass and writes no account; where that write
+  fails it is tried again apart from the pass until it succeeds or the
+  gateway stops (`return_unlaunched_run`).
+
+Only a run that cannot be resumed at all (its source is gone or no longer
+matches) gets an `interrupted_without_resume` account; a pass that fails
+on a write tries again on the next.
 
 ### Timer replay on wake
 
@@ -694,10 +855,58 @@ loop that never yields. The engine returns `WorkflowEngineError::Cancelled`.
 
 Send `POST /api/workflow-runs/{id}/cancel` with no body. It returns
 a `WorkflowRun`; refetch the run to observe active cancellation settle.
-The gateway signals the engine for an active run. For a run that is still
-parked, `try_cancel_parked_workflow_run` writes the terminal account, settles
-open entries and sets `cancelled` in one transaction. An `interrupted` run
-must resume before it can be cancelled (HTTP 409).
+The request runs detached from its caller (`cancellation::cancel_workflow_run`),
+so a dropped connection cannot leave a cancellation half-written.
+
+- **A run with an engine generation.** The gateway records the
+  `cancellation_requested` audit event and calls
+  `ActiveWorkflowRun::request_stop` under the active-run lock, which marks
+  the Stop and cancels the engine's halt together. A generation stays
+  stoppable until its supervisor (`engine_supervision::supervise_generation`)
+  has written the ending, recorded a park, or left the run to resume. A
+  Stop before the engine's result ends the run `cancelled`; one after it,
+  while host work drains, halts that work, keeps the engine's ending and is
+  recorded as `drain_stop_requested` rather than `cancellation_requested`
+  (`ActiveWorkflowRun::result_taken`). A Stop that reaches a generation as
+  it parks ends the parked run.
+- **A run with no engine.** A `parked` or `interrupted` run is ended by
+  `cancellation::cancel_without_engine`: one transaction, claimed on the
+  state the run was read in, writes the terminal account, settles open
+  entries, records the request and sets `cancelled`. Losing the claim to a
+  wake or a resume answers HTTP 409 and writes nothing.
+- **An ending whose write fails.** The supervisor keeps the outcome the
+  engine settled and writes it again (`write_ending_until_written`, backing
+  off from 100 ms to 5 s), telling open views with `WorkflowRunUpdated`;
+  the run stays `running` and nothing of its ending is visible until the
+  whole of it is written. A Stop whose own record could not be written
+  rides on the generation (`ActiveWorkflowRun::request_stop`) and is
+  written with the ending. After the first failure the outcome is also
+  recorded as an `ending_reached` audit event (`reached_ending`), tried
+  again with each retry until written. Only the gateway stopping ends the
+  retries: the next start marks the run `interrupted`.
+- **A run owed an ending.** `resumption::owed_ending` names the runs owed
+  an ending instead of a resume: one carrying `ending_reached` is owed that
+  ending; one carrying `cancellation_requested` is owed a cancellation; and
+  a composed child whose parent has ended, or carries
+  `cancellation_requested`, `drain_stop_requested` or `ending_reached`, is
+  owed a cancellation in its parent's name. The wake pass, a resume and a
+  parent replaying its child end such a run with it
+  (`resumption::end_owed_ending`, through
+  `cancellation::end_without_engine`) without replaying it; one whose
+  ending still cannot be written is left as it is for the next pass, with
+  no account written apart from its ending. A run whose ending was never
+  recorded and whose only request is `drain_stop_requested` replays to its
+  own ending, as after a crash.
+
+A parent's cancellation stops its composed child through the same path
+(`child_run::PARENT_CANCELLATION_SOURCE`). A parked or interrupted child's
+Stop is tried again until it is written or the gateway stops, when the wake
+pass ends it, and the parent's ending waits for it. A running child is
+halted through its generation and the parent's ending does not wait for the
+child's: where the child's request cannot be recorded, it rides on the
+child's generation (`ActiveWorkflowRun::request_stop` with `recorded`
+false) and is written with the child's ending. A child never wakes after
+its parent has stopped.
 
 ## Failure attribution and handover records
 
@@ -834,8 +1043,28 @@ never read as a call that made no provider request.
 | Variant | Fields | Meaning |
 |---|---|---|
 | `known` | `input_tokens`, `output_tokens` | The provider reported token counts. |
-| `recorded_spend` | `tokens`, `incomplete` | Combined tokens recorded for a failed call. When `incomplete` is true, the recorded count is a lower bound. |
+| `recorded_spend` | `tokens`, `incomplete` | Recorded input and output tokens combined, summed over every attempt of the call. |
 | `unavailable` | `reason` | Usage is not known. |
+
+A failed or cut-short call reads one of three ways, and each is a different
+fact:
+
+- `recorded_spend` with `incomplete: false`: `tokens` is the call's whole
+  spend. `tokens: 0` here is a known zero, a call that made no provider
+  request or whose provider reported none spent, and is not an absent
+  record.
+- `recorded_spend` with `incomplete: true`: part of the spend is known and
+  part went unreported, because a provider request in one of the call's
+  attempts or rounds reported no usage. `tokens` is a lower bound.
+- `unavailable` with reason `call_did_not_settle`: nothing of the spend was
+  recorded. It is never read as zero.
+
+`usage` is the call's own figure, over all its attempts. The ledgers are
+charged by attempt (*Attempt attribution*): each ledger is charged the part
+of `tokens` that the attempts it admitted reported, and counts the call in
+`usage_unavailable_calls` where one of those attempts sent a request that
+reported none. On a call whose attempts were admitted by different ledgers,
+no one ledger is charged the whole of `tokens`.
 
 `WorkflowUsageUnavailableReason` values: `provider_reported_no_usage` (the
 turn completed without token counts from the provider) and
@@ -862,8 +1091,8 @@ turn completed without token counts from the provider) and
 
 | Field | Type | Notes |
 |---|---|---|
-| `started_at` | `DateTime<Utc>` | When the worker's dispatch window opened — captured between requesting and entering provider dispatch. |
-| `first_evidence_at` | `Option<DateTime<Utc>>` | When the first provider evidence arrived. `None` if the worker settled without producing any evidence (e.g. refused at admission or cut short before a response). |
+| `started_at` | `DateTime<Utc>` | The call's journal entry's `started_at`, set when `create_workflow_journal_intent` created the entry, before the worker runs; a re-executed unfinished entry keeps its existing time. |
+| `first_evidence_at` | `Option<DateTime<Utc>>` | When the worker's first `token` or `tool_start` event arrived (`record_workflow_worker_evidence`, `workflow/agent_call.rs`); no other provider event sets it. `None` if the worker settled with neither (e.g. refused at admission or cut short before a response). |
 
 Liveness stamps are persisted at settlement and appear on the live run
 surface during execution.
@@ -888,8 +1117,11 @@ it in the journal result.
 
 When a run ends, the gateway assembles a `WorkflowRunTerminalAccount` —
 a single record of what ended it, where every worker stood, and what
-work survived. The engine supervisor persists the account before updating
-the run state. Readers can observe an account with a non-terminal state.
+work survived. `ending::finalise_workflow_run` writes the account, the
+terminal state, the last budget reading and the ending's audit events
+(`WorkflowRunFinalisation::audit_events`) in one transaction. Only
+`record_terminal_account`, for an `interrupted_without_resume` ending, writes
+an account beside a non-terminal state.
 
 Primary source: `crates/swage-protocol/src/client/workflow.rs`
 (`WorkflowRunTerminalAccount` and its children);

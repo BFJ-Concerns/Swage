@@ -26,15 +26,30 @@ At each turn, the gateway overlays the session's topic and agent layers
 (their `config.toml` files and `instructions/` directories, Global → Topic →
 Agent) on the running configuration — the global layer as loaded at startup
 and replaced by Settings saves — then overlays the agent definition on top.
+Each layer's files sit in a directory under the data root (`~/.swage`, or
+`SWAGE_HOME` when set):
+
+| Layer | Directory |
+|---|---|
+| Global | the data root itself |
+| Topic | `topics/<slug>/`, where `slug` is the topic's short name, listed by `GET /api/topics` |
+| Agent in a topic | `topics/<slug>/agents/<agent_id>/` |
+| Agent outside any topic | `general/agents/<agent_id>/` |
+
+`agent_id` is the id of the agent the session runs as. Wherever this page
+says to edit a topic's or an agent's `config.toml`, it is the one in that
+directory.
+
 The overlay:
 
 - **Instructions** are appended after the configuration's own instructions
   (the merged `instructions/` content), extending them.
 - **Tool permissions** can only narrow the config's grants. A wildcard
-  allow list defers to the other list. Otherwise Swage keeps the names
-  that appear in both lists before expanding bundles. For example,
-  `browsing` on one list and `browser_navigate` on the other have no name
-  in common. Denies from either side stand.
+  allow list defers to the other list. Otherwise Swage expands each list's
+  bundles into the tools they hold and keeps the tools both lists then
+  name. For example, `browsing` on one list and `browser_navigate` on the
+  other keep `browser_navigate`, since the `browsing` bundle holds it.
+  Denies from either side stand.
 - **Skills** are set directly from the definition. **Output schema** and
   **output retry limit** replace the configuration's only when the
   definition sets them; left empty, the configuration's stand.
@@ -65,7 +80,7 @@ cleared; the name, description and instructions cannot be cleared with
 
 The agent needs the `agent_definition` tool. Its shipped bundle,
 `definition-authoring`, also includes `task_definition` for delegated work
-contracts. In **Settings → Automation**, add `definition-authoring` to
+contracts. In **Settings → Tools**, add `definition-authoring` to
 **Tool allow rules** if you use restricted rules; the default `*` already
 allows it. If you have overridden the shipped bundle mapping, **Tool bundles**
 must map `definition-authoring` to `["agent_definition", "task_definition"]`.
@@ -86,8 +101,11 @@ malformed permission overlays and invalid output schemas are refused.
 Ids use lowercase ASCII letters, digits and hyphens. Saving a model preference
 outside the configured catalogue is refused with the available ids; choose
 the model when starting a session.
-At run time, a saved model preference no longer in the catalogue leaves the
-resolved default model in place.
+At run time, a turn whose agent's definition chooses a model the catalogue
+no longer offers is refused, naming the agent and the model, rather than run
+on the default model, unless the conversation or the request chooses a
+model of its own, or the task the turn runs names one. A task's model that
+is no longer offered is refused the same way, naming the task.
 Approval requirements belong in configuration files, not in a definition.
 
 After creating or editing, reload the page. Open **Settings → Agents** to
@@ -97,9 +115,8 @@ the new-session picker for the scope where it is visible. Creating a
 definition does not switch the conversation you are in to that agent.
 
 Every creation, edit and deletion records the whole definition before and
-afterwards. In the operator view, choose **View history** and find
-**Configuration changes**. Expand **Whole prior and new state** to see
-**Prior state** and **New state**.
+afterwards. In **Activity**, choose **Record** and then **Setting
+changes**. Expand **The whole state before and after** to see both.
 
 **Through the API.** `POST /api/operator/agent-definitions` creates a
 definition; `PUT /api/operator/agent-definitions/{agent_id}` replaces one.
@@ -132,13 +149,13 @@ Optional fields not shown above include `model_id`, `skills`,
 ## Configuration in conversation
 
 The shipped `configuration` bundle groups the configuration tools. The
-tools can also be granted individually in **Settings → Automation**.
+tools can also be granted individually in **Settings → Tools**.
 
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
-| `topic` | The topics and their current settings. It can change a topic's name, description and tags. |
+| `topic` | The topics and their current settings. A topic's security checks are listed only for an agent that could read them with `security_settings` without waiting for you to approve; an agent whose read needs your approval asks for it through `security_settings`. It can change a topic's name, description and tags. |
 | `security_settings` | The installation's or a topic's security checks and preset for new sessions. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
 | `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn; a switch to a looser one applies from the next turn. |
 
@@ -236,11 +253,12 @@ A control takes one of four shapes:
   or clamps to the minimum budget otherwise.
 - **Switch** — the control only switches reasoning on or off: every level
   but `off` switches it on at the model's own depth, and `off` switches it
-  off. On an OpenAI-compatible or OpenRouter provider it needs a request
-  field that carries the switch (see
+  off. On an OpenAI-compatible provider it needs a request field that
+  carries the switch (see
   [Where a request carries effort](interfaces-and-tooling.md#where-a-request-carries-effort));
-  a plugin adapter is handed the switch as it is. Other providers cannot
-  carry it.
+  OpenRouter switches it through its own `reasoning.enabled` where the
+  model names no field; a plugin adapter is handed the switch as it is.
+  Other providers cannot carry it.
 - **None** — no effort control exists; the intent is omitted.
 
 The resolution rules are:
@@ -260,14 +278,29 @@ The resolution rules are:
 | Adapter | Levels | Can disable |
 |---|---|---|
 | Anthropic | Per model, as Anthropic documents it: `low` to `max` with `xhigh` on Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2, Opus 5 and 5.5, Sonnet 5 and 5.5, Haiku 5.5, and Opus 4.7 and 4.8; `low` to `max` without `xhigh` on Mythos Preview, Opus 4.6 and Sonnet 4.6; `low` to `high` on Opus 4.5. A Claude model not on Anthropic's list has no control | Yes, except on Fable, Mythos (Preview included), Opus 5.5 and Sonnet 5.5 |
-| Chat Completions (OpenAI), OpenRouter | `minimal`, `low`, `medium`, `high`, `xhigh` | Yes (OpenAI's reasoning models only: ids starting `gpt-5`, `gpt-6`, `o1`, `o3` or `o4`; other models declare no control) |
+| Chat Completions (OpenAI), OpenRouter | `minimal`, `low`, `medium`, `high`, `xhigh` | Yes (OpenAI's reasoning models only: ids starting `gpt-5`, `o1`, `o3` or `o4`, and `gpt-6` itself or ids starting `gpt-6.` or `gpt-6-`; other models declare no control) |
 | Responses (OpenAI) | Same as Chat Completions | Same |
-| Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens | Yes (Flash families only; other Google models declare no control) |
+| Google | Budget: ids starting `gemini-2.5-flash-lite` `512`–`24576` tokens, other ids starting `gemini-2.5-flash` `1`–`24576` tokens | Yes (those ids only; other Google models declare no control) |
 | Codex | `low`, `medium`, `high`, `xhigh` | No (GPT-5.x models only; others declare no control) |
+| Plugin | None of its own: a plugin adapter's `models()` declares each model's control, as a listing does | — |
 
 A catalogue entry's `capabilities.effort` overrides both the listing's
 declaration and the adapter's for that model, so an operator can declare a
 custom capability for a self-hosted or proxied endpoint.
+
+Loading the configuration refuses a model row whose own
+`capabilities.effort` declares a shape its provider's requests cannot
+carry, naming the row. Named levels go with an Anthropic, OpenAI (Chat
+Completions or Responses) or OpenRouter provider, and a thinking budget
+with a Google one. A switch goes with OpenRouter, or with an
+OpenAI-compatible provider when the row names the request field that
+switches it. On an OpenAI-compatible provider, a row that declares a
+switch and names no request field at all is not refused, and the model
+has no effort control until the provider's listing names the field; one
+that names its effort's fields but no switch field is refused. A plugin adapter's provider takes every shape, and a
+Codex provider named levels without `off`. A control the provider's listing
+declares is never refused this way: one the provider cannot carry gives
+the model no control.
 
 A default effort is refused when the configuration loads only where the
 entry's own `capabilities.effort` gives the model no control its provider's
@@ -490,9 +523,12 @@ Dispatch-bound intersection also handles approval requirements:
   `require_approval` entries for tools in the resulting allow set. A wildcard
   dispatcher leaves the worker's existing entries in place, including any for
   tools the worker cannot call.
-- The dispatcher's own `require_approval` entries carry onto the worker, for
-  tools in the resulting allow set that the worker's policy does not already
-  require approval for. No other approval requirement is added. An
+- The tools the dispatcher's own `require_approval` list names carry onto
+  the worker as tools needing approval, for tools in the resulting allow
+  set that the worker's policy does not already require approval for. What
+  carries is that the tool needs approval: a timeout or timeout policy the
+  dispatcher's entry sets stays behind, and the worker's approval defaults
+  apply. No other approval requirement is added. An
   attended worker pauses for a decision. An unattended worker passes tool
   review automatically.
 
@@ -656,7 +692,8 @@ The inner layer applies Landlock — a kernel-enforced, per-path filesystem
 access-control mechanism — with the same write set: everything is readable
 and executable, and only the paths above are writable. It supports ABI 1
 (Linux 5.13+), ABI 2 (5.19+, adding the `REFER` permission), and ABI 3
-(6.2+, adding `TRUNCATE`), and degrades gracefully on kernels that predate
+(6.2+, adding `TRUNCATE`) and ABI 5 (6.12+, adding `IOCTL_DEV`, which
+restricts device ioctls), and degrades gracefully on kernels that predate
 it. Landlock restrictions are irrevocable within the process.
 
 ### Configuration
@@ -740,8 +777,9 @@ give the two ways out:
   `enabled = false` under `[sandbox]` in the install's `config.toml`. It is
   recorded as a security relaxation, and Settings → Security turns it back on.
 
-Until one is taken, an attended conversation asks before a turn runs
-without sandbox isolation. Allowing it lets that turn run, and lets the
+Until one is taken, an attended conversation under the **Workspace** preset
+asks before a turn runs without sandbox isolation; an attended
+**Read-only** turn fails as an unattended one does. Allowing the question lets that turn run, and lets the
 conversation's later attended turns run without the sandbox, without asking
 again, whenever theirs cannot start; a turn whose sandbox does start still
 runs in it. The approval never reaches unattended work. A refusal leaves
@@ -773,7 +811,8 @@ rules. Where Python itself cannot run, as when no Python runtime is found,
 the tool refuses each call with the reason.
 
 On a machine that can sandbox, a turn whose sandbox still fails to start is
-handled the same way: an attended turn asks, an unattended one fails.
+handled the same way: an attended turn under the **Workspace** preset asks,
+and any other turn fails.
 
 ## Approval flow
 
@@ -826,7 +865,7 @@ own path. An agent you
 delegate to in a topic uses the answers given for that topic or everywhere.
 
 The question shows the arguments of the call you are deciding about. The
-Operator view's **Pending decisions** offers the same answers as the
+**Waiting on you** in **Activity** offers the same answers as the
 conversation. While a question waits you can still send messages, which
 queue for the next turn, and **Stop** the turn.
 
@@ -843,7 +882,7 @@ turn's sandbox from its next command.
 
 A question has no timer by default: it waits until you answer it or stop
 the turn, however long you are away. To give questions a timer, set
-`hitl.timeout` in seconds, or set it under **Settings → Automation**. When a
+`hitl.timeout` in seconds, or set it under **Settings → Tools**. When a
 timer runs out its policy applies: **Reject**, the default, treats the
 question as refused, tells the agent, and lets the turn go on; **Interrupt**
 ends the turn — no further tool calls or completions are issued. The
@@ -874,6 +913,7 @@ A tool's own entry in `require_approval` can set a timer for its calls
 alone, with an object in place of a plain string:
 
 ```toml
+[tools]
 require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
@@ -1142,11 +1182,12 @@ like prose. Both
 are drawn only once the location has an entry of its own under
 `[experimentation.locations]`; without one, every session uses
 `page-outline`. A session's choice is made the first time one of its
-snapshots is too large for its limit.
+snapshots from a page with an accessibility tree is too large for its
+limit; a page read as a flat list draws none.
 
-### Operator history
+### Where selections are shown
 
-Operator history lists recorded selections with the location, variant,
+**Activity → Record → Variants chosen** lists recorded selections with the location, variant,
 reason, session and turn that made the selection. Later turns reuse the
 session's recorded selection without adding another event. If the gateway
 cannot read or write a selection record, it uses the default. A missing
@@ -1168,12 +1209,30 @@ prompts, briefings, skills) is rendered afresh from its sources. The summary
 is written against the carried elements, so it records what the conversation
 established rather than restating what the context already says.
 
-Wherever Swage cuts a conversation down to fit — the split between summary
-and kept history, or a context `budget` too small for the whole history —
-the history it keeps opens on a user message, never on the model's own turn
-or a tool result. The split moves forward to the next user message, or back
-to the nearest earlier one where there is none after it, and a tool-using
-exchange is kept from the request that began it.
+Wherever Swage cuts a conversation down to fit, it keeps history that
+opens on a user message rather than on the model's own turn or a tool
+result, and keeps a tool-using exchange from the request that began it,
+wherever the history holds a user message to open on. Each cut gets there
+its own way, and each says below what it does where it cannot:
+
+- **Succession**, splitting summary from kept history, moves the split
+  forward to the next user message, or back to the nearest earlier one
+  where there is none after it. With neither, the turn has no successor.
+- **A context `budget`** too small for the whole history drops whole old
+  rounds, oldest first, until what is left fits and opens on a user
+  message, or until no droppable round is left. System messages and the
+  latest exchange are never dropped, so a context whose latest exchange
+  alone exceeds the budget stays over it.
+- **The agent's own truncation** keeps the most recent rounds and, where
+  they do not open on a user message, puts the request they answer back
+  in front of them, so the opening request is kept while the rounds
+  between are dropped. A message a summary kept is kept only where the
+  cut also has room for the turn's own latest request; otherwise the
+  latest request is kept. A cut never leaves the system messages alone,
+  and in a conversation where every user message is delivered material,
+  such as a delegated agent's result, the cut opens on one of those
+  messages: where it does not already start on one, it reaches back to the
+  latest one before it.
 
 ### Wall-triggered succession
 

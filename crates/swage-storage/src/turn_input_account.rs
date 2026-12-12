@@ -15,6 +15,17 @@ pub struct QueuedInputSource {
     pub delivery_targets: Vec<serde_json::Value>,
     pub channel_message_ids: Vec<Uuid>,
     pub schedule_run_id: Option<Uuid>,
+    /// The queue settings needed to put an input back before admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueuedInputSettings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QueuedInputSettings {
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub own_turn: bool,
+    pub requested_model: Option<String>,
+    pub turn_options: Option<crate::model::QueuedTurnOptions>,
 }
 
 impl From<&QueuedTurnInput> for QueuedInputSource {
@@ -27,6 +38,12 @@ impl From<&QueuedTurnInput> for QueuedInputSource {
             delivery_targets: input.delivery_targets.clone(),
             channel_message_ids: input.channel_message_ids.clone(),
             schedule_run_id: input.schedule_run_id,
+            queue: Some(QueuedInputSettings {
+                created_at: input.created_at,
+                own_turn: input.own_turn,
+                requested_model: input.requested_model.clone(),
+                turn_options: input.turn_options.clone(),
+            }),
         }
     }
 }
@@ -35,7 +52,11 @@ impl From<&QueuedTurnInput> for QueuedInputSource {
 pub enum InputOutcome {
     AwaitingAdmission,
     Admitted,
+    /// Never entered the turn's history: admission refused or vetoed it, or
+    /// the turn ended before admission decided.
     Refused,
+    /// Returned to the queue when Stop cut off admission.
+    Requeued,
 }
 
 #[derive(Debug, Clone, PartialEq)]

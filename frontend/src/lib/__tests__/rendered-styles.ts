@@ -1,7 +1,9 @@
 // @ts-expect-error Vitest supplies Node APIs; the application has browser types.
 import { readFileSync } from "node:fs";
 
-const themeCss = readFileSync("src/lib/styles/riso.css", "utf8");
+const themeCss = ["tokens.css", "primitives.css"]
+  .map((sheet) => readFileSync(`src/lib/styles/${sheet}`, "utf8"))
+  .join("\n");
 
 /** Apply production CSS with theme tokens resolved for jsdom's CSS engine. */
 export function renderedStyles(componentCss = ""): HTMLStyleElement {

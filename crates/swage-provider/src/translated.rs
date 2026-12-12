@@ -24,9 +24,7 @@ use swage_core::{
 use swage_protocol::client::provider_account::TranslatedRequestEnvelope;
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
-use crate::http::{
-    build_provider_client, map_http_error, provider_client_builder, request_destination,
-};
+use crate::http::{build_provider_client, map_http_error, provider_client_builder};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
@@ -84,7 +82,8 @@ impl TranslatedProvider {
     /// `request` as the adapter is handed it: reasoning a step supplied
     /// stays on its message only where the model accepts supplied
     /// reasoning, tool-result images keep their bytes only where it reads
-    /// images, and the adapter decides how to send what stays.
+    /// images, no user message is marked as delivered material, and the
+    /// adapter decides how to send what stays.
     fn for_model(config: &ProviderConfig, mut request: CompletionRequest) -> CompletionRequest {
         let stripped = match config.messages_for_model(&request.messages) {
             std::borrow::Cow::Owned(messages) => Some(messages),
@@ -114,6 +113,7 @@ impl TranslatedProvider {
             url,
             config.call_wrapper(),
             || provider_client_builder(true),
+            reqwest::redirect::Policy::default,
         )?;
         let mut post = client.post(url).json(body);
         if let Some(key) = &config.api_key
@@ -125,29 +125,32 @@ impl TranslatedProvider {
     }
 
     /// Send the prepared request and read the answer through the translator.
+    /// `sent` is told that the request left, as
+    /// `call_wrapper::send_observed` tells it.
     async fn exchange(
         config: &ProviderConfig,
         label: &str,
         round: &dyn EndpointRound,
         post: reqwest::RequestBuilder,
+        sent: impl crate::call_wrapper::Departing,
     ) -> Result<Exchange, ProviderError> {
-        let response =
-            crate::call_wrapper::send(config.call_wrapper(), config.provider_id_or(label), post)
-                .await?;
+        let response = crate::call_wrapper::send_observed(
+            config.call_wrapper(),
+            config.provider_id_or(label),
+            &config.base_url,
+            post,
+            sent,
+        )
+        .await?;
         let http_status = response.status().as_u16();
-        let request_id = response
-            .headers()
-            .get("request-id")
-            .or_else(|| response.headers().get("x-request-id"))
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let request_id = crate::http::reply_request_id(&response, &config.base_url);
         if !response.status().is_success() {
             let retry_after = response
                 .headers()
                 .get("retry-after")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok());
-            let text = crate::http::failure_text(response).await?;
+            let text = crate::http::failure_text(response, &config.base_url).await?;
             return Err(map_http_error(
                 config.provider_id_or(label),
                 http_status,
@@ -155,16 +158,10 @@ impl TranslatedProvider {
                 retry_after,
             ));
         }
-        let answer: Value = response.json().await.map_err(|error| {
-            crate::call_wrapper::stopped_in(&error).map_or_else(
-                || {
-                    ProviderError::ProviderAnomaly(format!(
-                        "the endpoint's answer was not JSON: {error}"
-                    ))
-                },
-                Into::into,
-            )
-        })?;
+        let answer: Value = crate::http::reply_json(response, &config.base_url, |error| {
+            ProviderError::ProviderAnomaly(format!("the endpoint's answer was not JSON: {error}"))
+        })
+        .await?;
         let reply = round.read_reply(&answer).await?;
         Ok(Exchange {
             reply,
@@ -188,12 +185,20 @@ impl TranslatedProvider {
         let model = self.model_for(&request);
         let body = round.prepare(&model, &request).await?;
         let post = Self::prepare_post(&self.config, label, &url, &body)?;
-        report(CallObservation::RequestSent {
-            model: model.clone(),
-            request: request_document(label, &model, body.clone()),
-        });
-        let Exchange { reply, .. } =
-            Self::exchange(&self.config, label, round.as_ref(), post).await?;
+        let document = request_document(label, &model, body);
+        let Exchange { reply, .. } = Self::exchange(
+            &self.config,
+            label,
+            round.as_ref(),
+            post,
+            |rewritten: Option<bytes::Bytes>| {
+                report(CallObservation::RequestSent {
+                    model: model.clone(),
+                    request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
+                });
+            },
+        )
+        .await?;
         if let Some(usage) = &reply.usage {
             report(CallObservation::Usage(usage.clone()));
         }
@@ -356,7 +361,7 @@ impl LlmProvider for TranslatedProvider {
     ) -> Option<ProviderAttemptDestination> {
         let path = self.translator.completion_path_hint()?;
         let url = join_route(&self.config.base_url, &path);
-        request_destination(&url, "")
+        crate::http::destination_at(&url, &self.config.base_url)
     }
 
     async fn complete(
@@ -446,13 +451,17 @@ impl LlmProvider for TranslatedProvider {
         let model = self.model_for(&request);
         let label = translator.label().to_owned();
         spawn_stream_forwarder(move |tx| async move {
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let fail = |error: ProviderError| {
-                let _ = tx.send(match error {
-                    ProviderError::ProviderAnomaly(message) => {
-                        StreamChunk::ProviderAnomaly { message }
-                    }
-                    error => crate::http::failure_chunk(error),
-                });
+                departure.fail(
+                    &tx,
+                    match error {
+                        ProviderError::ProviderAnomaly(message) => {
+                            StreamChunk::ProviderAnomaly { message }
+                        }
+                        error => crate::http::failure_chunk(error),
+                    },
+                );
             };
             let round = match translator.bind().await {
                 Ok(round) => round,
@@ -467,17 +476,23 @@ impl LlmProvider for TranslatedProvider {
                 Ok(post) => post,
                 Err(error) => return fail(error),
             };
-            let sent = request_document(&label, &model, body);
-            if tx
-                .send(StreamChunk::ProviderRequestSent {
-                    request: sent,
-                    destination: request_destination(&url, ""),
-                })
-                .is_err()
-            {
-                return;
-            }
-            match Self::exchange(&config, &label, round.as_ref(), post).await {
+            let document = request_document(&label, &model, body);
+            let left = crate::call_wrapper::Marked {
+                request: crate::call_wrapper::StreamDeparture::held(&tx),
+                left: {
+                    let tx = tx.clone();
+                    let address = config.base_url.clone();
+                    let departure = departure.clone();
+                    move |rewritten: Option<bytes::Bytes>| {
+                        departure.left();
+                        let _ = tx.send(StreamChunk::ProviderRequestSent {
+                            request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
+                            destination: crate::http::destination_at(&url, &address),
+                        });
+                    }
+                },
+            };
+            match Self::exchange(&config, &label, round.as_ref(), post, left).await {
                 Ok(exchange) => {
                     for chunk in reply_chunks(exchange) {
                         if tx.send(chunk).is_err() {

@@ -23,6 +23,19 @@
 </fieldset>
 
 <style>
-  fieldset { min-width: 0; margin: 14px 0; padding: 4px 14px; border: 1px solid var(--ink); overflow-wrap: anywhere; }
-  legend { font-family: var(--font-mono); font-size: 11px; padding: 0 6px; }
+  fieldset {
+    min-width: 0;
+    margin: var(--space-3) 0;
+    padding: 0 0 0 var(--space-4);
+    border: 0;
+    border-left: var(--border);
+    overflow-wrap: anywhere;
+  }
+
+  legend {
+    padding: 0;
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    font-weight: 600;
+  }
 </style>

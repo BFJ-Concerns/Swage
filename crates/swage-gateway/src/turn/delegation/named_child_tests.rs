@@ -494,6 +494,23 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             first[..],
             "the first turn is resent unchanged"
         );
+        // The background handed down is delivered material on both turns,
+        // so no cut keeps it in place of what the child was asked.
+        let background_delivered = |request: &swage_core::CompletionRequest| {
+            request
+                .messages
+                .iter()
+                .find(|message| {
+                    message
+                        .text_content()
+                        .contains("Inherited Background Context")
+                })
+                .is_some_and(ChatMessage::is_delivered)
+        };
+        assert!(
+            background_delivered(&requests[0]) && background_delivered(&requests[1]),
+            "the inherited background is delivered material on each turn"
+        );
         let stamped = |message: &[swage_core::ContentPart]| {
             message
                 .iter()
@@ -504,8 +521,8 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
                 .iter()
                 .map(|message| stamped(message))
                 .collect::<Vec<_>>(),
-            [true, false],
-            "the first message the turn stored carries its time"
+            [true, true],
+            "each message the turn stored carries its time"
         );
     }
 
@@ -872,6 +889,43 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
                 .any(|model| model.provider_id == "second")
         );
     }
+    let before_withdrawal = captured.lock().unwrap().len();
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .models
+        .entries
+        .remove("original-route");
+    let error = handler
+        .handle_delegation(
+            "a",
+            "continue after withdrawal",
+            Some("retained"),
+            None,
+            None,
+            None,
+            None,
+            Some("held"),
+            DispatchContextComposition::default(),
+            "withdrawn",
+            "root",
+            parent_turn,
+            topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .err()
+        .expect("withdrawn child model must fail before dispatch");
+    assert!(
+        error
+            .to_string()
+            .contains("The named child's model 'original-route' is no longer offered"),
+        "{error}"
+    );
+    assert_eq!(captured.lock().unwrap().len(), before_withdrawal);
+
     let child = storage
         .list_sessions_by_agent_id("a")
         .await

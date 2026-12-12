@@ -5,7 +5,7 @@ use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::NewThread;
 use swage_storage::store::{
-    ContextSnapshotStore, SessionStore, ThreadStore, TopicStore, TurnStore,
+    AgentDefinitionStore, ContextSnapshotStore, SessionStore, ThreadStore, TopicStore, TurnStore,
 };
 use swage_tool::session_policy::TurnAttendance;
 use tokio::sync::{Mutex, mpsc};
@@ -276,7 +276,7 @@ fn effective_session_config_uses_known_selected_model_as_default() {
 }
 
 #[test]
-fn effective_session_config_resolves_aliased_selected_model_as_default() {
+fn effective_session_config_does_not_resolve_a_stored_key_as_an_alias() {
     let mut config = swage_config::ResolvedConfig::default();
     config.models.default = "global".to_string();
     config.models.entries.insert(
@@ -297,8 +297,8 @@ fn effective_session_config_resolves_aliased_selected_model_as_default() {
 
     let effective = effective_session_config(config, Some("friendly-conversation"));
 
-    assert_eq!(effective.models.default, "conversation");
-    assert_eq!(effective.default_model_id(), "conversation-wire");
+    assert_eq!(effective.models.default, "friendly-conversation");
+    assert!(effective.models.default_model().is_none());
 }
 
 #[tokio::test]
@@ -454,7 +454,7 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         .set_session_selected_model(session_id, Some("removed-model".to_string()))
         .await
         .expect("record stale conversation model");
-    process_turn_with_existing_turn_and_focus_and_model(
+    let error = process_turn_with_existing_turn_and_focus_and_model(
         &state,
         session_id,
         None,
@@ -470,27 +470,302 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         None,
     )
     .await
-    .expect("stale conversation-model turn should use the configured default");
-
-    let turns = storage
+    .expect_err("a conversation whose model has left the catalogue is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason)
+            if reason.contains("'removed-model'") && reason.contains("Choose another model")),
+        "{error}"
+    );
+    let turns_after = storage
         .list_turns_by_thread(thread.id)
         .await
         .expect("turns");
-    let stale_model_turn = turns.last().expect("stale conversation-model turn");
-    let stale_model_snapshot: serde_json::Value = serde_json::from_str(
-        &storage
-            .get_snapshot(stale_model_turn.id)
-            .await
-            .expect("read stale conversation-model snapshot")
-            .expect("stale conversation-model turn snapshot"),
+    assert_eq!(
+        turns_after.len(),
+        turns.len(),
+        "the refused message starts no turn on another model"
+    );
+}
+
+/// Run one message on a session of `storage` under `config`, returning the
+/// outcome and whether the provider was asked anything.
+async fn send_under<S>(
+    storage: Arc<S>,
+    session_id: uuid::Uuid,
+    config: swage_config::ResolvedConfig,
+) -> (Result<(), GatewayError>, bool)
+where
+    S: swage_storage::store::Storage + swage_storage::store::TopicStore + 'static,
+{
+    let (provider, captured_request) = CapturingProvider::new(vec![StreamChunk::Done {
+        finish_reason: None,
+    }]);
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        storage as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let outcome = process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("hello"),
+        mpsc::unbounded_channel().0,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
     )
-    .expect("stale conversation-model snapshot json");
-    assert_eq!(
-        stale_model_snapshot["provider_visible"]["effective_model"]["catalogue_entry"],
-        "default"
+    .await
+    .map(|_| ());
+    let asked = captured_request.lock().expect("capture lock").is_some();
+    (outcome, asked)
+}
+
+fn catalogue_with_switched_off_model() -> swage_config::ResolvedConfig {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "default".to_string();
+    config.models.entries.insert(
+        "default".to_string(),
+        swage_config::ModelEndpointConfig {
+            model_id: "default-wire".to_string(),
+            ..Default::default()
+        },
     );
-    assert_eq!(
-        stale_model_snapshot["provider_visible"]["effective_model"]["source"],
-        "configured_default"
+    config.models.withheld.insert(
+        "switched-off".to_string(),
+        swage_config::ModelEndpointConfig {
+            model_id: "switched-off-wire".to_string(),
+            offered: false,
+            ..Default::default()
+        },
     );
+    config
+}
+
+/// A conversation whose model the owner switched off is told so, and its
+/// message reaches no other model.
+#[tokio::test]
+async fn a_conversation_on_a_switched_off_model_is_told_so() {
+    let (storage, session_id) = make_storage_with_session().await;
+    storage
+        .set_session_selected_model(session_id, Some("switched-off".to_string()))
+        .await
+        .expect("select the conversation's model");
+
+    let (outcome, asked) =
+        send_under(storage, session_id, catalogue_with_switched_off_model()).await;
+
+    let error = outcome.expect_err("the turn is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason)
+            if reason.contains("'switched-off'") && reason.contains("switched off in Settings")),
+        "{error}"
+    );
+    assert!(!asked, "no provider is asked in its place");
+}
+
+/// A conversation with no model of its own, whose agent's definition
+/// chooses one the catalogue no longer offers, is refused in words naming
+/// the agent and the model rather than run on the default.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_whose_chosen_model_has_gone_is_not_run_on_the_default() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "reviewer".into(),
+            topic_id: None,
+            display_name: "Agent".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: Some("gone".into()),
+            tool_permissions: None,
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("store the definition");
+
+    let root = tempfile::tempdir().unwrap();
+    let config = catalogue_with_switched_off_model();
+    let session = crate::service::ConversationService::new(storage.clone(), storage.clone())
+        .with_config(config.clone(), root.path().into())
+        .create_conversation_from_request(
+            swage_protocol::client::conversation::CreateConversationRequest {
+                agent_id: Some("reviewer".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create an unpinned conversation");
+    assert!(session.selected_model_id.is_none());
+    let (outcome, asked) = send_under(storage, session.id, config).await;
+
+    let error = outcome.expect_err("the turn is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason)
+            if reason.contains("'gone'") && reason.contains("reviewer")
+                && reason.contains("no longer offered")),
+        "{error}"
+    );
+    assert!(!asked, "the default model is not asked in its place");
+}
+
+/// A conversation whose scope switched off every model it had has no
+/// default to run on, and is refused rather than sent to the installation's
+/// provider.
+#[tokio::test]
+async fn a_scope_with_every_model_switched_off_is_refused() {
+    let (storage, session_id) = make_storage_with_session().await;
+    let mut config = catalogue_with_switched_off_model();
+    let default = config.models.entries.remove("default").unwrap();
+    config.models.withheld.insert(
+        "default".into(),
+        swage_config::ModelEndpointConfig {
+            offered: false,
+            ..default
+        },
+    );
+    config.models.default = String::new();
+
+    let (outcome, asked) = send_under(storage, session_id, config).await;
+
+    let error = outcome.expect_err("the turn is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason)
+            if reason.contains("No model is offered") && reason.contains("switched off")),
+        "{error}"
+    );
+    assert!(!asked, "no provider is asked");
+}
+
+#[tokio::test]
+async fn a_withdrawn_configured_default_cannot_send_a_first_turn_to_an_alias() {
+    let (storage, session_id) = make_storage_with_session().await;
+    let mut config = catalogue_with_switched_off_model();
+    config.models.default = "withdrawn".into();
+    config.models.entries.get_mut("default").unwrap().aliases = vec!["withdrawn".into()];
+
+    let (outcome, asked) = send_under(storage, session_id, config).await;
+    assert!(matches!(outcome,
+        Err(GatewayError::ValidationError(reason)) if reason.contains("'withdrawn'") && reason.contains("no longer offered")
+    ));
+    assert!(!asked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unmatched_carried_choice_requires_explicit_reselection() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_conversation_session(swage_storage::fixtures::new_session(topic.id), None)
+        .await
+        .unwrap();
+    let id = session.id;
+    storage
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET unmatched_model_choice = 'legacy' WHERE id = ?1",
+                [id.to_string()],
+            )
+        })
+        .await
+        .unwrap();
+    let mut config = catalogue_with_switched_off_model();
+    config.models.entries.get_mut("default").unwrap().aliases = vec!["legacy".into()];
+
+    let service = crate::service::ConversationService::new(storage.clone(), storage.clone());
+    let detail = service.get_conversation(id).await.unwrap();
+    assert_eq!(detail.unmatched_model_choice.as_deref(), Some("legacy"));
+    let (outcome, asked) = send_under(Arc::clone(&storage), id, config.clone()).await;
+    assert!(matches!(outcome, Err(GatewayError::ValidationError(reason))
+        if reason.contains("'legacy'") && reason.contains("could not be matched during upgrade")));
+    assert!(!asked);
+
+    storage
+        .set_session_selected_model(id, Some("default".into()))
+        .await
+        .unwrap();
+    let (outcome, asked) = send_under(storage, id, config).await;
+    outcome.unwrap();
+    assert!(asked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_read_failure_refuses_the_turn() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let general = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::NewSession {
+            topic_id: general.id,
+            agent_id: "reviewer".into(),
+            origin: swage_storage::SessionOrigin::Direct,
+            metadata: None,
+            active_workspace_attachment_id: None,
+        })
+        .await
+        .unwrap();
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch("ALTER TABLE agent_definitions RENAME TO unavailable_definitions")
+        })
+        .await
+        .unwrap();
+
+    let (outcome, asked) =
+        send_under(storage, session.id, catalogue_with_switched_off_model()).await;
+    assert!(
+        matches!(outcome, Err(GatewayError::Storage(_))),
+        "{outcome:?}"
+    );
+    assert!(!asked);
+}
+
+/// A conversation started with no model of its own keeps the one its first
+/// turn ran on: once that model leaves the catalogue, its next message is
+/// refused rather than sent to the model that became the default.
+#[tokio::test]
+async fn a_conversation_without_a_chosen_model_keeps_the_one_it_started_on() {
+    let (storage, session_id) = make_storage_with_session().await;
+    let first = catalogue_with_switched_off_model();
+
+    let (outcome, asked) = send_under(Arc::clone(&storage), session_id, first.clone()).await;
+    outcome.expect("the first turn runs on the default");
+    assert!(asked);
+    let session = storage
+        .get_session(session_id)
+        .await
+        .expect("read session")
+        .expect("session exists");
+    assert_eq!(session.selected_model_id.as_deref(), Some("default"));
+
+    let mut later = first;
+    later.models.entries.remove("default");
+    later.models.default = "replacement".to_string();
+    later.models.entries.insert(
+        "replacement".to_string(),
+        swage_config::ModelEndpointConfig {
+            model_id: "replacement-wire".to_string(),
+            aliases: vec!["default".into()],
+            ..Default::default()
+        },
+    );
+    let (outcome, asked) = send_under(storage, session_id, later).await;
+    let error = outcome.expect_err("the next turn is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason) if reason.contains("'default'")),
+        "{error}"
+    );
+    assert!(!asked, "the new default is not asked in its place");
 }

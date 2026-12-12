@@ -978,6 +978,18 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         child_request_text.contains("Delegated Task\n\nSummarise this request"),
         "delegated provider request should fence the task separately: {child_request_text}"
     );
+    // The task carries the time the child's turn began, as the inherited
+    // background does, so a budget that drops the background ahead of the
+    // task still leaves the request dated.
+    let task = captured_requests[1]
+        .messages
+        .iter()
+        .find(|message| crate::test_support::said(message).contains("Delegated Task"))
+        .expect("the delegated task is sent");
+    assert!(
+        crate::test_support::turn_time_of(task).is_some(),
+        "the delegated task carries its turn's time: {task:?}"
+    );
     assert!(
         child_request_text.contains("Use the agent-owned specialist skill."),
         "delegated provider request should activate the target agent's own skill instructions: {child_request_text}"
@@ -1877,6 +1889,8 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
         answer("child complete"),
         answer("child continued"),
         answer("child continued again"),
+        answer("child continued without its recorded directory"),
+        answer("second child complete"),
     ]);
     let mut config = swage_config::ResolvedConfig::default();
     config.providers.entries.insert(
@@ -1908,27 +1922,33 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
         swage_config::effective_root_path(),
     );
 
-    let outcome = GatewayDelegationHandler::new(state.clone())
-        .handle_delegation(
-            "agent-b",
-            "take a screenshot",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            DispatchContextComposition::default(),
-            "screenshot-delegate",
-            "agent-a",
-            parent_turn.id,
-            topic.id,
-            CancellationToken::new(),
-            DelegateCompletionMode::Wait,
-        )
-        .await
-        .expect("delegation should complete");
-    assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+    let delegate = |call_id: &'static str| {
+        let handler = GatewayDelegationHandler::new(state.clone());
+        async move {
+            let outcome = handler
+                .handle_delegation(
+                    "agent-b",
+                    "take a screenshot",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    DispatchContextComposition::default(),
+                    call_id,
+                    "agent-a",
+                    parent_turn.id,
+                    topic.id,
+                    CancellationToken::new(),
+                    DelegateCompletionMode::Wait,
+                )
+                .await
+                .expect("delegation should complete");
+            assert!(matches!(outcome, DelegationOutcome::Completed(_)));
+        }
+    };
+    delegate("screenshot-delegate").await;
     let child_session = storage
         .list_sessions_by_agent_id("agent-b")
         .await
@@ -1974,6 +1994,16 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
         "the image the child's tool saved is sent with its bytes"
     );
 
+    let original_directory = child_session.metadata.as_ref().unwrap()
+        [crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY]
+        .clone();
+    let mut alternate_state = state.clone();
+    alternate_state.config_root = root_with_parent.canonicalize().unwrap();
+    carry_on(alternate_state, child_session.id).await;
+    let alternate = replayed_image(&captured_requests.lock().unwrap()[3]);
+    assert_eq!(alternate.path, image.path);
+    assert_eq!(alternate.data, image.data);
+
     storage
         .set_session_metadata_key(
             child_session.id,
@@ -1983,10 +2013,22 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
         .await
         .expect("forget the child's recorded directory");
     carry_on(state.clone(), child_session.id).await;
-    let unrecorded = replayed_image(&captured_requests.lock().unwrap()[3]);
+    let unrecorded = replayed_image(&captured_requests.lock().unwrap()[4]);
     assert_eq!(unrecorded.path, image.path);
     assert!(
         unrecorded.data.is_none(),
         "a path outside the turn's own tool output is never loaded"
     );
+    delegate("sibling-delegate").await;
+    let sibling = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|session| session.id != child_session.id)
+        .unwrap();
+    let sibling_directory =
+        &sibling.metadata.as_ref().unwrap()[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY];
+    assert!(sibling_directory.is_string());
+    assert_ne!(sibling_directory, &original_directory);
 }

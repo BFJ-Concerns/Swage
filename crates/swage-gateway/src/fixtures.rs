@@ -11,23 +11,46 @@ use swage_core::{
     ToolCompletionResponse,
 };
 use swage_hook::HookRegistry;
+use swage_protocol::client::permission::PermissionPreset;
 use swage_provider::LlmProvider;
 use swage_storage::{Storage, TopicStore};
 use tokio::sync::mpsc;
 
 use crate::{state::AppState, tool::ToolDispatcher};
 
-/// A sandboxed turn, with no degraded fallback, and only the named tools
-/// requiring a call approval.
+/// A Workspace-preset configuration whose turns run in the sandbox, with
+/// every permission checked and only the named tools requiring a call
+/// approval. A turn whose sandbox cannot be built does not run without it
+/// unasked: an attended turn asks whether to, and an unattended one fails.
 pub fn sandboxed_config_with_approvals(
     require_approval: Vec<RequireApprovalEntry>,
 ) -> ResolvedConfig {
-    let mut config = ResolvedConfig {
-        dangerously_skip_permissions: false,
-        ..Default::default()
-    };
+    let mut config = workspace_config_with_approvals(require_approval);
     config.sandbox.enabled = true;
     config.sandbox.allow_degraded_execution = false;
+    config
+}
+
+/// A Workspace-preset configuration whose turns run without the sandbox,
+/// with every permission checked and only the named tools requiring a call
+/// approval.
+pub fn unsandboxed_config_with_approvals(
+    require_approval: Vec<RequireApprovalEntry>,
+) -> ResolvedConfig {
+    let mut config = workspace_config_with_approvals(require_approval);
+    config.sandbox.enabled = false;
+    config.sandbox.allow_degraded_execution = true;
+    config
+}
+
+/// The permission posture both fixtures above share, stated whole so that a
+/// change of a shipped default moves only the tests that are about it.
+fn workspace_config_with_approvals(require_approval: Vec<RequireApprovalEntry>) -> ResolvedConfig {
+    let mut config = ResolvedConfig {
+        dangerously_skip_permissions: false,
+        permission_preset: PermissionPreset::Workspace,
+        ..Default::default()
+    };
     config.runtime.tools.permissions.require_approval = require_approval;
     config
 }

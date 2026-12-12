@@ -9,9 +9,11 @@
 //!   is sent ([`ProviderCallRequest`]), and answers a [`RequestDecision`]:
 //!   send it as built, send other bytes in its place, or stop the call with
 //!   a reason the conversation shows.
-//! - `reply` is handed the reply in parts as it arrives, before the gateway
-//!   reads any of it ([`ProviderCallReply`]), and answers a
-//!   [`ReplyDecision`] for each part.
+//! - `reply`, which a wrapper may leave out, is handed the reply in parts
+//!   as it arrives, before the gateway reads any of it
+//!   ([`ProviderCallReply`]), and answers a [`ReplyDecision`] for each part.
+//!   Every call it was handed a request of ends in one last part: `end`
+//!   when the reply was read to its end, `unfinished` otherwise.
 //!
 //! The decisions use the words a hook's answer does: `continue`, `rewrite`
 //! and `veto`.
@@ -49,17 +51,21 @@ pub struct ProviderCallRequest {
     /// value, so a wrapper that keeps something between the request and its
     /// reply keeps it under this.
     pub call_id: Uuid,
-    /// The provider the request is for, by the name Settings lists it under.
+    /// The provider the request is for, by its configured id: the key it
+    /// has under `providers` in `config.toml`, which Settings shows beside
+    /// its name.
     pub provider: String,
     /// The HTTP method, in upper case.
     pub method: String,
-    /// Where the request is about to go: the whole URL, its query included,
-    /// without a user name or password and without a fragment.
+    /// The endpoint origin, consisting of the scheme, host and port.
+    /// The path, query, user information and fragment are withheld.
     pub url: String,
     /// The request's headers as the gateway built them, by lower-case name,
-    /// without any that carries the provider's credential. A header whose
-    /// value is not text is left out.
+    /// without any that carries the provider's credential. A header that
+    /// appears more than once is handed once, its values joined with `, `
+    /// in the order they appear. A value that is not text is left out.
     pub headers: BTreeMap<String, String>,
+    /// The request body with known transport credential values masked.
     pub body: CallBytes,
     /// The session the call serves, where it serves one.
     pub session_id: Option<Uuid>,
@@ -77,12 +83,15 @@ pub enum RequestDecision {
     /// was handed. The method and the address are not the wrapper's to
     /// change.
     Rewrite {
-        /// The bytes to send as the body; omitted, the body goes as built.
+        /// The bytes to send as the body. Omitting the body or returning its
+        /// visible bytes unchanged sends the original. A change to a masked
+        /// body stops the call before sending.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         body: Option<CallBytes>,
         /// Headers to set on the request, each replacing any the request
-        /// already has under that name.
+        /// already has under that name. Setting a credential, routing,
+        /// connection, framing or masked header stops the call before sending.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         #[ts(optional, as = "Option<_>")]
         headers: BTreeMap<String, String>,
@@ -92,22 +101,34 @@ pub enum RequestDecision {
     Veto { reason: String },
 }
 
-/// One part of a reply, in the order the parts arrive: the head once, then
-/// the body in as many parts as the endpoint sends it in, then the end.
+/// One part of a reply in reading order. The head comes first, followed
+/// by body parts from the endpoint or preceding wrapper, then the end.
+/// A call that ends early while the gateway is serving delivers `unfinished`
+/// to any live handler that still needs its terminal part; nothing is
+/// delivered once the gateway is shutting down.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReplyPart {
-    /// The reply's status and headers, by lower-case name. A header whose
-    /// value is not text is left out.
+    /// The reply's status and headers, by lower-case name, a repeated
+    /// header's values joined with `, ` as a request's are. A value that is
+    /// not text is left out.
     Head {
         status: u16,
         headers: BTreeMap<String, String>,
     },
     /// The next bytes of the body. A reply that streams arrives as many of
-    /// these, cut wherever the network cut them.
+    /// these. Known transport credential values are masked, including
+    /// across network chunks.
     Body { bytes: CallBytes },
     /// The body has ended.
     End,
+    /// The call ended before its reply was read to the end: the request
+    /// could not be sent or a wrapper stopped it, the reply
+    /// failed or was stopped, or whoever made the call went away. Nothing
+    /// more of the call arrives, and the answer is not read. It reaches a
+    /// wrapper only in the program that handled the call's request, and not
+    /// once the gateway is shutting down.
+    Unfinished,
 }
 
 /// One part of the reply to the call `call_id` names: what the wrapper's
@@ -126,13 +147,14 @@ pub struct ProviderCallReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReplyDecision {
-    /// The gateway reads the part as it arrived.
+    /// The gateway reads the original part, including any masked bytes.
     Continue,
     /// The gateway reads `bytes` in place of the part's own, at this point
     /// in the body. A wrapper that needs more of the reply before it can
     /// hand any on answers with empty bytes and hands on what it held when
     /// a later part, or the end, arrives. Answered to the head, the bytes
-    /// come before the body's first.
+    /// come before the body's first. A change to a masked body part stops
+    /// the call. Returning its visible bytes unchanged passes the original.
     Rewrite { bytes: CallBytes },
     /// The gateway reads no more of the reply. The call ends with `reason`,
     /// as a request stopped before it was sent does.

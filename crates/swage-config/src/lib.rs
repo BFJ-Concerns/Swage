@@ -49,7 +49,9 @@ pub use provider_calls::{PROVIDER_CALLS_FILE, PlacedWrapper, ProviderCallPlaceme
 pub use error::{ConfigError, ConfigProblem, ConfigProblemKind};
 
 // Discovery
-pub use discovery::{DiscoveredTopic, discover, effective_root_path, resolve_root};
+pub use discovery::{
+    DiscoveredTopic, discover, discover_agents, effective_root_path, resolve_root,
+};
 
 // Merge types — PartialConfig for programmatic overlays (task definitions)
 pub use merge::PartialConfig;
@@ -57,5 +59,6 @@ pub use merge::PartialConfig;
 // Resolution pipeline — primary public API
 pub use resolve::{
     apply_overlay, configuration_hierarchy, load_resolved_config, load_resolved_config_from,
-    load_running_config, load_running_config_from, overlay_scope_layers, validate_files,
+    load_running_config, load_running_config_for_carry, load_running_config_from,
+    overlay_scope_configuration, overlay_scope_layers, validate_files,
 };

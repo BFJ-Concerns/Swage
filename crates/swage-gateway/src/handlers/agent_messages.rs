@@ -198,6 +198,18 @@ async fn execute_external_delegate_message(
         )
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
+        if !target_resolved.models.default.is_empty() {
+            crate::turn::ensure_model_offered(
+                &target_resolved.models,
+                &target_resolved.models.default,
+                &format!(
+                    "The model configured for delegated agent '{}'",
+                    delegate_msg.recipient_agent_id
+                ),
+                "Update the delegated agent's model and resend the delegation.",
+            )
+            .map_err(ApiError::from)?;
+        }
         let browser = state
             .browser_runtime
             .for_turn(String::new(), &target_resolved)
@@ -248,6 +260,15 @@ async fn execute_external_delegate_message(
         active_workspace_attachment_id,
     )
     .await;
+    let mut session_metadata = serde_json::json!({});
+    session_metadata[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
+        serde_json::Value::String(crate::turn::delegated_tool_output_name(delegate_msg.id));
+    target_agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
+        &state.config_root,
+        &topic.location(),
+        delegate_msg.id,
+        Some(&session_metadata),
+    ));
     target_agent_config.approval_prompts_enabled = false;
     let target_context_transfer_config = target_resolved
         .runtime
@@ -297,7 +318,7 @@ async fn execute_external_delegate_message(
     // model id on two providers.
     let provider = crate::startup::selected_model_provider(&state, &target_resolved).await;
     let effort = crate::turn::default_delegated_effort(&target_resolved, provider.as_ref());
-    let output_limit = crate::turn::delegated_output_limit(
+    let output_limit = crate::turn::settle_output_limit(
         &target_resolved,
         provider.as_ref(),
         &mut target_agent_config,
@@ -341,29 +362,39 @@ async fn execute_external_delegate_message(
     };
 
     let cancel = tokio_util::sync::CancellationToken::new();
+    let withdrawal = cancel.child_token();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let execution = executor.execute_delegation(
-        &delegate_msg,
-        sender_turn_id,
-        None,
-        topic_id,
-        target_agent_config,
-        target_context_transfer_config,
-        None,
-        serde_json::json!({}),
-        swage_storage::SessionRuntime {
-            dispatch_bounds: bounds,
-            ..Default::default()
-        },
-        cancel.clone(),
-        Some(started_tx),
-        None,
-        None,
-        effort,
+    let execution = swage_provider::withdrawal::within(
+        withdrawal.clone(),
+        executor.execute_delegation(
+            &delegate_msg,
+            sender_turn_id,
+            None,
+            topic_id,
+            target_agent_config,
+            target_context_transfer_config,
+            None,
+            session_metadata,
+            swage_storage::SessionRuntime {
+                dispatch_bounds: bounds,
+                ..Default::default()
+            },
+            cancel.clone(),
+            Some(started_tx),
+            None,
+            None,
+            effort,
+        ),
     );
-    let result =
-        crate::turn::track_delegated_session(&state, cancel, started_rx, None, Box::pin(execution))
-            .await;
+    let result = crate::turn::track_delegated_session(
+        &state,
+        cancel,
+        withdrawal,
+        started_rx,
+        None,
+        Box::pin(execution),
+    )
+    .await;
 
     crate::turn::shutdown_sandbox_guard(
         &dispatcher_build.sandbox_guard,

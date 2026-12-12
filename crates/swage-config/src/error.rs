@@ -10,7 +10,7 @@ use thiserror::Error;
 ///
 /// The Display output is the problem-specific part of the message.
 /// The file path prefix is added by `ConfigProblem::Display`.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum ConfigProblemKind {
     /// TOML syntax error at a specific line.
     #[error("line {line}: {message}")]
@@ -46,6 +46,7 @@ pub enum ConfigProblemKind {
 // ---------------------------------------------------------------------------
 
 /// A single configuration problem, tied to a specific file and optional field.
+#[derive(Clone)]
 pub struct ConfigProblem {
     /// The config file that contains the problem.
     pub file_path: PathBuf,

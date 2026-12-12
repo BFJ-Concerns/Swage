@@ -18,8 +18,11 @@ use swage_core::{
 /// every new chunk kind must make the commitment decision deliberately.
 pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     match chunk {
-        StreamChunk::Delta { content } => !content.is_empty(),
+        StreamChunk::Delta { content } => !content.trim().is_empty(),
         StreamChunk::Reasoning { .. } | StreamChunk::ToolUse { .. } => true,
+        // Held back and never shown: an attempt that fails holding it is
+        // tried again, and the wrapper lets the text go.
+        StreamChunk::HeldReplyText { .. } => false,
         // Kept for sending back, never shown, so it commits nothing.
         StreamChunk::NativeReasoning(_)
         | StreamChunk::Usage(_)
@@ -29,9 +32,12 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderRetrySettled { .. }
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
+        | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
         | StreamChunk::ProviderClientUnavailable { .. }
+        | StreamChunk::ProviderRedirected { .. }
         | StreamChunk::ProviderCallStopped { .. } => false,
     }
 }
@@ -79,14 +85,23 @@ pub(crate) fn chain_route_id(slot: usize, inner: &str) -> String {
 /// decision deliberately.
 pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
     match chunk {
-        StreamChunk::Delta { .. }
-        | StreamChunk::Reasoning { .. }
+        // Text with something in it commits the attempt as it arrives. Text
+        // of whitespace alone waits with the attempt: one that fails is tried
+        // again, and its whitespace must not lead the next attempt's reply.
+        StreamChunk::Delta { content } => !content.trim().is_empty(),
+        StreamChunk::Reasoning { .. }
         | StreamChunk::ToolUse { .. }
         | StreamChunk::ProviderRetryStarted { .. }
         | StreamChunk::ProviderRetrySettled { .. }
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
+        | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::ProviderResponseWitness(_) => true,
+        // A caller that stops before the attempt commits keeps the text it
+        // holds, so the caller is told of it as it changes. A wrapper that
+        // gives up on the attempt takes it back: `ReportedHeldText::let_go`.
+        StreamChunk::HeldReplyText { .. } => true,
         // Held with the attempt's accounting: an attempt that is discarded
         // takes its reasoning with it, so none is sent back for output the
         // caller never received.
@@ -96,6 +111,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
         | StreamChunk::ProviderClientUnavailable { .. }
+        | StreamChunk::ProviderRedirected { .. }
         | StreamChunk::ProviderCallStopped { .. } => false,
     }
 }
@@ -114,7 +130,7 @@ impl Drop for AbortTaskOnDrop {
 ///
 /// A body that is not the adapter's protocol (an HTML page, another
 /// protocol's event stream) parses to no events and never completes; a
-/// completion with no text and no tool call carries nothing the model said.
+/// completion with no reply text, reasoning or tool call carries no output.
 /// Either is a provider failure unless an explicit finish cause names an
 /// output limit, a content filter or a refusal, which must reach the caller
 /// unchanged.
@@ -131,9 +147,8 @@ impl ModelOutputWitness {
     /// completion without model output that names no cause for having none:
     /// an output limit, a content filter or a refusal.
     pub(crate) fn observe(&mut self, chunk: StreamChunk) -> Option<StreamChunk> {
+        self.saw_output |= contains_user_visible_content(&chunk);
         match &chunk {
-            StreamChunk::Delta { content } if !content.is_empty() => self.saw_output = true,
-            StreamChunk::ToolUse { .. } => self.saw_output = true,
             StreamChunk::Done {
                 finish_reason:
                     Some(
@@ -245,10 +260,11 @@ fn forwarder_panic_message(error: tokio::task::JoinError) -> String {
 ///
 /// The task belongs to the returned stream: dropping the stream aborts the
 /// forwarder even when it is waiting for provider output or a retry timer.
-/// The task runs under the completion attribution of the code that asked for
-/// the stream, so a provider it calls still records the turn it serves. A
-/// task that panics ends the stream on a failure (`ForwarderFailure`) that
-/// says so.
+/// The task runs under the completion attribution and the attempt of the
+/// code that asked for the stream (`attribution::CallPurpose`), so a
+/// provider it calls still records the turn it serves and a request it
+/// sends still names the attempt it is sent for. A task that panics ends
+/// the stream on a failure (`ForwarderFailure`) that says so.
 pub(crate) fn spawn_stream_forwarder<T, F, Fut>(
     forwarder: F,
 ) -> Pin<Box<dyn Stream<Item = T> + Send>>
@@ -257,14 +273,18 @@ where
     F: FnOnce(tokio::sync::mpsc::UnboundedSender<T>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let attribution = crate::attribution::current_attribution();
+    let purpose = crate::attribution::CallPurpose::current();
+    // Dropping the stream withdraws every call made for it at once, before
+    // the aborts reach the tasks beneath.
+    let withdrawn = crate::withdrawal::child_of_current();
+    let withdraw_on_drop = withdrawn.clone().drop_guard();
     let lazy_receiver = futures::stream::once(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut task = Some(AbortTaskOnDrop(tokio::spawn(crate::attribution::carried(
-            attribution,
-            forwarder(tx),
-        ))));
+        let mut task = Some(AbortTaskOnDrop(tokio::spawn(
+            purpose.carried(crate::withdrawal::within(withdrawn, forwarder(tx))),
+        )));
         futures::stream::poll_fn(move |cx| {
+            let _ = &withdraw_on_drop;
             use std::task::Poll;
             if let Some(item) = std::task::ready!(rx.poll_recv(cx)) {
                 return Poll::Ready(Some(item));
@@ -433,8 +453,10 @@ impl ProviderConfig {
     /// `messages` as a request to this model may carry them: every tool
     /// round in the replay shape, reasoning a step supplied only where the
     /// model accepts supplied reasoning, images, attached or carried by tool
-    /// results, only where the model reads images, and each adapter sends
-    /// what stays in its provider's own form.
+    /// results, only where the model reads images, and no mark of which
+    /// user messages are delivered material, which says how a conversation
+    /// is cut down and is nothing a provider takes. Each adapter sends what
+    /// stays in its provider's own form.
     pub(crate) fn messages_for_model<'m>(
         &self,
         messages: &'m [ChatMessage],
@@ -451,17 +473,19 @@ impl ProviderConfig {
                 .iter()
                 .any(|message| message.supplied_reasoning().is_some());
         let drops_images = !self.reads_images && messages.iter().any(ChatMessage::carries_images);
-        if !drops_reasoning && !drops_images {
+        let drops_delivery = messages.iter().any(ChatMessage::is_delivered);
+        if !drops_reasoning && !drops_images && !drops_delivery {
             return Cow::Borrowed(messages);
         }
         Cow::Owned(
             messages
                 .iter()
                 .map(|message| {
+                    let message = message.clone().with_delivered(false);
                     let message = if drops_reasoning {
-                        message.clone().with_supplied_reasoning(None)
+                        message.with_supplied_reasoning(None)
                     } else {
-                        message.clone()
+                        message
                     };
                     if drops_images {
                         message.without_images()
@@ -592,6 +616,9 @@ pub enum CallObservation {
     },
     ResponseModel(String),
     Usage(TokenUsage),
+    /// Reasoning a whole reply carried apart from its text, where the
+    /// adapter reads it; a streamed reply sends its reasoning as chunks.
+    Reasoning(String),
 }
 
 /// Receives observations in order, including each send if a call retries.
@@ -635,6 +662,12 @@ pub trait LlmProvider: Send + Sync {
     /// explicitly — a default method is invisible to a wrapper.
     fn output_limit(&self, model: &str) -> Option<u32> {
         let _ = model;
+        None
+    }
+
+    /// Configured identity of a concrete provider, separate from its adapter
+    /// name. A wrapper around one provider forwards that provider's identity.
+    fn configured_provider_id(&self) -> Option<&str> {
         None
     }
 
@@ -844,6 +877,10 @@ impl LlmProvider for Arc<dyn LlmProvider> {
         (**self).model_id()
     }
 
+    fn configured_provider_id(&self) -> Option<&str> {
+        (**self).configured_provider_id()
+    }
+
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
         (**self).effort_capability(model)
     }
@@ -926,6 +963,13 @@ impl LlmProvider for Arc<dyn LlmProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whitespace_delta_does_not_commit_the_attempt() {
+        assert!(!contains_user_visible_content(&StreamChunk::Delta {
+            content: " \n\t".into(),
+        }));
+    }
 
     /// A forwarder that stops on a panic ends its stream on a failure that
     /// carries the panic's words, where the stream would otherwise close and

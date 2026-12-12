@@ -72,8 +72,8 @@ async function setup(fresh = false) {
 }
 
 function choose(files: File[], control = "Attach files") {
-  const button = Array.from(document.querySelectorAll("button")).find((candidate) => candidate.textContent?.trim() === control);
-  expect(button, `the composer offers ${control}`).toBeDefined();
+  const button = document.querySelector<HTMLButtonElement>(`button[aria-label="${control}"]`);
+  expect(button, `the composer offers ${control}`).not.toBeNull();
   const input = document.querySelector<HTMLInputElement>(`input[type="file"][aria-label="${control === "Attach folder" ? "Attach a folder" : "Attach images or files"}"]`)!;
   const openPicker = vi.spyOn(input, "click");
   flushSync(() => button!.click());
@@ -91,12 +91,12 @@ function inFolder(path: string, contents: BlobPart, type = ""): File {
 function paste(file = new File(["picture"], "pasted.png", { type: "image/png" }), text = "") {
   const event = new Event("paste", { bubbles: true, cancelable: true });
   Object.defineProperty(event, "clipboardData", { value: { getData: () => text, items: [{ kind: "file", type: file.type, getAsFile: () => file }] } });
-  flushSync(() => document.querySelector("textarea")!.dispatchEvent(event));
+  flushSync(() => document.querySelector('textarea[aria-label="Message"]')!.dispatchEvent(event));
   return event;
 }
 
 function send(text = "") {
-  const area = document.querySelector("textarea")!;
+  const area = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
   flushSync(() => {
     area.value = text;
     area.dispatchEvent(new Event("input", { bubbles: true }));
@@ -104,13 +104,29 @@ function send(text = "") {
   });
 }
 
+function previewImages() {
+  // The thumbnails have empty alt text because the attachment name is beside them.
+  return Array.from(document.querySelectorAll<HTMLImageElement>('ul[aria-label="Attachments"] img'));
+}
+
 async function previews(count: number): Promise<string[]> {
-  await vi.waitFor(() => expect(document.querySelectorAll(".attached-image img")).toHaveLength(count));
-  return Array.from(document.querySelectorAll<HTMLImageElement>(".attached-image img")).map((image) => image.src);
+  await vi.waitFor(() => expect(previewImages()).toHaveLength(count));
+  return previewImages().map((image) => image.src);
+}
+
+function removeButton(name: string) {
+  return document.querySelector<HTMLButtonElement>(`ul[aria-label="Attachments"] button[aria-label="Remove ${name}"]`);
+}
+
+function expectSessionReference(name: string) {
+  return vi.waitFor(() => {
+    const row = removeButton(name)?.closest("li");
+    expect(row?.textContent?.trim()).toBe(`${name}· reference for this session`);
+  });
 }
 
 function remove(name: string) {
-  flushSync(() => document.querySelector<HTMLButtonElement>(`[aria-label="Remove ${name}"]`)!.click());
+  flushSync(() => removeButton(name)!.click());
 }
 
 describe("composer attachments", () => {
@@ -120,8 +136,8 @@ describe("composer attachments", () => {
     const [url] = await previews(1);
     expect(url).toBe(`data:image/png;base64,${btoa("selected picture")}`);
     send();
-    expect(sendMessage).toHaveBeenCalledWith("session-one", "", "vision-model", [{ kind: "image_url", url }], null, expect.any(String));
-    expect(document.querySelector(".attached-image")).toBeNull();
+    expect(sendMessage).toHaveBeenCalledWith("session-one", "", null, [{ kind: "image_url", url }], null, expect.any(String));
+    expect(previewImages()).toHaveLength(0);
   });
 
   it("takes a pasted image off again before sending", async () => {
@@ -131,6 +147,23 @@ describe("composer attachments", () => {
     remove("pasted.png");
     send("text only");
     expect(sendMessage.mock.calls[0]?.[3]).toBeUndefined();
+  });
+
+  it("queues an image without text using the Queue button while a turn runs", async () => {
+    const { sendMessage } = await setup();
+    const queueButton = () => Array.from(document.querySelectorAll("button"))
+      .find((button) => button.textContent?.trim() === "Queue");
+    send("first request");
+    expect(queueButton()).toBeUndefined();
+    paste();
+    const [url] = await previews(1);
+    const queue = queueButton();
+    expect(queue?.disabled).toBe(false);
+    flushSync(() => queue!.click());
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+    expect(sendMessage).toHaveBeenLastCalledWith("session-one", "", null, [{ kind: "image_url", url }], null, expect.any(String));
+    expect(previewImages()).toHaveLength(0);
+    expect(queueButton()).toBeUndefined();
   });
 
   it("leaves a paste of spreadsheet cells to the textarea when it also carries an image", async () => {
@@ -148,7 +181,7 @@ describe("composer attachments", () => {
       new File([], "empty.txt"),
       new File(["last"], "last.txt"),
     ]);
-    await vi.waitFor(() => expect(document.body.textContent).toContain("last.txt · reference for this session"));
+    await expectSessionReference("last.txt");
     expect(created.map(({ title }) => title)).toEqual(["first.txt", "last.txt"]);
     const error = document.querySelector('[role="alert"]')?.textContent;
     expect(error).toContain("binary.bin");
@@ -165,7 +198,7 @@ describe("composer attachments", () => {
   it("registers a text file as the session's material and takes it off again", async () => {
     const { created, archived, sendMessage } = await setup();
     choose([new File(["# Plan\nLaunch Tuesday"], "plan.md")]);
-    await vi.waitFor(() => expect(document.body.textContent).toContain("plan.md · reference for this session"));
+    await expectSessionReference("plan.md");
     expect(created).toEqual([expect.objectContaining({ scope_kind: "session", session_id: "session-one", title: "plan.md", mime_type: "text/markdown", content_text: "# Plan\nLaunch Tuesday" })]);
     remove("plan.md");
     await vi.waitFor(() => expect(document.body.textContent).not.toContain("plan.md"));
@@ -200,7 +233,7 @@ describe("composer attachments", () => {
     // Outside a secure context the browser offers no crypto.randomUUID.
     vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
     choose([new File(["notes"], "notes.md")]);
-    await vi.waitFor(() => expect(document.body.textContent).toContain("notes.md · reference for this session"));
+    await expectSessionReference("notes.md");
     expect(created[0].relative_path).toMatch(/^composer\/[0-9a-f-]{36}\/notes\.md$/);
   });
 
@@ -228,9 +261,8 @@ describe("composer attachments", () => {
     paste(new File(["second"], "second.png", { type: "image/png" }));
     const [, second] = await previews(2);
     await finish();
-    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith("session-created", "the first", "vision-model", [{ kind: "image_url", url: first }], null, expect.any(String)));
-    await vi.waitFor(() => expect(document.querySelectorAll(".attached-image img")).toHaveLength(1));
-    expect(document.querySelector<HTMLImageElement>(".attached-image img")!.src).toBe(second);
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith("session-created", "the first", null, [{ kind: "image_url", url: first }], null, expect.any(String)));
+    expect(await previews(1)).toEqual([second]);
     expect(createConversation).toHaveBeenCalledTimes(1);
   });
 
@@ -240,10 +272,10 @@ describe("composer attachments", () => {
     const [url] = await previews(1);
     choose([new File(["hello"], "note.txt", { type: "text/plain" })]);
     await finish();
-    await vi.waitFor(() => expect(document.body.textContent).toContain("note.txt · reference for this session"));
+    await expectSessionReference("note.txt");
     expect(created[0].session_id).toBe("session-created");
     send("read both");
-    expect(sendMessage.mock.calls[0]?.slice(0, 4)).toEqual(["session-created", "read both", "vision-model", [{ kind: "image_url", url }]]);
+    expect(sendMessage.mock.calls[0]?.slice(0, 4)).toEqual(["session-created", "read both", null, [{ kind: "image_url", url }]]);
   });
 
   it("drops the draft when another session is chosen while the composer creates one", async () => {
@@ -260,7 +292,7 @@ describe("composer attachments", () => {
     flushSync();
     settle({ status: "superseded" });
     await vi.waitFor(() => expect(document.body.textContent).not.toContain("Attaching…"));
-    expect(document.querySelector(".attached-image")).toBeNull();
+    expect(previewImages()).toHaveLength(0);
     send("for session two");
     expect(sendMessage.mock.calls[0]?.slice(0, 1)).toEqual(["session-two"]);
     expect(sendMessage.mock.calls[0]?.[3]).toBeUndefined();
@@ -304,13 +336,14 @@ describe("images in the conversation", () => {
     expect(document.querySelector('[aria-label="Your message"] img')).not.toBeNull();
   });
 
-  it("resends a failed request's images on Retry", async () => {
+  it("resends a failed request's images on Try again", async () => {
     const { conversations, stream, sendMessage } = await setup();
     conversations.replaceActiveConversationIfCurrent!({ ...conversations.activeConversation!, messages: [{ role: "user", origin: "user", content: "", attachments: [image], timestamp: "2026-10-15T00:00:00Z", turn_id: "turn", turn_state: "failed" }] });
     const display = mount(MessageDisplay, { target: document.body, props: { store: conversations, streamingStore: stream } });
     mounted.push(() => { void unmount(display); });
     flushSync();
-    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent?.trim() === "Retry");
+    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent?.trim() === "Try again");
+    expect(retry?.disabled).toBe(false);
     flushSync(() => retry!.click());
     expect(sendMessage.mock.calls.at(-1)?.[3]).toEqual([image]);
   });

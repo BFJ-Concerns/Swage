@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use std::sync::Arc;
-use swage_core::{ChatMessage, CompletionRequest, GatewayError, Role};
+use swage_core::{ChatMessage, CompletionRequest, GatewayError, Role, StorageError};
 use swage_protocol::client::schedule as wire;
 
 use swage_storage::{
@@ -1277,8 +1277,11 @@ async fn run_body(
         )
         .await?;
 
-    // A session with queued input takes the brief behind it, as a busy one does.
-    let claim = if crate::turn_queue::has_queued_input(state, session_id).await? {
+    // A busy session takes the brief behind its turn; a session with queued
+    // input, behind that input, as the store records no turn of the brief's
+    // own while messages wait.
+    let found_holding = state.turn_ownership.session(session_id).holder().await;
+    let claim = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
         crate::automated_turn::create_placeholder_turn(state, session_id, &agent_id, &input).await
@@ -1308,6 +1311,7 @@ async fn run_body(
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 Vec::new(),
+                found_holding,
             )
             .await?;
             return Ok(RunOutcome::Queued);
@@ -1336,21 +1340,17 @@ async fn run_body(
     )
     .await;
 
-    // Cancellation can return either no reply or partial text. Only an
-    // interrupted turn during shutdown takes the same failure path as restart
-    // recovery; a genuine no-reply completion keeps its ordinary error.
+    // Shutdown keeps any stored partial reply on the interrupted run.
+    // Only successful output reaches delivery.
     if state
         .turn_shutdown_started
         .load(std::sync::atomic::Ordering::Acquire)
-        && state
-            .storage
-            .get_turn(turn_id)
-            .await?
-            .is_some_and(|turn| turn.state == swage_storage::TurnState::Interrupted)
+        && let Some(turn) = state.storage.get_turn(turn_id).await?
+        && turn.state == swage_storage::TurnState::Interrupted
     {
         return Err(RunFailure {
             message: crate::shutdown::SCHEDULE_INTERRUPTION_REASON.into(),
-            output: output.ok(),
+            output: turn.assistant_response,
             delivery_attempted: false,
         });
     }
@@ -2362,19 +2362,24 @@ pub(crate) async fn project_session_policy(
         SessionPolicy::Fresh {
             topic_id: Some(scope_id),
             agent_id,
-        } => {
-            let scope = state
-                .topic_store
-                .get(scope_id)
-                .await?
-                .ok_or(GatewayError::TopicNotFound { id: scope_id })?;
-            Ok(SessionPolicy::Fresh {
-                topic_id: scope.client_topic_id(),
-                agent_id,
-            })
-        }
+        } => Ok(SessionPolicy::Fresh {
+            topic_id: client_topic_id(state, scope_id).await?,
+            agent_id,
+        }),
         policy => Ok(policy),
     }
+}
+
+/// A missing scope, like the general scope, has no public topic ID.
+pub(crate) async fn client_topic_id(
+    state: &AppState,
+    scope_id: Uuid,
+) -> Result<Option<Uuid>, StorageError> {
+    Ok(state
+        .topic_store
+        .get(scope_id)
+        .await?
+        .and_then(|scope| scope.client_topic_id()))
 }
 
 /// The flags a gate declaration raises, derived from the gate as stored so

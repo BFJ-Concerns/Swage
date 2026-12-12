@@ -86,7 +86,7 @@
       "type": "object"
     },
     "ErrorCategory": {
-      "description": "Category of IPC error for diagnostics and recovery routing.",
+      "description": "Diagnostic category of a child error. Recovery depends on the request ID\nand which exchange is running.",
       "oneOf": [
         {
           "const": "protocol",
@@ -95,7 +95,7 @@
         },
         {
           "const": "tool_execution",
-          "description": "Tool execution failed in the agent process.",
+          "description": "The child could not dispatch the requested tool.",
           "type": "string"
         }
       ]
@@ -136,7 +136,7 @@
               "type": "integer"
             },
             "error": {
-              "description": "Present when the tool execution itself failed.",
+              "description": "Present when execution failed or the call was cancelled.",
               "type": [
                 "string",
                 "null"
@@ -160,7 +160,7 @@
           "type": "object"
         },
         {
-          "description": "Host stops waiting for an in-flight tool invocation.\n\nThe agent drops the running execution, which stops any processes it\nstarted, and answers with a `ToolCallResult` carrying an error. A\ncancel naming a call that already finished is ignored.",
+          "description": "Host asks the child to stop an in-flight tool invocation.\n\nThe child drops a matching execution and returns a `ToolCallResult`\nwith the error \"tool call cancelled\". Processes that left the\nexecution's process group may survive. The child ignores a cancel\nfor a call already answered. A host still waiting for the call\ntakes its reply. A host that abandoned the call discards the reply.",
           "properties": {
             "kind": {
               "const": "tool_call_cancel",
@@ -216,7 +216,7 @@
           "type": "object"
         },
         {
-          "description": "Reports a protocol or execution error.\n\n`request_id` is absent for errors that cannot be\ncorrelated with a specific in-flight request.",
+          "description": "Child reports a protocol or dispatch error to the host.\n\nAn error with the current call's request ID settles that call.\nThe host discards errors for abandoned calls and rejects replies\nwith an unrelated ID. An error without an ID reports a fault in\nthe exchange. A tool that ran and failed returns `ToolCallResult` with\nan error. When its result exceeds the IPC frame limit, the child\nsends an error with the call's request ID instead. If the host\nsends an error frame, the child reports a\nprotocol error and keeps any running call.",
           "properties": {
             "category": {
               "$ref": "#/$defs/ErrorCategory"

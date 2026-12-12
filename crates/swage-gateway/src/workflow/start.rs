@@ -50,6 +50,8 @@ pub(super) fn check_workflow_arguments(schema: Option<&Value>, args: &Value) -> 
     })
 }
 
+/// The identifier a run records for the source it executed, beside that
+/// source. Nothing is checked against it, so it stays SHA-256.
 pub(super) fn source_hash(source: &str) -> String {
     Sha256::digest(source.as_bytes())
         .iter()
@@ -163,6 +165,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     let stop_start_on_drop = stop.clone().drop_guard();
     let starting = tokio::spawn({
         let state = state.clone();
+        let stopped = stop.clone();
         async move {
             let run = start_run(
                 state.clone(),
@@ -198,7 +201,14 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 )
                 .await;
             }
-            let run = run.map_err(|error| host(error.to_string()))?;
+            // A start the Stop refused says so, not how the refusal was raised.
+            let run = run.map_err(|error| {
+                host(if stopped.is_cancelled() {
+                    "the turn was stopped".to_owned()
+                } else {
+                    error.to_string()
+                })
+            })?;
             // Until the run ends, the step owns it: a step that stops waiting —
             // timed out, or its turn stopped — cancels it, so it neither holds
             // a run slot nor delivers to no one later.
@@ -352,35 +362,43 @@ pub(super) async fn start_run(
     {
         return Err(ApiError::conflict("the turn was stopped".into()));
     }
-    let record = state
-        .storage
-        .create_workflow_run(NewWorkflowRun {
-            models,
-            topic_id,
-            parent_run_id: None,
-            parent_seq: None,
-            dispatching_session_id,
-            script_version_id,
-            inline_workflow_id: inline_identity.as_ref().map(|identity| identity.id),
-            inline_workflow_name: inline_identity
-                .as_ref()
-                .map(|identity| identity.name.clone()),
-            inline_workflow_version: inline_identity.map(|identity| identity.version),
-            carrying_skill,
-            task,
-            source: script_version_id.is_none().then(|| source.clone()),
-            source_hash: source_hash(&source),
-            args,
-            budget: serde_json::to_value(budget).map_err(internal)?,
-            engine_version: engine_version(),
-            dispatch_bound_agent_ids,
-            dispatch_bound_task_definition_ids,
-            workflow_call_tools,
-            inherited_worker_placement,
-        })
-        .await
-        .map_err(internal)?;
-    launch_existing_run_for_start(state, record, source, delivery_grant, slot_stop).await
+    let budget = serde_json::to_value(budget).map_err(internal)?;
+    // Recording the run and launching it run apart from the caller, so a
+    // caller that goes away between them cannot leave the run recorded as
+    // running with nothing to run it.
+    tokio::spawn(async move {
+        let record = state
+            .storage
+            .create_workflow_run(NewWorkflowRun {
+                models,
+                topic_id,
+                parent_run_id: None,
+                parent_seq: None,
+                dispatching_session_id,
+                script_version_id,
+                inline_workflow_id: inline_identity.as_ref().map(|identity| identity.id),
+                inline_workflow_name: inline_identity
+                    .as_ref()
+                    .map(|identity| identity.name.clone()),
+                inline_workflow_version: inline_identity.map(|identity| identity.version),
+                carrying_skill,
+                task,
+                source: script_version_id.is_none().then(|| source.clone()),
+                source_hash: source_hash(&source),
+                args,
+                budget,
+                engine_version: engine_version(),
+                dispatch_bound_agent_ids,
+                dispatch_bound_task_definition_ids,
+                workflow_call_tools,
+                inherited_worker_placement,
+            })
+            .await
+            .map_err(internal)?;
+        launch_existing_run_for_start(state, record, source, delivery_grant, slot_stop).await
+    })
+    .await
+    .map_err(internal)?
 }
 
 pub async fn start_inline_run(

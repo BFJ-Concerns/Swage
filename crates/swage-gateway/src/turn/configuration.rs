@@ -338,12 +338,16 @@ pub(super) fn managed_scratch_workspace(
         .join(session_id.to_string())
 }
 
-/// The directory a session's tool output is saved under: the one recorded
-/// when the session was opened (a delegated child's, made before its session
-/// existed), or the session's own managed scratch directory. A recorded
-/// directory is taken only where it lies among the scope's managed scratch
-/// directories, so a session's record cannot point its output elsewhere.
-pub(super) fn session_tool_output_directory(
+const DELEGATED_TOOL_OUTPUT_PREFIX: &str = "delegation-";
+
+pub(crate) fn delegated_tool_output_name(owner: Uuid) -> String {
+    format!("{DELEGATED_TOOL_OUTPUT_PREFIX}{owner}")
+}
+
+/// A delegated child receives its own output directory before its session
+/// opens. The stored directory name is relative to the managed root so
+/// reaching the same data root by another path keeps the child's output.
+pub(crate) fn session_tool_output_directory(
     config_root: &Path,
     scope: &ScopeLocation,
     session_id: Uuid,
@@ -353,12 +357,13 @@ pub(super) fn session_tool_output_directory(
     session_metadata
         .and_then(|metadata| metadata.get(TOOL_OUTPUT_DIRECTORY_METADATA_KEY))
         .and_then(serde_json::Value::as_str)
-        .map(PathBuf::from)
         .filter(|recorded| {
-            // The configured root can contain parent components. Only accept
-            // a single normal child of that exact managed directory.
-            recorded.parent() == Some(managed.as_path()) && recorded.file_name().is_some()
+            recorded
+                .strip_prefix(DELEGATED_TOOL_OUTPUT_PREFIX)
+                .is_some_and(|id| Uuid::parse_str(id).is_ok() && id.len() == 36)
         })
+        .map(|name| managed.join(name))
+        // A legacy delegated path may have been shared with siblings.
         .unwrap_or_else(|| managed.join(session_id.to_string()))
 }
 
@@ -498,9 +503,8 @@ pub(crate) fn load_session_config(
 /// delegation from a conversation and one sent through the messages API
 /// select the same model and provider for the same agent.
 ///
-/// A definition that fails to resolve falls open to the file configuration:
-/// a broken definition must not brick the agent. A present but invalid scope
-/// file still fails.
+/// A definition that fails to resolve or a scope file that fails to load
+/// prevents the agent from running.
 ///
 /// `instructions`, when given, stand in for the definition's own for this
 /// one run (a plugin's turn that names its own); with no definition to
@@ -513,41 +517,34 @@ pub(crate) async fn load_agent_config(
     instructions: Option<&str>,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
     let config = load_session_config(state, scope, agent_id)?;
+    apply_stored_agent_definition(state, config, agent_id, topic_id, instructions).await
+}
+
+pub(crate) async fn apply_stored_agent_definition(
+    state: &AppState,
+    config: swage_config::ResolvedConfig,
+    agent_id: &str,
+    topic_id: Uuid,
+    instructions: Option<&str>,
+) -> Result<swage_config::ResolvedConfig, GatewayError> {
     let resolved = crate::service::resolve_effective_agent_definition(
         state.storage.as_ref(),
         agent_id,
         topic_id,
     )
-    .await;
-    if let Some(instructions) = instructions {
-        let mut definition = match resolved {
-            Ok(Some(definition)) => definition.definition,
-            Ok(None) => {
-                return Err(GatewayError::ConfigError(format!(
-                    "agent {agent_id} has no definition whose instructions this turn could replace"
-                )));
-            }
-            Err(error) => {
-                return Err(GatewayError::ConfigError(format!(
-                    "agent {agent_id}'s definition could not be read, so this turn's instructions cannot stand in for it: {error}"
-                )));
-            }
-        };
-        instructions.clone_into(&mut definition.instructions);
-        return Ok(apply_agent_definition(config, &definition));
-    }
-    match resolved {
-        Ok(Some(definition)) => Ok(apply_agent_definition(config, &definition.definition)),
-        Ok(None) => Ok(config),
-        Err(error) => {
-            tracing::warn!(
-                agent_id,
-                %error,
-                "failed to resolve the agent definition; using file config alone"
-            );
-            Ok(config)
+    .await?;
+    if let Some(mut resolved) = resolved {
+        if let Some(instructions) = instructions {
+            instructions.clone_into(&mut resolved.definition.instructions);
         }
+        return Ok(apply_agent_definition(config, &resolved.definition));
     }
+    if instructions.is_some() {
+        return Err(GatewayError::ConfigError(format!(
+            "agent {agent_id} has no definition whose instructions this turn could replace"
+        )));
+    }
+    Ok(config)
 }
 
 /// Model settings shared by workflow admission and the turn it dispatches.
@@ -576,6 +573,7 @@ impl WorkflowModelCatalogue {
 pub(crate) struct WorkflowTurnModel {
     pub(crate) catalogue: WorkflowModelCatalogue,
     pub(crate) key: Option<String>,
+    pub(crate) refusal: Option<GatewayError>,
     pub(crate) source: &'static str,
 }
 
@@ -625,15 +623,7 @@ pub(crate) fn apply_agent_definition(
         .as_deref()
         .filter(|id| !id.trim().is_empty())
     {
-        if config.models.entries.contains_key(model_id) {
-            config.models.default = model_id.to_string();
-        } else {
-            tracing::warn!(
-                agent_id = %definition.id,
-                model_id,
-                "agent definition prefers an unconfigured model; keeping the resolved default"
-            );
-        }
+        config.models.default = model_id.to_owned();
     }
 
     let overlay = definition.tool_permissions.as_ref().and_then(|value| {
@@ -692,12 +682,12 @@ pub(crate) fn apply_task_definition(
         .as_deref()
         .filter(|v| !v.trim().is_empty())
     {
-        if !config.models.entries.contains_key(model) {
-            return Err(GatewayError::ValidationError(format!(
-                "task definition '{}' prefers unconfigured model '{model}'",
-                definition.id
-            )));
-        }
+        ensure_model_offered(
+            &config.models,
+            model,
+            &format!("The model configured for task '{}'", definition.id),
+            "Choose an offered model in the task definition.",
+        )?;
         config.models.default = model.to_owned();
     }
     if let Some(value) = &definition.tool_permissions {
@@ -908,6 +898,11 @@ pub(crate) fn resolve_requested_turn_model(
     config: &swage_config::ResolvedConfig,
     requested_model: &str,
 ) -> Result<String, GatewayError> {
+    if config.models.withheld.contains_key(requested_model) {
+        return Err(GatewayError::ValidationError(format!(
+            "unknown model '{requested_model}': it is switched off in Settings. Choose an offered model."
+        )));
+    }
     config
         .models
         .lookup(requested_model)
@@ -927,51 +922,85 @@ pub(crate) fn resolve_requested_turn_model(
         })
 }
 
+/// Use the stored catalogue key as the default. An offered model's alias
+/// cannot take over a stored selection.
 pub(crate) fn effective_session_config(
     mut config: swage_config::ResolvedConfig,
     selected_model_id: Option<&str>,
 ) -> swage_config::ResolvedConfig {
-    let Some(selected_model_id) = selected_model_id.filter(|model_id| !model_id.trim().is_empty())
-    else {
-        return config;
-    };
-
-    if let Some(model_id) = resolve_model_catalogue_entry(&config.models, selected_model_id)
-        .map(|(model_id, _)| model_id.to_string())
-    {
-        config.models.default = model_id;
-    } else {
-        tracing::warn!(
-            selected_model_id,
-            default_model_id = %config.models.default,
-            "Conversation selected an unknown model; falling back to the configured default"
-        );
+    if let Some(key) = selected_model_id.filter(|key| !key.trim().is_empty()) {
+        config.models.default = key.to_owned();
     }
     config
 }
 
-pub(super) fn ensure_selected_model_available(
-    state: &AppState,
-    config: &swage_config::ResolvedConfig,
-    selected_model_id: Option<&str>,
-    session_id: Uuid,
+pub(crate) fn ensure_model_offered(
+    models: &swage_config::ModelCatalogConfig,
+    key: &str,
+    subject: &str,
+    remedy: &str,
 ) -> Result<(), GatewayError> {
-    let Some(selected_model_id) = selected_model_id.filter(|model_id| !model_id.trim().is_empty())
-    else {
-        return Ok(());
-    };
-
-    if resolve_model_catalogue_entry(&config.models, selected_model_id).is_some() {
+    if models.entries.contains_key(key) {
         return Ok(());
     }
+    Err(GatewayError::ValidationError(format!(
+        "{subject} '{key}' is {}. {remedy}",
+        model_unavailable_reason(models, key)
+    )))
+}
 
-    if state.restart_required() {
-        return Err(GatewayError::ConfigError(format!(
-            "Conversation {session_id} selected model '{selected_model_id}', but the running gateway has not loaded that model. Restart the gateway to apply the saved provider/model settings, or choose a model that existed before the last settings save."
-        )));
+pub(crate) fn unmatched_model_refusal(session: &swage_storage::Session) -> Option<String> {
+    session.unmatched_model_choice.as_ref().map(|choice| format!(
+        "The conversation's previous model choice '{choice}' could not be matched during upgrade. Choose an offered model and try again."
+    ))
+}
+
+pub(crate) fn conversation_model_config(
+    config: swage_config::ResolvedConfig,
+    session: &swage_storage::Session,
+) -> Result<swage_config::ResolvedConfig, GatewayError> {
+    if let Some(refusal) = unmatched_model_refusal(session) {
+        return Err(GatewayError::ValidationError(refusal));
     }
+    let selected = session
+        .selected_model_id
+        .as_deref()
+        .filter(|key| !key.trim().is_empty());
+    let config = effective_session_config(config, selected);
+    // A scope that switches off every model it had leaves no default, and a
+    // turn with none would run on the installation's provider instead.
+    if config.models.default.is_empty() && !config.models.withheld.is_empty() {
+        return Err(GatewayError::ValidationError(
+            "No model is offered for this conversation: every model it could run on is switched off in Settings. Switch one on and send the message again.".to_owned(),
+        ));
+    }
+    if !config.models.default.is_empty() {
+        let subject = if selected.is_some() {
+            "This conversation's model".to_owned()
+        } else {
+            format!("The model configured for agent '{}'", session.agent_id)
+        };
+        ensure_model_offered(
+            &config.models,
+            &config.models.default,
+            &subject,
+            "Choose another model for the conversation and send the message again.",
+        )?;
+    }
+    Ok(config)
+}
 
-    Ok(())
+/// Why the catalogue does not offer `model_key`, in words that end a
+/// sentence naming the model.
+pub(crate) fn model_unavailable_reason(
+    models: &swage_config::ModelCatalogConfig,
+    model_key: &str,
+) -> &'static str {
+    if models.withheld.contains_key(model_key) {
+        "switched off in Settings"
+    } else {
+        "no longer offered"
+    }
 }
 
 #[cfg(test)]
@@ -1338,16 +1367,12 @@ mod tests {
     }
 
     #[test]
-    fn unconfigured_model_preference_is_ignored() {
+    fn an_unoffered_agent_model_remains_the_configured_choice() {
         let config = swage_config::ResolvedConfig::default();
-        let default_before = config.models.default.clone();
-
         let applied =
             apply_agent_definition(config, &definition_with("", Some("no-such-model"), None));
-        assert_eq!(
-            applied.models.default, default_before,
-            "a preference for an absent model must not break the session"
-        );
+        assert_eq!(applied.models.default, "no-such-model");
+        assert!(applied.models.default_model().is_none());
     }
 
     #[test]

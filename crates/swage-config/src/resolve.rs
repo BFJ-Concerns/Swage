@@ -99,6 +99,7 @@ pub fn load_resolved_config_from(
         root,
         None,
         &configuration_hierarchy(root, scope, Some(agent)),
+        None,
     )
 }
 
@@ -120,6 +121,20 @@ pub fn load_running_config_from(root: &Path) -> Result<ResolvedConfig, ConfigErr
         root,
         None,
         &configuration_hierarchy(root, &ScopeLocation::General, None),
+        None,
+    )
+}
+
+/// Load configuration for a store carry. A saved listing that cannot be
+/// read cannot establish what a stored choice meant.
+pub fn load_running_config_for_carry(root: &Path) -> Result<ResolvedConfig, ConfigError> {
+    let listings =
+        crate::ModelListings::load(root).map_err(|problem| ConfigError::new(vec![problem]))?;
+    resolve_layers(
+        root,
+        None,
+        &configuration_hierarchy(root, &ScopeLocation::General, None),
+        Some(listings),
     )
 }
 
@@ -139,11 +154,21 @@ pub fn overlay_scope_layers(
     scope: &ScopeLocation,
     agent: &str,
 ) -> Result<ResolvedConfig, ConfigError> {
-    let scope_layers = configuration_hierarchy(root, scope, Some(agent))
+    overlay_scope_configuration(running, root, scope, Some(agent))
+}
+
+/// Overlay the authored files for a scope, with an agent layer when selected.
+pub fn overlay_scope_configuration(
+    running: ResolvedConfig,
+    root: &Path,
+    scope: &ScopeLocation,
+    agent: Option<&str>,
+) -> Result<ResolvedConfig, ConfigError> {
+    let scope_layers = configuration_hierarchy(root, scope, agent)
         .into_iter()
         .filter(|(level, _)| *level != HierarchyLevel::Global)
         .collect::<Vec<_>>();
-    resolve_layers(root, Some(running), &scope_layers)
+    resolve_layers(root, Some(running), &scope_layers, None)
 }
 
 /// Read each layer's `config.toml` and merge them, innermost last, over the
@@ -154,6 +179,7 @@ fn resolve_layers(
     root: &Path,
     base: Option<ResolvedConfig>,
     layers: &[(HierarchyLevel, PathBuf)],
+    saved_listings: Option<crate::ModelListings>,
 ) -> Result<ResolvedConfig, ConfigError> {
     let mut problems: Vec<ConfigProblem> = Vec::new();
     let has_base = base.is_some();
@@ -170,12 +196,19 @@ fn resolve_layers(
         ),
         None => (String::new(), Vec::new(), Vec::new()),
     };
+    // Each layer file loaded over a running base, with its place in the
+    // chain, so a catalogue refusal can be named against the file that
+    // brought it.
+    let mut overlay_files: Vec<(usize, PathBuf)> = Vec::new();
     for (level, directory) in layers {
         let path = directory.join("config.toml");
         match load_config_layer(&path, level) {
             Ok(Some(partial)) => {
                 has_layer_config = true;
                 config_chain.push(partial);
+                if has_base {
+                    overlay_files.push((config_chain.len(), path.clone()));
+                }
                 if *level != HierarchyLevel::Global {
                     problems.extend(scoped_overlay_problems(&config_chain, &path));
                 }
@@ -196,7 +229,8 @@ fn resolve_layers(
             0,
             PartialConfig {
                 model_listings: Some(
-                    crate::model_listing::ModelListings::load(root).unwrap_or_default(),
+                    saved_listings
+                        .unwrap_or_else(|| crate::ModelListings::load(root).unwrap_or_default()),
                 ),
                 ..PartialConfig::default()
             },
@@ -208,13 +242,25 @@ fn resolve_layers(
         return Err(ConfigError::new(problems));
     }
 
+    let overlay_chain = (!overlay_files.is_empty()).then(|| config_chain.clone());
     let mut resolved = merge::resolve(merge::merge_chain(config_chain));
+    // A full load starts with a default whatever the files hold: with none
+    // the owner chose and no choice of Swage's still offered, Swage settles
+    // one from what is offered, as a save does. An overlay keeps the
+    // running configuration's.
+    if !has_base && resolved.models.default.is_empty() {
+        resolved.models.settle_automatic_default(None);
+    }
     // A running base is already resolved, and can also be supplied directly
     // by an in-process caller. Only a configuration file can change its
     // catalogue: instruction-only overlays must take that base as given.
     if !has_base || has_layer_config {
-        let reference_problems = validation::validate_resolved_catalog_references(&resolved, root);
+        let mut reference_problems =
+            validation::validate_resolved_catalog_references(&resolved, root);
         if !reference_problems.is_empty() {
+            if let Some(chain) = overlay_chain {
+                name_layer_files(&mut reference_problems, &chain, &overlay_files, root);
+            }
             return Err(ConfigError::new(reference_problems));
         }
     }
@@ -243,12 +289,109 @@ fn resolve_layers(
     Ok(resolved)
 }
 
+/// Name each catalogue refusal of an overlay against the layer files that
+/// bring it. Removing a file that contributes to a refusal clears that
+/// refusal. Where several layers independently bring the same refusal,
+/// use the last file setting its field or the first layer whose chain
+/// introduces it. A refusal already in
+/// the running base is named against the data root. Each of
+/// `files` carries the length of `chain` that ends with it.
+fn name_layer_files(
+    problems: &mut Vec<ConfigProblem>,
+    chain: &[PartialConfig],
+    files: &[(usize, PathBuf)],
+    root: &Path,
+) {
+    let key = |problem: &ConfigProblem| (problem.field_path.clone(), problem.kind.to_string());
+    let refused = |layers: Vec<PartialConfig>| -> Vec<_> {
+        let resolved = merge::resolve(merge::merge_chain(layers));
+        validation::validate_resolved_catalog_references(&resolved, root)
+            .iter()
+            .map(key)
+            .collect()
+    };
+    let base = refused(chain[..1].to_vec());
+    let without: Vec<(&PathBuf, Vec<_>)> = files
+        .iter()
+        .map(|(length, file)| {
+            let mut remaining = chain.to_vec();
+            remaining.remove(length - 1);
+            (file, refused(remaining))
+        })
+        .collect();
+    let cumulative: Vec<(&PathBuf, Vec<_>)> = files
+        .iter()
+        .map(|(length, file)| (file, refused(chain[..*length].to_vec())))
+        .collect();
+    let mut named = Vec::new();
+    for problem in problems.drain(..) {
+        let problem_key = key(&problem);
+        let base_refuses = base.contains(&problem_key);
+        let mut bringing: Vec<&PathBuf> = without
+            .iter()
+            .filter(|(_, refusals)| !refusals.contains(&problem_key))
+            .map(|(file, _)| *file)
+            .collect();
+        if bringing.is_empty() {
+            let last_setting = files.iter().rev().find(|(length, _)| {
+                problem
+                    .field_path
+                    .as_deref()
+                    .is_some_and(|field| layer_sets(&chain[*length - 1], field))
+            });
+            bringing.extend(last_setting.map(|(_, file)| file));
+            if bringing.is_empty() && !base_refuses {
+                bringing.extend(
+                    cumulative
+                        .iter()
+                        .find(|(_, refused)| refused.contains(&problem_key))
+                        .map(|(file, _)| *file),
+                );
+            }
+        }
+        let copies = bringing.iter().map(|file| ConfigProblem {
+            file_path: (*file).clone(),
+            ..problem.clone()
+        });
+        if base_refuses || bringing.is_empty() {
+            named.push(problem.clone());
+        }
+        named.extend(copies);
+    }
+    *problems = named;
+}
+
+/// Whether `layer` sets the field a refusal names by its dotted
+/// `field_path` (`models.entries.<id>.capabilities.short_replies`). A key
+/// may itself hold dots, as a model id can, so each step takes whichever
+/// run of the remaining segments names a key that is there.
+pub(crate) fn layer_sets(layer: &PartialConfig, field_path: &str) -> bool {
+    fn sets(value: &serde_json::Value, segments: &[&str]) -> bool {
+        if segments.is_empty() {
+            return !value.is_null();
+        }
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        (1..=segments.len()).any(|taken| {
+            object
+                .get(&segments[..taken].join("."))
+                .is_some_and(|child| sets(child, &segments[taken..]))
+        })
+    }
+    serde_json::to_value(layer)
+        .is_ok_and(|value| sets(&value, &field_path.split('.').collect::<Vec<_>>()))
+}
+
 /// What the chain's last layer makes the declared sections refuse once
 /// merged over the layers beneath it, named against that layer's file. A
 /// topic or agent file is sparse: a field it leaves out is inherited, so its
 /// values are judged only in the configuration they produce. A refusal the
-/// layers beneath already held belongs to them, not to this file. The chain
-/// includes the overlay under test as its last element.
+/// layers beneath already held belongs to them, unless this file makes it
+/// alone over the chain's first layer, which the first layer alone does
+/// not, or sets the refused field itself ([`layer_sets`]): an agent file
+/// that breaks as its topic's or the install's does is named too. The
+/// chain includes the overlay under test as its last element.
 pub fn scoped_overlay_problems(chain: &[PartialConfig], path: &Path) -> Vec<ConfigProblem> {
     let runtime_problems = |layers: &[PartialConfig]| {
         layers
@@ -260,13 +403,27 @@ pub fn scoped_overlay_problems(chain: &[PartialConfig], path: &Path) -> Vec<Conf
             .resolve()
             .problems()
     };
-    let Some((_, ancestors)) = chain.split_last() else {
+    let Some((overlay, ancestors)) = chain.split_last() else {
         return Vec::new();
     };
     let inherited = runtime_problems(ancestors);
+    let made_alone = match ancestors {
+        [first, _, ..] => {
+            let first_alone = runtime_problems(std::slice::from_ref(first));
+            runtime_problems(&[first.clone(), overlay.clone()])
+                .into_iter()
+                .filter(|problem| !first_alone.contains(problem))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     runtime_problems(chain)
         .into_iter()
-        .filter(|problem| !inherited.contains(problem))
+        .filter(|problem| {
+            !inherited.contains(problem)
+                || made_alone.contains(problem)
+                || layer_sets(overlay, &problem.field)
+        })
         .map(|problem| ConfigProblem {
             file_path: path.to_path_buf(),
             field_path: Some(problem.field),
@@ -366,6 +523,81 @@ mod tests {
                     std::env::remove_var(self.name);
                 }
             }
+        }
+    }
+
+    /// A root whose `config.toml` names no default and whose listings
+    /// record no settled default, as after the owner cleared theirs by hand,
+    /// loads with a default Swage settles from what the listings offer; and
+    /// a root whose listings are lost loads with the owner's default naming
+    /// a model only a listing supplied.
+    #[test]
+    fn a_root_loads_whichever_default_and_listings_it_holds() {
+        let root = TempDir::new().unwrap();
+        let provider =
+            "[providers.entries.local]\nprotocol = \"openai\"\nbase_url = \"http://a/v1\"\n";
+        fs::write(root.path().join("config.toml"), provider).unwrap();
+        let mut listings = crate::model_listing::ModelListings::default();
+        listings.follow(
+            "local",
+            &crate::ProviderEndpointConfig {
+                protocol: crate::Protocol::OpenAi,
+                base_url: Some("http://a/v1".into()),
+                ..Default::default()
+            },
+            [
+                ("beta".to_owned(), crate::ListedCapabilities::default()),
+                ("alpha".to_owned(), crate::ListedCapabilities::default()),
+            ],
+        );
+        fs::write(
+            crate::model_listing::ModelListings::path(root.path()),
+            listings.to_json(),
+        )
+        .unwrap();
+        let loaded = load_running_config_from(root.path()).expect("the root loads");
+        assert_eq!(loaded.models.default, "local/alpha");
+        assert!(loaded.models.default_is_automatic());
+
+        fs::write(
+            root.path().join("config.toml"),
+            format!("[models]\ndefault = \"local/beta\"\n\n{provider}"),
+        )
+        .unwrap();
+        fs::write(
+            crate::model_listing::ModelListings::path(root.path()),
+            "not json",
+        )
+        .unwrap();
+        let loaded = load_running_config_from(root.path()).expect("the root loads");
+        assert_eq!(loaded.models.default, "local/beta");
+        assert!(loaded.models.entries["local/beta"].missing_from_listing);
+        assert!(!loaded.models.default_is_automatic());
+    }
+
+    #[test]
+    fn an_owner_row_can_supply_the_automatic_default_after_the_listing_cache_is_lost() {
+        let root = TempDir::new().unwrap();
+        fs::write(
+            root.path().join("config.toml"),
+            r#"
+            [providers.entries.local]
+            protocol = "openai"
+            base_url = "http://127.0.0.1:65535/v1"
+            [models.entries.spare]
+            provider_id = "local"
+            model_id = "spare-wire"
+        "#,
+        )
+        .unwrap();
+        let cache = crate::model_listing::ModelListings::path(root.path());
+        for corrupt in [false, true] {
+            if corrupt {
+                fs::write(&cache, "not json").unwrap();
+            }
+            let config = load_running_config_from(root.path()).unwrap();
+            assert_eq!(config.models.default, "spare");
+            assert!(config.models.default_is_automatic());
         }
     }
 
@@ -876,6 +1108,36 @@ model_id = "extra"
                 .iter()
                 .any(|problem| { problem.field_path.as_deref() == Some("models.default") })
         );
+    }
+
+    #[test]
+    fn catalogue_refusal_names_the_topic_that_selects_an_agents_broken_row() {
+        let root = TempDir::new().unwrap();
+        let scope = ScopeLocation::topic("orchard");
+        let topic = scope.data_dir(root.path()).join("config.toml");
+        let agent = scope.agent_dir(root.path(), "scribe").join("config.toml");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&topic, "[models]\ndefault = 'worker'\n").unwrap();
+        fs::write(
+            &agent,
+            "[models.entries.worker]\nprovider_id = 'absent'\nmodel_id = 'wire'\n",
+        )
+        .unwrap();
+        let base = validation::parse_and_validate(
+            "[providers.entries.local]\nprotocol = 'openai'\n[models]\ndefault = 'safe'\n[models.entries.safe]\nprovider_id = 'local'\nmodel_id = 'safe'\n",
+            &root.path().join("config.toml"),
+        ).unwrap();
+        let error =
+            overlay_scope_layers(merge::resolve(base), root.path(), &scope, "scribe").unwrap_err();
+        let files: Vec<_> = error
+            .problems
+            .iter()
+            .filter(|problem| {
+                problem.field_path.as_deref() == Some("models.entries.worker.provider_id")
+            })
+            .map(|problem| &problem.file_path)
+            .collect();
+        assert_eq!(files, [&topic, &agent], "{error}");
     }
 
     #[test]

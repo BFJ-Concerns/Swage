@@ -11,19 +11,46 @@ use crate::test_support::{
 };
 use crate::turn::{TurnInput, process_turn};
 
+#[test]
+fn a_worker_that_pinned_no_effort_does_not_take_a_later_default() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "worker".into();
+    config.models.entries.insert(
+        "worker".into(),
+        swage_config::ModelEndpointConfig {
+            default_effort: Some(swage_core::Effort::High),
+            ..Default::default()
+        },
+    );
+    let pinned = serde_json::json!({"effort": null});
+    assert_eq!(
+        requested_effort(None, None, None, &config).unwrap(),
+        Some(swage_core::Effort::High)
+    );
+    assert_eq!(
+        requested_effort(None, Some(&pinned), None, &config).unwrap(),
+        None
+    );
+    assert_eq!(
+        requested_effort(Some(swage_core::Effort::Low), Some(&pinned), None, &config).unwrap(),
+        Some(swage_core::Effort::Low)
+    );
+}
+
 async fn capture_provider_effort_for_session(
     metadata: Option<serde_json::Value>,
     config: swage_config::ResolvedConfig,
 ) -> Option<swage_core::Effort> {
-    Box::pin(capture_provider_effort_for_selected_model(
-        metadata, None, config,
+    Box::pin(capture_provider_effort_for_model(
+        metadata, None, None, config,
     ))
     .await
 }
 
-async fn capture_provider_effort_for_selected_model(
+async fn capture_provider_effort_for_model(
     metadata: Option<serde_json::Value>,
     selected_model_id: Option<String>,
+    requested_model: Option<String>,
     config: swage_config::ResolvedConfig,
 ) -> Option<swage_core::Effort> {
     let chunks = vec![
@@ -52,7 +79,7 @@ async fn capture_provider_effort_for_selected_model(
     );
 
     let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
+    crate::turn::process_turn_with_existing_turn_and_focus_and_model(
         &state,
         session_id,
         None,
@@ -60,6 +87,12 @@ async fn capture_provider_effort_for_selected_model(
         tx,
         Arc::new(Mutex::new(SubscriptionState::new(true))),
         None,
+        None,
+        None,
+        crate::turn::TurnAuthority::New(None),
+        crate::turn::TurnAttendance::Attended,
+        None,
+        requested_model,
     )
     .await
     .expect("turn ok");
@@ -108,29 +141,6 @@ async fn process_turn_uses_effective_models_default_effort_without_session_metad
 }
 
 #[tokio::test]
-async fn process_turn_omits_default_effort_for_unknown_selected_model() {
-    let mut config = swage_config::ResolvedConfig::default();
-    config.models.default = "model-a".to_string();
-    config.models.entries.insert(
-        "model-a".to_string(),
-        swage_config::ModelEndpointConfig {
-            default_effort: Some(swage_core::Effort::Medium),
-            ..Default::default()
-        },
-    );
-
-    assert_eq!(
-        Box::pin(capture_provider_effort_for_selected_model(
-            None,
-            Some("unknown-model".to_string()),
-            config,
-        ))
-        .await,
-        None
-    );
-}
-
-#[tokio::test]
 async fn process_turn_uses_selected_model_default_effort_without_session_metadata() {
     let mut config = swage_config::ResolvedConfig::default();
     config.models.default = "model-a".to_string();
@@ -147,9 +157,10 @@ async fn process_turn_uses_selected_model_default_effort_without_session_metadat
     );
 
     assert_eq!(
-        Box::pin(capture_provider_effort_for_selected_model(
+        Box::pin(capture_provider_effort_for_model(
             None,
             Some("model-b".to_string()),
+            None,
             config,
         ))
         .await,
@@ -158,7 +169,7 @@ async fn process_turn_uses_selected_model_default_effort_without_session_metadat
 }
 
 #[tokio::test]
-async fn process_turn_uses_aliased_model_default_effort_without_session_metadata() {
+async fn process_turn_uses_the_default_effort_of_an_explicit_alias() {
     let mut config = swage_config::ResolvedConfig::default();
     config.models.default = "model-a".to_string();
     config.models.entries.insert(
@@ -178,8 +189,9 @@ async fn process_turn_uses_aliased_model_default_effort_without_session_metadata
     );
 
     assert_eq!(
-        Box::pin(capture_provider_effort_for_selected_model(
+        Box::pin(capture_provider_effort_for_model(
             None,
+            Some("model-a".to_string()),
             Some("friendly-b".to_string()),
             config,
         ))
@@ -385,6 +397,45 @@ fn output_limit_falls_back_from_the_caller_to_the_catalogue_to_the_adapter() {
     );
 }
 
+/// A limit the adapter accounts for is left to the adapter, which sends it
+/// to a request naming none and learns a lower one the endpoint states; a
+/// limit from any other source is the request's own.
+#[test]
+fn an_adapters_output_limit_is_left_to_the_adapter() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "claude".into();
+    config.models.entries.insert(
+        "claude".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "anthropic".into(),
+            model_id: "claude-opus-5-5".into(),
+            ..Default::default()
+        },
+    );
+    let anthropic = swage_provider::anthropic::AnthropicProvider::new("key", "claude-opus-5-5");
+    let mut agent_config = swage_agent::AgentConfig::new("agent");
+    let settled = settle_output_limit(&config, &anthropic, &mut agent_config);
+    assert_eq!(
+        settled.map(|limit| limit.source),
+        Some(swage_core::OutputLimitSource::Adapter)
+    );
+    assert_eq!(agent_config.max_tokens, None);
+
+    config
+        .models
+        .entries
+        .get_mut("claude")
+        .unwrap()
+        .capabilities
+        .output_limit = Some(50_000);
+    let settled = settle_output_limit(&config, &anthropic, &mut agent_config);
+    assert_eq!(
+        settled.map(|limit| limit.source),
+        Some(swage_core::OutputLimitSource::Catalogue)
+    );
+    assert_eq!(agent_config.max_tokens, Some(50_000));
+}
+
 /// An interactive turn with no preset limit carries the model's declared
 /// output limit to the provider, and the turn's snapshot names its source.
 #[tokio::test]
@@ -456,6 +507,63 @@ async fn process_turn_carries_the_declared_output_limit_and_records_its_source()
     assert_eq!(
         report["provider_visible"]["output_limit"]["source"],
         "catalogue"
+    );
+}
+
+#[tokio::test]
+async fn the_turn_snapshot_records_the_output_limit_of_the_resend() {
+    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+
+    let (storage, _) = make_storage_with_session().await;
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        storage as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let mut report = serde_json::json!({
+        "provider_visible": {"output_limit": {"tokens": 64_000, "source": "adapter"}}
+    });
+    let turn_id = uuid::Uuid::new_v4();
+    for (attempt, limit) in [(1, 64_000), (2, 16_000)] {
+        super::super::provider_record::apply_provider_snapshot_event(
+            &state,
+            &mut report,
+            swage_agent::AgentEvent::ProviderAttempt {
+                turn_id,
+                record: ProviderAttemptRecord {
+                    id: attempt.to_string(),
+                    round: 0,
+                    attempt,
+                    provider: "anthropic".into(),
+                    provider_id: Some("anthropic".into()),
+                    model_id: "claude-haiku-4-5".into(),
+                    contributed_output: false,
+                    route_id: "direct".into(),
+                    destination: None,
+                    request: Some(serde_json::json!({"body": {"max_tokens": limit}})),
+                    started_at_ms: u64::from(attempt),
+                    ended_at_ms: None,
+                    outcome: ProviderAttemptOutcome::Outstanding,
+                    usage: None,
+                    error: None,
+                },
+            },
+            super::super::provider_record::ProviderSnapshotCapturePath::Ordinary,
+        )
+        .await;
+    }
+
+    assert_eq!(
+        report["provider_visible"]["requests"][0]["request"]["body"]["max_tokens"],
+        64_000
+    );
+    assert_eq!(report["provider_visible"]["output_limit"]["tokens"], 16_000);
+    assert_eq!(
+        report["provider_visible"]["output_limit"]["source"],
+        "adapter"
     );
 }
 

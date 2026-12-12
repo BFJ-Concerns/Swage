@@ -46,6 +46,7 @@ use rusqlite::{Connection, ErrorCode};
 use swage_core::StorageError;
 use tokio::sync::Mutex;
 
+pub use release_steps::DataRoot;
 use schema::ensure_schema;
 use standing::Standing;
 
@@ -80,36 +81,115 @@ fn create_private_file(_path: &Path) -> std::io::Result<()> {
 }
 
 impl SqliteStorage {
-    /// Open a file-backed database: build the schema into a new one, carry
-    /// forward one a carried release made, and refuse any other that this
-    /// build's schema did not build, before a byte of it is written.
+    /// Open a file-backed database that stands on its own, with no data
+    /// root about it: build the schema into a new one, carry forward one
+    /// with the schema of a release this build carries from, and refuse any
+    /// other whose schema is not this build's, before a byte of it is
+    /// written. A store whose carrying asks something of its data root is
+    /// refused, and left as it was, with the question it could not answer.
     /// A database this creates is readable by the account alone; SQLite
     /// gives its journal files the database's permissions.
+    ///
+    /// The caller holds the store's data root: no other process opens or
+    /// carries the store while this runs.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        match standing::read(path)? {
-            Standing::Empty => create_private_file(path)
-                .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?,
-            Standing::Current => {}
-            Standing::MadeBy(release) => carry::forward(path, release)?,
-        }
+        Self::open_in_data_root(path, &release_steps::NoDataRoot)
+    }
+
+    /// [`Self::open`] for the store of a data root, where `data_root`
+    /// answers what carrying a release's store asks of the files that
+    /// release kept beside it. It is asked only while a store is carried,
+    /// and must answer from the data root as that release left it: open the
+    /// store before this build writes any configuration there.
+    pub fn open_in_data_root(path: &Path, data_root: &dyn DataRoot) -> Result<Self, StorageError> {
+        Self::open_among(path, release_steps::CARRIED, data_root)
+    }
+
+    /// [`Self::open_in_data_root`], carrying forward from the releases
+    /// `carried`.
+    fn open_among(
+        path: &Path,
+        carried: &[release_steps::Release],
+        data_root: &dyn DataRoot,
+    ) -> Result<Self, StorageError> {
+        Self::carry_among(path, carried, data_root)?;
         let conn =
             Connection::open(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
         Self::configure_and_open(conn)
     }
 
-    /// Whether [`Self::open`] would take the store at `path`, read without
-    /// writing to it: the refusal `open` would give for a store that neither
-    /// this build nor a release it carries from made. A caller that writes
-    /// beside the store before opening it asks this first, so a refused data
-    /// root is left as it was.
-    pub fn check_known(path: &Path) -> Result<(), StorageError> {
-        standing::read(path).map(|_| ())
+    /// Bring the store at `path` to this build's form without opening it for
+    /// use: carry it forward where its schema is a carried release's, and
+    /// return the release that introduced that schema. A new store is created empty, and a store whose
+    /// schema is neither this build's nor a carried release's is refused
+    /// with no byte written, as [`Self::open`] refuses it. The caller holds
+    /// the store's data root, as for [`Self::open`], and `data_root` answers
+    /// what carrying asks of it, as for [`Self::open_in_data_root`].
+    pub fn carry_forward(
+        path: &Path,
+        data_root: &dyn DataRoot,
+    ) -> Result<Option<&'static str>, StorageError> {
+        Self::carry_among(path, release_steps::CARRIED, data_root)
+    }
+
+    fn carry_among<'a>(
+        path: &Path,
+        carried: &'a [release_steps::Release],
+        data_root: &dyn DataRoot,
+    ) -> Result<Option<&'a str>, StorageError> {
+        match standing::read(path, carried)? {
+            standing @ (Standing::Empty | Standing::Current) => {
+                // What a carry cut off left is no use, and would read as a
+                // carry under way.
+                carry::discard_transient(path).map_err(|carry::Failure(reason)| {
+                    StorageError::ConnectionFailed(format!(
+                        "an earlier carry's files beside the store could not be removed: {reason}"
+                    ))
+                })?;
+                if standing == Standing::Empty {
+                    create_private_file(path)
+                        .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
+                }
+                Ok(None)
+            }
+            Standing::ReleaseSchema(release) => {
+                carry::forward(path, carried, release, data_root)?;
+                Ok(Some(carried[release].version))
+            }
+        }
+    }
+
+    /// Classify the store at `path` by schema without writing to the database.
+    /// A carryable schema returns the release that introduced it. An empty
+    /// or current store returns `None`. Reading recovery state can use a
+    /// temporary copy beside the database. Carrying can still fail if the
+    /// store or its configuration cannot supply what a step needs.
+    pub fn check_known(path: &Path) -> Result<Option<&'static str>, StorageError> {
+        Ok(match standing::read(path, release_steps::CARRIED)? {
+            Standing::ReleaseSchema(release) => Some(release_steps::CARRIED[release].version),
+            Standing::Empty | Standing::Current => None,
+        })
+    }
+
+    /// Whether a carry of the store at `path` may be under way: a file is
+    /// beside it under a name a carry gives the files it builds. One a carry
+    /// cut off left reads the same until the store is next opened.
+    pub fn carry_in_progress(path: &Path) -> bool {
+        carry::in_progress(path)
     }
 
     /// The releases whose stores [`Self::open`] carries forward, oldest
-    /// first.
+    /// first: each carried release, followed by those that shipped its
+    /// schema unchanged.
     pub fn carried_releases() -> impl Iterator<Item = &'static str> {
-        release_steps::CARRIED.iter().map(|release| release.version)
+        release_steps::CARRIED.iter().flat_map(|release| {
+            std::iter::once(release.version).chain(
+                release_steps::SCHEMA_UNCHANGED
+                    .iter()
+                    .filter(move |unchanged| unchanged.schema_of == release.version)
+                    .map(|unchanged| unchanged.version),
+            )
+        })
     }
 
     /// Open an in-memory database. Primarily used in tests.
@@ -448,7 +528,7 @@ mod tests {
             .unwrap();
         storage
             .enqueue_turn_input(NewQueuedTurnInput {
-                unattended_only: false,
+                own_turn: false,
                 requested_model: None,
                 turn_options: None,
                 delivery_targets: Vec::new(),

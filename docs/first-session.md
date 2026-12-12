@@ -15,9 +15,9 @@ start without either.
 
 1. Configure a provider and choose its default model in
    [Provider setup](interfaces-and-tooling.md#provider-setup).
-2. Open the web UI. In **New session**, leave the topic at
-   **No topic — general assistant** and keep **Swage default** selected.
-   Click **Start** to open the draft composer.
+2. Open the web UI. It opens on **Sessions** with a new session ready:
+   leave **Topic** at **General (no topic)** above the page, and keep
+   **Swage default** as the agent in the composer.
 3. Send “Use the shell to print your working directory.” The first send
    creates the conversation. If Swage asks to run `shell`, review the
    command and approve it. The reply can now tell you which directory the
@@ -28,9 +28,10 @@ sandbox setup fails or you need to change the default approval rules.
 
 ## Find earlier sessions
 
-Select **All sessions** in the top bar to return to the recent list.
-See [Recent sessions](interfaces-and-tooling.md#recent-sessions) for
-filters, grouping and archiving.
+**Sessions**, at the top of the bar on the left, lists every session
+beside the one that is open. See
+[Recent sessions](interfaces-and-tooling.md#recent-sessions) for filters,
+grouping and archiving.
 
 ## Topics
 
@@ -48,20 +49,21 @@ describing the general scope and the session's scratch working directory. A sess
 active, or set as the topic's default, works in that workspace instead;
 otherwise it keeps its scratch directory.
 
-The top bar names the session's topic (or **General**). Clicking a topic's
-name opens its settings page, where its name, description, workspaces,
+The line above a session names its topic (or **General**). Clicking a
+topic's name opens its settings, where its name, description, folders,
 default surfaces, tags and sessions are managed; every topic is also listed
-in the **Settings** sections. Renaming a topic changes only the name people
+under **Topics** in **Settings**. Renaming a topic changes only the name people
 see: its memory, files and configuration stay in the directory it was given
 when it was created.
 
 ## Attach a workspace
 
-A workspace is attached to a topic. If you have none yet, choose **+ New
-topic** under **New session**, enter a name and click **Create**.
+A workspace is attached to a topic. If you have none yet, start a new
+session and choose **New topic…** in its **Topic** list, or choose **New
+topic** under **Topics** in **Settings**, and give it a name.
 
-Open the topic's settings — click its name in the top bar, or choose it
-under **Settings** — and click the **Workspaces** tab.
+Open the topic's settings — click its name above a session in it, or choose
+it under **Settings** — and choose **Folders**.
 
 The workspaces section shows an empty list and a path field. Type the
 path to the repository directory you want this topic to work with — for
@@ -109,8 +111,7 @@ trust you revoke, has its next sandboxed command refused.
 
 ## Choose an agent
 
-The agent picker appears on the front door's **New session** control and
-in the draft composer's toolbar. It lists **Swage default** and the authored
+The agent picker is in the composer of a new session. It lists **Swage default** and the authored
 definitions visible in the selected scope. In a session without a topic,
 general-scope definitions hide global definitions with the same id.
 

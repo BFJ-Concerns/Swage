@@ -50,7 +50,8 @@
       "description": "A request the gateway is about to send to a provider's endpoint: what\nthe wrapper's `request` handler receives.",
       "properties": {
         "body": {
-          "$ref": "#/$defs/CallBytes"
+          "$ref": "#/$defs/CallBytes",
+          "description": "The request body with known transport credential values masked."
         },
         "call_id": {
           "description": "Names this call. Every part of the call's reply carries the same\nvalue, so a wrapper that keeps something between the request and its\nreply keeps it under this.",
@@ -61,7 +62,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The request's headers as the gateway built them, by lower-case name,\nwithout any that carries the provider's credential. A header whose\nvalue is not text is left out.",
+          "description": "The request's headers as the gateway built them, by lower-case name,\nwithout any that carries the provider's credential. A header that\nappears more than once is handed once, its values joined with `, `\nin the order they appear. A value that is not text is left out.",
           "type": "object"
         },
         "method": {
@@ -69,7 +70,7 @@
           "type": "string"
         },
         "provider": {
-          "description": "The provider the request is for, by the name Settings lists it under.",
+          "description": "The provider the request is for, by its configured id: the key it\nhas under `providers` in `config.toml`, which Settings shows beside\nits name.",
           "type": "string"
         },
         "session_id": {
@@ -89,7 +90,7 @@
           ]
         },
         "url": {
-          "description": "Where the request is about to go: the whole URL, its query included,\nwithout a user name or password and without a fragment.",
+          "description": "The endpoint origin, consisting of the scheme, host and port.\nThe path, query, user information and fragment are withheld.",
           "type": "string"
         }
       },
@@ -108,7 +109,7 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "The gateway reads the part as it arrived.",
+          "description": "The gateway reads the original part, including any masked bytes.",
           "properties": {
             "action": {
               "const": "continue",
@@ -122,7 +123,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The gateway reads `bytes` in place of the part's own, at this point\nin the body. A wrapper that needs more of the reply before it can\nhand any on answers with empty bytes and hands on what it held when\na later part, or the end, arrives. Answered to the head, the bytes\ncome before the body's first.",
+          "description": "The gateway reads `bytes` in place of the part's own, at this point\nin the body. A wrapper that needs more of the reply before it can\nhand any on answers with empty bytes and hands on what it held when\na later part, or the end, arrives. Answered to the head, the bytes\ncome before the body's first. A change to a masked body part stops\nthe call. Returning its visible bytes unchanged passes the original.",
           "properties": {
             "action": {
               "const": "rewrite",
@@ -159,10 +160,10 @@
       ]
     },
     "ReplyPart": {
-      "description": "One part of a reply, in the order the parts arrive: the head once, then\nthe body in as many parts as the endpoint sends it in, then the end.",
+      "description": "One part of a reply in reading order. The head comes first, followed\nby body parts from the endpoint or preceding wrapper, then the end.\nA call that ends early while the gateway is serving delivers `unfinished`\nto any live handler that still needs its terminal part; nothing is\ndelivered once the gateway is shutting down.",
       "oneOf": [
         {
-          "description": "The reply's status and headers, by lower-case name. A header whose\nvalue is not text is left out.",
+          "description": "The reply's status and headers, by lower-case name, a repeated\nheader's values joined with `, ` as a request's are. A value that is\nnot text is left out.",
           "properties": {
             "headers": {
               "additionalProperties": {
@@ -189,7 +190,7 @@
           "type": "object"
         },
         {
-          "description": "The next bytes of the body. A reply that streams arrives as many of\nthese, cut wherever the network cut them.",
+          "description": "The next bytes of the body. A reply that streams arrives as many of\nthese. Known transport credential values are masked, including\nacross network chunks.",
           "properties": {
             "bytes": {
               "$ref": "#/$defs/CallBytes"
@@ -210,6 +211,19 @@
           "properties": {
             "kind": {
               "const": "end",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The call ended before its reply was read to the end: the request\ncould not be sent or a wrapper stopped it, the reply\nfailed or was stopped, or whoever made the call went away. Nothing\nmore of the call arrives, and the answer is not read. It reaches a\nwrapper only in the program that handled the call's request, and not\nonce the gateway is shutting down.",
+          "properties": {
+            "kind": {
+              "const": "unfinished",
               "type": "string"
             }
           },
@@ -254,13 +268,13 @@
                   "type": "null"
                 }
               ],
-              "description": "The bytes to send as the body; omitted, the body goes as built."
+              "description": "The bytes to send as the body. Omitting the body or returning its\nvisible bytes unchanged sends the original. A change to a masked\nbody stops the call before sending."
             },
             "headers": {
               "additionalProperties": {
                 "type": "string"
               },
-              "description": "Headers to set on the request, each replacing any the request\nalready has under that name.",
+              "description": "Headers to set on the request, each replacing any the request\nalready has under that name. Setting a credential, routing,\nconnection, framing or masked header stops the call before sending.",
               "type": "object"
             }
           },

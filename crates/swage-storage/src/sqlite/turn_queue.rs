@@ -3,20 +3,102 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
 use swage_core::StorageError;
 
 use crate::model::{
-    DrainedTurnQueue, Message, MessageOrigin, NewQueuedTurnInput, QueuedTurnInput, Turn, TurnState,
+    DrainedTurnQueue, Message, MessageOrigin, NewAuditEvent, NewQueuedTurnInput, QueuedApiRequest,
+    QueuedTurnInput, Turn, TurnState,
 };
 use crate::sqlite::SqliteStorage;
 use crate::sqlite::message::encode_attachments;
 use crate::store::TurnQueueStore;
 use swage_core::Role;
 
-const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, unattended_only, turn_options";
+const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, own_turn, turn_options";
+
+/// The audit event recording an API request removed from its queue before
+/// it ran. It belongs to no conversation, so it outlives the one deleted.
+const DISCARDED_API_REQUEST: &str = "queued_request_discarded";
+
+/// Which queued rows a deletion takes with it, as an SQL condition on the
+/// queue's columns over the `?1` parameter.
+pub(super) enum QueueRemoval {
+    /// The conversation `?1` is deleted.
+    Conversation,
+    /// The topic `?1` is deleted, with its conversations.
+    Topic,
+    /// The thread `?1` is deleted.
+    Thread,
+}
+
+impl QueueRemoval {
+    fn rows(&self) -> &'static str {
+        match self {
+            Self::Conversation => "session_id = ?1",
+            Self::Topic => "session_id IN (SELECT id FROM sessions WHERE topic_id = ?1)",
+            Self::Thread => "thread_id = ?1",
+        }
+    }
+
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Conversation => "The conversation was deleted before this request ran.",
+            Self::Topic => {
+                "The topic holding the conversation was deleted before this request ran."
+            }
+            Self::Thread => "The thread was deleted before this request ran.",
+        }
+    }
+}
+
+/// Record each API request the deletion `removal` of `id` takes from the
+/// queue, so polling its turn ID still says what became of it. Call it in
+/// the deleting transaction, before the delete.
+pub(super) fn record_discarded_api_requests(
+    tx: &rusqlite::Transaction<'_>,
+    removal: QueueRemoval,
+    id: Uuid,
+) -> rusqlite::Result<()> {
+    let discarded = {
+        let mut stmt = tx.prepare(&format!(
+            "WITH claiming AS (
+                 SELECT a.batch_turn_id AS id, t.thread_id, h.session_id
+                 FROM turn_input_accounts a JOIN turns t ON t.id = a.batch_turn_id
+                 JOIN threads h ON h.id = t.thread_id
+                 WHERE t.state = 'pending' AND a.outcome = 'awaiting'
+                   AND json_extract(a.source, '$.queued_id') = a.batch_turn_id
+             )
+             SELECT id FROM turn_queue WHERE own_turn = 1 AND {condition}
+             UNION
+             SELECT id FROM claiming WHERE {condition}",
+            condition = removal.rows(),
+        ))?;
+        let rows = stmt.query_map(params![id.to_string()], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for turn_id in discarded {
+        super::audit::insert_audit_event(
+            tx,
+            NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "turn".into(),
+                entity_id: turn_id,
+                event_kind: DISCARDED_API_REQUEST.into(),
+                summary: removal.reason().into(),
+                metadata: serde_json::json!({}),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn json_write_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+}
 
 fn parse_uuid(value: &str) -> rusqlite::Result<Uuid> {
     value.parse::<Uuid>().map_err(|error| {
@@ -80,7 +162,7 @@ fn row_to_queued(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedTurnInput> {
             .transpose()?,
         channel_message_ids: Vec::new(),
         requested_model: row.get(12)?,
-        unattended_only: row.get(13)?,
+        own_turn: row.get(13)?,
         turn_options: row
             .get::<_, Option<String>>(14)?
             .map(|json| {
@@ -111,10 +193,11 @@ fn channel_message_ids(
 fn enqueue_inputs(
     tx: &rusqlite::Transaction<'_>,
     inputs: Vec<NewQueuedTurnInput>,
+    mut reserved_id: Option<Uuid>,
 ) -> rusqlite::Result<Vec<QueuedTurnInput>> {
     let mut queued = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let id = Uuid::new_v4();
+        let id = reserved_id.take().unwrap_or_else(Uuid::new_v4);
         let created_at = Utc::now();
         let attachments = serde_json::to_string(&input.attachments)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -125,7 +208,14 @@ fn enqueue_inputs(
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq) + 1, 0) FROM turn_queue WHERE session_id = ?1",
+            "SELECT COALESCE(MAX(seq) + 1, 0) FROM (
+                SELECT seq FROM turn_queue WHERE session_id = ?1
+                UNION ALL
+                SELECT a.seq FROM turn_input_accounts a
+                JOIN turns t ON t.id = a.batch_turn_id
+                JOIN threads th ON th.id = t.thread_id
+                WHERE th.session_id = ?1 AND a.outcome = 'awaiting'
+            )",
             params![input.session_id.to_string()],
             |row| row.get(0),
         )?;
@@ -147,7 +237,7 @@ fn enqueue_inputs(
                     input.client_id.map(|id| id.to_string()),
                     serde_json::to_string(&input.delivery_targets).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
                     &input.requested_model,
-                    input.unattended_only,
+                    input.own_turn,
                     turn_options,
                 ],
             )?;
@@ -166,7 +256,7 @@ fn enqueue_inputs(
             turn_options: input.turn_options,
             delivery_targets: input.delivery_targets,
             attended: input.attended,
-            unattended_only: input.unattended_only,
+            own_turn: input.own_turn,
             client_id: input.client_id,
             id,
             session_id: input.session_id,
@@ -204,7 +294,24 @@ impl TurnQueueStore for SqliteStorage {
         }
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            let queued = enqueue_inputs(&tx, inputs)?;
+            let queued = enqueue_inputs(&tx, inputs, None)?;
+            tx.commit()?;
+            Ok(queued)
+        })
+        .await
+    }
+
+    async fn enqueue_reserved_turn_input(
+        &self,
+        id: Uuid,
+        mut input: NewQueuedTurnInput,
+    ) -> Result<QueuedTurnInput, StorageError> {
+        self.mask(&mut input.content);
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let queued = enqueue_inputs(&tx, vec![input], Some(id))?
+                .pop()
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             tx.commit()?;
             Ok(queued)
         })
@@ -214,20 +321,24 @@ impl TurnQueueStore for SqliteStorage {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         mut input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError> {
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
         self.mask(&mut input.content);
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             // Consume the recovery mark in the same transaction as the queue
             // write, so a second startup cannot enqueue this parent again.
             let interrupted = tx.execute(
-                "UPDATE turns SET state = 'interrupted', completed_at = COALESCE(completed_at, ?2), resume_delegation = 0
+                "UPDATE turns SET state = 'interrupted', completed_at = COALESCE(completed_at, ?2),
+                 failure_message = COALESCE(failure_message, ?5), resume_delegation = 0
                  WHERE id = ?1 AND (state = 'delegating' OR resume_delegation) AND parent_turn_id IS NULL
                    AND thread_id = ?3
                    AND EXISTS (SELECT 1 FROM threads WHERE id = ?3 AND session_id = ?4)",
                 params![parent_turn_id.to_string(), Utc::now().to_rfc3339(),
-                    input.thread_id.to_string(), input.session_id.to_string()],
+                    input.thread_id.to_string(), input.session_id.to_string(), reason],
             )?;
             if interrupted != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -244,20 +355,36 @@ impl TurnQueueStore for SqliteStorage {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
             }
-            let queued = enqueue_inputs(&tx, vec![input])?
+            let queued = enqueue_inputs(&tx, vec![input], None)?
                 .pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             tx.commit()?;
             Ok(queued)
         }).await
     }
 
-    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError> {
-        self.with_conn(|conn| {
+    async fn queued_api_request(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Option<QueuedApiRequest>, StorageError> {
+        self.with_conn(move |conn| {
+            let id = turn_id.to_string();
+            let waiting: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_queue WHERE id = ?1 AND own_turn = 1)",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if waiting {
+                return Ok(Some(QueuedApiRequest::Waiting));
+            }
             conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM turn_queue WHERE id = ?1 AND unattended_only = 1)",
-                params![turn_id.to_string()],
+                "SELECT summary FROM audit_events
+                 WHERE entity_kind = 'turn' AND entity_id = ?1 AND event_kind = ?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![id, DISCARDED_API_REQUEST],
                 |row| row.get(0),
             )
+            .optional()
+            .map(|reason| reason.map(|reason| QueuedApiRequest::Discarded { reason }))
         })
         .await
     }
@@ -285,8 +412,21 @@ impl TurnQueueStore for SqliteStorage {
         session_id: Uuid,
         agent_id: &str,
     ) -> Result<Option<DrainedTurnQueue>, StorageError> {
+        self.drain_queued_turn_inputs_before_shutdown(session_id, agent_id, None)
+            .await
+    }
+
+    async fn drain_queued_turn_inputs_before_shutdown(
+        &self,
+        session_id: Uuid,
+        agent_id: &str,
+        shutdown: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<DrainedTurnQueue>, StorageError> {
         let agent_id = agent_id.to_owned();
         self.with_conn(move |conn| {
+            if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Ok(None);
+            }
             let tx = conn.unchecked_transaction()?;
             let mut queued = {
                 let mut stmt = tx.prepare(&format!(
@@ -302,8 +442,12 @@ impl TurnQueueStore for SqliteStorage {
                 return Ok(None);
             };
             let thread_id = first.thread_id;
-            // A session has one active turn, including on a sibling thread.
-            let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM turns JOIN threads ON threads.id = turns.thread_id WHERE threads.session_id = ?1 AND turns.state IN ('pending', 'processing', 'awaiting_approval', 'delegating'))", params![session_id.to_string()], |row| row.get(0))?;
+            // A session runs one turn at a time, whichever thread it is on.
+            let live: bool = tx.query_row(
+                &format!("SELECT {}", crate::sqlite::turn::session_has_live_turn("?1")),
+                params![session_id.to_string()],
+                |row| row.get(0),
+            )?;
             if live { return Ok(None); }
             let group_len = queued.iter()
                 .take_while(|item| item.shares_turn_with(first))
@@ -313,8 +457,9 @@ impl TurnQueueStore for SqliteStorage {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
 
-            // The claim: the thread's one-live-turn index refuses a second
-            // live turn, in which case nothing here happened.
+            // The session was free above, inside this transaction; the
+            // thread's unique live-turn index still backs the insert, and a
+            // refusal there leaves nothing here done.
             let user_input = queued
                 .iter()
                 .map(|item| item.content.as_str())
@@ -431,6 +576,9 @@ impl TurnQueueStore for SqliteStorage {
             for item in &queued {
                 tx.execute("DELETE FROM turn_queue WHERE id = ?1", params![item.id.to_string()])?;
             }
+            if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Ok(None);
+            }
             tx.commit()?;
             Ok(Some(DrainedTurnQueue {
                 delivery_targets: attribution.delivery_targets.clone(),
@@ -468,6 +616,101 @@ impl TurnQueueStore for SqliteStorage {
         .await
     }
 
+    async fn restore_unadmitted_queue(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Option<crate::model::RestoredTurnQueue>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let id = turn_id.to_string();
+            let Some(session_id) = tx.query_row(
+                "SELECT h.session_id FROM threads h JOIN turns t ON t.thread_id = h.id
+                 WHERE t.id = ?1 AND t.state = 'pending'",
+                params![id], |row| parse_uuid(&row.get::<_, String>(0)?),
+            ).optional()? else { return Ok(None) };
+            let inputs = {
+                let mut stmt = tx.prepare(
+                    "SELECT a.seq, a.source, m.id, m.thread_id, m.content, m.attachments
+                     FROM turn_input_accounts a JOIN messages m ON m.id = a.message_id
+                     WHERE a.batch_turn_id = ?1 AND a.outcome = 'awaiting'
+                     ORDER BY a.seq",
+                )?;
+                stmt.query_map(params![id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?))
+                })?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut restored = Vec::new();
+            let mut removed_messages = Vec::new();
+            for (seq, source, message_id, thread, content, attachments) in inputs {
+                let source: crate::turn_input_account::QueuedInputSource = serde_json::from_str(&source)
+                    .map_err(|error| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error)))?;
+                let Some(queue) = source.queue else { continue };
+                let queued_id = source.queued_id.to_string();
+                tx.execute(
+                    &format!("INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
+                    params![
+                        queued_id, session_id.to_string(), thread, seq, source.origin.as_str(), content,
+                        attachments, queue.created_at.to_rfc3339(), source.schedule_run_id.map(|id| id.to_string()),
+                        source.attended, source.client_id.map(|id| id.to_string()),
+                        serde_json::to_string(&source.delivery_targets).map_err(json_write_error)?,
+                        queue.requested_model, queue.own_turn,
+                        queue.turn_options.as_ref().map(serde_json::to_string).transpose().map_err(json_write_error)?,
+                    ],
+                )?;
+                if let Some(run_id) = source.schedule_run_id {
+                    tx.execute(
+                        "UPDATE schedule_runs SET state = 'pending', turn_id = NULL, started_at = NULL
+                         WHERE id = ?1 AND turn_id = ?2 AND state = 'running'",
+                        params![run_id.to_string(), id],
+                    )?;
+                }
+                for channel in &source.channel_message_ids {
+                    tx.execute(
+                        "UPDATE channel_inbound_messages SET state = 'pending', turn_id = NULL, presented_at = NULL
+                         WHERE id = ?1 AND turn_id = ?2 AND state = 'presented'",
+                        params![channel.to_string(), id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO turn_queue_channel_messages (queued_id, message_id) VALUES (?1, ?2)",
+                        params![queued_id, channel.to_string()],
+                    )?;
+                }
+                tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+                tx.execute("UPDATE turn_input_accounts SET outcome = 'requeued' WHERE message_id = ?1", params![message_id])?;
+                let mut input = tx.query_row(&format!("SELECT {COLUMNS} FROM turn_queue WHERE id = ?1"),
+                    params![queued_id], row_to_queued)?;
+                input.channel_message_ids = source.channel_message_ids;
+                restored.push(input);
+                removed_messages.push(parse_uuid(&message_id)?);
+            }
+            if restored.is_empty() {
+                // A direct request has no queue row. Its initial turn field
+                // is provisional until a message passes admission.
+                tx.execute(
+                    "UPDATE turns SET user_input = NULL, inbound_audit = NULL WHERE id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM messages WHERE turn_id = ?1 AND role = 'user' AND transcript_only = 0)",
+                    params![id],
+                )?;
+                tx.commit()?;
+                return Ok(None);
+            }
+            if restored.iter().any(|input| input.reserved_turn_id() == Some(turn_id)) {
+                tx.execute("DELETE FROM turns WHERE id = ?1", params![id])?;
+            } else {
+                tx.execute(
+                    "UPDATE turns SET state = 'cancelled', completed_at = ?2,
+                     inbound_audit = NULL, user_input = (SELECT GROUP_CONCAT(content, char(10) || char(10)) FROM
+                        (SELECT content FROM messages WHERE turn_id = ?1 AND role = 'user' ORDER BY position))
+                     WHERE id = ?1",
+                    params![id, Utc::now().to_rfc3339()],
+                )?;
+            }
+            tx.commit()?;
+            Ok(Some(crate::model::RestoredTurnQueue { session_id, inputs: restored, removed_messages }))
+        }).await
+    }
+
     async fn turn_input_accounts(
         &self,
         batch_turn_id: Uuid,
@@ -492,6 +735,7 @@ impl TurnQueueStore for SqliteStorage {
                         "awaiting" => InputOutcome::AwaitingAdmission,
                         "admitted" => InputOutcome::Admitted,
                         "refused" => InputOutcome::Refused,
+                        "requeued" => InputOutcome::Requeued,
                         other => {
                             return Err(rusqlite::Error::FromSqlConversionFailure(
                                 3,
@@ -530,8 +774,8 @@ impl TurnQueueStore for SqliteStorage {
 mod tests {
     use super::*;
     use crate::fixtures::new_session;
-    use crate::model::{NewThread, NewTopic};
-    use crate::store::{SessionStore, ThreadStore, TopicStore};
+    use crate::model::{NewThread, NewTopic, QueuedMessageRefusal};
+    use crate::store::{MessageStore, SessionStore, ThreadStore, TopicStore, TurnStore};
 
     async fn session_and_thread() -> (SqliteStorage, Uuid, Uuid) {
         session_and_thread_in(SqliteStorage::in_memory().unwrap()).await
@@ -562,7 +806,7 @@ mod tests {
 
     fn queued(session_id: Uuid, thread_id: Uuid, content: &str) -> NewQueuedTurnInput {
         NewQueuedTurnInput {
-            unattended_only: false,
+            own_turn: false,
             requested_model: None,
             turn_options: None,
             delivery_targets: Vec::new(),
@@ -576,6 +820,146 @@ mod tests {
             schedule_run_id: None,
             channel_message_ids: Vec::new(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_during_the_queue_take_rolls_back_the_transaction() {
+        use rusqlite::functions::FunctionFlags;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (storage, session, thread) = session_and_thread().await;
+        let input = storage
+            .enqueue_turn_input(queued(session, thread, "hold for restart"))
+            .await
+            .unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        storage
+            .with_conn(move |conn| {
+                conn.create_scalar_function(
+                    "start_shutdown",
+                    0,
+                    FunctionFlags::SQLITE_UTF8,
+                    move |_| {
+                        flag.store(true, Ordering::Release);
+                        Ok(0)
+                    },
+                )?;
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER shutdown_on_take AFTER DELETE ON turn_queue
+                BEGIN SELECT start_shutdown(); END;",
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .drain_queued_turn_inputs_before_shutdown(session, "gateway", Some(&shutdown))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            shutdown.load(Ordering::Acquire),
+            "shutdown was raised inside the transaction"
+        );
+        assert_eq!(
+            storage.list_queued_turn_inputs(session).await.unwrap(),
+            [input]
+        );
+        assert!(
+            storage
+                .list_turns_by_thread(thread)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .list_messages_by_thread(thread)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_veto_notice_failure_rolls_back_the_ending_and_queue_account() {
+        let (storage, session, thread) = session_and_thread().await;
+        storage
+            .enqueue_turn_input(queued(session, thread, "private input"))
+            .await
+            .unwrap();
+        let batch = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_veto_notice BEFORE INSERT ON messages
+             WHEN NEW.origin = 'platform' BEGIN SELECT RAISE(ABORT, 'notice write failed'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .fail_inbound_veto(batch.turn.id, "blocked at intake")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            storage
+                .get_turn(batch.turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TurnState::Pending
+        );
+        assert_eq!(
+            storage.turn_input_accounts(batch.turn.id).await.unwrap()[0].outcome,
+            crate::turn_input_account::InputOutcome::AwaitingAdmission
+        );
+        assert_eq!(
+            storage.list_messages_by_thread(thread).await.unwrap()[0].id,
+            batch.messages[0].id
+        );
+        assert!(
+            storage
+                .refuse_queued_message(
+                    batch.messages[0].id,
+                    QueuedMessageRefusal::Discarded,
+                    "blocked at intake"
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(storage.list_turns_by_thread(thread).await.unwrap().len(), 1);
+
+        storage
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_veto_notice"))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            storage
+                .fail_inbound_veto(batch.turn.id, "blocked at intake")
+                .await
+                .unwrap();
+        }
+        let turn = storage.get_turn(batch.turn.id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Failed);
+        assert_eq!(turn.failure_message.as_deref(), Some("blocked at intake"));
+        let messages = storage.list_messages_by_thread(thread).await.unwrap();
+        let [notice] = messages.as_slice() else {
+            panic!("exactly one notice must replace the input")
+        };
+        assert_eq!(notice.content, crate::model::INBOUND_VETO_NOTICE);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -602,7 +986,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let split = storage
-            .refuse_queued_message(batch.messages[0].id, QueuedMessageRefusal::Discarded)
+            .refuse_queued_message(
+                batch.messages[0].id,
+                QueuedMessageRefusal::Discarded,
+                "vetoed",
+            )
             .await
             .unwrap()
             .unwrap();
@@ -734,6 +1122,7 @@ mod tests {
                 storage
                     .enqueue_delegation_continuation(
                         parent.id,
+                        "gateway restarted",
                         NewQueuedTurnInput {
                             channel_message_ids: vec![rows[0].id, invalid],
                             ..continuation.clone()
@@ -769,6 +1158,7 @@ mod tests {
             storage
                 .enqueue_delegation_continuation(
                     parent.id,
+                    "gateway restarted",
                     NewQueuedTurnInput {
                         schedule_run_id: Some(Uuid::new_v4()),
                         ..continuation.clone()
@@ -800,7 +1190,7 @@ mod tests {
         );
 
         let held = storage
-            .enqueue_delegation_continuation(parent.id, continuation.clone())
+            .enqueue_delegation_continuation(parent.id, "gateway restarted", continuation.clone())
             .await
             .unwrap();
         assert_eq!(held.channel_message_ids, vec![rows[0].id, rows[1].id]);
@@ -817,7 +1207,11 @@ mod tests {
         );
         assert!(
             storage
-                .enqueue_delegation_continuation(parent.id, continuation.clone())
+                .enqueue_delegation_continuation(
+                    parent.id,
+                    "gateway restarted",
+                    continuation.clone()
+                )
                 .await
                 .is_err()
         );
@@ -829,19 +1223,35 @@ mod tests {
                 .await
                 .is_err()
         );
+        // No live turn is registered while the continuation waits, so the
+        // other delegating parent is written as recovery would find it.
         let another_parent = storage
             .create_turn(NewTurn {
                 thread_id: thread,
                 agent_id: "gateway".into(),
-                state: TurnState::Delegating,
+                state: TurnState::Completed,
                 user_input: None,
                 parent_turn_id: None,
             })
             .await
             .unwrap();
+        let another_parent_id = another_parent.id.to_string();
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE turns SET state = 'delegating', completed_at = NULL WHERE id = ?1",
+                    params![another_parent_id],
+                )
+            })
+            .await
+            .unwrap();
         assert!(
             storage
-                .enqueue_delegation_continuation(another_parent.id, continuation)
+                .enqueue_delegation_continuation(
+                    another_parent.id,
+                    "gateway restarted",
+                    continuation
+                )
                 .await
                 .is_err()
         );
@@ -1163,12 +1573,15 @@ mod tests {
             let input = storage
                 .enqueue_turn_input(NewQueuedTurnInput {
                     attended: false,
-                    unattended_only: true,
+                    own_turn: true,
                     ..queued(session_id, thread_id, text)
                 })
                 .await
                 .unwrap();
-            assert!(storage.is_queued_api_turn(input.id).await.unwrap());
+            assert_eq!(
+                storage.queued_api_request(input.id).await.unwrap(),
+                Some(QueuedApiRequest::Waiting)
+            );
             api_ids.push(input.id);
         }
         storage
@@ -1185,13 +1598,19 @@ mod tests {
         assert_eq!(drained.inputs.len(), 1);
         assert_eq!(drained.inputs[0].content, "API request");
         assert_eq!(drained.turn.id, api_ids[0]);
-        assert!(!storage.is_queued_api_turn(api_ids[0]).await.unwrap());
-        assert!(storage.is_queued_api_turn(api_ids[1]).await.unwrap());
+        assert_eq!(storage.queued_api_request(api_ids[0]).await.unwrap(), None);
+        assert_eq!(
+            storage.queued_api_request(api_ids[1]).await.unwrap(),
+            Some(QueuedApiRequest::Waiting)
+        );
         let waiting = storage.list_queued_turn_inputs(session_id).await.unwrap();
         assert_eq!(waiting.len(), 2);
         assert_eq!(waiting[1].content, "Browser request");
         assert!(waiting[1].attended);
-        assert!(!storage.is_queued_api_turn(waiting[1].id).await.unwrap());
+        assert_eq!(
+            storage.queued_api_request(waiting[1].id).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1460,12 +1879,8 @@ mod tests {
         use crate::store::TurnStore;
 
         let (storage, session_id, thread_id) = session_and_thread().await;
-        storage
-            .enqueue_turn_input(queued(session_id, thread_id, "waiting"))
-            .await
-            .unwrap();
-        // A live turn holds the thread: the one-live-turn index refuses the
-        // drain's claim and the transaction rolls back whole.
+        // A live turn holds the session: the drain finds it and the
+        // transaction rolls back whole.
         storage
             .create_turn(NewTurn {
                 thread_id,
@@ -1474,6 +1889,10 @@ mod tests {
                 user_input: None,
                 parent_turn_id: None,
             })
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "waiting"))
             .await
             .unwrap();
         assert!(
@@ -1645,7 +2064,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_queued_message_leaves_its_neighbours_with_their_turn() {
         use crate::model::{MessageHistory, QueuedMessageRefusal};
-        use crate::store::{MessageStore, SessionStore, TurnStore};
+        use crate::store::{AuditStore, MessageStore, SessionStore, TurnStore};
 
         let (storage, session, thread) = session_and_thread().await;
         let image = serde_json::json!({ "kind": "image_url", "url": "ftp://example.test/a.png" });
@@ -1668,15 +2087,30 @@ mod tests {
         };
 
         let kept = storage
-            .refuse_queued_message(two.id, QueuedMessageRefusal::Kept)
+            .refuse_queued_message(two.id, QueuedMessageRefusal::Kept, "refused")
             .await
             .unwrap()
             .expect("a queued row awaiting admission is refused");
         let vetoed = storage
-            .refuse_queued_message(three.id, QueuedMessageRefusal::Discarded)
+            .refuse_queued_message(three.id, QueuedMessageRefusal::Discarded, "vetoed")
             .await
             .unwrap()
             .expect("a queued row awaiting admission is refused");
+        let audit = storage.list_audit_events_by_session(session).await.unwrap();
+        for (turn_id, reason) in [(kept, "refused"), (vetoed, "vetoed")] {
+            let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert_eq!(turn.state, TurnState::Failed);
+            assert_eq!(turn.failure_message.as_deref(), Some(reason));
+            assert!(
+                audit.iter().any(|event| {
+                    event.entity_kind == "turn"
+                        && event.entity_id == turn_id.to_string()
+                        && event.metadata["to_state"] == "failed"
+                        && event.metadata["reason"] == reason
+                }),
+                "{audit:?}"
+            );
+        }
 
         let rows = storage.list_messages_by_thread(thread).await.unwrap();
         let of = |turn_id: Uuid| {
@@ -1691,7 +2125,16 @@ mod tests {
             "the neighbour keeps its turn"
         );
         assert_eq!(of(kept), [two.id]);
-        assert!(of(vetoed).is_empty(), "a vetoed row is not kept");
+        let notice: Vec<_> = rows
+            .iter()
+            .filter(|message| message.turn_id == Some(vetoed))
+            .collect();
+        assert_eq!(notice.len(), 1, "the veto keeps exactly one notice");
+        assert_eq!(notice[0].content, crate::model::INBOUND_VETO_NOTICE);
+        assert!(
+            rows.iter().all(|message| message.id != three.id),
+            "the vetoed request is removed"
+        );
         let two_row = rows.iter().find(|message| message.id == two.id).unwrap();
         assert_eq!(two_row.history, MessageHistory::TranscriptOnly);
         assert!(
@@ -1735,7 +2178,7 @@ mod tests {
 
         assert_eq!(
             storage
-                .refuse_queued_message(two.id, QueuedMessageRefusal::Kept)
+                .refuse_queued_message(two.id, QueuedMessageRefusal::Kept, "refused")
                 .await
                 .unwrap(),
             None,
@@ -1757,6 +2200,144 @@ mod tests {
         assert_eq!(
             (latest.id, latest.state),
             (drained.turn.id, TurnState::Completed)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_turn_of_its_own_is_registered_while_messages_wait() {
+        use crate::model::NewTurn;
+        use crate::store::TurnStore;
+
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        let sibling = ThreadStore::create(
+            &storage,
+            NewThread {
+                session_id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "asked first"))
+            .await
+            .unwrap();
+        let direct = |thread_id| NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Pending,
+            user_input: Some("asked second".into()),
+            parent_turn_id: None,
+        };
+        for thread in [thread_id, sibling.id] {
+            assert!(matches!(
+                storage.create_turn(direct(thread)).await,
+                Err(StorageError::ConstraintViolation(_))
+            ));
+        }
+
+        let drained = storage
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .expect("the waiting message drains first");
+        assert_eq!(drained.turn.user_input.as_deref(), Some("asked first"));
+        storage
+            .update_turn_state(drained.turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        storage.create_turn(direct(sibling.id)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_api_request_deleted_with_its_conversation_says_so() {
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        let api = storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                own_turn: true,
+                attended: false,
+                ..queued(session_id, thread_id, "from the API")
+            })
+            .await
+            .unwrap();
+        let person = storage
+            .enqueue_turn_input(queued(session_id, thread_id, "from the browser"))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.queued_api_request(api.id).await.unwrap(),
+            Some(QueuedApiRequest::Waiting)
+        );
+
+        assert!(storage.delete_session(session_id).await.unwrap());
+
+        assert_eq!(
+            storage.queued_api_request(api.id).await.unwrap(),
+            Some(QueuedApiRequest::Discarded {
+                reason: "The conversation was deleted before this request ran.".into()
+            })
+        );
+        assert_eq!(storage.queued_api_request(person.id).await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_api_request_deleted_with_its_topic_says_so() {
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        let topic_id = storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .topic_id;
+        let api = storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                own_turn: true,
+                attended: false,
+                ..queued(session_id, thread_id, "from the API")
+            })
+            .await
+            .unwrap();
+
+        assert!(TopicStore::delete(&storage, topic_id).await.unwrap());
+
+        assert!(matches!(
+            storage.queued_api_request(api.id).await.unwrap(),
+            Some(QueuedApiRequest::Discarded { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn input_a_turn_never_reached_is_accounted_unadmitted_and_kept() {
+        use crate::model::QueuedInputAdmission;
+        use crate::store::MessageStore;
+        use crate::turn_input_account::InputOutcome;
+
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "cut off"))
+            .await
+            .unwrap();
+        let drained = storage
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+
+        storage
+            .settle_queued_input(drained.turn.id, QueuedInputAdmission::Unreached)
+            .await
+            .unwrap();
+
+        let accounts = storage.turn_input_accounts(drained.turn.id).await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].outcome, InputOutcome::Refused);
+        let messages = storage.list_messages_by_thread(thread_id).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, drained.messages[0].id);
+        assert_eq!(messages[0].content, "cut off");
+        assert_eq!(
+            messages[0].history,
+            crate::model::MessageHistory::TranscriptOnly
         );
     }
 }

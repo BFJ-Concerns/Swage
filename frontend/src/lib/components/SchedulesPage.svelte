@@ -1,0 +1,916 @@
+<!--
+  Schedules: work an agent starts on a timetable. One place to make a
+  schedule, change it, pause it, run it now, delete it and read what its
+  runs did.
+-->
+<script lang="ts">
+  import { onMount } from "svelte";
+  import "./settings/controls.css";
+  import Icon from "./Icon.svelte";
+  import StatusBadge from "./StatusBadge.svelte";
+  import { createSchedule } from "../api/workflows";
+  import {
+    deleteSchedule,
+    fetchScheduleRuns,
+    listSchedules,
+    pauseSchedule,
+    resumeSchedule,
+    triggerSchedule,
+    updateSchedule,
+  } from "../api/operator";
+  import { listEffectiveAgentDefinitions } from "../api/agent-definitions";
+  import { listRecentSessions } from "../api/sessions";
+  import type { WorkSurfaceChannel } from "../api/work-surface";
+  import { watchGatewaySignals } from "../gateway-signal-updates";
+  import { messagePreview } from "../message-preview";
+  import { originLabel } from "../session-origin-label";
+  import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
+  import { conversationPath } from "../router";
+  import {
+    INTERVAL_UNITS,
+    intervalParts,
+    intervalText,
+    momentWords,
+    runOutcomeWords,
+    runRegister,
+    runStateWords,
+    runTriggerWords,
+    scheduleRegister,
+    scheduleStatusWords,
+    whenWords,
+    type IntervalUnit,
+  } from "../schedule-words";
+  import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
+  import type { GateConfig } from "../protocol/GateConfig";
+  import type { RecentSession } from "../protocol/RecentSession";
+  import type { Schedule } from "../protocol/Schedule";
+  import type { ScheduleRun } from "../protocol/ScheduleRun";
+  import type { ScheduleSpec } from "../protocol/ScheduleSpec";
+  import type { SessionPolicy } from "../protocol/SessionPolicy";
+  import type { ServerEvent, Topic } from "../types";
+
+  interface Props {
+    /** The topic a new schedule's sessions start in unless another is chosen; null for none. */
+    topicId: string | null;
+    topics?: Topic[];
+    onNavigate?: (path: string) => void;
+    channelFactory?: () => WorkSurfaceChannel;
+  }
+
+  let { topicId, topics = [], onNavigate, channelFactory }: Props = $props();
+
+  // ---- The schedules and their runs -----------------------------------------
+
+  let schedules = $state<Schedule[]>([]);
+  let loaded = $state(false);
+  // Newest run first, for each schedule whose runs have been read.
+  let runsById = $state<Record<string, ScheduleRun[]>>({});
+  let openRunsId = $state<string | null>(null);
+  let confirmingDeleteId = $state<string | null>(null);
+  let busyId = $state<string | null>(null);
+  let error = $state<string | null>(null);
+  let notice = $state<string | null>(null);
+
+  function reasonFrom(err: unknown, fallback: string): string {
+    return err instanceof Error ? err.message : fallback;
+  }
+
+  async function readRuns(ids: string[]): Promise<void> {
+    const histories = await Promise.all(
+      ids.map(async (id) => [id, (await fetchScheduleRuns(id)).runs.toReversed()] as const),
+    );
+    runsById = { ...runsById, ...Object.fromEntries(histories) };
+  }
+
+  // A one-off schedule whose moment has passed reports its run in place of
+  // its status, so those runs are read with the list; the rest are read when
+  // their history is opened.
+  async function loadSchedules(): Promise<void> {
+    try {
+      schedules = (await listSchedules()).schedules;
+      const shown = schedules
+        .filter((schedule) => passedOneShot(schedule) || schedule.id === openRunsId)
+        .map((schedule) => schedule.id);
+      await readRuns(shown);
+    } catch (err) {
+      error = reasonFrom(err, "The schedules could not be read.");
+    } finally {
+      loaded = true;
+    }
+  }
+
+  // A schedule fires on the gateway's clock, not from this page, so the
+  // list is read again when the gateway says a session or a run began or ended.
+  const SCHEDULE_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["session_updated", "workflow_run_updated", "lagged"]);
+
+  onMount(() => {
+    void loadSchedules();
+    return watchGatewaySignals(SCHEDULE_SIGNALS, loadSchedules, channelFactory);
+  });
+
+  function latestRun(schedule: Schedule): ScheduleRun | undefined {
+    return passedOneShot(schedule) ? runsById[schedule.id]?.[0] : undefined;
+  }
+
+  // A run with no outcome yet is read again until it has one. A failed read
+  // is tried again on the same beat.
+  let refreshFailures = $state(0);
+  $effect(() => {
+    void refreshFailures;
+    const watched = schedules
+      .filter((schedule) => runUnsettled(runsById[schedule.id]?.[0]) || busyId === schedule.id)
+      .map((schedule) => schedule.id);
+    if (watched.length === 0) return;
+    const timer = setTimeout(async () => {
+      try {
+        await readRuns(watched);
+      } catch (err) {
+        error = reasonFrom(err, "The runs could not be read.");
+        refreshFailures += 1;
+      }
+    }, UNSETTLED_RUN_REFRESH_MS);
+    return () => clearTimeout(timer);
+  });
+
+  async function act(schedule: Schedule, task: () => Promise<string | null>): Promise<void> {
+    error = null;
+    notice = null;
+    busyId = schedule.id;
+    try {
+      notice = await task();
+      await loadSchedules();
+    } catch (err) {
+      error = reasonFrom(err, "That did not go through.");
+    } finally {
+      busyId = null;
+    }
+  }
+
+  function runNow(schedule: Schedule): Promise<void> {
+    return act(schedule, async () => {
+      const { run } = await triggerSchedule(schedule.id);
+      openRunsId = schedule.id;
+      return `Run started: ${runStateWords(run).toLowerCase()}.`;
+    });
+  }
+
+  function setPaused(schedule: Schedule, paused: boolean): Promise<void> {
+    return act(schedule, async () => {
+      await (paused ? pauseSchedule(schedule.id) : resumeSchedule(schedule.id));
+      return null;
+    });
+  }
+
+  function remove(schedule: Schedule): Promise<void> {
+    return act(schedule, async () => {
+      await deleteSchedule(schedule.id);
+      confirmingDeleteId = null;
+      if (editing?.id === schedule.id) closeForm();
+      return "Schedule deleted.";
+    });
+  }
+
+  async function toggleRuns(schedule: Schedule): Promise<void> {
+    if (openRunsId === schedule.id) {
+      openRunsId = null;
+      return;
+    }
+    openRunsId = schedule.id;
+    try {
+      await readRuns([schedule.id]);
+    } catch (err) {
+      error = reasonFrom(err, "The runs could not be read.");
+    }
+  }
+
+  // ---- Words for a schedule ---------------------------------------------------
+
+  let agents = $state<EffectiveAgentDefinitionResponse[]>([]);
+
+  function topicName(id: string | null | undefined): string {
+    if (!id) return "no topic";
+    return topics.find((topic) => topic.id === id)?.name ?? "a topic that no longer exists";
+  }
+
+  function agentName(id: string): string {
+    return agents.find((agent) => agent.id === id)?.display_name ?? id;
+  }
+
+  function whereWords(session: SessionPolicy): string {
+    return session.policy === "fresh"
+      ? `A new session each time, in ${topicName(session.topic_id)}, as ${agentName(session.agent_id)}`
+      : "Continues a session";
+  }
+
+  function gateWords(gate: GateConfig): string {
+    const files = gate.observations?.length ?? 0;
+    return `Checked first by ${gate.model}${files > 0 ? `, which reads ${files} file${files === 1 ? "" : "s"}` : ""}`;
+  }
+
+  function follow(event: MouseEvent): void {
+    if (!onNavigate || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    const path = (event.currentTarget as HTMLAnchorElement).getAttribute("href");
+    if (path) {
+      event.preventDefault();
+      onNavigate(path);
+    }
+  }
+
+  // ---- The form: a new schedule, or changes to one ---------------------------
+
+  let formOpen = $state(false);
+  // The schedule being changed; null while the form makes a new one.
+  let editing = $state<Schedule | null>(null);
+  let saving = $state(false);
+  let formError = $state<string | null>(null);
+  let formElement: HTMLFormElement | undefined = $state();
+
+  let message = $state("");
+  let kind = $state<ScheduleSpec["kind"]>("interval");
+  let everyCount = $state(1);
+  let everyUnit = $state<IntervalUnit>("hour");
+  let cron = $state("0 0 9 * * *");
+  let at = $state("");
+  let policy = $state<SessionPolicy["policy"]>("fresh");
+  let formTopicId = $state("");
+  let agentId = $state("");
+  let continuedSessionId = $state("");
+  let gateEnabled = $state(false);
+  let gateModel = $state("");
+  let gateCriteria = $state("");
+  // One workspace-relative path to a line: what the check reads before deciding.
+  let gateFiles = $state("");
+
+  let sessions = $state<RecentSession[]>([]);
+  let sessionsError = $state<string | null>(null);
+
+  const builtinAgent = $derived(agents.find((agent) => agent.is_builtin));
+  const offeredAgents = $derived(agents.filter((agent) => agent.is_builtin || agent.selectable));
+
+  // The agents a new session in the chosen topic may run as. The list also
+  // names the agents of the schedules already made.
+  $effect(() => {
+    const scope = formOpen && !editing ? formTopicId || null : null;
+    let current = true;
+    listEffectiveAgentDefinitions(scope)
+      .then((definitions) => {
+        if (current) agents = definitions;
+      })
+      .catch((err: unknown) => {
+        if (current) formError = reasonFrom(err, "The agents could not be read.");
+      });
+    return () => {
+      current = false;
+    };
+  });
+
+  $effect(() => {
+    if (!formOpen || policy !== "continuation" || sessions.length > 0) return;
+    listRecentSessions(null)
+      .then((entries) => {
+        // Every session the list can open, automated ones under the thing they hang beneath.
+        sessions = entries.flatMap((entry) => [
+          ...(entry.source.kind === "conversation" ? [entry.source.session] : []),
+          ...entry.automated,
+        ]);
+        sessionsError = null;
+      })
+      .catch((err: unknown) => {
+        sessionsError = reasonFrom(err, "The sessions could not be read.");
+      });
+  });
+
+  function sessionName(session: RecentSession): string {
+    const direct = session.origin.kind === "direct";
+    const words = session.opening_message ?? session.message_preview;
+    const said = words ? messagePreview(words) : direct ? "New session" : null;
+    return [direct ? null : originLabel(session), said, session.topic_name].filter(Boolean).join(" · ");
+  }
+
+  // A datetime-local input reads and gives local time with no zone.
+  function localInputValue(iso: string): string {
+    const date = new Date(iso);
+    const two = (part: number) => String(part).padStart(2, "0");
+    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}`;
+  }
+
+  function fillGate(gate: GateConfig | null | undefined): void {
+    gateEnabled = Boolean(gate);
+    gateModel = gate?.model ?? "";
+    gateCriteria = gate?.criteria ?? "";
+    gateFiles = (gate?.observations ?? []).map((observation) => observation.path).join("\n");
+  }
+
+  function openForm(schedule: Schedule | null): void {
+    editing = schedule;
+    formError = null;
+    message = schedule?.message ?? "";
+    fillGate(schedule?.gate);
+    if (schedule) {
+      const spec = schedule.spec;
+      kind = spec.kind;
+      if (spec.kind === "interval") {
+        const parts = intervalParts(spec.every);
+        everyCount = parts?.count ?? 1;
+        everyUnit = parts?.unit ?? "hour";
+      } else if (spec.kind === "cron") {
+        cron = spec.cron;
+      } else {
+        at = localInputValue(spec.at);
+      }
+    } else {
+      policy = "fresh";
+      formTopicId = topicId ?? "";
+      agentId = "";
+    }
+    formOpen = true;
+    // The form opens above the list, which may be scrolled out of sight.
+    queueMicrotask(() => {
+      formElement?.scrollIntoView({ block: "nearest" });
+      formElement?.querySelector<HTMLTextAreaElement>("#schedule-message")?.focus();
+    });
+  }
+
+  function closeForm(): void {
+    formOpen = false;
+    editing = null;
+    formError = null;
+  }
+
+  function specFromForm(): ScheduleSpec {
+    if (kind === "interval") {
+      if (!Number.isInteger(everyCount) || everyCount < 1) {
+        throw new Error("Say how often as a whole number of one or more.");
+      }
+      return { kind: "interval", every: intervalText(everyCount, everyUnit) };
+    }
+    if (kind === "cron") {
+      if (!cron.trim()) throw new Error("Write the cron expression that says when.");
+      return { kind: "cron", cron: cron.trim() };
+    }
+    if (!at) throw new Error("Choose the date and time to run at.");
+    return { kind: "one_shot", at: new Date(at).toISOString() };
+  }
+
+  function sessionFromForm(): SessionPolicy {
+    if (policy === "continuation") {
+      if (!continuedSessionId) throw new Error("Choose the session to continue.");
+      return { policy: "continuation", session_id: continuedSessionId };
+    }
+    const agent = agentId || builtinAgent?.id;
+    if (!agent) throw new Error("Choose the agent to run as.");
+    return formTopicId
+      ? { policy: "fresh", topic_id: formTopicId, agent_id: agent }
+      : { policy: "fresh", agent_id: agent };
+  }
+
+  function gateFromForm(): GateConfig | null {
+    if (!gateEnabled) return null;
+    if (!gateModel.trim()) throw new Error("Name the model that makes the check, or switch the check off.");
+    return {
+      model: gateModel.trim(),
+      criteria: gateCriteria.trim() || null,
+      observations: gateFiles
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((path) => ({ kind: "file" as const, path })),
+    };
+  }
+
+  async function save(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    formError = null;
+    notice = null;
+    const instruction = message.trim();
+    if (!instruction) {
+      formError = "Write what the agent is asked to do.";
+      return;
+    }
+
+    let spec: ScheduleSpec;
+    let gate: GateConfig | null;
+    let session: SessionPolicy | null = null;
+    try {
+      spec = specFromForm();
+      gate = gateFromForm();
+      if (!editing) session = sessionFromForm();
+    } catch (err) {
+      formError = reasonFrom(err, "The schedule is not complete.");
+      return;
+    }
+
+    saving = true;
+    try {
+      if (editing) {
+        await updateSchedule(editing.id, {
+          message: instruction,
+          spec,
+          gate: gate ? { action: "set", ...gate } : editing.gate ? { action: "clear" } : undefined,
+        });
+        notice = "Schedule changed.";
+      } else {
+        const created = await createSchedule({ message: instruction, spec, session: session!, routing: null, gate });
+        notice = created.next_run_at
+          ? `Schedule made. It first runs ${momentWords(created.next_run_at)}.`
+          : "Schedule made.";
+      }
+      closeForm();
+      await loadSchedules();
+    } catch (err) {
+      formError = reasonFrom(err, "The schedule could not be saved.");
+    } finally {
+      saving = false;
+    }
+  }
+</script>
+
+<div class="page-column schedules-page">
+  <header class="page-head">
+    <div>
+      <h1>Schedules</h1>
+      <p>Work an agent starts by itself: every so often, at set times, or once at a moment you choose.</p>
+    </div>
+    {#if !formOpen}
+      <button type="button" class="btn primary reactive" onclick={() => openForm(null)}>
+        <Icon name="plus" /><span>New schedule</span>
+      </button>
+    {/if}
+  </header>
+
+  {#if error}
+    <p class="notice error" role="alert"><span>{error}</span></p>
+  {/if}
+  {#if notice}
+    <p class="notice success" role="status"><span>{notice}</span></p>
+  {/if}
+
+  {#if formOpen}
+    <form class="settings-group schedule-form" bind:this={formElement} onsubmit={save} aria-labelledby="schedule-form-title">
+      <div class="settings-group-head">
+        <h2 id="schedule-form-title">{editing ? "Change this schedule" : "New schedule"}</h2>
+      </div>
+
+      <div class="setting">
+        <label class="setting-text" for="schedule-message">
+          Instruction
+          <small>What the agent is asked to do each time it runs.</small>
+        </label>
+        <div class="setting-control">
+          <textarea id="schedule-message" class="input" rows="3" bind:value={message} placeholder="Read the inbox folder and summarise anything new."></textarea>
+        </div>
+      </div>
+
+      <div class="setting">
+        <span class="setting-text" id="schedule-when">
+          When
+          <small>A schedule starts running as soon as it is saved.</small>
+        </span>
+        <div class="setting-control stack">
+          <div class="segmented" role="group" aria-labelledby="schedule-when">
+            <button type="button" aria-pressed={kind === "interval"} onclick={() => (kind = "interval")}>Every so often</button>
+            <button type="button" aria-pressed={kind === "cron"} onclick={() => (kind = "cron")}>At set times</button>
+            <button type="button" aria-pressed={kind === "one_shot"} onclick={() => (kind = "one_shot")}>Once</button>
+          </div>
+          {#if kind === "interval"}
+            <div class="every">
+              <label for="schedule-every-count">Every</label>
+              <input id="schedule-every-count" class="input count" type="number" min="1" step="1" bind:value={everyCount} />
+              <select class="input" aria-label="Unit of time" bind:value={everyUnit}>
+                {#each INTERVAL_UNITS as unit (unit)}
+                  <option value={unit}>{everyCount === 1 ? unit : `${unit}s`}</option>
+                {/each}
+              </select>
+            </div>
+          {:else if kind === "cron"}
+            <input class="input mono" aria-label="Cron expression" bind:value={cron} spellcheck="false" />
+            <p class="setting-note">
+              A cron expression that starts with seconds: second, minute, hour, day of the month, month, day of the week.
+              <code>0 0 9 * * *</code> is nine o’clock every morning, and <code>0 30 17 * * Mon-Fri</code> is half past five on weekdays.
+            </p>
+          {:else}
+            <input class="input moment" type="datetime-local" aria-label="Date and time" bind:value={at} />
+          {/if}
+        </div>
+      </div>
+
+      {#if editing}
+        <div class="setting">
+          <span class="setting-text">
+            Where it runs
+            <small>Fixed when a schedule is made. To run somewhere else, make a new schedule.</small>
+          </span>
+          <div class="setting-control"><p class="fixed">{whereWords(editing.session)}</p></div>
+        </div>
+      {:else}
+        <div class="setting">
+          <span class="setting-text" id="schedule-where">
+            Where it runs
+            <small>A new session keeps each run apart. Continuing a session lets every run see the ones before it.</small>
+          </span>
+          <div class="setting-control stack">
+            <div class="segmented" role="group" aria-labelledby="schedule-where">
+              <button type="button" aria-pressed={policy === "fresh"} onclick={() => (policy = "fresh")}>A new session each time</button>
+              <button type="button" aria-pressed={policy === "continuation"} onclick={() => (policy = "continuation")}>Continue a session</button>
+            </div>
+            {#if policy === "fresh"}
+              <div class="pair">
+                <label>
+                  <span>Topic</span>
+                  <select class="input" bind:value={formTopicId}>
+                    <option value="">No topic</option>
+                    {#each topics as topic (topic.id)}
+                      <option value={topic.id}>{topic.name}</option>
+                    {/each}
+                  </select>
+                </label>
+                <label>
+                  <span>Agent</span>
+                  <select class="input" bind:value={agentId}>
+                    <option value="">{builtinAgent?.display_name ?? "The default agent"}</option>
+                    {#each offeredAgents.filter((agent) => !agent.is_builtin) as agent (agent.id)}
+                      <option value={agent.id}>{agent.display_name}</option>
+                    {/each}
+                  </select>
+                </label>
+              </div>
+            {:else if sessionsError}
+              <p class="setting-error" role="alert">{sessionsError}</p>
+            {:else}
+              <select class="input" aria-label="Session to continue" bind:value={continuedSessionId}>
+                <option value="">Choose a session</option>
+                {#each sessions as session (session.id)}
+                  <option value={session.id}>{sessionName(session)}</option>
+                {/each}
+              </select>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
+      <div class="setting">
+        <span class="setting-text" id="schedule-check">
+          Check first
+          <small>Before each run a small model decides whether there is anything to do. A run it turns down is recorded as skipped and costs almost nothing.</small>
+        </span>
+        <div class="setting-control stack">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={gateEnabled}
+            aria-labelledby="schedule-check"
+            onclick={() => (gateEnabled = !gateEnabled)}
+          ></button>
+          {#if gateEnabled}
+            <label class="under">
+              <span>Model</span>
+              <input class="input" bind:value={gateModel} placeholder="A model id or alias" spellcheck="false" />
+            </label>
+            <label class="under">
+              <span>Run when</span>
+              <textarea class="input" rows="2" bind:value={gateCriteria} placeholder="There is something new to act on."></textarea>
+            </label>
+            <label class="under">
+              <span>Files it reads before deciding</span>
+              <textarea class="input mono" rows="2" bind:value={gateFiles} placeholder="inbox/todo.txt" spellcheck="false"></textarea>
+              <small>One path to a line, from the top of the workspace.</small>
+            </label>
+          {/if}
+        </div>
+      </div>
+
+      {#if formError}
+        <p class="notice error" role="alert"><span>{formError}</span></p>
+      {/if}
+      <div class="form-actions">
+        <button type="submit" class="btn primary reactive" disabled={saving}>
+          {saving ? "Saving…" : editing ? "Save changes" : "Make the schedule"}
+        </button>
+        <button type="button" class="btn quiet" onclick={closeForm} disabled={saving}>Cancel</button>
+      </div>
+    </form>
+  {/if}
+
+  {#if !loaded}
+    <p class="state" aria-live="polite">Reading the schedules…</p>
+  {:else if schedules.length === 0 && !error}
+    <div class="state">
+      <p class="state-title">Nothing is scheduled</p>
+      <p>A schedule gives an agent an instruction to carry out on a timetable. An agent can also make one for you when you ask it to do something later.</p>
+    </div>
+  {:else}
+    <ul class="ruled-list schedules" aria-label="Schedules">
+      {#each schedules as schedule (schedule.id)}
+        {@const reported = latestRun(schedule)}
+        {@const oneOff = passedOneShot(schedule)}
+        {@const busy = busyId === schedule.id}
+        {@const runs = runsById[schedule.id] ?? []}
+        <li class="schedule">
+          <div class="schedule-top">
+            <p class="instruction">{schedule.message}</p>
+            <StatusBadge
+              register={reported ? runRegister(reported) : scheduleRegister(schedule)}
+              label={reported ? runStateWords(reported) : scheduleStatusWords(schedule)}
+            />
+          </div>
+
+          <dl class="schedule-facts">
+            <div><dt>When</dt><dd>{whenWords(schedule.spec)}</dd></div>
+            <div>
+              <dt>Where</dt>
+              <dd>
+                {#if schedule.session.policy === "continuation"}
+                  <a href={conversationPath(schedule.session.session_id)} onclick={follow}>Continues a session</a>
+                {:else}
+                  {whereWords(schedule.session)}
+                {/if}
+              </dd>
+            </div>
+            {#if schedule.gate}
+              <div><dt>Check</dt><dd>{gateWords(schedule.gate)}</dd></div>
+            {/if}
+            {#if schedule.status === "active" && schedule.next_run_at}
+              <div><dt>Next run</dt><dd>{momentWords(schedule.next_run_at)}</dd></div>
+            {/if}
+            {#if schedule.last_run_at}
+              <div><dt>Last run</dt><dd>{momentWords(schedule.last_run_at)}</dd></div>
+            {/if}
+            <div>
+              <dt>Made by</dt>
+              <dd>{schedule.creator.kind === "agent" ? `the agent ${agentName(schedule.creator.agent_id)}` : "you"}</dd>
+            </div>
+          </dl>
+
+          {#each schedule.gate_warnings ?? [] as warning (warning.kind)}
+            <p class="notice warning" role="note"><span>{warning.message}</span></p>
+          {/each}
+
+          <div class="schedule-actions">
+            <button type="button" class="btn small" onclick={() => runNow(schedule)} disabled={busy}>
+              <Icon name="play" /><span>{oneOff ? "Run again" : "Run now"}</span>
+            </button>
+            {#if !oneOff && schedule.status !== "completed"}
+              {#if schedule.status === "active"}
+                <button type="button" class="btn small" onclick={() => setPaused(schedule, true)} disabled={busy}>
+                  <Icon name="pause" /><span>Pause</span>
+                </button>
+              {:else}
+                <button type="button" class="btn small" onclick={() => setPaused(schedule, false)} disabled={busy}>
+                  <Icon name="play" /><span>Resume</span>
+                </button>
+              {/if}
+            {/if}
+            <button type="button" class="btn small" onclick={() => openForm(schedule)} disabled={busy}>
+              <Icon name="edit" /><span>Change</span>
+            </button>
+            <button type="button" class="text-btn" aria-expanded={openRunsId === schedule.id} onclick={() => toggleRuns(schedule)}>
+              {openRunsId === schedule.id ? "Hide its runs" : "Show its runs"}
+            </button>
+            <span class="push"></span>
+            {#if confirmingDeleteId === schedule.id}
+              <span class="confirm" role="group" aria-label="Delete this schedule">
+                <span>Delete it and the record of its runs?</span>
+                <button type="button" class="btn small danger" onclick={() => remove(schedule)} disabled={busy}>Delete</button>
+                <button type="button" class="btn small quiet" onclick={() => (confirmingDeleteId = null)}>Keep</button>
+              </span>
+            {:else}
+              <button type="button" class="text-btn" onclick={() => (confirmingDeleteId = schedule.id)} disabled={busy}>Delete</button>
+            {/if}
+          </div>
+
+          {#if openRunsId === schedule.id}
+            <ol class="runs" aria-label={`Runs of “${schedule.message}”, newest first`}>
+              {#each runs as run (run.id)}
+                {@const outcome = runOutcomeWords(run)}
+                <li class="run">
+                  <div class="run-head">
+                    <StatusBadge register={runRegister(run)} label={runStateWords(run)} />
+                    <time datetime={run.created_at}>{momentWords(run.created_at)}</time>
+                    <span>{runTriggerWords(run)}</span>
+                    {#if run.session_id}
+                      <a href={conversationPath(run.session_id)} onclick={follow}>Open its session</a>
+                    {/if}
+                  </div>
+                  {#if outcome}
+                    <p class="run-outcome" class:failed={run.state === "failed"}>{outcome}</p>
+                  {/if}
+                  {#if run.gate && run.state !== "skipped"}
+                    <p class="run-check">The check let it run: {run.gate.reasoning}</p>
+                  {/if}
+                </li>
+              {:else}
+                <li class="run none">It has not run yet.</li>
+              {/each}
+            </ol>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+</div>
+
+<style>
+  .schedule-form {
+    padding-bottom: var(--space-6);
+    border-bottom: var(--border);
+  }
+
+  textarea.input {
+    width: 100%;
+    max-width: 38rem;
+    resize: vertical;
+  }
+
+  .every {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .count {
+    width: 5.5rem;
+  }
+
+  .moment {
+    width: fit-content;
+  }
+
+  .input.mono {
+    max-width: 24rem;
+  }
+
+  .setting-note code {
+    font-family: var(--font-mono);
+    color: var(--ink-soft);
+  }
+
+  .pair {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+  }
+
+  .pair label,
+  .under {
+    display: grid;
+    gap: var(--space-1);
+    min-width: 12rem;
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+  }
+
+  .under .input:not(textarea) {
+    max-width: 24rem;
+  }
+
+  .under small {
+    color: var(--ink-mute);
+  }
+
+  .fixed {
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .form-actions {
+    display: flex;
+    gap: var(--space-2);
+    padding-top: var(--space-4);
+  }
+
+  .state {
+    padding: var(--space-6) 0;
+    max-width: var(--measure);
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
+  }
+
+  .state-title {
+    padding-bottom: var(--space-1);
+    color: var(--ink);
+    font-size: var(--font-title-3);
+    font-weight: 600;
+  }
+
+  .schedules {
+    margin-top: var(--space-5);
+  }
+
+  .schedule {
+    display: grid;
+    gap: var(--space-3);
+    padding: var(--space-4) 0;
+  }
+
+  .schedule-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-4);
+  }
+
+  .instruction {
+    max-width: var(--measure);
+    color: var(--ink);
+    font-size: var(--font-body-md);
+    font-weight: 500;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .schedule-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-5);
+    font-size: var(--font-body-sm);
+  }
+
+  .schedule-facts div {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .schedule-facts dt {
+    color: var(--ink-mute);
+  }
+
+  .schedule-facts dd {
+    color: var(--ink-soft);
+  }
+
+  a {
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+  }
+
+  .schedule-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .push {
+    flex: 1;
+  }
+
+  .confirm {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .runs {
+    list-style: none;
+    margin-left: var(--space-2);
+    padding-left: var(--space-4);
+    border-left: var(--border);
+  }
+
+  .run {
+    display: grid;
+    gap: var(--space-1);
+    padding: var(--space-2) 0;
+    font-size: var(--font-body-sm);
+  }
+
+  .run + .run {
+    border-top: var(--rule);
+  }
+
+  .run.none {
+    color: var(--ink-mute);
+  }
+
+  .run-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-3);
+    color: var(--ink-mute);
+  }
+
+  .run-outcome {
+    max-width: var(--measure);
+    color: var(--ink-soft);
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .run-outcome.failed {
+    color: var(--error);
+  }
+
+  .run-check {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+</style>

@@ -91,7 +91,7 @@ pub(super) fn workflow_test_state() -> (AppState, Arc<SqliteStorage>) {
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::new(crate::test_support::MockProvider::new(vec![])),
-        swage_config::ResolvedConfig::default(),
+        workflow_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -290,7 +290,7 @@ pub(super) async fn event_gate_fixture<P: swage_provider::LlmProvider + 'static>
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         provider,
-        swage_config::ResolvedConfig::default(),
+        workflow_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -478,7 +478,7 @@ pub(super) async fn answer_open_hold(state: &AppState, hold_id: Uuid) {
 }
 
 pub(super) fn fallback_test_config() -> swage_config::ResolvedConfig {
-    let mut config = swage_config::ResolvedConfig::default();
+    let mut config = workflow_test_config();
     config.providers.entries.insert(
         "primary-route".into(),
         swage_config::ProviderEndpointConfig {
@@ -636,7 +636,7 @@ pub(super) fn scripted_state(
         Arc::clone(storage) as Arc<dyn Storage>,
         Arc::clone(storage) as Arc<dyn TopicStore>,
         Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
-        swage_config::ResolvedConfig::default(),
+        workflow_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -793,12 +793,12 @@ pub(super) async fn stored_worker_liveness(
     serde_json::from_value(metadata.get("liveness")?.clone()).expect("stored worker liveness shape")
 }
 
-// Worker fixtures use the test-harness sandbox path, independent of the
-// product's sandbox default and its degradation audit.
-pub(super) fn workflow_worker_test_config() -> swage_config::ResolvedConfig {
-    let mut config = swage_config::ResolvedConfig::default();
-    config.sandbox.enabled = true;
-    config
+/// The posture every shared workflow builder starts from: its workers'
+/// turns run under the Workspace preset in the sandbox (the test harness's
+/// sandbox path), with every permission checked, no fallback to running
+/// unsandboxed, and no tool requiring a call approval.
+pub(super) fn workflow_test_config() -> swage_config::ResolvedConfig {
+    crate::fixtures::sandboxed_config_with_approvals(vec![])
 }
 
 /// Completion is event/state driven; this bound only diagnoses a hung journey.
@@ -991,7 +991,7 @@ pub(super) async fn worker_call_record_fixture(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         provider as Arc<dyn swage_provider::LlmProvider>,
-        swage_config::ResolvedConfig::default(),
+        workflow_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -1063,6 +1063,39 @@ pub(super) fn attempt_on_turn(
     }
 }
 
+/// A worker turn standing in for one attempt of a call: its own session,
+/// thread, and turn, so the provider rounds hang off a real row.
+pub(super) async fn worker_turn(storage: &SqliteStorage, topic_id: Uuid, input: &str) -> Uuid {
+    let session = storage
+        .create_session(swage_storage::NewSession {
+            agent_id: BARE_WORKFLOW_AGENT_ID.into(),
+            metadata: Some(serde_json::json!({})),
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .expect("worker session");
+    let thread = swage_storage::store::ThreadStore::create(
+        storage,
+        swage_storage::NewThread {
+            session_id: session.id,
+            agent_id: BARE_WORKFLOW_AGENT_ID.into(),
+        },
+    )
+    .await
+    .expect("worker thread");
+    storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id: thread.id,
+            agent_id: BARE_WORKFLOW_AGENT_ID.into(),
+            state: TurnState::Processing,
+            user_input: Some(input.into()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("worker turn")
+        .id
+}
+
 /// Open an attempt for `cause` and resolve it on `turn_id`, as the run and
 /// the turn do between them.
 pub(super) async fn dispatch_attempt(
@@ -1071,7 +1104,7 @@ pub(super) async fn dispatch_attempt(
     cause: swage_protocol::client::workflow::WorkflowAttemptCause,
     turn_id: Uuid,
 ) {
-    open_agent_call_attempt(storage, entry_id, cause)
+    open_agent_call_attempt(storage, entry_id, cause, None)
         .await
         .expect("open attempt");
     resolve_agent_call_attempt(

@@ -777,9 +777,7 @@ async fn session_location_approval_authorises_only_the_granting_sessions_delegat
             },
         ],
     ]);
-    let mut config = ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sandbox.allow_degraded_execution = true;
+    let mut config = crate::support::unsandboxed_config_with_approvals(vec![]);
     config.runtime.communication.context_transfer.mode =
         swage_config::ContextTransferMode::Explicit;
     config
@@ -1156,6 +1154,25 @@ async fn tool_approval_timeout_interrupt_policy() {
         .expect("the reloaded conversation should include the interrupted turn");
     assert_eq!(message["turn_state"], "interrupted");
     assert_eq!(message["failure_message"], error["message"]);
+
+    let turn_id = approval["turn_id"].as_str().unwrap();
+    let (status, audit) = http(
+        &router,
+        "GET",
+        &format!("/api/operator/audit-events?entity_kind=turn&entity_id={turn_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let interruption = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| {
+            event["event_kind"] == "state_transition"
+                && event["metadata"]["to_state"] == "interrupted"
+        })
+        .expect("approval timeout should record an interruption");
+    assert_eq!(interruption["metadata"]["reason"], reason);
 }
 
 /// Journey: Pending approval survives WebSocket reconnection — re-emitted to
@@ -1614,11 +1631,8 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
     }
     responses.extend([next(), native_done()]);
     let provider = MockProvider::new(responses);
-    let mut config = ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sandbox.allow_degraded_execution = true;
     // Only the out-of-workspace location gate is under test here.
-    config.runtime.tools.permissions.require_approval.clear();
+    let config = crate::support::unsandboxed_config_with_approvals(vec![]);
     let (router, addr, storage) =
         start_test_server_with_tools(provider, config.clone(), native_file_tools()).await;
     allow_tools_everywhere(&storage, FILE_WRITERS).await;
@@ -1918,9 +1932,7 @@ async fn native_file_approval_missing_read_keeps_workspace_and_granted_path_read
         ),
         native_done(),
     ]);
-    let mut config = ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sandbox.allow_degraded_execution = true;
+    let config = crate::support::unsandboxed_config_with_approvals(vec![]);
     let (router, addr, storage) =
         start_test_server_with_tools(provider, config, native_file_tools()).await;
     let (_, conversation) = http(&router, "POST", "/api/conversations").await;
@@ -2572,15 +2584,16 @@ async fn shipped_guidance_reads_without_approval_and_stays_read_only() {
 
 /// What stands around provider calls is placed by the person at the
 /// machine alone: a file tool can neither place a wrapper nor take one off,
-/// even with the data root itself attached read-write.
+/// by the file's own name or another, even with the data root itself
+/// attached read-write.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
     let guard = SwageHomeGuard::isolate();
     let data_root = guard._temp_dir.path().canonicalize().unwrap();
     let placement = data_root.join("provider-calls.toml");
     let placed = "[[wrappers]]\nplugin = \"sealed-calls\"\nwrapper = \"sealed\"\nrevision = 1\n";
-    // A placement file that links to a file elsewhere in a writable grant
-    // protects that file, which is the one the gateway reads.
+    // The same file under another name in a writable grant (a hard link)
+    // is refused by that name too.
     let linked = data_root.join("linked").join("placed.toml");
     let calls = [
         (
@@ -2622,9 +2635,7 @@ async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
         }
         if call_id == "linked" {
             std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
-            std::fs::write(&linked, placed).unwrap();
-            std::fs::remove_file(&placement).unwrap();
-            std::os::unix::fs::symlink(&linked, &placement).unwrap();
+            std::fs::hard_link(&placement, &linked).unwrap();
         }
         ws_send(
             &mut sink,
@@ -2654,7 +2665,7 @@ async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
         );
         match call_id {
             "create" => assert!(!placement.exists()),
-            "linked" => assert_eq!(std::fs::read_to_string(&linked).unwrap(), placed),
+            "linked" => assert_eq!(std::fs::read_to_string(&placement).unwrap(), placed),
             _ => assert_eq!(std::fs::read_to_string(&placement).unwrap(), placed),
         }
     }

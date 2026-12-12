@@ -15,18 +15,19 @@ message. Provider setup comes before any sandbox or tool approval. A small
 first tool request, such as asking the shell to print its working directory,
 checks that the configured route can answer and run a tool.
 
-## The front door
+## Starting a session
 
-The web UI opens to the **New session** control at the top of the page; it
-takes a topic (or none) and an agent, then **Start** opens the composer in
-that scope. The conversation is created (`POST /api/topics/{topic_id}/sessions`,
+The web UI opens on **Sessions** with a new session ready to write: a
+**Topic** list above the page takes a topic (or **General (no topic)**), and
+the composer takes the agent. The conversation is created (`POST /api/topics/{topic_id}/sessions`,
 or `POST /api/conversations` for the general scope) by whichever comes
 first: the first send, or attaching a text file or folder, whose material
 registers against a session. Images stay in the composer until the send.
 Opening the composer alone creates no session. A folder import that
 passes the file-count check creates the session before reading candidate
-files. The session can remain even if the import skips every file. **+ New topic**
-creates a topic (`POST /api/topics`) without starting a session.
+files. The session can remain even if the import skips every file. **New
+topic…** in the **Topic** list, and **New topic** under **Topics** in
+Settings, create a topic (`POST /api/topics`) without starting a session.
 
 `GET /api/sessions` lists recent sessions across scopes by their latest
 user or assistant message. It excludes `memory_curation` sessions without
@@ -100,7 +101,7 @@ detached has its next sandboxed command refused.
 
 ## Start a conversation with a chosen agent
 
-The front door's **New session** control and the draft composer offer the
+The composer of a new session offers the
 shipped default (`gateway`, **Swage default**) and authored definitions visible
 in the selected scope. General-scope definitions shadow global definitions
 with the same id in sessions without a topic. Choose the agent before sending

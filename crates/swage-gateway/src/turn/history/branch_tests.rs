@@ -64,7 +64,7 @@ async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
                 content: content.into(),
                 origin: MessageOrigin::User,
                 attended: true,
-                unattended_only: false,
+                own_turn: false,
                 delivery_targets: Vec::new(),
                 requested_model: None,
                 turn_options: None,
@@ -98,7 +98,7 @@ async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
     );
 
     storage
-        .refuse_queued_message(vetoed.id, QueuedMessageRefusal::Discarded)
+        .refuse_queued_message(vetoed.id, QueuedMessageRefusal::Discarded, "vetoed")
         .await
         .expect("veto")
         .expect("existing awaiting input");
@@ -206,7 +206,7 @@ async fn branching_past_a_replyless_interruption_keeps_its_successful_tool_repla
         .await
         .expect("call without a model-safe result");
     storage
-        .interrupt_turn_for_shutdown(turn.id)
+        .interrupt_turn_for_shutdown(turn.id, crate::shutdown::TURN_SHUTDOWN_REASON)
         .await
         .expect("interrupt");
     let later = append_user(&storage, root, None, "Continue from here").await;
@@ -223,7 +223,8 @@ async fn branching_past_a_replyless_interruption_keeps_its_successful_tool_repla
         .await
         .expect("branch");
     assert!(detail.messages.iter().all(|message| message.role == "user"));
-    let [call, raw_call] = detail.messages[0].tool_calls.as_slice() else {
+    let calls: Vec<_> = detail.messages[0].tool_calls().collect();
+    let [call, raw_call] = calls.as_slice() else {
         panic!("expected both tool calls on the interrupted request");
     };
     assert_eq!(call.execution, Some(ToolExecution::succeeded()));

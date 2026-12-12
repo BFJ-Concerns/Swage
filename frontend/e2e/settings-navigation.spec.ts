@@ -5,8 +5,9 @@ import type { SettingsResponse } from "../src/lib/protocol/SettingsResponse";
 
 test("describes the Anthropic Base URL from its field", async ({ page }) => {
   await page.goto("/settings/providers");
+  await page.getByText("More connection options", { exact: true }).click();
   await expect(page.getByRole("textbox", { name: /^Base URL for / })).toHaveAccessibleDescription(
-    /Leave off \/v1 because Swage adds \/v1\/messages/,
+    /Leave off \/v1: Swage adds \/v1\/messages/,
   );
 });
 
@@ -20,27 +21,31 @@ test("shows the pairing dialog when the gateway is waiting for a code", async ({
   await expect(page.getByText("Could not reach the gateway", { exact: false })).toHaveCount(0);
 });
 
-test("keeps Settings headings, sections and save feedback clear of navigation", async ({ page }, testInfo) => {
+test("keeps the Settings save state in view and clear of navigation while a long page scrolls", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto("/settings/providers");
-  const heading = page.getByRole("heading", { name: "Providers", exact: true });
-  const sections = page.getByRole("navigation", { name: "Settings sections" });
-  const navigation = page.locator("header.topbar");
+  const heading = page.getByRole("heading", { name: "Providers", exact: true, level: 1 });
+  const pages = page.getByRole("navigation", { name: "Settings pages" });
+  const places = page.getByRole("navigation", { name: "Places", exact: true });
+  const saveState = page.getByRole("status").filter({ hasText: /^(?:All changes saved|Saving…|Changes not saved yet)$/ });
   await expect(heading).toBeVisible();
 
   async function clearOfNavigation(element: Locator): Promise<void> {
-    const nav = await navigation.boundingBox();
     const box = await element.boundingBox();
-    expect(nav).not.toBeNull();
     expect(box).not.toBeNull();
-    const intersects = box!.x < nav!.x + nav!.width && box!.x + box!.width > nav!.x
-      && box!.y < nav!.y + nav!.height && box!.y + box!.height > nav!.y;
-    expect(intersects, `${await element.innerText()} overlaps application navigation`).toBe(false);
+    for (const navigation of [places, pages]) {
+      const nav = await navigation.boundingBox();
+      expect(nav).not.toBeNull();
+      const intersects = box!.x < nav!.x + nav!.width && box!.x + box!.width > nav!.x
+        && box!.y < nav!.y + nav!.height && box!.y + box!.height > nav!.y;
+      expect(intersects, `${await element.innerText()} overlaps navigation`).toBe(false);
+    }
     await expect(element).toBeInViewport({ ratio: 1 });
   }
 
   await clearOfNavigation(heading);
-  await clearOfNavigation(sections);
+  await clearOfNavigation(saveState);
+  await expect(pages).toBeInViewport();
   const modelInput = page.getByRole("textbox", { name: /Add model by id/ });
   async function scrollFields(top: number): Promise<number> {
     return modelInput.evaluate((input, scrollTop) => {
@@ -53,33 +58,33 @@ test("keeps Settings headings, sections and save feedback clear of navigation", 
       return parent.scrollTop;
     }, top);
   }
-  // Check the transition as well as the endpoint: the heading must never
-  // pass under application navigation while the actual fields scroll.
+  // Check on the way as well as at the end: the heading scrolls away with
+  // the fields, and the save state must stay where it can be read.
   for (const scrollTop of [20, 60, 120, 240]) {
     expect(await scrollFields(scrollTop)).toBeGreaterThan(0);
-    await clearOfNavigation(heading);
-    await clearOfNavigation(sections);
+    await clearOfNavigation(saveState);
+    await expect(pages).toBeInViewport();
   }
-  await scrollFields(0);
-  await page.getByRole("textbox", { name: /Add model by id/ }).fill("settings-layout-model");
+  await expect(heading).not.toBeInViewport({ ratio: 1 });
+
+  // A change made with the top of the page out of sight still says it was saved.
+  await modelInput.scrollIntoViewIfNeeded();
+  await modelInput.fill("settings-layout-model");
   await page.getByRole("button", { name: "Add model", exact: true }).click();
-  const notice = page.locator(".notice").filter({ hasText: /Saved/ }).first();
-  await expect(notice).toBeVisible();
-  for (const top of [0, 60, 240]) {
-    await scrollFields(top);
-    await clearOfNavigation(heading);
-    await clearOfNavigation(sections);
-    await clearOfNavigation(notice);
-  }
+  await expect(saveState).toHaveText("All changes saved");
+  await clearOfNavigation(saveState);
   await page.screenshot({ path: testInfo.outputPath("settings-saved.png") });
+  await scrollFields(0);
+  await expect(page.locator(".notice").filter({ hasText: /Saved/ }).first()).toBeVisible();
+  await clearOfNavigation(heading);
 });
 
 const saveJourneys = [
   { name: "stay", departure: "stay" },
-  { name: "close", departure: "close" },
+  { name: "leave", departure: "leave" },
   { name: "back", departure: "back" },
-  { name: "recover-first", departure: "close", failAttempt: 1 },
-  { name: "retry-follow-up", departure: "close", failAttempt: 2 },
+  { name: "recover-first", departure: "leave", failAttempt: 1 },
+  { name: "retry-follow-up", departure: "leave", failAttempt: 2 },
 ] as const;
 
 for (const journey of saveJourneys) {
@@ -114,18 +119,23 @@ for (const journey of saveJourneys) {
     });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
-    const automationTab = page.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Automation" });
-    await automationTab.click();
+    const places = page.getByRole("navigation", { name: "Places", exact: true });
+    await places.getByRole("button", { name: "Settings", exact: true }).click();
+    const tools = page.getByRole("navigation", { name: "Settings pages" }).getByRole("link", { name: "Tools", exact: true });
+    async function openTools() {
+      const drawer = page.getByRole("button", { name: "Settings pages", exact: true });
+      if (await drawer.isVisible()) await drawer.click();
+      await tools.click();
+    }
+    await openTools();
     const judge = page.getByRole("textbox", { name: "Judge model", exact: true });
     await judge.fill(firstModel);
     try {
       await firstReached.promise;
-      const automation = page.getByRole("region", { name: "Automation settings" });
-      await expect(automation.getByText("Saving…", { exact: true })).toBeVisible();
+      await expect(page.getByRole("status").filter({ hasText: /^Saving…$/ })).toBeVisible();
       await judge.fill(latestModel);
-      if (journey.departure === "close") {
-        await page.getByRole("button", { name: "Close settings" }).click();
+      if (journey.departure === "leave") {
+        await places.getByRole("button", { name: "Sessions", exact: true }).click();
         await expect(page).toHaveURL("/");
         await expect(judge).toBeHidden();
       } else if (journey.departure === "back") {
@@ -138,15 +148,15 @@ for (const journey of saveJourneys) {
 
       expect(submitted).toEqual([firstModel]);
       const alert = page.getByRole("alert").filter({ hasText: "Settings temporarily unavailable." });
-      const retry = alert.getByRole("button", { name: "Retry", exact: true });
+      const retry = alert.getByRole("button", { name: "Try again", exact: true });
       if (failAttempt === 2) {
         releaseFirst.resolve();
-        await expect(alert).toContainText("Settings changes could not be saved.");
+        await expect(alert).toContainText("Your settings changes were not saved.");
         await expect(retry).toBeInViewport({ ratio: 1 });
         expect(submitted).toEqual([firstModel, latestModel]);
 
-        await page.getByRole("button", { name: "Settings", exact: true }).click();
-        await automationTab.click();
+        await places.getByRole("button", { name: "Settings", exact: true }).click();
+        await openTools();
         await expect(judge).toHaveValue(latestModel);
       }
 

@@ -1,5 +1,86 @@
 {
   "$defs": {
+    "AdapterMessage": {
+      "description": "A message in Swage's lossless conversation shape, as an adapter is handed it.",
+      "properties": {
+        "content": {
+          "description": "Content parts — may be empty for messages that only carry tool calls.",
+          "items": {
+            "$ref": "#/$defs/ContentPart"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "description": "When the message was created (UTC).",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "Provider-independent message identifier.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "name": {
+          "description": "Optional display name for the participant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoning": {
+          "description": "The reasoning that led to this assistant message, as its provider\nreturned it, to be sent back to the model that produced it.",
+          "items": {
+            "$ref": "#/$defs/NativeReasoning"
+          },
+          "type": "array"
+        },
+        "role": {
+          "$ref": "#/$defs/Role",
+          "description": "Who sent the message."
+        },
+        "supplied_reasoning": {
+          "description": "Reasoning a step before the model call supplied for this assistant\nmessage: text a plugin wrote, or that another model call produced.\nAn adapter sends it in its provider's own form where the model\naccepts supplied reasoning, and leaves it out otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_call_id": {
+          "description": "Identifies which tool call this message responds to (Role::Tool messages).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_calls": {
+          "description": "Tool calls requested by the assistant.",
+          "items": {
+            "$ref": "#/$defs/ToolCall"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "tool_replay": {
+          "description": "Provider-neutral replay of a tool-use round.",
+          "items": {
+            "$ref": "#/$defs/ToolReplayPart"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "content",
+        "created_at"
+      ],
+      "type": "object"
+    },
     "ContentPart": {
       "description": "A single piece of content within a message — text or image reference.",
       "oneOf": [
@@ -363,7 +444,7 @@
               "type": "null"
             }
           ],
-          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
+          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, `off` is sent as a level, and reasoning is switched on\nonly by an endpoint's own switch (OpenRouter's `reasoning.enabled`)."
         }
       },
       "type": "object"
@@ -492,7 +573,7 @@
         },
         "messages": {
           "items": {
-            "$ref": "#/$defs/ProviderMessage"
+            "$ref": "#/$defs/AdapterMessage"
           },
           "type": "array"
         },
@@ -528,87 +609,6 @@
         "model",
         "messages",
         "tool_definitions"
-      ],
-      "type": "object"
-    },
-    "ProviderMessage": {
-      "description": "A single message in a conversation, potentially containing multimodal content.\n\nThe `content` field holds structured `ContentPart`s for text and image input.\nTool replay is carried in a provider-neutral shape so adapters do not need\nto reverse-engineer another provider's wire blocks.",
-      "properties": {
-        "content": {
-          "description": "Content parts — may be empty for messages that only carry tool calls.",
-          "items": {
-            "$ref": "#/$defs/ContentPart"
-          },
-          "type": "array"
-        },
-        "created_at": {
-          "description": "When the message was created (UTC).",
-          "format": "date-time",
-          "type": "string"
-        },
-        "id": {
-          "description": "Provider-independent message identifier.",
-          "format": "uuid",
-          "type": "string"
-        },
-        "name": {
-          "description": "Optional display name for the participant.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "reasoning": {
-          "description": "The reasoning that led to this assistant message, as its provider\nreturned it, to be sent back to the model that produced it.",
-          "items": {
-            "$ref": "#/$defs/NativeReasoning"
-          },
-          "type": "array"
-        },
-        "role": {
-          "$ref": "#/$defs/Role",
-          "description": "Who sent the message."
-        },
-        "supplied_reasoning": {
-          "description": "Reasoning a step before the model call supplied for this assistant\nmessage: text a plugin wrote, or that another model call produced.\nAn adapter sends it in its provider's own form where the model\naccepts supplied reasoning, and leaves it out otherwise.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "tool_call_id": {
-          "description": "Identifies which tool call this message responds to (Role::Tool messages).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "tool_calls": {
-          "description": "Tool calls requested by the assistant.",
-          "items": {
-            "$ref": "#/$defs/ToolCall"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "tool_replay": {
-          "description": "Provider-neutral replay of a tool-use round.",
-          "items": {
-            "$ref": "#/$defs/ToolReplayPart"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "id",
-        "role",
-        "content",
-        "created_at"
       ],
       "type": "object"
     },

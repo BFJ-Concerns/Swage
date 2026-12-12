@@ -254,7 +254,10 @@ async fn provider_failure_keeps_partial_response_with_its_tool_calls() {
     .unwrap();
     let reply = read_failed_reply(&state, session_id, &mut rx).await;
     assert_eq!(reply.content, "Starting. Partial reply");
-    assert_eq!(reply.tool_calls[0].call_id, "effect-before-failure");
+    assert_eq!(
+        reply.tool_calls().next().unwrap().call_id,
+        "effect-before-failure"
+    );
     let failure = reply.failure_message.unwrap();
     assert!(failure.contains("partial-response-model"));
     assert!(failure.contains("provider disconnected"));
@@ -306,7 +309,10 @@ async fn after_response_block_keeps_only_the_streamed_reply_and_tool_calls() {
             reply.content,
             format!("I will use echo.{}", retry_text.unwrap_or_default())
         );
-        assert_eq!(reply.tool_calls[0].call_id, "echo-before-block");
+        assert_eq!(
+            reply.tool_calls().next().unwrap().call_id,
+            "echo-before-block"
+        );
         assert!(
             reply
                 .failure_message
@@ -421,10 +427,10 @@ async fn blocked_inbound_hook_marks_turn_failed_and_clears_active_turn() {
 }
 
 #[tokio::test]
-async fn terminal_state_write_failure_still_clears_active_turn() {
+async fn terminal_write_failure_retains_ownership_until_settlement() {
     let storage = Arc::new(MockStorage::new());
     storage.fail_turn_state_writes();
-    let (mut state, session_id) = make_state_with_storage(vec![], storage).await;
+    let (mut state, session_id) = make_state_with_storage(vec![], storage.clone()).await;
     let mut hook_registry = HookRegistry::new();
     hook_registry.register(HookRegistration::new(Arc::new(BlockInboundHook)));
     state.hook_registry = Some(Arc::new(hook_registry));
@@ -447,9 +453,32 @@ async fn terminal_state_write_failure_still_clears_active_turn() {
             .to_string()
             .contains("injected turn state write failure")
     );
+    assert!(state.session_is_occupied(session_id).await);
+    storage.allow_turn_state_writes();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.session_is_occupied(session_id).await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("settlement should release the restored store's turn");
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
     assert!(
-        !state.session_is_occupied(session_id).await,
-        "terminal-state persistence failure must release the turn guard"
+        turn.failure_message
+            .unwrap()
+            .contains("BeforeInbound hook blocked")
     );
 }
 
@@ -659,6 +688,69 @@ async fn session_variable_read_failure_clears_active_turn() {
 }
 
 #[tokio::test]
+async fn failed_construction_is_only_announced_after_storage_recovers() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_turn_state_writes();
+    let (state, session_id) = make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        state.storage.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let input = TurnInput::text("invalid configuration");
+    let Ok((turn, owner)) =
+        crate::turn::claim_person_turn(&state, session_id, Some(thread.id), &input).await
+    else {
+        panic!("the submitted turn should be admitted")
+    };
+    let id = turn.id;
+    let relay = crate::turn_queue::deliver_turn_to_session(&state, session_id, id).await;
+    let result = crate::turn::process_turn_with_existing_turn(
+        &state,
+        session_id,
+        Some(thread.id),
+        input,
+        relay,
+        Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+        Some(serde_json::json!({"type":17})),
+        None,
+        None,
+        crate::turn::TurnAuthority::Owned(owner),
+        TurnAttendance::Attended,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(
+        storage.get_turn(id).await.unwrap().unwrap().state,
+        TurnState::Pending
+    );
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            ServerEvent::Error { .. } | ServerEvent::TurnFailed { .. }
+        ))
+    );
+    storage.allow_turn_state_writes();
+    tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        loop {
+            if let ServerEvent::TurnFailed { message, .. } = events.recv().await.unwrap() {
+                let recorded = storage.get_turn(id).await.unwrap().unwrap();
+                assert_eq!(recorded.state, TurnState::Failed);
+                assert_eq!(recorded.failure_message.as_deref(), Some(message.as_str()));
+                assert!(!message.contains("injected"));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the view sees the failure after recovery");
+}
+
+#[tokio::test]
 async fn failed_agent_build_marks_turn_failed_and_leaves_thread_usable() {
     let chunks = vec![
         StreamChunk::Delta {
@@ -802,8 +894,9 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
         reply.content,
         "I will use echo. bad one bad two bad three bad four"
     );
-    assert_eq!(reply.tool_calls.len(), 1);
-    assert_eq!(reply.tool_calls[0].call_id, "echo-before-schema-failure");
+    let calls: Vec<_> = reply.tool_calls().collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].call_id, "echo-before-schema-failure");
     let reason = reply
         .failure_message
         .expect("schema exhaustion must persist its reason");
@@ -1091,11 +1184,166 @@ async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
         );
         let reply = read_failed_reply(&state, session_id, &mut rx).await;
         assert!(reply.content.starts_with("Trying the tool (0). "));
-        assert!(reply.failure_message.unwrap().contains("unavailable_tool"));
-        assert_eq!(reply.tool_calls.len(), limit);
-        for (n, call) in reply.tool_calls.iter().enumerate() {
+        assert!(
+            reply
+                .failure_message
+                .as_deref()
+                .unwrap()
+                .contains("unavailable_tool")
+        );
+        assert_eq!(reply.tool_calls().count(), limit);
+        for (n, call) in reply.tool_calls().enumerate() {
             assert_eq!(call.call_id, format!("failure-{n}"));
             assert_eq!(call.status.as_deref(), Some("error"));
         }
     }
+}
+
+/// Every failed state the store was given carried its reason as it was
+/// written, and the session's one turn ended failed.
+async fn assert_failed_with_its_reason(storage: &MockStorage, session_id: Uuid) {
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].state, TurnState::Failed);
+    assert!(
+        turns[0].failure_message.is_some(),
+        "the turn keeps its cause"
+    );
+    for write in storage.terminal_writes() {
+        assert!(
+            write.state != TurnState::Failed || write.failure_message.is_some(),
+            "a turn was failed before its reason was recorded"
+        );
+    }
+}
+
+fn streamed_reply() -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::Delta {
+            content: "An answer".to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]
+}
+
+/// A storage write the agent cannot make ends its turn with that error as
+/// the cause.
+#[tokio::test]
+async fn a_reply_the_agent_cannot_record_fails_its_turn_with_the_cause() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_append_message_at(2);
+    let (state, session_id) = make_state_with_storage(streamed_reply(), Arc::clone(&storage)).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+
+    assert_failed_with_its_reason(&storage, session_id).await;
+}
+
+/// A turn whose audit record is lost, and whose loss cannot be recorded
+/// either, is failed with that account as its reason.
+#[tokio::test]
+async fn a_turn_whose_record_is_lost_is_failed_with_why() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_snapshot_writes();
+    storage.fail_audit_writes();
+    let (state, session_id) = make_state_with_storage(streamed_reply(), Arc::clone(&storage)).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+
+    assert_failed_with_its_reason(&storage, session_id).await;
+}
+
+/// No reader of the store found a turn of the session failed without why:
+/// a failure whose reason could not be kept leaves the turn unfailed.
+async fn assert_never_failed_without_why(storage: &MockStorage, session_id: Uuid) {
+    for write in storage.terminal_writes() {
+        assert!(
+            write.state != TurnState::Failed || write.failure_message.is_some(),
+            "a turn was failed before its reason was recorded"
+        );
+    }
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    for turn in storage.list_turns_by_thread(thread.id).await.unwrap() {
+        assert!(
+            turn.state != TurnState::Failed || turn.failure_message.is_some(),
+            "a turn reads failed without why"
+        );
+    }
+}
+
+/// A provider failure whose reason the store refuses to keep does not
+/// leave the turn reading failed without why.
+#[tokio::test]
+async fn a_provider_failure_whose_reason_cannot_be_kept_is_not_read_as_failed() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_failure_message_writes();
+    let (state, session_id) = make_state_with_storage(
+        vec![StreamChunk::Error {
+            message: "provider refused".to_string(),
+        }],
+        Arc::clone(&storage),
+    )
+    .await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session_id,
+        None,
+        "Hi".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+
+    assert_never_failed_without_why(&storage, session_id).await;
+}
+
+/// A turn refused at admission whose reason the store refuses to keep does
+/// not leave the turn reading failed without why.
+#[tokio::test]
+async fn an_admission_refusal_whose_reason_cannot_be_kept_is_not_read_as_failed() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_failure_message_writes();
+    let (state, session_id) = make_state_with_storage_and_root(
+        vec![],
+        Arc::clone(&storage),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    let agent_dir = ScopeLocation::General.agent_dir(root.path(), "gateway");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+
+    let _ = process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Hello"),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await;
+
+    assert_never_failed_without_why(&storage, session_id).await;
 }

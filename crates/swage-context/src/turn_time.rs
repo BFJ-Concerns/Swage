@@ -1,4 +1,4 @@
-//! The time a turn began, carried on the message that opened it.
+//! The time a turn began, carried on each message the turn was sent.
 //!
 //! The time is part of what each turn adds to a conversation rather than of
 //! the standing context ahead of it: a later turn sends the earlier turns
@@ -9,11 +9,13 @@ use chrono::{DateTime, Utc};
 use swage_core::ChatMessage;
 
 /// The words that tell the model when a turn began. Instruction text: the
-/// line closes the turn's opening message, a user-role message whose other
-/// text is its sender's, most often the person's, and every later request
-/// repeats it there unchanged.
-/// A model therefore reads one such line for each turn so far, all but the
-/// last of them about a moment now past, and takes the latest as the present.
+/// line closes each user-role message the turn was sent, whose other text
+/// is its sender's, most often the person's, and every later request
+/// repeats it there unchanged; a retry carries its own time on the input it
+/// reuses.
+/// A model therefore reads such lines for each turn so far, all but the
+/// latest turn's about a moment now past, and takes the latest as the
+/// present.
 /// So the line says by its label that the platform wrote it, dates the
 /// message it sits on rather than naming "now", and is whole without any
 /// other text: it goes wherever the message goes, a summariser's transcript
@@ -57,8 +59,8 @@ fn shown(began: DateTime<Utc>) -> DateTime<Utc> {
 /// wrote, however their text ends.
 const SEPARATOR: &str = "\n\n";
 
-/// `opening`, the message a turn opened with, carrying when the turn began
-/// after its own content. The time is a part of its own, opening with
+/// `opening`, a message a turn was sent, carrying when the turn began after
+/// its own content. The time is a part of its own, opening with
 /// [`SEPARATOR`] so that it stands apart from the content wherever a
 /// provider is sent the message's text parts as one text.
 pub fn stamped(opening: ChatMessage, began: DateTime<Utc>) -> ChatMessage {
@@ -69,23 +71,32 @@ fn stamp(began: DateTime<Utc>) -> String {
     format!("{SEPARATOR}{}", turn_time_text(began))
 }
 
-/// `history` with the message at `opening`, where that is a person's
-/// message that does not already carry it, carrying the time the turn it
-/// opens began.
-pub fn opening_stamped(
+/// `message` carrying the time `began` in place of any turn time it
+/// carried.
+pub fn restamped(message: ChatMessage, began: DateTime<Utc>) -> ChatMessage {
+    message
+        .without_parts(|part| turn_time_in(part).is_some())
+        .with_text_part(stamp(began))
+}
+
+/// `history` with each user-role message from `first` on that does not
+/// already carry it carrying the time the turn they were sent in began:
+/// material handed down with a task as well as the task, as the history
+/// rebuild dates every message stored with a turn.
+pub fn turn_stamped(
     mut history: Vec<ChatMessage>,
-    opening: usize,
+    first: usize,
     began: DateTime<Utc>,
 ) -> Vec<ChatMessage> {
     let stamp = stamp(began);
-    let Some(message) = history.get_mut(opening) else {
-        return history;
-    };
-    let carries = message.content().last().is_some_and(
-        |part| matches!(part, swage_core::ContentPart::Text { text } if *text == stamp),
-    );
-    if message.is_from_person() && !carries {
-        *message = message.clone().with_text_part(stamp);
+    for message in history.iter_mut().skip(first) {
+        let carries = message.content().last().is_some_and(
+            |part| matches!(part, swage_core::ContentPart::Text { text } if *text == stamp),
+        );
+        let sent = message.role() == swage_core::Role::User && !message.carries_tool_result();
+        if sent && !carries {
+            *message = message.clone().with_text_part(stamp.clone());
+        }
     }
     history
 }
@@ -136,11 +147,15 @@ mod tests {
         assert!(message.is_from_person());
         assert_eq!(turn_time_in(&message.content()[1]), Some(began));
         assert_eq!(turn_time_in(&message.content()[0]), None);
-        let once = opening_stamped(vec![ChatMessage::new(Role::User, "Hello")], 0, began);
+        let once = turn_stamped(vec![ChatMessage::new(Role::User, "Hello")], 0, began);
         assert_eq!(once[0].content(), message.content());
         assert_eq!(
-            opening_stamped(once.clone(), 0, began)[0].content(),
+            turn_stamped(once.clone(), 0, began)[0].content(),
             message.content()
         );
+        let later = began + chrono::Duration::minutes(5);
+        let retried = restamped(message, later);
+        assert_eq!(retried.content().len(), 2);
+        assert_eq!(turn_time_in(&retried.content()[1]), Some(later));
     }
 }

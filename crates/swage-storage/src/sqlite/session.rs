@@ -21,7 +21,8 @@ const SESSION_COLUMNS: &str = "sessions.id, sessions.topic_id, sessions.agent_id
     sessions.metadata_json, sessions.selected_model_id, \
     sessions.active_workspace_attachment_id, sessions.created_at, sessions.updated_at, \
     sessions.origin_kind, sessions.origin_source_id, sessions.archived_at, \
-    sessions.permission_preset, sessions.dispatch_bounds_json, sessions.delegated_selection_json";
+    sessions.permission_preset, sessions.dispatch_bounds_json, sessions.delegated_selection_json, \
+    sessions.unmatched_model_choice";
 
 pub(super) fn preset_column(preset: PermissionPreset) -> String {
     match serde_json::to_value(preset) {
@@ -72,6 +73,7 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
             .map(|json| parse_json_column(&json, 3))
             .transpose()?,
         selected_model_id,
+        unmatched_model_choice: row.get(14)?,
         active_workspace_attachment_id: active_workspace_attachment_id
             .as_deref()
             .map(parse_uuid)
@@ -96,9 +98,9 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
 /// A session row joined with its message and turn activity.
 fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionActivity> {
     let session = row_to_session(row)?;
-    let last_activity: String = row.get(14)?;
-    let latest_message: Option<String> = row.get(15)?;
-    let has_interrupted_turn: bool = row.get(16)?;
+    let last_activity: String = row.get(15)?;
+    let latest_message: Option<String> = row.get(16)?;
+    let has_interrupted_turn: bool = row.get(17)?;
     let read_turn = |id_column: usize, state_column: usize| {
         row.get::<_, Option<String>>(id_column)?
             .map(|id| {
@@ -116,18 +118,18 @@ fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionA
             })
             .transpose()
     };
-    let has_processing_turn = row.get(19)?;
+    let has_processing_turn = row.get(20)?;
     Ok(SessionActivity {
-        latest_turn: read_turn(17, 18)?,
+        latest_turn: read_turn(18, 19)?,
         active_turn: if has_processing_turn {
-            read_turn(20, 21)?
+            read_turn(21, 22)?
         } else {
             None
         },
         has_processing_turn,
         last_activity: parse_dt(&last_activity)?,
         latest_message,
-        opening_message: row.get(22)?,
+        opening_message: row.get(23)?,
         has_interrupted_turn,
         session,
     })
@@ -283,6 +285,45 @@ pub(super) fn mask_metadata(json: &mut String, secrets: &[String]) {
 // SessionStore
 // ---------------------------------------------------------------------------
 
+fn insert_session(
+    conn: &rusqlite::Connection,
+    session: &NewSession,
+    metadata_json: Option<String>,
+    dispatch_bounds_json: String,
+    selection_json: Option<String>,
+    selected_model_id: Option<String>,
+) -> rusqlite::Result<Session> {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO sessions (id, topic_id, agent_id, metadata_json, active_workspace_attachment_id, created_at, updated_at, origin_kind, origin_source_id, dispatch_bounds_json, delegated_selection_json, selected_model_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id.to_string(),
+            session.topic_id.to_string(),
+            &session.agent_id,
+            &metadata_json,
+            session
+                .active_workspace_attachment_id
+                .map(|id| id.to_string()),
+            &now_str,
+            session.origin.kind(),
+            session.origin.source_id().map(|id| id.to_string()),
+            dispatch_bounds_json,
+            selection_json,
+            selected_model_id,
+        ],
+    )?;
+
+    conn.query_row(
+        &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+        [id.to_string()],
+        row_to_session,
+    )
+}
+
 #[async_trait]
 impl SessionStore for SqliteStorage {
     async fn create_session_with_runtime(
@@ -295,34 +336,45 @@ impl SessionStore for SqliteStorage {
         let selection_json = serialise_optional(runtime.delegated_selection.as_ref())?;
         let metadata_json = serialise_optional(session.metadata.as_ref())?;
         self.with_conn(|conn| {
-            let id = Uuid::new_v4();
-            let now = Utc::now();
-            let now_str = now.to_rfc3339();
-
-            conn.execute(
-                "INSERT INTO sessions (id, topic_id, agent_id, metadata_json, active_workspace_attachment_id, created_at, updated_at, origin_kind, origin_source_id, dispatch_bounds_json, delegated_selection_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    id.to_string(),
-                    session.topic_id.to_string(),
-                    &session.agent_id,
-                    &metadata_json,
-                    session
-                        .active_workspace_attachment_id
-                        .map(|id| id.to_string()),
-                    &now_str,
-                    session.origin.kind(),
-                    session.origin.source_id().map(|id| id.to_string()),
-                    dispatch_bounds_json,
-                    selection_json,
-                ],
-            )?;
-
-            conn.query_row(
-                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
-                [id.to_string()],
-                row_to_session,
+            insert_session(
+                conn,
+                &session,
+                metadata_json,
+                dispatch_bounds_json,
+                selection_json,
+                None,
             )
+        })
+        .await
+    }
+
+    async fn create_conversation_session(
+        &self,
+        session: NewSession,
+        selected_model_id: Option<String>,
+    ) -> Result<Session, StorageError> {
+        let dispatch_bounds_json = serde_json::to_string(&crate::SessionDispatchBounds::default())
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        let metadata_json = serialise_optional(session.metadata.as_ref())?;
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let inserted = insert_session(
+                &tx,
+                &session,
+                metadata_json,
+                dispatch_bounds_json,
+                None,
+                selected_model_id,
+            )?;
+            super::thread::insert_thread(
+                &tx,
+                crate::NewThread {
+                    session_id: inserted.id,
+                    agent_id: session.agent_id,
+                },
+            )?;
+            tx.commit()?;
+            Ok(inserted)
         })
         .await
     }
@@ -370,6 +422,11 @@ impl SessionStore for SqliteStorage {
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
+            crate::sqlite::turn_queue::record_discarded_api_requests(
+                &tx,
+                crate::sqlite::turn_queue::QueueRemoval::Conversation,
+                id,
+            )?;
             tx.execute("UPDATE schedule_runs SET state = 'failed', error_message = 'target session deleted', completed_at = ?2 WHERE session_id = ?1 AND state IN ('pending', 'running')", params![id.to_string(), Utc::now().to_rfc3339()])?;
             let affected = tx.execute(
                 "DELETE FROM sessions WHERE id = ?1",
@@ -593,7 +650,9 @@ impl SessionStore for SqliteStorage {
                 let now_str = Utc::now().to_rfc3339();
                 conn.execute(
                     "UPDATE sessions
-                     SET selected_model_id = ?2, updated_at = ?3
+                     SET selected_model_id = ?2,
+                         unmatched_model_choice = CASE WHEN ?2 IS NULL THEN unmatched_model_choice END,
+                         updated_at = ?3
                      WHERE id = ?1",
                     params![id.to_string(), selected_model_id, now_str],
                 )
@@ -611,6 +670,23 @@ impl SessionStore for SqliteStorage {
                 entity: "session".to_string(),
                 id: id.to_string(),
             })
+    }
+
+    async fn initialise_session_selected_model(
+        &self,
+        id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET selected_model_id = ?2, updated_at = ?3
+                 WHERE id = ?1 AND unmatched_model_choice IS NULL
+                   AND (selected_model_id IS NULL OR trim(selected_model_id) = '')",
+                params![id.to_string(), model_key, Utc::now().to_rfc3339()],
+            )
+            .map(|affected| affected != 0)
+        })
+        .await
     }
 
     async fn set_session_permission_preset(
@@ -710,6 +786,55 @@ mod tests {
             .await
             .unwrap();
         (storage, topic.id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conversation_creation_rolls_back_when_the_root_thread_cannot_be_inserted() {
+        let (storage, topic_id) = make_storage_with_topic().await;
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_thread BEFORE INSERT ON threads
+             BEGIN SELECT RAISE(ABORT, 'thread insert refused'); END;",
+                )
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            storage
+                .create_conversation_session(new_session(topic_id), Some("chosen".into()))
+                .await
+                .is_err()
+        );
+        assert!(storage.list_by_topic(topic_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initialising_the_first_model_preserves_a_newer_choice() {
+        let (storage, topic_id) = make_storage_with_topic().await;
+        let session = storage.create_session(new_session(topic_id)).await.unwrap();
+        storage
+            .set_session_selected_model(session.id, Some("newer".into()))
+            .await
+            .unwrap();
+
+        assert!(
+            !storage
+                .initialise_session_selected_model(session.id, "first-turn".into())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage
+                .get_session(session.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .selected_model_id
+                .as_deref(),
+            Some("newer")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

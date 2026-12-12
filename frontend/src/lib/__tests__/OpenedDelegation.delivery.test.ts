@@ -31,7 +31,7 @@ it.skipIf(!gateway)("settles an opened child from gateway cancellation delivery"
   try {
     await vi.waitFor(() => expect(connection.status).toBe("connected"));
     flushSync();
-    expect(document.querySelector('.message-display [aria-live="polite"]')?.textContent).toBe("Generating response");
+    expect(document.querySelector('.message-display [aria-live="polite"]')?.textContent).toBe("Writing a reply");
     expect(document.querySelector(".message.assistant.streaming")).not.toBeNull();
     const stop = document.querySelector<HTMLButtonElement>(".action.stop");
     expect(stop).not.toBeNull();
@@ -47,7 +47,7 @@ it.skipIf(!gateway)("settles an opened child from gateway cancellation delivery"
       flushSync();
       expect(document.querySelector(".action.stop"), "Stop must clear from actual gateway delivery").toBeNull();
       expect(document.querySelector(".message.assistant.streaming")).toBeNull();
-      expect(document.querySelector('.message-display [aria-live="polite"]')?.textContent).not.toBe("Generating response");
+      expect(document.querySelector('.message-display [aria-live="polite"]')?.textContent).not.toBe("Writing a reply");
       expect(conversations.activeConversation?.messages[0].turn_state).toBe("cancelled");
     }, { timeout: 5000 });
   } finally {

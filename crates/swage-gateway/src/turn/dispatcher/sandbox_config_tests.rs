@@ -274,6 +274,8 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
         policy.write_paths
     );
 
+    // A data root holds its placement file from the gateway's start.
+    swage_config::ProviderCallPlacement::settle(&data_root).unwrap();
     let at_root = AgentConfig::new("worker").with_tool_root(
         &data_root,
         vec![data_root.clone()],
@@ -865,19 +867,35 @@ fn the_placement_around_provider_calls_is_never_writable_in_the_sandbox() {
     assert!(elsewhere.masked_paths.contains(&sandbox_path(&data_root)));
     assert!(!elsewhere.read_only_paths.contains(&placement));
 
-    // A placement file that links into a granted directory holds the file
-    // it leads to read-only, which is the one the gateway reads.
+    // Where nothing can be held at the path — the file is missing, is a
+    // link, or has a second name a command could write it through — a
+    // command granted the data root is not started; one granted elsewhere
+    // still is.
+    let refused = |what: &str| {
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &data_root,
+            vec![data_root.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let error = build_sandbox_config(
+            &agent_config,
+            None,
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .expect_err(what);
+        assert!(error.to_string().contains(what), "{error}");
+        policy_with_root(&project);
+    };
     let linked = project.join("placed.toml");
     std::fs::write(&linked, "wrappers = []\n").unwrap();
     std::fs::remove_file(&placement).unwrap();
     std::os::unix::fs::symlink(&linked, &placement).unwrap();
-    let linked = sandbox_path(&linked.canonicalize().unwrap());
-    let through_link = policy_with_root(&project);
-    assert!(
-        through_link.read_only_paths.contains(&linked),
-        "{:?}",
-        through_link.read_only_paths
-    );
+    refused("is a link");
+    std::fs::remove_file(&placement).unwrap();
+    refused("is missing");
+    std::fs::hard_link(&linked, &placement).unwrap();
+    refused("has another name");
 }
 
 /// The network a sandboxed command reaches follows the setting: the host's
@@ -891,6 +909,10 @@ fn the_sandbox_shares_the_host_network_unless_the_setting_confines_it() {
         data_root: workspace.path().join("data-root"),
         environment: Default::default(),
     };
+    // The grant reaches the data root, which holds its placement file from
+    // the gateway's start.
+    std::fs::create_dir_all(&roots.data_root).unwrap();
+    swage_config::ProviderCallPlacement::settle(&roots.data_root).unwrap();
     let agent_config = AgentConfig::new("worker").with_tool_root(
         workspace.path(),
         vec![workspace.path().to_path_buf()],
@@ -978,4 +1000,63 @@ fn worker_placement_replaces_other_filesystem_authority() {
     let mut allowed_paths = vec![placement.clone()];
     append_remembered_write_locations(&mut allowed_paths, &answers, Some(&metadata));
     assert_eq!(allowed_paths, vec![placement]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_dispatcher_mounts_the_placement_read_from_the_held_root() {
+    use swage_config::ProviderCallPlacement;
+
+    let Ok(bwrap) = swage_sandbox::find_bwrap() else {
+        return;
+    };
+    if swage_sandbox::probe_host().is_err() {
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let data_root = scratch.path().join("data");
+    let root = crate::data_root_lock::DataRootLock::acquire(&data_root).unwrap();
+    let path = ProviderCallPlacement::path(root.path());
+    let original = "wrappers = []\n# placement read at startup\n";
+    std::fs::write(&path, original).unwrap();
+    let (_, held) = crate::startup::hold_provider_call_placement(&root).unwrap();
+
+    std::fs::rename(&path, root.path().join("previous.toml")).unwrap();
+    std::fs::write(&path, "wrappers = []\n# later placement\n").unwrap();
+    let agent = AgentConfig::new("worker").with_tool_root(
+        root.path(),
+        vec![root.path().to_path_buf()],
+        crate::turn::ToolRootSource::ManagedScratch,
+    );
+    let roots = PolicyRoots {
+        home: scratch.path().join("home"),
+        data_root: root.path().to_path_buf(),
+        environment: Default::default(),
+    };
+    let policy = build_sandbox_config_with_placement(
+        &agent,
+        None,
+        &roots,
+        &swage_config::ResolvedConfig::default(),
+        Some(&held),
+    )
+    .unwrap();
+    assert!(policy.read_only_paths.contains(&path));
+    let output = swage_sandbox::policy_command(&bwrap, &policy, &[], &[], None)
+        .unwrap()
+        .args(["--", "cat"])
+        .arg(&path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, original.as_bytes());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "wrappers = []\n# later placement\n"
+    );
 }

@@ -103,6 +103,101 @@
       ],
       "type": "object"
     },
+    "ApprovalDecisionValue": {
+      "description": "The human verdict on a pending approval.",
+      "enum": [
+        "approved",
+        "rejected"
+      ],
+      "type": "string"
+    },
+    "ApprovalSummary": {
+      "description": "The execution waiting for the person's decision. Only a turn-owned\nquestion can suspend a model turn.",
+      "oneOf": [
+        {
+          "properties": {
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "turn_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "reply_action": {
+              "$ref": "#/$defs/ReplyActionRef"
+            }
+          },
+          "required": [
+            "reply_action"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A durable session decision that can be answered without a live waiter.",
+          "properties": {
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "session_id"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "offered": {
+          "description": "The scopes an allowing answer may be given.",
+          "items": {
+            "$ref": "#/$defs/AnswerScope"
+          },
+          "type": "array"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "subject": {
+          "$ref": "#/$defs/QuestionSubject",
+          "description": "What the person is asked to allow."
+        },
+        "timeout_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_arguments": {
+          "description": "That call's parsed arguments, shown with the question."
+        },
+        "tool_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "subject",
+        "offered",
+        "prompt"
+      ],
+      "type": "object"
+    },
     "ApprovalTimeoutPolicy": {
       "enum": [
         "reject",
@@ -731,7 +826,7 @@
           "type": "object"
         },
         {
-          "description": "Subscribe to one or more observability channels by name.\n\nRecognised names are `\"context\"`, `\"tools\"` and `\"retry\"`. The gateway\nignores unknown names and acknowledges each request with `Subscribed`.",
+          "description": "Subscribe to one or more observability channels by name.\n\nRecognised names are `\"context\"`, `\"tools\"` and `\"retry\"`. The gateway\nignores unknown names and acknowledges each request with `Subscribed`.\nThe channels carry what is sent after that acknowledgement; a view\nthat wants them from its first frame names them at the upgrade\n([`ConversationSocketQuery`]).",
           "properties": {
             "channels": {
               "items": {
@@ -801,6 +896,19 @@
           "required": [
             "type",
             "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The view's answer to the gateway's `heartbeat`, sent as soon as that\nframe is read. It asks for nothing: being heard is its whole effect.",
+          "properties": {
+            "type": {
+              "const": "heartbeat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
           ],
           "type": "object"
         }
@@ -1303,6 +1411,13 @@
             "string",
             "null"
           ]
+        },
+        "unmatched_model_choice": {
+          "description": "A previous release's model choice that could not be matched.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1382,6 +1497,19 @@
       ],
       "type": "object"
     },
+    "ConversationSocketQuery": {
+      "description": "The query a view's socket address carries, beside whatever admits the\nsocket: `…/ws?channels=tools,retry`.",
+      "properties": {
+        "channels": {
+          "description": "The channels in force from the socket's first frame: their names,\njoined by commas. Absent means none. A name the gateway does not\nrecognise is ignored, as `subscribe` ignores it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ConversationSummary": {
       "properties": {
         "agent_id": {
@@ -1427,6 +1555,13 @@
           ]
         },
         "selected_model_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unmatched_model_choice": {
+          "description": "A previous release's model choice that could not be matched.",
           "type": [
             "string",
             "null"
@@ -2542,6 +2677,17 @@
           },
           "type": "array"
         },
+        "listed_default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The default effort the model's listing gives, where a turn on the\nmodel takes it when nothing else names one. Unset where the listing\ngives none, or gives a reasoning switch's on or off that the control\nserving the model does not take; a reader of the listing's own value\nwould otherwise show a level the listing never named."
+        },
         "switch_on": {
           "anyOf": [
             {
@@ -2670,7 +2816,7 @@
               "type": "null"
             }
           ],
-          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
+          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, `off` is sent as a level, and reasoning is switched on\nonly by an endpoint's own switch (OpenRouter's `reasoning.enabled`)."
         }
       },
       "type": "object"
@@ -4061,6 +4207,45 @@
         }
       ]
     },
+    "MessagePart": {
+      "description": "One piece of a message as it is drawn: a passage of its text, or a tool\ncall it carries.\n\nA message's parts are in the order they happened, which is the order a\nview saw them arrive while the turn ran ([`super::websocket`]): a\npassage the model wrote, the calls it then made, the passage that\nfollowed them. Between them the parts hold the message's whole text and\nevery call it carries, each once:\n\n- The text parts, joined in order, are the message's `content`. No text\n  part is empty, so a message without text has none.\n- A call made by another call (`parent_call_id`) follows the call that\n  made it.\n\nThe record does not always hold where a reply's text fell among its\ncalls. Such a reply carries its calls first and then its whole text as\none part. A message that is not a reply was written before any call it\ncarries, so its text comes first.\n\nA new kind of thing a message shows in its place is a new variant.",
+      "oneOf": [
+        {
+          "description": "A passage of the message's text.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool call the message carries.",
+          "properties": {
+            "call": {
+              "$ref": "#/$defs/ToolCallView"
+            },
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "MessageResponse": {
       "properties": {
         "id": {
@@ -4095,6 +4280,7 @@
           ]
         },
         "content": {
+          "description": "The message's whole text.",
           "type": "string"
         },
         "failure_message": {
@@ -4112,6 +4298,13 @@
         "origin": {
           "$ref": "#/$defs/MessageOrigin",
           "description": "Who authored it — what the author label is keyed on."
+        },
+        "parts": {
+          "description": "The message as it is drawn: its text and the tool calls it carries,\nin the order they happened.",
+          "items": {
+            "$ref": "#/$defs/MessagePart"
+          },
+          "type": "array"
         },
         "position": {
           "description": "The recorded message number within its thread.",
@@ -4143,12 +4336,6 @@
           "format": "date-time",
           "type": "string"
         },
-        "tool_calls": {
-          "items": {
-            "$ref": "#/$defs/ToolCallView"
-          },
-          "type": "array"
-        },
         "turn_id": {
           "format": "uuid",
           "type": [
@@ -4175,7 +4362,7 @@
         "origin",
         "content",
         "timestamp",
-        "tool_calls"
+        "parts"
       ],
       "type": "object"
     },
@@ -4311,6 +4498,18 @@
           "default": null,
           "description": "The request fields the row names for its effort, if it names any."
         },
+        "listed_default_effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The default effort the provider's model listing gives the row."
+        },
         "listed_effort": {
           "anyOf": [
             {
@@ -4350,6 +4549,10 @@
       "properties": {
         "default_model": {
           "type": "string"
+        },
+        "default_model_automatic": {
+          "default": false,
+          "type": "boolean"
         },
         "default_provider": {
           "type": "string"
@@ -4477,7 +4680,7 @@
           ]
         },
         "from_listing": {
-          "description": "Whether the provider's listing alone offers the model, with nothing\nset on it of its own. Saved unchanged, such a model is not written\nto the configuration, and it leaves the catalogue when the listing\ndrops it. The gateway reports it; a save ignores it.",
+          "description": "Whether the provider's listing alone offers the model, with nothing\nset on it of its own. Saved unchanged, such a model is not written\nto the configuration, and it leaves the catalogue when the listing\ndrops it unless it is the owner's default. The gateway reports it; a save ignores it.",
           "type": "boolean"
         },
         "generation_preset": {
@@ -4491,7 +4694,7 @@
           "description": "What the provider's model listing last declared about the model,\nkept so a gateway that cannot reach the listing still knows it.\nThe gateway reads it from the listing; a save ignores it."
         },
         "missing_from_listing": {
-          "description": "Whether the provider's listing, when last read, did not name the\nmodel. A model the owner set something on stays in the catalogue\nwith what was last listed; one the listing alone offered leaves it.\nThe gateway reports it; a save ignores it.",
+          "description": "Whether the provider's listing, when last read, did not name the\nmodel. A model the owner set something on, or chose as the default,\nstays in the catalogue with what was last listed; one the listing\nalone offered leaves it.\nThe gateway reports it; a save ignores it.",
           "type": "boolean"
         },
         "model_id": {
@@ -5811,6 +6014,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "contributed_output": {
+          "description": "Model output escaped this attempt into the turn before it ended.",
+          "type": "boolean"
+        },
         "destination": {
           "anyOf": [
             {
@@ -5848,6 +6055,13 @@
         "provider": {
           "description": "Provider adapter that opened this attempt (for example, `anthropic`).",
           "type": "string"
+        },
+        "provider_id": {
+          "description": "Swage's configured provider ID, when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "request": {
           "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."
@@ -6332,6 +6546,13 @@
           },
           "type": "array"
         },
+        "runtime_serving_models": {
+          "description": "Serving identities reported by a runtime that owns its own calls.",
+          "items": {
+            "$ref": "#/$defs/TurnServingModel"
+          },
+          "type": "array"
+        },
         "tools_withheld": {
           "anyOf": [
             {
@@ -6679,6 +6900,13 @@
           ]
         },
         "message_preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opening_message": {
+          "description": "The first non-empty message the person sent, for naming the session.",
           "type": [
             "string",
             "null"
@@ -7531,6 +7759,10 @@
         },
         "default_model": {
           "type": "string"
+        },
+        "default_model_automatic": {
+          "description": "Leave the default for Swage to choose from what is offered: it keeps\nthe default in force while that is offered and chooses another when\nnot. A `default_model` other than the one in force is the owner's\nchoice whatever this says; unset, a named `default_model` is the\nowner's, the model already in force included.",
+          "type": "boolean"
         },
         "default_provider": {
           "type": "string"
@@ -8389,6 +8621,98 @@
       "description": "Events sent by the server to the client over the WebSocket connection.",
       "oneOf": [
         {
+          "description": "The view holds the conversation. The first frame of every admitted\nsocket.",
+          "properties": {
+            "channels": {
+              "description": "The channels in force from this frame on: the names the\nupgrade's query gave that the gateway recognises, in the order\ngiven.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "heartbeat_interval_ms": {
+              "description": "How often the gateway sends `heartbeat` on this socket.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "running_turn_id": {
+              "description": "The turn running as the view was attached, whose replay follows\nat once. Absent where none runs.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "silence_limit_ms": {
+              "description": "How long the view hears nothing before it takes the socket for\ndead and dials again. At least three times the interval, so that\nthe gateway's own wait, one interval shorter, still outlasts a\nmissed answer.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "attached",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "channels",
+            "heartbeat_interval_ms",
+            "silence_limit_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The frames that follow, up to `turn_replay_ended`, are the running\nturn from its start. The view discards what it holds of a running\nturn's output and builds it again from them.",
+          "properties": {
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "turn_replay_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The view has the whole of the running turn so far. The turn's later\nframes are sent as they happen.",
+          "properties": {
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "turn_replay_ended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gateway's sign that the socket still carries frames, sent every\n`heartbeat_interval_ms`. The view answers with its own `heartbeat`.",
+          "properties": {
+            "type": {
+              "const": "heartbeat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A subscription request took effect on this connection.",
           "properties": {
             "channels": {
@@ -8410,7 +8734,7 @@
           "type": "object"
         },
         {
-          "description": "A token streamed from the provider.",
+          "description": "A piece of the running turn's reply text, in the order the model\nproduced it. A replay may carry several pieces as one.",
           "properties": {
             "content": {
               "type": "string"
@@ -8427,7 +8751,7 @@
           "type": "object"
         },
         {
-          "description": "A tool call has begun execution. Correlates with a later ToolEnd via call_id.",
+          "description": "A tool call of the running turn has begun execution. The next\n`ToolEnd` carrying this `call_id` settles it.",
           "properties": {
             "arguments": true,
             "call_id": {
@@ -8781,7 +9105,7 @@
           "type": "object"
         },
         {
-          "description": "The gateway assigned a turn to this submitted request.",
+          "description": "The gateway assigned a turn to this submitted request. The turn's\nfirst frame, live and in a replay.",
           "properties": {
             "client_id": {
               "description": "Correlates a WebSocket submission with its local request.",
@@ -8812,7 +9136,7 @@
           "type": "object"
         },
         {
-          "description": "A batch of queued messages became a turn. A view joining while\nthat turn is active receives this event before its live output.",
+          "description": "A batch of queued messages became a turn. The turn's first frame,\nlive and in a replay.",
           "properties": {
             "queued_ids": {
               "items": {
@@ -8844,6 +9168,31 @@
             "turn_id",
             "thread_id",
             "queued_ids"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A Stop put inputs back at the front of their conversation's queue\nbefore they passed admission.",
+          "properties": {
+            "inputs": {
+              "items": {
+                "$ref": "#/$defs/QueuedMessageView"
+              },
+              "type": "array"
+            },
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "queue_restored",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "inputs"
           ],
           "type": "object"
         },
@@ -9850,6 +10199,10 @@
         "default_model": {
           "type": "string"
         },
+        "default_model_automatic": {
+          "description": "Whether `default_model` is the one Swage chose from what is offered,\nthe owner having chosen none. Swage chooses again when what is\noffered no longer includes it.",
+          "type": "boolean"
+        },
         "default_provider": {
           "type": "string"
         },
@@ -9864,6 +10217,15 @@
         },
         "judge": {
           "$ref": "#/$defs/JudgeConfig"
+        },
+        "listed_model_counts": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "How many models each provider's saved listing names as last read,\nthose that answer no chat and so are never offered included. A\nprovider whose listing has not been read from its endpoint has none.",
+          "type": "object"
         },
         "memory": {
           "$ref": "#/$defs/MemoryConfig"
@@ -9911,10 +10273,12 @@
       },
       "required": [
         "providers",
+        "listed_model_counts",
         "default_provider",
         "models",
         "model_effort_choices",
         "default_model",
+        "default_model_automatic",
         "generation_presets",
         "sandbox",
         "judge",
@@ -10348,19 +10712,17 @@
           "description": "The held message, present only when `status` is `queued`."
         },
         "status": {
-          "description": "`pending` for a turn that opened; `queued` for a message held for the\nnext turn.",
-          "type": "string"
+          "$ref": "#/$defs/TurnStateView",
+          "description": "`pending` for a turn that opened; `queued` for a message held for the\nnext turn."
         },
         "turn_id": {
-          "description": "The turn for this submission. Poll this ID even while the request\nis queued.",
+          "description": "The turn for this submission. Poll this ID even while the request\nis queued: it answers with what became of the request.",
           "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
       },
       "required": [
+        "turn_id",
         "status"
       ],
       "type": "object"
@@ -11172,7 +11534,7 @@
       "description": "A topic the user can choose. The general scope — the scope of a session\nstarted without a topic — is never listed here: it is not a topic, and a\nsession in it carries no `topic_id` on the wire.",
       "properties": {
         "configuration_error": {
-          "description": "Why the topic's configuration could not be resolved, if it was refused.",
+          "description": "Why the topic's default model could not be resolved.",
           "type": [
             "string",
             "null"
@@ -11200,6 +11562,24 @@
         "name": {
           "type": "string"
         },
+        "security": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecuritySettingsResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The topic's security settings in the listing, as shown in Settings."
+        },
+        "security_error": {
+          "description": "Why the listing could not read the topic's security settings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "slug": {
           "type": "string"
         },
@@ -11210,6 +11590,23 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "workspaces": {
+          "description": "Workspace attachments in the topic listing, including their grants and availability.",
+          "items": {
+            "$ref": "#/$defs/WorkspaceAttachmentResponse"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "workspaces_error": {
+          "description": "Why the listing could not read the topic's workspace attachments.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -11341,6 +11738,238 @@
         "running"
       ],
       "type": "object"
+    },
+    "TurnFollowEvent": {
+      "description": "A frame the gateway sends on a follow stream. Every frame is about the\none submission the stream was opened with.",
+      "oneOf": [
+        {
+          "description": "The gateway reserved an ID for this connection's submission.",
+          "properties": {
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "ready",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gateway holds the submission.",
+          "properties": {
+            "state": {
+              "$ref": "#/$defs/TurnStateView",
+              "description": "`pending` where its turn opened at once; `queued` where it is\nheld behind a running turn or earlier messages."
+            },
+            "thread_id": {
+              "description": "The thread that took the submission, as the gateway resolved it.",
+              "format": "uuid",
+              "type": "string"
+            },
+            "turn_id": {
+              "description": "Names the submission for the whole of its life: the ID to poll,\nand the ID of the turn it runs as.",
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "thread_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gateway did not take the submission, for the reason a failed\n`POST /api/turns` would have given. Nothing was queued or run.",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ApiErrorBody"
+            },
+            "type": {
+              "const": "not_accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "error"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The submission's turn has opened; live output may follow.",
+          "properties": {
+            "type": {
+              "const": "started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A provisional admission returned the submission to the queue.",
+          "properties": {
+            "type": {
+              "const": "requeued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The provider stopped the reply early.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "const": "incomplete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gateway could not keep a complete audit record for this turn.",
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "record_lost",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A piece of the reply's text, in the order the model produced it.",
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "type": {
+              "const": "token",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The turn raised a question and waits for a person's answer. The\nquestion is the one `GET /api/approvals` lists.",
+          "properties": {
+            "approval": {
+              "$ref": "#/$defs/ApprovalSummary"
+            },
+            "type": {
+              "const": "approval_required",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "approval"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A question the turn raised no longer waits.",
+          "properties": {
+            "approval_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "decision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalDecisionValue"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The person's verdict. Absent where nobody answered: the\nquestion's timer ran out, or its turn was stopped."
+            },
+            "type": {
+              "const": "approval_settled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "approval_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The submission has ended, and this is what became of it. The last\nframe of the stream.",
+          "properties": {
+            "outcome": {
+              "$ref": "#/$defs/TurnPollResponse"
+            },
+            "type": {
+              "const": "ended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "outcome"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TurnFollowRequest": {
+      "description": "The frame a follower sends, once, as the first on its stream.",
+      "oneOf": [
+        {
+          "description": "Make this submission and follow it. The request is the one\n`POST /api/turns` takes and is judged as that route judges it.",
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/SubmitTurnRequest"
+            },
+            "type": {
+              "const": "submit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "request"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "TurnGraph": {
       "description": "The declaration: the live path in order, the hooks attached, and the\nbranches that shadow it.",
@@ -11742,9 +12371,19 @@
             "null"
           ]
         },
+        "serving_models": {
+          "description": "Distinct model and provider pairs that supplied a recorded reply or\npart of one, in order of first contribution. Present in the detail\nresponse for settled turns. An empty list means there is no serving\nevidence in the local record.",
+          "items": {
+            "$ref": "#/$defs/TurnServingModel"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "state": {
-          "description": "The turn's recorded state, or `queued` while it awaits its start.",
-          "type": "string"
+          "$ref": "#/$defs/TurnStateView",
+          "description": "The turn's recorded state; `queued` while the request awaits its\nstart; `discarded` when it was removed before it ran, with\n`failure_message` saying why. The values are [`TurnStateView`]'s."
         },
         "structured_output": true,
         "turn_id": {
@@ -11755,6 +12394,30 @@
       "required": [
         "turn_id",
         "state"
+      ],
+      "type": "object"
+    },
+    "TurnServingModel": {
+      "description": "A model and provider that contributed to the turn's reply.",
+      "properties": {
+        "model_id": {
+          "type": "string"
+        },
+        "provider": {
+          "description": "The adapter, or the backend name when the runtime reports it.",
+          "type": "string"
+        },
+        "provider_id": {
+          "description": "Swage's configured provider ID, when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model_id",
+        "provider"
       ],
       "type": "object"
     },
@@ -11807,6 +12470,76 @@
         "delegating"
       ],
       "type": "string"
+    },
+    "TurnStateView": {
+      "description": "What has become of a submitted request, as the gateway's record holds it:\nwhere it waits, how its turn is running, or how it ended. The wire names\nare the values `TurnPollResponse.state` carries.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Held behind a running turn or earlier messages; no turn has opened\nfor it yet.",
+          "type": "string"
+        },
+        {
+          "const": "pending",
+          "description": "Its turn has opened and the model has not been called.",
+          "type": "string"
+        },
+        {
+          "const": "processing",
+          "description": "The model call is in progress.",
+          "type": "string"
+        },
+        {
+          "const": "awaiting_approval",
+          "description": "The turn waits for a person's answer to a question it raised.",
+          "type": "string"
+        },
+        {
+          "const": "delegating",
+          "description": "The turn waits for work it delegated to another agent.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "The turn finished and its reply is recorded.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The provider refused the request.",
+          "type": "string"
+        },
+        {
+          "const": "incomplete",
+          "description": "The provider stopped at its output limit; the partial reply is kept.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The turn ended on an error, named in `failure_message`.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The turn was stopped.",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "The turn was cut off without a decision to stop it.",
+          "type": "string"
+        },
+        {
+          "const": "branch_prefix",
+          "description": "A branch's copy of an earlier turn, kept for its messages and\ncarrying no outcome of its own.",
+          "type": "string"
+        },
+        {
+          "const": "discarded",
+          "description": "The request was removed before it ran, with `failure_message`\nsaying why.",
+          "type": "string"
+        }
+      ]
     },
     "TurnStep": {
       "description": "One step of the graph.",
@@ -12419,7 +13152,7 @@
       "type": "object"
     },
     "WorkflowBudgetLedger": {
-      "description": "The token ledger whose working allowance triggered wind-down.",
+      "description": "The token ledger charged for a call or whose working allowance triggered wind-down.",
       "oneOf": [
         {
           "properties": {
@@ -12479,7 +13212,7 @@
           "type": "object"
         },
         {
-          "description": "Recorded spend on a failed call, combining input and output tokens.",
+          "description": "Combined input and output tokens recorded across a call's attempts.\nA failed or cut-short call can also report a known zero.",
           "properties": {
             "availability": {
               "const": "recorded_spend",
@@ -15193,6 +15926,13 @@
         "path": {
           "type": "string"
         },
+        "path_error": {
+          "description": "Why the topic listing could not check the path. The attachment is treated as missing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "permissions": {
           "items": {
             "type": "string"
@@ -15340,6 +16080,9 @@
     },
     "conversation_list": {
       "$ref": "#/$defs/ConversationListResponse"
+    },
+    "conversation_socket_query": {
+      "$ref": "#/$defs/ConversationSocketQuery"
     },
     "conversation_thread": {
       "$ref": "#/$defs/ConversationThreadDetail"
@@ -15650,6 +16393,12 @@
     "turn_context": {
       "$ref": "#/$defs/TurnContextResponse"
     },
+    "turn_follow_event": {
+      "$ref": "#/$defs/TurnFollowEvent"
+    },
+    "turn_follow_request": {
+      "$ref": "#/$defs/TurnFollowRequest"
+    },
     "turn_graph": {
       "$ref": "#/$defs/TurnGraphResponse"
     },
@@ -15747,6 +16496,7 @@
     "api_error",
     "client_event",
     "server_event",
+    "conversation_socket_query",
     "voice_capabilities",
     "transcribe_audio",
     "transcribe_audio_response",
@@ -15806,6 +16556,8 @@
     "message_attachment",
     "submit_turn_response",
     "turn_poll",
+    "turn_follow_request",
+    "turn_follow_event",
     "send_message",
     "message_response",
     "settings",

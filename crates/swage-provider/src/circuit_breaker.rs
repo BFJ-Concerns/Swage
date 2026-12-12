@@ -83,7 +83,7 @@ impl Default for CircuitBreakerConfig {
 ///
 /// Transitions:
 /// - Closed → Open:    consecutive transient failures reach `failure_threshold`
-/// - Open → HalfOpen:  `recovery_timeout` elapses; next `should_allow_request` call
+/// - Open → HalfOpen:  `recovery_timeout` elapses; the next request probes
 /// - HalfOpen → Closed: probe request succeeds
 /// - HalfOpen → Open:   probe request fails (transient error)
 enum CircuitState {
@@ -92,12 +92,16 @@ enum CircuitState {
     /// Failing fast — requests are rejected without contacting the backend.
     Open { opened_at: Instant },
     /// One probe request is in-flight. Additional requests are rejected.
-    HalfOpen,
+    HalfOpen { opened_at: Instant },
 }
 
 struct CircuitBreakerInner {
     state: CircuitState,
     config: CircuitBreakerConfig,
+    /// Counts the times the breaker has opened from closed: a request the
+    /// closed breaker let through belongs to the closed period it was
+    /// admitted in, and says nothing of a later one.
+    period: u64,
 }
 
 impl CircuitBreakerInner {
@@ -107,43 +111,44 @@ impl CircuitBreakerInner {
                 consecutive_failures: 0,
             },
             config,
+            period: 0,
         }
     }
 
-    /// Determine whether a new request should be allowed through, advancing
-    /// state if the recovery timeout has elapsed.
-    ///
-    /// Returns `true` when the circuit is Closed or when Open→HalfOpen
-    /// transition fires (the first probe is allowed). Returns `false` when
-    /// the circuit is Open (still within timeout) or already HalfOpen.
-    fn should_allow_request(&mut self) -> bool {
-        // Check Open → HalfOpen transition without holding a conflicting borrow.
-        let should_transition = matches!(
-            &self.state,
-            CircuitState::Open { opened_at } if opened_at.elapsed() >= self.config.recovery_timeout
-        );
-        if should_transition {
-            self.state = CircuitState::HalfOpen;
-            return true;
+    /// Whether an outcome of the request admitted as `admitted` — the
+    /// recovery probe of the opening at that instant, or a request the
+    /// closed breaker let through in its period — speaks for the breaker's
+    /// state now. A request admitted before the breaker opened says nothing
+    /// of the backend's recovery, nor of a closed period after it, and a
+    /// probe nothing once its opening has passed.
+    fn concerns(&self, admitted: Admission) -> bool {
+        match (&self.state, admitted) {
+            (CircuitState::Closed { .. }, Admission::Closed { period }) => period == self.period,
+            (CircuitState::HalfOpen { opened_at }, Admission::Probe { opened_at: probe }) => {
+                *opened_at == probe
+            }
+            _ => false,
         }
-        matches!(self.state, CircuitState::Closed { .. })
     }
 
-    /// Record a successful request outcome.
+    /// Record a successful outcome of the request admitted as `probe`.
     ///
-    /// Transitions any state to Closed with a reset failure counter.
-    fn record_success(&mut self) {
+    /// Closes the breaker with a reset failure counter.
+    fn record_success(&mut self, admitted: Admission) {
+        if !self.concerns(admitted) {
+            return;
+        }
         self.state = CircuitState::Closed {
             consecutive_failures: 0,
         };
     }
 
-    /// Record a failed request outcome.
+    /// Record a failed outcome of the request admitted as `probe`.
     ///
     /// Only transient errors affect circuit state — permanent errors pass
     /// through without changing the breaker.
-    fn record_failure(&mut self, error: &ProviderError) {
-        if !error.is_retriable() {
+    fn record_failure(&mut self, admitted: Admission, error: &ProviderError) {
+        if !error.is_retriable() || !self.concerns(admitted) {
             return;
         }
         match &self.state {
@@ -155,13 +160,14 @@ impl CircuitBreakerInner {
                     self.state = CircuitState::Open {
                         opened_at: Instant::now(),
                     };
+                    self.period += 1;
                 } else {
                     self.state = CircuitState::Closed {
                         consecutive_failures: new_count,
                     };
                 }
             }
-            CircuitState::HalfOpen => {
+            CircuitState::HalfOpen { .. } => {
                 // Probe failed — re-open and restart the recovery countdown.
                 self.state = CircuitState::Open {
                     opened_at: Instant::now(),
@@ -212,6 +218,79 @@ impl CircuitBreakerProvider {
     }
 }
 
+/// One request the breaker let through, whose outcome it records. A probe
+/// left inconclusive, including by a caller that drops it, re-opens the
+/// breaker for the next request to probe.
+struct Probe {
+    state: Arc<Mutex<CircuitBreakerInner>>,
+    admitted: Admission,
+}
+
+/// How the breaker let a request through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// Closed, in the closed period counted as `period`.
+    Closed { period: u64 },
+    /// As the recovery probe of the opening at `opened_at`.
+    Probe { opened_at: Instant },
+}
+
+impl Probe {
+    fn succeeded(&self) {
+        self.state
+            .lock()
+            .expect("circuit-breaker state lock should not be poisoned")
+            .record_success(self.admitted);
+    }
+
+    fn failed(&self, error: &ProviderError) {
+        self.state
+            .lock()
+            .expect("circuit-breaker state lock should not be poisoned")
+            .record_failure(self.admitted, error);
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let Admission::Probe { opened_at } = self.admitted else {
+            return;
+        };
+        let mut inner = self
+            .state
+            .lock()
+            .expect("circuit-breaker state lock should not be poisoned");
+        if matches!(inner.state, CircuitState::HalfOpen { opened_at: same } if same == opened_at) {
+            inner.state = CircuitState::Open { opened_at };
+        }
+    }
+}
+
+impl CircuitBreakerProvider {
+    fn admit(&self) -> Option<Probe> {
+        let mut inner = self
+            .state
+            .lock()
+            .expect("circuit-breaker state lock should not be poisoned");
+        let admitted = match inner.state {
+            CircuitState::Closed { .. } => Admission::Closed {
+                period: inner.period,
+            },
+            CircuitState::Open { opened_at }
+                if opened_at.elapsed() >= inner.config.recovery_timeout =>
+            {
+                inner.state = CircuitState::HalfOpen { opened_at };
+                Admission::Probe { opened_at }
+            }
+            _ => return None,
+        };
+        Some(Probe {
+            state: Arc::clone(&self.state),
+            admitted,
+        })
+    }
+}
+
 /// Error returned when the circuit is Open.
 ///
 /// Classified as retriable (`Network`) so outer retry and failover decorators
@@ -228,6 +307,10 @@ fn circuit_open_error() -> ProviderError {
 impl LlmProvider for CircuitBreakerProvider {
     fn model_id(&self) -> &str {
         self.inner.model_id()
+    }
+
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.inner.configured_provider_id()
     }
 
     fn provider_request_snapshot(
@@ -280,30 +363,15 @@ impl LlmProvider for CircuitBreakerProvider {
         request: CompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
-        if !self
-            .state
-            .lock()
-            .expect("circuit-breaker state lock should not be poisoned")
-            .should_allow_request()
-        {
+        let Some(probe) = self.admit() else {
             return Err(circuit_open_error());
+        };
+        let outcome = self.inner.complete_reporting(request, report).await;
+        match &outcome {
+            Ok(_) => probe.succeeded(),
+            Err(error) => probe.failed(error),
         }
-        match self.inner.complete_reporting(request, report).await {
-            Ok(resp) => {
-                self.state
-                    .lock()
-                    .expect("circuit-breaker state lock should not be poisoned")
-                    .record_success();
-                Ok(resp)
-            }
-            Err(e) => {
-                self.state
-                    .lock()
-                    .expect("circuit-breaker state lock should not be poisoned")
-                    .record_failure(&e);
-                Err(e)
-            }
-        }
+        outcome
     }
 
     async fn complete_with_tools(
@@ -318,34 +386,18 @@ impl LlmProvider for CircuitBreakerProvider {
         request: ToolCompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        if !self
-            .state
-            .lock()
-            .expect("circuit-breaker state lock should not be poisoned")
-            .should_allow_request()
-        {
+        let Some(probe) = self.admit() else {
             return Err(circuit_open_error());
-        }
-        match self
+        };
+        let outcome = self
             .inner
             .complete_with_tools_reporting(request, report)
-            .await
-        {
-            Ok(resp) => {
-                self.state
-                    .lock()
-                    .expect("circuit-breaker state lock should not be poisoned")
-                    .record_success();
-                Ok(resp)
-            }
-            Err(e) => {
-                self.state
-                    .lock()
-                    .expect("circuit-breaker state lock should not be poisoned")
-                    .record_failure(&e);
-                Err(e)
-            }
+            .await;
+        match &outcome {
+            Ok(_) => probe.succeeded(),
+            Err(error) => probe.failed(error),
         }
+        outcome
     }
 
     fn stream(
@@ -354,59 +406,49 @@ impl LlmProvider for CircuitBreakerProvider {
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         // Circuit state is checked at request time — already-in-flight streams
         // continue if the circuit opens mid-stream.
-        if !self
-            .state
-            .lock()
-            .expect("circuit-breaker state lock should not be poisoned")
-            .should_allow_request()
-        {
+        let Some(probe) = self.admit() else {
             return Box::pin(futures::stream::once(async {
                 StreamChunk::Error {
                     message: "circuit is open — backend is not accepting requests".into(),
                 }
             }));
-        }
+        };
         let stream = self.inner.stream(request);
-        let state = Arc::clone(&self.state);
 
         Box::pin(futures::stream::unfold(
-            (stream, state, false),
-            |(mut stream, state, is_recorded)| async move {
+            (stream, Some(probe)),
+            |(mut stream, mut unsettled)| async move {
                 match stream.next().await {
                     Some(chunk) => {
-                        let mut next_is_recorded = is_recorded;
-                        if !is_recorded {
+                        if let Some(probe) = &unsettled {
                             match &chunk {
+                                // A permanent rejection, such as a 401,
+                                // says nothing of the backend's health, as
+                                // `record_failure` has it.
+                                StreamChunk::Error { message }
+                                    if crate::retry::is_permanent_stream_error(message) =>
+                                {
+                                    drop(unsettled.take());
+                                }
                                 StreamChunk::Error { message } => {
-                                    state
-                                        .lock()
-                                        .expect("circuit-breaker state lock should not be poisoned")
-                                        .record_failure(&ProviderError::StreamError(
-                                            message.clone(),
-                                        ));
-                                    next_is_recorded = true;
+                                    probe.failed(&ProviderError::StreamError(message.clone()));
+                                    drop(unsettled.take());
                                 }
                                 StreamChunk::ProviderClientUnavailable { .. }
+                                | StreamChunk::ProviderRedirected { .. }
                                 | StreamChunk::ProviderCallStopped { .. } => {
-                                    next_is_recorded = true;
+                                    drop(unsettled.take());
                                 }
                                 StreamChunk::ProviderAnomaly { message } => {
-                                    state
-                                        .lock()
-                                        .expect("circuit-breaker state lock should not be poisoned")
-                                        .record_failure(&ProviderError::ProviderAnomaly(
-                                            message.clone(),
-                                        ));
-                                    next_is_recorded = true;
+                                    probe.failed(&ProviderError::ProviderAnomaly(message.clone()));
+                                    drop(unsettled.take());
                                 }
                                 StreamChunk::Done { .. } => {
-                                    state
-                                        .lock()
-                                        .expect("circuit-breaker state lock should not be poisoned")
-                                        .record_success();
-                                    next_is_recorded = true;
+                                    probe.succeeded();
+                                    drop(unsettled.take());
                                 }
                                 StreamChunk::Delta { .. }
+                                | StreamChunk::HeldReplyText { .. }
                                 | StreamChunk::Reasoning { .. }
                                 | StreamChunk::NativeReasoning(_)
                                 | StreamChunk::Usage(_)
@@ -415,17 +457,16 @@ impl LlmProvider for CircuitBreakerProvider {
                                 | StreamChunk::ProviderRetrySettled { .. }
                                 | StreamChunk::ProviderAttempt(_)
                                 | StreamChunk::ProviderRequestSent { .. }
+                                | StreamChunk::ProviderRequestNotSent
+                                | StreamChunk::ProviderRequestHeld(_)
                                 | StreamChunk::ToolUse { .. } => {}
                             }
                         }
-                        Some((chunk, (stream, state, next_is_recorded)))
+                        Some((chunk, (stream, unsettled)))
                     }
                     None => {
-                        if !is_recorded {
-                            state
-                                .lock()
-                                .expect("circuit-breaker state lock should not be poisoned")
-                                .record_success();
+                        if let Some(probe) = &unsettled {
+                            probe.succeeded();
                         }
                         None
                     }
@@ -766,6 +807,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_vetoed_probe_makes_room_for_another_probe() {
+        let breaker = CircuitBreakerProvider::new(
+            Box::new(MockProvider::new(vec![
+                Err(transient_error()),
+                Err(ProviderError::CallStopped {
+                    provider: "test".into(),
+                    reason: "vetoed".into(),
+                    sent: false,
+                }),
+                Ok(ok_response()),
+            ])),
+            tight_config(1),
+        );
+        let _ = breaker.complete(test_request()).await.unwrap_err();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(matches!(
+            breaker.complete(test_request()).await,
+            Err(ProviderError::CallStopped { .. })
+        ));
+        assert!(breaker.complete(test_request()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_stream_veto_releases_the_probe_before_the_caller_drops_the_stream() {
+        let breaker = CircuitBreakerProvider::new(
+            Box::new(MockStreamProvider::new(vec![
+                vec![StreamChunk::Error {
+                    message: "network".into(),
+                }],
+                vec![StreamChunk::ProviderCallStopped {
+                    message: "vetoed".into(),
+                    sent: false,
+                }],
+                vec![StreamChunk::Done {
+                    finish_reason: None,
+                }],
+            ])),
+            tight_config(1),
+        );
+        let _ = breaker.stream(test_request()).next().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut probe = breaker.stream(test_request());
+        assert!(matches!(
+            probe.next().await,
+            Some(StreamChunk::ProviderCallStopped { .. })
+        ));
+        assert!(matches!(
+            breaker.stream(test_request()).next().await,
+            Some(StreamChunk::Done { .. })
+        ));
+    }
+
+    fn delta() -> StreamChunk {
+        StreamChunk::Delta {
+            content: "partial".into(),
+        }
+    }
+
+    fn done() -> StreamChunk {
+        StreamChunk::Done {
+            finish_reason: None,
+        }
+    }
+
+    /// A request admitted before the breaker opened says nothing of the
+    /// backend's recovery: its success while a probe is out neither closes
+    /// the breaker nor lets a second request through beside the probe.
+    #[tokio::test]
+    async fn an_older_requests_success_does_not_close_the_breaker_under_a_probe() {
+        let mock = MockStreamProvider::new(vec![
+            vec![delta(), done()],
+            vec![StreamChunk::Error {
+                message: "connection refused".into(),
+            }],
+            vec![delta(), done()],
+            vec![delta(), done()],
+        ]);
+        let calls = mock.stream_call_count.clone();
+        let breaker = CircuitBreakerProvider::new(Box::new(mock), tight_config(1));
+
+        let mut older = breaker.stream(test_request());
+        assert!(matches!(
+            older.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
+        let failed: Vec<_> = breaker.stream(test_request()).collect().await;
+        assert!(matches!(failed.as_slice(), [StreamChunk::Error { .. }]));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut probe = breaker.stream(test_request());
+        assert!(matches!(
+            probe.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
+
+        assert!(matches!(older.next().await, Some(StreamChunk::Done { .. })));
+        drop(older);
+        let beside: Vec<_> = breaker.stream(test_request()).collect().await;
+        assert!(
+            matches!(beside.as_slice(), [StreamChunk::Error { message }] if message.contains("circuit is open")),
+            "{beside:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        assert!(matches!(probe.next().await, Some(StreamChunk::Done { .. })));
+        assert!(breaker.stream(test_request()).next().await.is_some());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "the probe closed the breaker"
+        );
+    }
+
+    /// A probe whose stream is dropped before any outcome leaves the breaker
+    /// open for the next request to probe, not half-open for good.
+    #[tokio::test]
+    async fn a_dropped_probe_lets_the_next_request_probe() {
+        let mock = MockStreamProvider::new(vec![
+            vec![StreamChunk::Error {
+                message: "connection refused".into(),
+            }],
+            vec![delta(), done()],
+            vec![delta(), done()],
+        ]);
+        let calls = mock.stream_call_count.clone();
+        let breaker = CircuitBreakerProvider::new(Box::new(mock), tight_config(1));
+        let _: Vec<_> = breaker.stream(test_request()).collect().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut probe = breaker.stream(test_request());
+        assert!(matches!(
+            probe.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
+        drop(probe);
+        let next: Vec<_> = breaker.stream(test_request()).collect().await;
+        assert!(
+            matches!(next.last(), Some(StreamChunk::Done { .. })),
+            "{next:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// A probe that ends on an error no retry repeats — a refused key —
+    /// says nothing of recovery either way, and the next request probes.
+    #[tokio::test]
+    async fn a_probe_ending_on_a_permanent_error_lets_the_next_request_probe() {
+        let mock = MockProvider::new(vec![
+            Err(transient_error()),
+            Err(permanent_error()),
+            Ok(ok_response()),
+        ]);
+        let calls = mock.call_count.clone();
+        let breaker = CircuitBreakerProvider::new(Box::new(mock), tight_config(1));
+        assert!(breaker.complete(test_request()).await.is_err());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(matches!(
+            breaker.complete(test_request()).await,
+            Err(ProviderError::Auth { .. })
+        ));
+        assert!(breaker.complete(test_request()).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
     async fn probe_failure_reopens_circuit() {
         let mock = MockProvider::new(vec![
             Err(transient_error()), // trip 1
@@ -870,6 +1074,81 @@ mod tests {
         assert_eq!(stream_call_count.load(Ordering::SeqCst), threshold as usize);
     }
 
+    /// A streamed rejection that no retry repeats, such as a 401, does not
+    /// count toward opening the breaker.
+    #[tokio::test]
+    async fn streamed_permanent_rejections_do_not_open_the_circuit() {
+        let rejection = || {
+            vec![StreamChunk::Error {
+                message: "authentication failed for provider house".into(),
+            }]
+        };
+        let mock = MockStreamProvider::new(vec![rejection(), rejection(), vec![delta(), done()]]);
+        let calls = mock.stream_call_count.clone();
+        let breaker = CircuitBreakerProvider::new(Box::new(mock), tight_config(2));
+        for _ in 0..2 {
+            let chunks: Vec<_> = breaker.stream(test_request()).collect().await;
+            assert!(matches!(chunks.as_slice(), [StreamChunk::Error { message }]
+                if message.starts_with("authentication failed")));
+        }
+        let chunks: Vec<_> = breaker.stream(test_request()).collect().await;
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+            "{chunks:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// A request let through before the breaker opened belongs to that
+    /// closed period: once the breaker has opened and recovered, its late
+    /// failure neither counts toward opening it again nor its late success
+    /// clears the failures counted since.
+    #[tokio::test]
+    async fn a_request_from_an_earlier_closed_period_does_not_speak_for_a_later_one() {
+        let lost = || {
+            vec![StreamChunk::Error {
+                message: "connection refused".into(),
+            }]
+        };
+        let mock = MockStreamProvider::new(vec![
+            vec![
+                delta(),
+                StreamChunk::Error {
+                    message: "stream lost".into(),
+                },
+            ],
+            lost(),
+            vec![delta(), done()],
+            vec![delta(), done()],
+        ]);
+        let calls = mock.stream_call_count.clone();
+        let breaker = CircuitBreakerProvider::new(Box::new(mock), tight_config(1));
+
+        let mut older = breaker.stream(test_request());
+        assert!(matches!(
+            older.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
+        // The breaker opens on another request, and a probe closes it again.
+        let _: Vec<_> = breaker.stream(test_request()).collect().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let probe: Vec<_> = breaker.stream(test_request()).collect().await;
+        assert!(matches!(probe.last(), Some(StreamChunk::Done { .. })));
+
+        // The older request fails late: the recovered breaker stays closed.
+        assert!(matches!(
+            older.next().await,
+            Some(StreamChunk::Error { .. })
+        ));
+        drop(older);
+        let after: Vec<_> = breaker.stream(test_request()).collect().await;
+        assert!(
+            matches!(after.last(), Some(StreamChunk::Done { .. })),
+            "{after:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
     #[tokio::test]
     async fn stream_success_after_recovery_timeout_closes_circuit() {
         let mock = MockStreamProvider::new(vec![
@@ -898,6 +1177,42 @@ mod tests {
         let chunks: Vec<StreamChunk> = breaker.stream(req.clone()).collect().await;
         assert!(matches!(chunks.as_slice(), [StreamChunk::Done { .. }]));
         assert_eq!(stream_call_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_half_open_stream_releases_its_probe() {
+        let provider = MockStreamProvider::new(vec![
+            vec![StreamChunk::Error {
+                message: "lost".into(),
+            }],
+            vec![StreamChunk::Delta {
+                content: "partial".into(),
+            }],
+            vec![StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            }],
+        ]);
+        let breaker = CircuitBreakerProvider::new(Box::new(provider), tight_config(1));
+        let request = test_request();
+        assert!(matches!(
+            breaker.stream(request.clone()).next().await,
+            Some(StreamChunk::Error { .. })
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut probe = breaker.stream(request.clone());
+        assert!(matches!(
+            probe.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
+        assert!(matches!(
+            breaker.stream(request.clone()).next().await,
+            Some(StreamChunk::Error { .. })
+        ));
+        drop(probe);
+        assert!(matches!(
+            breaker.stream(request).next().await,
+            Some(StreamChunk::Done { .. })
+        ));
     }
 
     // -----------------------------------------------------------------------

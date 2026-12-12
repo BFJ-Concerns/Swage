@@ -7,9 +7,9 @@ use uuid::Uuid;
 use swage_core::GatewayError;
 use swage_protocol::hosting::{
     AgentDefinitionListResponse, AgentDefinitionMutationResponse, AgentDefinitionResponse,
-    AgentDefinitionScopeQuery, CreateAgentDefinitionRequest, EffectiveAgentDefinitionListResponse,
-    EffectiveAgentDefinitionResponse, EffectiveAgentDefinitionSourceScope,
-    UpdateAgentDefinitionRequest,
+    AgentDefinitionScopeQuery, ConversationModelCatalogue, CreateAgentDefinitionRequest,
+    EffectiveAgentDefinitionListResponse, EffectiveAgentDefinitionResponse,
+    EffectiveAgentDefinitionSourceScope, UpdateAgentDefinitionRequest,
 };
 
 use crate::{
@@ -76,16 +76,37 @@ async fn effective_agent_definitions_for_scope(
     state: &AppState,
     scope_id: Uuid,
 ) -> Result<Json<EffectiveAgentDefinitionListResponse>, ApiError> {
+    let topic = state
+        .topic_store
+        .get(scope_id)
+        .await
+        .map_err(GatewayError::from)?
+        .ok_or_else(|| ApiError::not_found("topic", scope_id))?;
+    let scope = topic.location();
+    let running = state.active_config();
     let definitions = crate::service::effective_agent_definitions(state.storage.as_ref(), scope_id)
         .await?
         .into_iter()
-        .map(effective_agent_definition_response)
+        .map(|effective| {
+            let config = crate::turn::load_session_config_from_root(
+                &state.config_root,
+                running.clone(),
+                &scope,
+                &effective.definition.id,
+            )
+            .map(|config| crate::turn::apply_agent_definition(config, &effective.definition));
+            effective_agent_definition_response(
+                effective,
+                Some(conversation_model_catalogue(config)),
+            )
+        })
         .collect();
     Ok(Json(EffectiveAgentDefinitionListResponse { definitions }))
 }
 
 fn effective_agent_definition_response(
     effective: crate::service::EffectiveAgentDefinition,
+    model_catalogue: Option<ConversationModelCatalogue>,
 ) -> EffectiveAgentDefinitionResponse {
     let definition = effective.definition;
     let source_scope = if effective.is_builtin {
@@ -108,6 +129,38 @@ fn effective_agent_definition_response(
         is_builtin: effective.is_builtin,
         selectable: effective.selectable,
         source_scope,
+        model_catalogue,
+    }
+}
+
+fn conversation_model_catalogue(
+    config: Result<swage_config::ResolvedConfig, GatewayError>,
+) -> ConversationModelCatalogue {
+    match config {
+        Ok(config) => {
+            let mut switched_off: Vec<_> = config.models.withheld.into_keys().collect();
+            switched_off.sort_unstable();
+            ConversationModelCatalogue {
+                offered: config
+                    .models
+                    .entries
+                    .into_iter()
+                    .map(|(key, model)| {
+                        let name = model.listed.name.unwrap_or_else(|| key.clone());
+                        (key, name)
+                    })
+                    .collect(),
+                switched_off,
+                default_model: (!config.models.default.is_empty()).then_some(config.models.default),
+                configuration_error: None,
+            }
+        }
+        Err(error) => ConversationModelCatalogue {
+            offered: Default::default(),
+            switched_off: Vec::new(),
+            default_model: None,
+            configuration_error: Some(error.to_string()),
+        },
     }
 }
 

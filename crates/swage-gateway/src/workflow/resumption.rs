@@ -5,15 +5,19 @@
 //! every run that is owed one, at startup and on a tick.
 
 use axum::extract::State;
-use swage_protocol::client::error::ErrorCode;
-use swage_protocol::client::workflow::{WorkflowRun, WorkflowRunEnding};
+use swage_protocol::client::workflow::{WorkflowRun, WorkflowRunCancellation};
 use swage_storage::WorkflowRunRecord;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::ending::{account_for_run_end, record_terminal_account};
-use super::engine_supervision::launch_existing_run;
+use super::cancellation::{
+    cancel_without_engine, end_without_engine, recorded_cancellation, recorded_drain_stop,
+};
+use super::child_run::PARENT_CANCELLATION_SOURCE;
+use super::ending::{account_for_interrupted_run, record_terminal_account};
+use super::engine_supervision::{announce_ending, relaunch_existing_run};
 use super::internal;
+use super::reached_ending::{ReachedEnding, recorded_reached_ending};
 
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
@@ -38,10 +42,195 @@ pub async fn resume_run(
 
 /// Relaunch an interrupted or due-parked run by journal replay: resolve its
 /// recorded source and grant, transition it to running, and launch.
+///
+/// A run owed an ending (see [`owed_ending`]) is never replayed: it is
+/// ended here with that ending.
 pub(super) async fn resume_workflow_run_record(
     state: AppState,
     run: WorkflowRunRecord,
 ) -> Result<WorkflowRun, ApiError> {
+    // The ending or the transition and launch run apart from the caller, so
+    // a caller that goes away part-way cannot leave the run recorded as
+    // running with nothing to run it, or a cancellation half-written.
+    resume_record(state, run)
+        .await
+        .map_err(ResumeFailure::into_error)
+}
+
+/// Why a run was not resumed.
+enum ResumeFailure {
+    /// The run cannot be relaunched — its source or grant cannot be found —
+    /// and keeps the state it was found in.
+    NotResumable(ApiError),
+    /// The run moved first, or its ending or launch could not be written or
+    /// prepared this time; the next pass takes it up again.
+    TryAgain(ApiError),
+}
+
+impl ResumeFailure {
+    fn into_error(self) -> ApiError {
+        match self {
+            Self::NotResumable(error) | Self::TryAgain(error) => error,
+        }
+    }
+}
+
+async fn resume_record(
+    state: AppState,
+    run: WorkflowRunRecord,
+) -> Result<WorkflowRun, ResumeFailure> {
+    tokio::spawn(resume_detached(state, run))
+        .await
+        .map_err(|error| ResumeFailure::TryAgain(internal(error)))?
+}
+
+/// The ending a run is owed in place of a resume or a wake.
+pub(super) enum OwedEnding {
+    /// The ending its engine reached before the gateway could write it.
+    Reached(Box<ReachedEnding>),
+    /// A cancellation, with whether its request still has to be recorded.
+    Cancellation(WorkflowRunCancellation, bool),
+}
+
+/// The ending `run` is owed in place of a resume, if any.
+///
+/// A run whose engine reached an ending the gateway could not write is owed
+/// that ending, so a replay never reaches another. A run a Stop was accepted
+/// for carries its request already: its ending was not written, a failed
+/// write or a stopping gateway having cut it off. A composed child whose
+/// parent has ended, has a Stop recorded, or has reached an ending not yet
+/// written, is owed a cancellation in its parent's name, so it never wakes
+/// or resumes after its parent has stopped, even where stopping it failed to
+/// write.
+pub(super) async fn owed_ending(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+) -> Result<Option<OwedEnding>, ApiError> {
+    let storage = state.storage.as_ref();
+    if let Some((reached, _)) = recorded_reached_ending(storage, run.id)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(Some(OwedEnding::Reached(Box::new(reached))));
+    }
+    if let Some(cancellation) = recorded_cancellation(storage, run.id)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(Some(OwedEnding::Cancellation(cancellation, false)));
+    }
+    let Some(parent_id) = run.parent_run_id else {
+        return Ok(None);
+    };
+    let Some(parent) = storage
+        .get_workflow_run(parent_id)
+        .await
+        .map_err(internal)?
+    else {
+        return Ok(None);
+    };
+    let Some(requested_at) = parent_stopped_at(storage, &parent)
+        .await
+        .map_err(internal)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(OwedEnding::Cancellation(
+        WorkflowRunCancellation {
+            source: PARENT_CANCELLATION_SOURCE.into(),
+            session_id: None,
+            actor: None,
+            requested_at,
+        },
+        true,
+    )))
+}
+
+/// When `parent` stopped needing its children: when it ended, when a Stop
+/// was accepted for it — before or after its script returned — or when it
+/// reached an ending not yet written. `None` while it still runs unstopped.
+async fn parent_stopped_at(
+    storage: &dyn swage_storage::Storage,
+    parent: &WorkflowRunRecord,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, swage_core::StorageError> {
+    if crate::tool::workflow_run_status::is_terminal_run_state(&parent.state) {
+        return Ok(Some(parent.completed_at.unwrap_or_else(chrono::Utc::now)));
+    }
+    if let Some(stop) = recorded_cancellation(storage, parent.id).await? {
+        return Ok(Some(stop.requested_at));
+    }
+    if let Some(stop) = recorded_drain_stop(storage, parent.id).await? {
+        return Ok(Some(stop.requested_at));
+    }
+    Ok(recorded_reached_ending(storage, parent.id)
+        .await?
+        .map(|(_, recorded_at)| recorded_at))
+}
+
+/// End a parked or interrupted run with the ending it is owed.
+pub(super) async fn end_owed_ending(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+    owed: OwedEnding,
+) -> Result<WorkflowRun, ApiError> {
+    let expected_state = match run.state.as_str() {
+        "interrupted" => "interrupted",
+        "parked" => "parked",
+        other => {
+            return Err(ApiError::conflict(format!(
+                "workflow run {} is {other}; not resuming",
+                run.id
+            )));
+        }
+    };
+    let ended = match owed {
+        OwedEnding::Reached(reached) => {
+            let outcome = (*reached)
+                .into_outcome(run.id, expected_state)
+                .map_err(internal)?;
+            let ended = end_without_engine(state, run, outcome).await?;
+            if ended.is_some() {
+                announce_ending(state, run.id).await;
+            }
+            ended
+        }
+        OwedEnding::Cancellation(cancellation, record_request) => {
+            cancel_without_engine(state, run, expected_state, &cancellation, record_request).await?
+        }
+    };
+    ended.ok_or_else(|| {
+        ApiError::conflict(format!(
+            "workflow run {} is no longer {expected_state}; not ending it",
+            run.id
+        ))
+    })
+}
+
+async fn resume_detached(
+    state: AppState,
+    run: WorkflowRunRecord,
+) -> Result<WorkflowRun, ResumeFailure> {
+    if let Some(owed) = owed_ending(&state, &run)
+        .await
+        .map_err(ResumeFailure::TryAgain)?
+    {
+        return end_owed_ending(&state, &run, owed)
+            .await
+            .map_err(ResumeFailure::TryAgain);
+    }
+    let (source, grant) = resume_source(&state, &run)
+        .await
+        .map_err(ResumeFailure::NotResumable)?;
+    claim_and_relaunch(state, run, source, grant)
+        .await
+        .map_err(ResumeFailure::TryAgain)
+}
+
+/// A run's recorded source and delivery grant.
+async fn resume_source(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+) -> Result<(String, Option<serde_json::Value>), ApiError> {
     let source = match (&run.source, run.script_version_id) {
         (Some(source), _) => source.clone(),
         (None, Some(version_id)) => {
@@ -71,6 +260,15 @@ pub(super) async fn resume_workflow_run_record(
     } else {
         None
     };
+    Ok((source, grant))
+}
+
+async fn claim_and_relaunch(
+    state: AppState,
+    run: WorkflowRunRecord,
+    source: String,
+    grant: Option<serde_json::Value>,
+) -> Result<WorkflowRun, ApiError> {
     // The transition is a compare-and-swap on the state this caller read:
     // losing it means someone else moved the run first — a concurrent
     // cancellation, or another wake pass — and relaunching would resurrect
@@ -92,7 +290,7 @@ pub(super) async fn resume_workflow_run_record(
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("workflow run", run.id))?;
-    launch_existing_run(state, running, source, grant).await
+    relaunch_existing_run(state, running, source, grant).await
 }
 
 const WORKFLOW_WAKE_TICK: std::time::Duration = std::time::Duration::from_secs(5);
@@ -116,42 +314,110 @@ async fn resumable_workflow_runs(state: &AppState) -> Vec<WorkflowRunRecord> {
     due
 }
 
-/// One boot/wake pass: relaunch everything `resumable_workflow_runs` owes.
-/// Returns how many runs were relaunched.
+/// Every parked run, however far off its wake: a run owed a cancellation is
+/// ended at the next pass, not when its wake falls due — a wait on an event
+/// may have none for a century.
+async fn parked_workflow_runs(state: &AppState) -> Vec<WorkflowRunRecord> {
+    let furthest = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
+        .and_then(|date| date.and_hms_opt(23, 59, 59))
+        .expect("a valid date")
+        .and_utc();
+    match state.storage.list_due_parked_workflow_runs(furthest).await {
+        Ok(runs) => runs,
+        Err(error) => {
+            tracing::warn!(%error, "could not list parked workflow runs");
+            Vec::new()
+        }
+    }
+}
+
+/// End `run` if it is owed a cancellation. Returns whether it was owed one,
+/// written or not: where the ending cannot be written yet, the run stays as
+/// it is for the next pass, with no account written apart from its ending.
+async fn end_if_owed(state: &AppState, run: &WorkflowRunRecord) -> bool {
+    let run_id = run.id;
+    let owed = match owed_ending(state, run).await {
+        Ok(owed) => owed,
+        Err(error) => {
+            tracing::warn!(%run_id, error = %error, "could not read whether a workflow run was stopped; trying again next pass");
+            return true;
+        }
+    };
+    let Some(owed) = owed else {
+        return false;
+    };
+    let ended = tokio::spawn({
+        let state = state.clone();
+        let run = run.clone();
+        async move { end_owed_ending(&state, &run, owed).await }
+    })
+    .await;
+    match ended {
+        Ok(Ok(_)) => {
+            tracing::info!(%run_id, from_state = %run.state, "ended a stopped workflow run")
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%run_id, error = %error, "could not end a stopped workflow run; trying again next pass")
+        }
+        Err(error) => {
+            tracing::warn!(%run_id, %error, "could not end a stopped workflow run; trying again next pass")
+        }
+    }
+    true
+}
+
+/// One boot/wake pass: end every run owed a cancellation, and relaunch
+/// everything else `resumable_workflow_runs` owes. Returns how many runs
+/// were relaunched.
 pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
     let mut resumed = 0;
-    for run in resumable_workflow_runs(state).await {
+    let due = resumable_workflow_runs(state).await;
+    for run in parked_workflow_runs(state).await {
+        if !due.iter().any(|owed| owed.id == run.id) {
+            end_if_owed(state, &run).await;
+        }
+    }
+    for run in due {
         let run_id = run.id;
         let was = run.state.clone();
-        match resume_workflow_run_record(state.clone(), run).await {
+        if end_if_owed(state, &run).await {
+            continue;
+        }
+        match resume_record(state.clone(), run).await {
             Ok(_) => {
                 resumed += 1;
                 tracing::info!(%run_id, from_state = %was, "resumed workflow run");
             }
-            Err(error) => {
+            Err(ResumeFailure::TryAgain(error)) => {
+                tracing::warn!(%run_id, error = %error, "could not resume workflow run; trying again next pass");
+            }
+            Err(ResumeFailure::NotResumable(error)) => {
                 tracing::warn!(%run_id, error = %error, "failed to resume workflow run");
                 // A run this pass cannot relaunch has ended by gateway death:
                 // nothing will run its script again, so it accounts for
-                // itself here rather than reading as silence. A lost race is
-                // not an ending — another owner holds the run and will
-                // account for it. Resume policy is untouched either way: the
-                // run's own state is left exactly as it was found.
-                if error.code() != ErrorCode::Conflict {
-                    let ending = WorkflowRunEnding::InterruptedWithoutResume {
-                        reason: error.message().to_string(),
-                    };
-                    if let Some(account) =
-                        account_for_run_end(state.storage.as_ref(), run_id, ending).await
-                        && let Err(error) = record_terminal_account(
+                // itself here rather than reading as silence. Resume policy
+                // is untouched: the run's own state is left exactly as it
+                // was found.
+                let result = match account_for_interrupted_run(
+                    state.storage.as_ref(),
+                    run_id,
+                    error.message().to_string(),
+                )
+                .await
+                {
+                    Ok(account) => {
+                        record_terminal_account(
                             state.storage.as_ref(),
                             &state.worktree_host,
                             run_id,
                             account,
                         )
                         .await
-                    {
-                        tracing::warn!(%run_id, %error, "could not record the interrupted run's terminal account");
                     }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%run_id, %error, "could not record the interrupted run's terminal account");
                 }
             }
         }

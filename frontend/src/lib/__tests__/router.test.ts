@@ -32,6 +32,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: null,
       settingsTab: null,
       settingsTopicSlug: null,
@@ -49,6 +50,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: null,
       settingsTab: null,
       settingsTopicSlug: null,
@@ -74,6 +76,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: "run-42",
       settingsTab: null,
       settingsTopicSlug: null,
@@ -84,13 +87,14 @@ describe("parseRoute", () => {
     });
   });
 
-  it("maps an unrecognised path to the root route", () => {
-    expect(parseRoute("/other/path")).toEqual({
+  it.each(["/other/path", "/settings/constructor"])("maps the unrecognised path %s to the root route", (path) => {
+    expect(parseRoute(path)).toEqual({
       path: "/",
       conversationId: null,
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: null,
       settingsTab: null,
       settingsTopicSlug: null,
@@ -108,6 +112,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: null,
       settingsTab: null,
       settingsTopicSlug: null,
@@ -125,7 +130,27 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: "run-9",
+      settingsTab: null,
+      settingsTopicSlug: null,
+      settingsTopicTab: null,
+      settingsMemoryPage: null,
+      settingsProvider: null,
+      notFound: false,
+    });
+  });
+
+  it.each(["activity", "schedules"])("maps '/%s' to its cross-session page", (place) => {
+    const path = `/${place}`;
+    expect(parseRoute(path)).toEqual({
+      path,
+      conversationId: null,
+      branchId: null,
+      surfaceId: null,
+      library: false,
+      place,
+      workflowRunId: null,
       settingsTab: null,
       settingsTopicSlug: null,
       settingsTopicTab: null,
@@ -142,6 +167,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: null,
       settingsTab: "generation",
       settingsTopicSlug: null,
@@ -150,6 +176,17 @@ describe("parseRoute", () => {
       settingsProvider: null,
       notFound: false,
     });
+  });
+
+  it.each([
+    ["tools", "tools"],
+    ["automation", "tools"],
+    ["appearance", "appearance"],
+    ["display", "appearance"],
+    ["accessibility", "accessibility"],
+  ])("maps '/settings/%s' to the '%s' tab", (slug, settingsTab) => {
+    const path = `/settings/${slug}`;
+    expect(parseRoute(path)).toMatchObject({ path, settingsTab });
   });
 
   it("maps the agent definitions settings route", () => {
@@ -184,6 +221,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: null,
       settingsTab: null,
       settingsTopicSlug: "research",
@@ -199,6 +237,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: null,
       settingsTab: null,
       settingsTopicSlug: "research",
@@ -504,6 +543,7 @@ describe("init with conversation store", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: null,
       settingsTab: null,
       settingsTopicSlug: null,
@@ -632,6 +672,7 @@ describe("init with conversation store", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      place: null,
       workflowRunId: null,
       settingsTab: null,
       settingsTopicSlug: null,

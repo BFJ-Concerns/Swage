@@ -448,6 +448,8 @@ impl LlmProvider for FailoverProvider {
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
                 let mut retryable_error = None;
+                // The reply text this provider has told the caller it holds.
+                let mut held_text = swage_core::ReportedHeldText::default();
 
                 while let Some(chunk) = tokio::select! {
                     () = tx.closed() => return,
@@ -463,6 +465,7 @@ impl LlmProvider for FailoverProvider {
                             }
                         }
                         StreamChunk::ProviderClientUnavailable { .. }
+                        | StreamChunk::ProviderRedirected { .. }
                         | StreamChunk::ProviderCallStopped { .. } => {
                             let _ = tx.send(chunk);
                             return;
@@ -496,6 +499,7 @@ impl LlmProvider for FailoverProvider {
                             return;
                         }
                         chunk => {
+                            held_text.follow(&chunk);
                             if output_started {
                                 if tx.send(chunk).is_err() {
                                     return;
@@ -539,6 +543,14 @@ impl LlmProvider for FailoverProvider {
                         .expect("failover cooldown lock should not be poisoned")[idx] = None;
                     return;
                 };
+
+                // This provider failed before any output, so what it held is
+                // not the reply's: the caller is told before the next is tried.
+                if let Some(let_go) = held_text.let_go()
+                    && tx.send(let_go).is_err()
+                {
+                    return;
+                }
 
                 // Treat pre-output response errors as transient for failover purposes.
                 cooldowns
@@ -1316,6 +1328,104 @@ mod tests {
         assert!(chunks.iter().any(
             |chunk| matches!(chunk, StreamChunk::Delta { content } if content == "recovered")
         ));
+    }
+
+    /// Held reply text reaches the caller without committing its provider:
+    /// one that fails holding it is failed over, and the caller is told
+    /// the text went with it before the next provider's output arrives.
+    #[tokio::test]
+    async fn stream_takes_back_the_held_text_of_a_provider_it_fails_over() {
+        let primary = SequencedStreamProvider {
+            name: "p1",
+            call_count: Arc::new(StdMutex::new(0)),
+            attempts: StdMutex::new(vec![vec![
+                StreamChunk::HeldReplyText {
+                    content: "<thi".into(),
+                },
+                StreamChunk::Error {
+                    message: "connection reset".into(),
+                },
+            ]]),
+        };
+        let secondary = SequencedStreamProvider {
+            name: "p2",
+            call_count: Arc::new(StdMutex::new(0)),
+            attempts: StdMutex::new(vec![vec![
+                StreamChunk::Reasoning {
+                    content: "weighing".into(),
+                    details: None,
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]]),
+        };
+        let failover =
+            FailoverProvider::with_defaults(vec![Arc::new(primary), Arc::new(secondary)]);
+
+        let chunks: Vec<_> = failover.stream(completion_req()).collect().await;
+
+        let reply: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| {
+                matches!(
+                    chunk,
+                    StreamChunk::HeldReplyText { .. } | StreamChunk::Reasoning { .. }
+                )
+            })
+            .collect();
+        assert!(
+            matches!(
+                reply.as_slice(),
+                [
+                    StreamChunk::HeldReplyText { content: held },
+                    StreamChunk::HeldReplyText { content: let_go },
+                    StreamChunk::Reasoning { .. },
+                ] if held == "<thi" && let_go.is_empty()
+            ),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_no_whitespace_from_a_provider_it_fails_over() {
+        let primary = SequencedStreamProvider {
+            name: "p1",
+            call_count: Arc::new(StdMutex::new(0)),
+            attempts: StdMutex::new(vec![vec![
+                StreamChunk::Delta {
+                    content: "\n  ".into(),
+                },
+                StreamChunk::Error {
+                    message: "connection reset".into(),
+                },
+            ]]),
+        };
+        let secondary = SequencedStreamProvider {
+            name: "p2",
+            call_count: Arc::new(StdMutex::new(0)),
+            attempts: StdMutex::new(vec![vec![
+                StreamChunk::Delta {
+                    content: "recovered".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]]),
+        };
+        let failover =
+            FailoverProvider::with_defaults(vec![Arc::new(primary), Arc::new(secondary)]);
+
+        let chunks: Vec<_> = failover.stream(completion_req()).collect().await;
+
+        let reply: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, "recovered");
     }
 
     #[tokio::test]

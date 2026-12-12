@@ -17,6 +17,7 @@ use swage_core::{
 
 use swage_core::{ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord};
 
+use crate::attribution::{AttemptId, opening_attempt};
 use crate::provider::{
     CallReport, LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
     spawn_stream_forwarder,
@@ -150,7 +151,7 @@ fn provider_output_limit(inner: &dyn LlmProvider, model: Option<&str>) -> Option
 /// Streaming adapters expose rendered errors here, so only the leading status
 /// token is authoritative. Provider body text must never supply a status or
 /// override the envelope.
-fn is_permanent_stream_error(message: &str) -> bool {
+pub(crate) fn is_permanent_stream_error(message: &str) -> bool {
     if message.starts_with("authentication failed for provider ") {
         return true;
     }
@@ -177,6 +178,10 @@ fn is_permanent_stream_error(message: &str) -> bool {
 impl LlmProvider for RetryProvider {
     fn model_id(&self) -> &str {
         self.inner.model_id()
+    }
+
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.inner.configured_provider_id()
     }
 
     fn provider_request_snapshot(
@@ -239,8 +244,12 @@ impl LlmProvider for RetryProvider {
             match self.inner.complete_reporting(request.clone(), report).await {
                 Ok(response) => return Ok(response),
                 Err(error)
-                    if !matches!(error, ProviderError::ClientUnavailable { .. })
-                        && !resent_at_learned_limit
+                    if !matches!(
+                        error,
+                        ProviderError::ClientUnavailable { .. }
+                            | ProviderError::CallStopped { .. }
+                            | ProviderError::Redirect { .. }
+                    ) && !resent_at_learned_limit
                         && request.max_tokens.is_none()
                         && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
                             != limit_before =>
@@ -282,8 +291,12 @@ impl LlmProvider for RetryProvider {
             {
                 Ok(response) => return Ok(response),
                 Err(error)
-                    if !matches!(error, ProviderError::ClientUnavailable { .. })
-                        && !resent_at_learned_limit
+                    if !matches!(
+                        error,
+                        ProviderError::ClientUnavailable { .. }
+                            | ProviderError::CallStopped { .. }
+                            | ProviderError::Redirect { .. }
+                    ) && !resent_at_learned_limit
                         && request.max_tokens.is_none()
                         && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
                             != limit_before =>
@@ -333,6 +346,8 @@ impl LlmProvider for RetryProvider {
                         .as_str()
                         .unwrap_or("generic")
                         .to_owned(),
+                    provider_id: inner.configured_provider_id().map(str::to_owned),
+                    contributed_output: false,
                     model_id: snapshot["body"]["model"]
                         .as_str()
                         .or(request.model.as_deref())
@@ -356,10 +371,22 @@ impl LlmProvider for RetryProvider {
                 {
                     return;
                 }
-                let mut stream = inner.stream(request.clone());
+                if tx.is_closed() {
+                    return;
+                }
+                // Everything beneath, down to what stands around the
+                // request, reads this attempt's name as its record has it.
+                let mut stream = opening_attempt(AttemptId(attempt_record.id.clone()), || {
+                    inner.stream(request.clone())
+                });
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
                 let mut failure = None;
+                // Whether this attempt's request left, until the adapter
+                // says it never reached its endpoint.
+                let mut left = sends;
+                // The reply text this attempt has told the caller it holds.
+                let mut held_text = swage_core::ReportedHeldText::default();
 
                 while let Some(chunk) = tokio::select! {
                     () = tx.closed() => return,
@@ -382,15 +409,30 @@ impl LlmProvider for RetryProvider {
                         StreamChunk::ProviderClientUnavailable { message } => {
                             settle_attempt(&tx, &mut attempt_record, false, Some(message.clone()));
                         }
-                        // Stopped before the send or while the reply was
-                        // read: the chunk does not say which, so the attempt
-                        // keeps what its adapter said of sending.
-                        StreamChunk::ProviderCallStopped { message } => {
-                            settle_attempt(&tx, &mut attempt_record, sends, Some(message.clone()));
+                        // A request its caller withdrew in flight was
+                        // interrupted, as the caller records it, whichever
+                        // of the two settles it first.
+                        StreamChunk::ProviderCallStopped {
+                            message,
+                            sent: true,
+                        } if crate::withdrawal::current()
+                            .is_some_and(|withdrawn| withdrawn.is_cancelled()) =>
+                        {
+                            settle_attempt_as(
+                                &tx,
+                                &mut attempt_record,
+                                ProviderAttemptOutcome::Interrupted,
+                                Some(message.clone()),
+                            );
                         }
+                        StreamChunk::ProviderCallStopped { message, sent } => {
+                            settle_attempt(&tx, &mut attempt_record, *sent, Some(message.clone()));
+                        }
+                        StreamChunk::ProviderRequestNotSent => left = false,
                         StreamChunk::Error { message }
+                        | StreamChunk::ProviderRedirected { message }
                         | StreamChunk::ProviderAnomaly { message } => {
-                            settle_attempt(&tx, &mut attempt_record, sends, Some(message.clone()));
+                            settle_attempt(&tx, &mut attempt_record, left, Some(message.clone()));
                         }
                         StreamChunk::Done { .. } => {
                             settle_attempt(&tx, &mut attempt_record, sends, None)
@@ -405,6 +447,12 @@ impl LlmProvider for RetryProvider {
                             destination,
                         } => {
                             if attempt_record.ended_at_ms.is_none() {
+                                if let Some(model) = request["body"]["model"]
+                                    .as_str()
+                                    .or_else(|| request["model_id"].as_str())
+                                {
+                                    attempt_record.model_id = model.to_owned();
+                                }
                                 attempt_record.request = Some(request);
                                 attempt_record.destination =
                                     destination.or(attempt_record.destination);
@@ -423,10 +471,13 @@ impl LlmProvider for RetryProvider {
                             break;
                         }
                         StreamChunk::ProviderClientUnavailable { .. }
+                        | StreamChunk::ProviderRedirected { .. }
                         | StreamChunk::ProviderCallStopped { .. } => {
                             failure = Some(chunk);
                             break;
                         }
+                        // Folded into the attempt's record.
+                        StreamChunk::ProviderRequestNotSent => {}
                         StreamChunk::ProviderAnomaly { message } => {
                             if tx.send(StreamChunk::ProviderAnomaly { message }).is_err() {
                                 return;
@@ -440,12 +491,20 @@ impl LlmProvider for RetryProvider {
                             return;
                         }
                         chunk => {
+                            held_text.follow(&chunk);
                             if output_started {
                                 if tx.send(chunk).is_err() {
                                     return;
                                 }
                             } else if contains_user_visible_content(&chunk) {
                                 output_started = true;
+                                attempt_record.contributed_output = true;
+                                if tx
+                                    .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
+                                    .is_err()
+                                {
+                                    return;
+                                }
                                 if let Some(retry_attempt) = active_retry.take()
                                     && tx
                                         .send(StreamChunk::ProviderRetrySettled {
@@ -478,7 +537,7 @@ impl LlmProvider for RetryProvider {
                 }
 
                 let Some(terminal) = failure else {
-                    settle_attempt(&tx, &mut attempt_record, sends, None);
+                    settle_attempt(&tx, &mut attempt_record, left, None);
                     if let Some(retry_attempt) = active_retry.take()
                         && tx
                             .send(StreamChunk::ProviderRetrySettled {
@@ -499,6 +558,14 @@ impl LlmProvider for RetryProvider {
                     return;
                 };
 
+                // The attempt failed, so what it held is not the reply's:
+                // the caller is told before anything follows the failure.
+                if let Some(let_go) = held_text.let_go()
+                    && tx.send(let_go).is_err()
+                {
+                    return;
+                }
+
                 if matches!(terminal, StreamChunk::Error { .. })
                     && !resent_at_learned_limit
                     && request.max_tokens.is_none()
@@ -512,6 +579,7 @@ impl LlmProvider for RetryProvider {
                 let permanent = match &terminal {
                     StreamChunk::Error { message } => is_permanent_stream_error(message),
                     StreamChunk::ProviderClientUnavailable { .. }
+                    | StreamChunk::ProviderRedirected { .. }
                     | StreamChunk::ProviderCallStopped { .. } => true,
                     _ => false,
                 };
@@ -576,17 +644,28 @@ fn settle_attempt(
     sent: bool,
     error: Option<String>,
 ) {
-    if record.ended_at_ms.is_some() {
-        return;
-    }
-    record.ended_at_ms = Some(now_ms());
-    record.outcome = if !sent {
+    let outcome = if !sent {
         ProviderAttemptOutcome::NotSent
     } else if error.is_some() {
         ProviderAttemptOutcome::Failed
     } else {
         ProviderAttemptOutcome::Succeeded
     };
+    settle_attempt_as(tx, record, outcome, error);
+}
+
+/// Settle `record` on `outcome`, once.
+fn settle_attempt_as(
+    tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+    record: &mut ProviderAttemptRecord,
+    outcome: ProviderAttemptOutcome,
+    error: Option<String>,
+) {
+    if record.ended_at_ms.is_some() {
+        return;
+    }
+    record.ended_at_ms = Some(now_ms());
+    record.outcome = outcome;
     record.error = error;
     let _ = tx.send(StreamChunk::ProviderAttempt(record.clone()));
 }
@@ -766,13 +845,17 @@ mod tests {
         }
     }
 
-    // Attempt records are asserted through the gateway's stored turn. These
-    // tests pin retry control, progress and content independently of that trail.
+    // Attempt records, and when each attempt's request left, are asserted
+    // through the gateway's stored turn. These tests pin retry control,
+    // progress and content independently of that trail.
     fn progress_and_output(
         stream: Pin<Box<dyn Stream<Item = StreamChunk> + Send>>,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         Box::pin(stream.filter(|chunk| {
-            futures::future::ready(!matches!(chunk, StreamChunk::ProviderAttempt(_)))
+            futures::future::ready(!matches!(
+                chunk,
+                StreamChunk::ProviderAttempt(_) | StreamChunk::ProviderRequestHeld(_)
+            ))
         }))
     }
 
@@ -841,6 +924,65 @@ mod tests {
                 message: reason.to_owned()
             })
         );
+    }
+
+    /// Serves its stream from a task of its own, as an adapter does, and
+    /// answers with the attempt that task finds it is serving.
+    struct NamesItsAttempt;
+
+    #[async_trait]
+    impl LlmProvider for NamesItsAttempt {
+        fn model_id(&self) -> &str {
+            "naming"
+        }
+
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("streaming-only")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("streaming-only")
+        }
+
+        fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            crate::provider::spawn_stream_forwarder(|tx| async move {
+                let attempt = crate::attribution::current_attempt();
+                let _ = tx.send(StreamChunk::Delta {
+                    content: attempt.map(|attempt| attempt.0).unwrap_or_default(),
+                });
+                let _ = tx.send(StreamChunk::Done {
+                    finish_reason: None,
+                });
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn what_serves_a_stream_attempt_reads_the_name_its_record_has() {
+        let retry = RetryProvider::new(NamesItsAttempt, zero_backoff());
+        let chunks: Vec<StreamChunk> = retry.stream(completion_req()).collect().await;
+
+        let recorded = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::ProviderAttempt(record) => Some(record.id.clone()),
+                _ => None,
+            })
+            .expect("the attempt is recorded");
+        let read = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the provider answered");
+        assert_eq!(read, recorded, "{chunks:?}");
     }
 
     #[tokio::test]
@@ -1073,6 +1215,7 @@ mod tests {
         call_count: Arc<Mutex<u32>>,
         fail_count: u32,
         error: ProviderError,
+        before_retry_snapshot: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl FailN {
@@ -1081,6 +1224,7 @@ mod tests {
                 call_count: Arc::new(Mutex::new(0)),
                 fail_count,
                 error,
+                before_retry_snapshot: None,
             }
         }
     }
@@ -1089,6 +1233,15 @@ mod tests {
     impl LlmProvider for FailN {
         fn model_id(&self) -> &str {
             "mock"
+        }
+
+        fn provider_request_snapshot(&self, _: &CompletionRequest, _: bool) -> serde_json::Value {
+            if *self.call_count.lock().unwrap() > 0
+                && let Some(pause) = &self.before_retry_snapshot
+            {
+                pause();
+            }
+            serde_json::json!({})
         }
 
         async fn complete(
@@ -1616,6 +1769,109 @@ mod tests {
         ));
     }
 
+    /// Held reply text reaches the caller before its attempt commits and
+    /// commits nothing: the attempt that failed holding it is tried again,
+    /// and the caller is told the text went with it before the wait starts.
+    #[tokio::test]
+    async fn stream_takes_back_the_held_text_of_an_attempt_it_retries() {
+        let call_count = Arc::new(Mutex::new(0));
+        let retry = RetryProvider::new(
+            SequencedStreamProvider {
+                call_count: Arc::clone(&call_count),
+                attempts: Mutex::new(vec![
+                    vec![
+                        StreamChunk::HeldReplyText {
+                            content: "<thi".into(),
+                        },
+                        StreamChunk::Error {
+                            message: "connection reset".into(),
+                        },
+                    ],
+                    vec![
+                        StreamChunk::Delta {
+                            content: "recovered".into(),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ],
+                ]),
+            },
+            zero_backoff(),
+        );
+
+        let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+
+        assert_eq!(*call_count.lock().unwrap(), 2);
+        let reply: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| {
+                matches!(
+                    chunk,
+                    StreamChunk::HeldReplyText { .. }
+                        | StreamChunk::Delta { .. }
+                        | StreamChunk::ProviderRetryStarted { .. }
+                )
+            })
+            .collect();
+        assert!(
+            matches!(
+                reply.as_slice(),
+                [
+                    StreamChunk::HeldReplyText { content: held },
+                    StreamChunk::HeldReplyText { content: let_go },
+                    StreamChunk::ProviderRetryStarted { .. },
+                    StreamChunk::Delta { content: reply },
+                ] if held == "<thi" && let_go.is_empty() && reply == "recovered"
+            ),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_no_whitespace_from_an_attempt_it_retries() {
+        let call_count = Arc::new(Mutex::new(0));
+        let retry = RetryProvider::new(
+            SequencedStreamProvider {
+                call_count: Arc::clone(&call_count),
+                attempts: Mutex::new(vec![
+                    vec![
+                        StreamChunk::Delta {
+                            content: "\n  ".into(),
+                        },
+                        StreamChunk::Error {
+                            message: "connection reset".into(),
+                        },
+                    ],
+                    vec![
+                        StreamChunk::Delta {
+                            content: "  ".into(),
+                        },
+                        StreamChunk::Delta {
+                            content: "recovered".into(),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ],
+                ]),
+            },
+            zero_backoff(),
+        );
+
+        let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+
+        assert_eq!(*call_count.lock().unwrap(), 2);
+        let reply: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, "  recovered");
+    }
+
     #[tokio::test]
     async fn stream_returns_error_chunk_after_retries_exhausted() {
         // All attempts fail — after max_retries, an error chunk is emitted.
@@ -1749,6 +2005,38 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_stream_after_admitting_a_retry_prevents_the_request() {
+        let mut inner = FailN::new(1, ProviderError::StreamError("transient".into()));
+        let calls = inner.call_count.clone();
+        let (reached, waiting) = tokio::sync::oneshot::channel();
+        let reached = Mutex::new(Some(reached));
+        let (resume, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        inner.before_retry_snapshot = Some(Box::new(move || {
+            reached.lock().unwrap().take().unwrap().send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+        let retry = RetryProvider::new(inner, zero_backoff());
+        let mut stream = retry.stream(completion_req());
+        assert!(matches!(
+            stream.next().await,
+            Some(StreamChunk::ProviderAttempt(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+        resume.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn dropping_receiver_drops_active_inner_stream() {
         let (inner, mut inner_tx, dropped) = ControlledProvider::new();
@@ -1831,6 +2119,78 @@ mod tests {
         fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
             unreachable!("count-only probe")
         }
+    }
+
+    #[derive(Default)]
+    struct VetoWhileLearning(std::sync::atomic::AtomicU32);
+
+    impl VetoWhileLearning {
+        fn stopped(&self) -> ProviderError {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ProviderError::CallStopped {
+                provider: "test".into(),
+                reason: "vetoed".into(),
+                sent: false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for VetoWhileLearning {
+        fn model_id(&self) -> &str {
+            "test"
+        }
+        fn output_limit(&self, _: &str) -> Option<u32> {
+            Some(8192 - self.0.load(Ordering::SeqCst))
+        }
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(self.stopped())
+        }
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            Err(self.stopped())
+        }
+        fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            Box::pin(futures::stream::iter([crate::http::failure_chunk(
+                self.stopped(),
+            )]))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newly_learned_limit_never_replays_a_vetoed_request() {
+        let provider = RetryProvider::with_defaults(VetoWhileLearning::default());
+        assert!(matches!(
+            provider.complete(count_req()).await,
+            Err(ProviderError::CallStopped { sent: false, .. })
+        ));
+        assert_eq!(provider.output_limit("test"), Some(8191));
+
+        let request = ToolCompletionRequest {
+            messages: vec![],
+            tool_definitions: vec![],
+            stop_sequences: None,
+            model: None,
+            temperature: None,
+            max_tokens: None,
+            metadata: None,
+        };
+        assert!(matches!(
+            provider.complete_with_tools(request).await,
+            Err(ProviderError::CallStopped { sent: false, .. })
+        ));
+        assert_eq!(provider.output_limit("test"), Some(8190));
+
+        let chunks: Vec<_> = provider.stream(count_req()).collect().await;
+        assert!(matches!(chunks.as_slice(),
+            [StreamChunk::ProviderAttempt(_), StreamChunk::ProviderAttempt(record), StreamChunk::ProviderCallStopped { sent: false, .. }]
+            if record.outcome == ProviderAttemptOutcome::NotSent));
+        assert_eq!(provider.output_limit("test"), Some(8189));
     }
 
     fn count_req() -> CompletionRequest {
@@ -1917,5 +2277,65 @@ mod tests {
             destinations,
             vec![Some("https://provider.example/v1/sequenced".to_owned()); 2]
         );
+    }
+
+    /// Stops each stream as its caller withdrew it while it was in flight.
+    struct WithdrawnInFlight;
+
+    #[async_trait]
+    impl LlmProvider for WithdrawnInFlight {
+        fn model_id(&self) -> &str {
+            "test"
+        }
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("only streamed")
+        }
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("only streamed")
+        }
+        fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            Box::pin(futures::stream::iter([crate::http::failure_chunk(
+                ProviderError::CallStopped {
+                    provider: "test".into(),
+                    reason: "whoever asked for the call stopped it while it was in flight".into(),
+                    sent: true,
+                },
+            )]))
+        }
+    }
+
+    /// A request its caller withdrew in flight is recorded as interrupted,
+    /// as the caller records it, and not as a failed attempt; the same stop
+    /// with nobody withdrawing it is a failure.
+    #[tokio::test]
+    async fn a_request_withdrawn_in_flight_is_recorded_as_interrupted() {
+        for (withdrawn, outcome) in [
+            (true, ProviderAttemptOutcome::Interrupted),
+            (false, ProviderAttemptOutcome::Failed),
+        ] {
+            let provider = RetryProvider::with_defaults(WithdrawnInFlight);
+            let token = tokio_util::sync::CancellationToken::new();
+            let stream = crate::withdrawal::withdrawn_with(&token, || provider.stream(count_req()));
+            if withdrawn {
+                token.cancel();
+            }
+            let chunks: Vec<_> = stream.collect().await;
+            let settled: Vec<_> = chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::ProviderAttempt(record) if record.ended_at_ms.is_some() => {
+                        Some(record.outcome)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(settled, [outcome], "withdrawn: {withdrawn}: {chunks:?}");
+        }
     }
 }

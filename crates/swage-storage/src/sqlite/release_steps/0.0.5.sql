@@ -1,0 +1,1589 @@
+-- Tables, indexes and triggers for a fresh store. Storage creates them
+-- in one transaction with the initial general topic.
+
+CREATE TABLE turn_queue (
+    id          TEXT    NOT NULL PRIMARY KEY,
+    session_id  TEXT    NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    thread_id   TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    seq         INTEGER NOT NULL,
+    origin      TEXT    NOT NULL CHECK (origin IN ('user', 'assistant', 'tool', 'delegation', 'schedule', 'workflow', 'platform')),
+    content     TEXT    NOT NULL,
+    attachments TEXT    NOT NULL DEFAULT '[]',
+    created_at  TEXT    NOT NULL,
+    delivery_targets TEXT NOT NULL DEFAULT '[]',
+    schedule_run_id TEXT REFERENCES schedule_runs(id) ON DELETE CASCADE,
+    attended    INTEGER NOT NULL CHECK (attended IN (0, 1)),
+    own_turn INTEGER NOT NULL CHECK (own_turn IN (0, 1)),
+    client_id   TEXT,
+    requested_model TEXT,
+    turn_options TEXT,
+    UNIQUE (session_id, seq)
+);
+
+-- message_id remains the request's identity after a veto deletes its message.
+CREATE TABLE turn_input_accounts (
+    message_id     TEXT PRIMARY KEY NOT NULL,
+    batch_turn_id  TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    seq            INTEGER NOT NULL,
+    source         TEXT NOT NULL,
+    turn_id        TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    outcome        TEXT NOT NULL CHECK (outcome IN ('awaiting', 'admitted', 'refused', 'requeued')),
+    UNIQUE (batch_turn_id, seq)
+);
+
+CREATE TABLE turn_queue_channel_messages (
+    queued_id TEXT NOT NULL REFERENCES turn_queue(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL UNIQUE REFERENCES channel_inbound_messages(id) ON DELETE CASCADE
+);
+
+CREATE TABLE topics (
+    id             TEXT NOT NULL PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE,
+    description    TEXT NOT NULL DEFAULT '',
+    slug           TEXT NOT NULL DEFAULT '',
+    is_general     INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE UNIQUE INDEX idx_topics_slug ON topics(slug);
+
+CREATE UNIQUE INDEX idx_topics_single_general
+        ON topics(is_general) WHERE is_general = 1;
+
+CREATE TABLE devices (
+    device_id              TEXT NOT NULL PRIMARY KEY,
+    label                TEXT,
+    kind                 TEXT NOT NULL,
+    shared_token         TEXT NOT NULL,
+    workspace_root       TEXT NOT NULL,
+    workspace_roots_json TEXT NOT NULL DEFAULT '[]',
+    capabilities_json    TEXT NOT NULL,
+    registered_at        TEXT NOT NULL
+);
+
+CREATE TABLE workspace_attachments (
+    id               TEXT NOT NULL PRIMARY KEY,
+    topic_id         TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    label            TEXT NOT NULL,
+    path             TEXT NOT NULL,
+    permissions_json TEXT NOT NULL,
+    is_trusted       INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    canonical_path TEXT NOT NULL DEFAULT '',
+    is_missing INTEGER NOT NULL DEFAULT 0,
+    is_default INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX idx_workspace_attachments_topic_id
+        ON workspace_attachments(topic_id);
+
+CREATE UNIQUE INDEX idx_workspace_attachments_topic_path
+        ON workspace_attachments(topic_id, path);
+
+CREATE TABLE sessions (
+    id         TEXT NOT NULL PRIMARY KEY,
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    agent_id   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    metadata_json TEXT,
+    dispatch_bounds_json TEXT NOT NULL DEFAULT '{}',
+    delegated_selection_json TEXT,
+    active_workspace_attachment_id TEXT REFERENCES workspace_attachments(id) ON DELETE SET NULL,
+    -- The catalogue key of the session's model. A key and never an alias: an
+    -- alias can come to name another model, and a key names the one model
+    -- it was the key of.
+    selected_model_id TEXT,
+    origin_kind TEXT NOT NULL DEFAULT 'direct',
+    origin_source_id TEXT,
+    archived_at TEXT,
+    permission_preset TEXT,
+    -- A model chosen for the session by a name that was no one model's:
+    -- an alias no offered model had, or one that several had. It is kept as
+    -- it was given, for the person to read, and is never looked up in the
+    -- catalogue, so it cannot come to name a model nobody chose. Choosing a
+    -- model for the session clears it.
+    unmatched_model_choice TEXT,
+    CHECK (unmatched_model_choice IS NULL OR selected_model_id IS NULL)
+);
+
+CREATE INDEX idx_sessions_topic_id ON sessions(topic_id);
+
+CREATE INDEX idx_sessions_agent_id   ON sessions(agent_id);
+
+CREATE TABLE channel_link_codes (
+    code TEXT NOT NULL PRIMARY KEY,
+    integration TEXT NOT NULL,
+    topic_id TEXT,
+    agent_id TEXT,
+    home_target_json TEXT,
+    expires_at TEXT NOT NULL
+);
+
+CREATE TABLE channel_links (
+    integration      TEXT NOT NULL,
+    account          TEXT NOT NULL,
+    conversation     TEXT NOT NULL,
+    topic_id         TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    agent_id         TEXT NOT NULL,
+    session_id       TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    home_target_json TEXT,
+    linked_at        TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (integration, account, conversation)
+);
+
+CREATE INDEX idx_channel_links_topic_id
+        ON channel_links(topic_id);
+
+CREATE INDEX idx_channel_links_session_id
+        ON channel_links(session_id);
+
+CREATE TABLE schedules (
+    id             TEXT NOT NULL PRIMARY KEY,
+    message        TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    expression     TEXT NOT NULL,
+    session_policy TEXT NOT NULL,
+    topic_id       TEXT REFERENCES topics(id) ON DELETE CASCADE,
+    agent_id       TEXT,
+    session_id     TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    -- Provenance: 'user' or 'agent'. creator_agent_id names the agent
+    -- for agent-created schedules, and is NULL for user-created ones.
+    creator_kind     TEXT NOT NULL,
+    creator_agent_id TEXT,
+    delivery_json  TEXT NOT NULL,
+    gate_model     TEXT,
+    gate_criteria  TEXT,
+    gate_observations TEXT,
+    next_run_at    TEXT,
+    last_run_at    TEXT,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+
+CREATE INDEX idx_schedules_next_run
+        ON schedules(status, next_run_at);
+
+CREATE INDEX idx_schedules_session_id
+        ON schedules(session_id);
+
+CREATE TABLE schedule_runs (
+    id             TEXT NOT NULL PRIMARY KEY,
+    schedule_id    TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+    trigger_kind   TEXT NOT NULL,
+    state          TEXT NOT NULL,
+    skip_reason    TEXT,
+    scheduled_for  TEXT,
+    session_id     TEXT,
+    turn_id        TEXT,
+    gate_model     TEXT,
+    gate_verdict   TEXT,
+    gate_reasoning TEXT,
+    output_text    TEXT,
+    error_message  TEXT,
+    created_at     TEXT NOT NULL,
+    started_at     TEXT,
+    completed_at   TEXT
+);
+
+CREATE INDEX idx_schedule_runs_schedule_id
+        ON schedule_runs(schedule_id, created_at);
+
+CREATE INDEX idx_schedule_runs_state
+        ON schedule_runs(schedule_id, state);
+
+CREATE UNIQUE INDEX idx_schedule_runs_one_active
+        ON schedule_runs(schedule_id)
+        WHERE state IN ('pending', 'running');
+
+CREATE TABLE threads (
+    id         TEXT NOT NULL PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agent_id   TEXT NOT NULL,
+    state      TEXT NOT NULL DEFAULT 'idle',
+    codex_thread_id TEXT,
+    codex_tools_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_threads_session_id ON threads(session_id);
+
+CREATE INDEX idx_threads_agent_id   ON threads(agent_id);
+
+CREATE TABLE turns (
+    id                 TEXT    NOT NULL PRIMARY KEY,
+    thread_id          TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    agent_id           TEXT    NOT NULL,
+    user_input         TEXT,
+    assistant_response TEXT,
+    input_tokens       INTEGER,
+    output_tokens      INTEGER,
+    state              TEXT    NOT NULL DEFAULT 'pending',
+    created_at         TEXT    NOT NULL,
+    completed_at       TEXT,
+    attended           INTEGER NOT NULL DEFAULT 0,
+    delivery_targets   TEXT NOT NULL DEFAULT '[]',
+    automation_owned   INTEGER NOT NULL DEFAULT 0,
+    resume_delegation  INTEGER NOT NULL DEFAULT 0,
+    client_id          TEXT,
+    cost_microcents INTEGER,
+    structured_output TEXT,
+    parent_turn_id TEXT,
+    inbound_audit TEXT,
+    history_compacted INTEGER NOT NULL DEFAULT 0,
+    delegated_input_tokens INTEGER,
+    delegated_output_tokens INTEGER,
+    isolation_kind TEXT,
+    isolation_detail TEXT,
+    failure_message TEXT,
+    -- Provider refusals and truncated replies have their own transcript accounts.
+    provider_ending_reason TEXT,
+    branch_source_turn_id TEXT,
+    step_failure_notices TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE INDEX idx_turns_thread_id ON turns(thread_id);
+
+CREATE INDEX idx_turns_agent_id  ON turns(agent_id);
+
+CREATE INDEX idx_turns_state     ON turns(state);
+
+CREATE UNIQUE INDEX idx_turns_one_in_flight_per_thread
+        ON turns(thread_id)
+        WHERE state IN ('pending', 'processing', 'awaiting_approval', 'delegating');
+
+CREATE TABLE channel_inbound_messages (
+    id             TEXT NOT NULL PRIMARY KEY,
+    integration    TEXT NOT NULL,
+    account        TEXT NOT NULL,
+    conversation   TEXT NOT NULL,
+    external_id    TEXT NOT NULL,
+    sender         TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    state          TEXT NOT NULL CHECK (state IN ('pending', 'presented', 'discarded')),
+    discard_reason TEXT,
+    turn_id        TEXT,
+    received_at    TEXT NOT NULL,
+    presented_at   TEXT,
+    UNIQUE (integration, account, external_id)
+);
+
+CREATE INDEX idx_channel_inbound_pending_origin
+        ON channel_inbound_messages(state, integration, account, conversation, received_at);
+
+CREATE INDEX idx_channel_inbound_turn_id
+        ON channel_inbound_messages(turn_id);
+
+CREATE TABLE channel_cursors (
+    integration TEXT NOT NULL,
+    account     TEXT NOT NULL,
+    cursor      TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (integration, account)
+);
+
+CREATE TABLE delivery_records (
+    id           TEXT NOT NULL PRIMARY KEY,
+    session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    run_id       TEXT REFERENCES schedule_runs(id) ON DELETE SET NULL,
+    turn_id      TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    target_json  TEXT NOT NULL,
+    content      TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'not_sent', 'not_delivered')),
+    error        TEXT,
+    delivered_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_delivery_records_session_id
+        ON delivery_records(session_id, delivered_at);
+
+CREATE TABLE audit_events (
+    id           TEXT NOT NULL PRIMARY KEY,
+    session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    entity_kind  TEXT NOT NULL,
+    entity_id    TEXT NOT NULL,
+    event_kind   TEXT NOT NULL,
+    summary      TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+
+CREATE INDEX idx_audit_events_session_id
+        ON audit_events(session_id, created_at);
+
+CREATE INDEX idx_audit_events_entity
+        ON audit_events(entity_kind, entity_id, created_at);
+
+CREATE INDEX idx_audit_events_created_at
+        ON audit_events(created_at);
+
+CREATE TABLE audit_payloads (
+    digest TEXT NOT NULL PRIMARY KEY,
+    base64 TEXT NOT NULL,
+    size   INTEGER NOT NULL CHECK (size >= 0)
+);
+
+CREATE TABLE audit_payload_refs (
+    event_id    TEXT NOT NULL REFERENCES audit_events(id) ON DELETE CASCADE,
+    pointer     TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
+    digest      TEXT NOT NULL REFERENCES audit_payloads(digest),
+    media_type  TEXT NOT NULL,
+    padding     INTEGER NOT NULL CHECK (padding BETWEEN 0 AND 2),
+    PRIMARY KEY (event_id, pointer, byte_offset)
+);
+
+CREATE INDEX idx_audit_payload_refs_digest ON audit_payload_refs(digest);
+
+CREATE TRIGGER trg_audit_payload_released
+    AFTER DELETE ON audit_payload_refs
+    BEGIN
+        DELETE FROM audit_payloads WHERE digest = OLD.digest
+            AND NOT EXISTS (SELECT 1 FROM audit_payload_refs WHERE digest = OLD.digest);
+    END;
+
+CREATE TABLE messages (
+    id           TEXT    NOT NULL PRIMARY KEY,
+    client_id    TEXT,
+    thread_id    TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    role         TEXT    NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
+    -- Who authored the row: a person, the model, a tool, or the platform
+    -- path that composed it. Keyed by the UI's author label; a row with
+    -- no recorded origin is refused rather than guessed from its role.
+    origin       TEXT    NOT NULL CHECK (origin IN ('user', 'assistant', 'tool', 'delegation', 'schedule', 'workflow', 'platform')),
+    -- Whether the row was handed to the agent as material produced
+    -- elsewhere (a delegated agent's result, a platform notice) rather
+    -- than typed or addressed to it. The history rebuild frames delivered
+    -- rows for the model; views show the content as stored either way.
+    delivered    INTEGER NOT NULL DEFAULT 0,
+    transcript_only INTEGER NOT NULL DEFAULT 0 CHECK (transcript_only IN (0, 1)),
+    -- An inherited input follows its original message until admission settles.
+    branch_input_source_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+    content      TEXT    NOT NULL,
+    -- Content parts submitted beside the text, as a JSON array of the
+    -- client wire's tagged attachment values; '[]' for text-only rows.
+    attachments  TEXT    NOT NULL DEFAULT '[]',
+    position     INTEGER NOT NULL,
+    agent_id     TEXT    NOT NULL,
+    tool_call_id TEXT,
+    tool_name    TEXT,
+    created_at   TEXT    NOT NULL,
+    turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL
+);
+
+CREATE INDEX idx_messages_thread_id ON messages(thread_id);
+
+CREATE INDEX idx_messages_agent_id  ON messages(agent_id);
+
+CREATE INDEX idx_messages_branch_input_source ON messages(branch_input_source_id)
+    WHERE branch_input_source_id IS NOT NULL;
+
+CREATE UNIQUE INDEX idx_messages_thread_position
+        ON messages(thread_id, position);
+
+CREATE TABLE tool_calls (
+        settled_at TEXT,
+        admitted_tool TEXT,
+        admitted_arguments TEXT,
+        execution TEXT,
+        model_result TEXT,
+        provider_round INTEGER NOT NULL DEFAULT 0,
+        display_summary TEXT,
+        id             TEXT    NOT NULL PRIMARY KEY,
+        turn_id        TEXT    NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        call_id        TEXT    NOT NULL,
+        tool           TEXT    NOT NULL,
+        arguments      TEXT    NOT NULL,
+        agent_id       TEXT    NOT NULL,
+        result         TEXT,
+        status         TEXT,
+        duration_ms    INTEGER,
+        truncated      INTEGER NOT NULL DEFAULT 0,
+	        total_bytes    INTEGER,
+	        position       INTEGER NOT NULL,
+        parent_call_id TEXT,
+        created_at     TEXT    NOT NULL
+    );
+
+CREATE INDEX idx_tool_calls_turn_id  ON tool_calls(turn_id);
+
+CREATE INDEX idx_tool_calls_call_id  ON tool_calls(call_id);
+
+CREATE INDEX idx_tool_calls_agent_id ON tool_calls(agent_id);
+
+CREATE TABLE workflow_scripts (
+    id                  TEXT NOT NULL PRIMARY KEY,
+    topic_id            TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL,
+    delivery_grant_json TEXT,
+    captured_sources_grant INTEGER NOT NULL DEFAULT 0,
+    authoring_session_id TEXT,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    UNIQUE (topic_id, name)
+);
+
+CREATE TABLE workflow_script_versions (
+    id         TEXT NOT NULL PRIMARY KEY,
+    script_id  TEXT NOT NULL REFERENCES workflow_scripts(id) ON DELETE CASCADE,
+    version    INTEGER NOT NULL,
+    source     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (script_id, version)
+);
+
+CREATE TABLE context_snapshots (
+    turn_id     TEXT NOT NULL PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+    report_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE active_skills (
+    session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    skill_name    TEXT NOT NULL,
+    activated_at  TEXT NOT NULL,
+    PRIMARY KEY (session_id, skill_name)
+);
+
+CREATE TABLE approval_requests (
+    id              TEXT NOT NULL PRIMARY KEY,
+    -- QuestionOwner in its protocol representation. Each parent key follows
+    -- its own lifetime, including a reply that has no originating turn.
+    owner           TEXT NOT NULL CHECK (json_valid(owner)),
+    turn_id         TEXT GENERATED ALWAYS AS (json_extract(owner, '$.turn_id'))
+                    REFERENCES turns(id) ON DELETE CASCADE,
+    reply_message_id TEXT GENERATED ALWAYS AS (json_extract(owner, '$.reply_action.message_id'))
+                    REFERENCES messages(id) ON DELETE CASCADE,
+    owner_session_id TEXT GENERATED ALWAYS AS (json_extract(owner, '$.session_id'))
+                    REFERENCES sessions(id) ON DELETE CASCADE,
+    agent_id        TEXT NOT NULL,
+    -- What the person is asked to allow, and the scopes an allowing answer
+    -- may be given: a QuestionSubject and a list of AnswerScope, as JSON
+    -- (swage-protocol, client/question.rs).
+    subject         TEXT NOT NULL,
+    offered         TEXT NOT NULL,
+    tool_name       TEXT,
+    tool_arguments  TEXT,
+    hook_name       TEXT,
+    prompt          TEXT NOT NULL,
+    context         TEXT,
+    state           TEXT NOT NULL DEFAULT 'pending',
+    timeout_at      TEXT,
+    timeout_policy  TEXT NOT NULL,
+    decision_reason TEXT,
+    created_at      TEXT NOT NULL,
+    decided_at      TEXT,
+    CHECK ((turn_id IS NOT NULL) + (reply_message_id IS NOT NULL) + (owner_session_id IS NOT NULL) = 1),
+    CHECK ((reply_message_id IS NOT NULL) = (json_extract(owner, '$.reply_action.invocation_id') IS NOT NULL))
+);
+
+-- Resolve the session from the owner for listings, answer scopes and audit.
+CREATE VIEW session_questions AS
+    SELECT a.*, COALESCE(a.owner_session_id, th.session_id) AS session_id
+    FROM approval_requests a
+    LEFT JOIN turns t ON t.id = a.turn_id
+    LEFT JOIN messages m ON m.id = a.reply_message_id
+    LEFT JOIN threads th ON th.id = COALESCE(t.thread_id, m.thread_id);
+
+CREATE INDEX idx_approval_requests_turn_id  ON approval_requests(turn_id);
+
+CREATE INDEX idx_approval_requests_reply_message_id ON approval_requests(reply_message_id);
+
+CREATE INDEX idx_approval_requests_agent_id ON approval_requests(agent_id);
+
+CREATE INDEX idx_approval_requests_state    ON approval_requests(state);
+
+CREATE TABLE agent_messages (
+    id                  TEXT PRIMARY KEY,
+    topic_id            TEXT,
+    expires_at_ms       INTEGER NOT NULL,
+    sender_agent_id     TEXT NOT NULL,
+    recipient_agent_id  TEXT NOT NULL,
+    kind                TEXT NOT NULL,
+    correlation_id      TEXT,
+    payload             TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'pending',
+    failure_reason      TEXT,
+    created_at          TEXT NOT NULL,
+    delivered_at        TEXT
+);
+
+CREATE INDEX idx_agent_messages_pending_deadline
+        ON agent_messages(expires_at_ms) WHERE status = 'pending';
+
+CREATE INDEX idx_agent_messages_recipient_status
+        ON agent_messages(recipient_agent_id, status);
+
+CREATE INDEX idx_agent_messages_correlation
+        ON agent_messages(correlation_id);
+
+CREATE INDEX idx_agent_messages_sender
+        ON agent_messages(sender_agent_id);
+
+CREATE INDEX idx_turns_parent_turn_id
+        ON turns(parent_turn_id);
+
+-- Every allowing answer the person asked to be remembered, of every kind of
+-- question: the one place a remembered answer is kept. `subject` is the
+-- QuestionSubject it allows, as JSON. The sessions it applies to are one
+-- session (`session_id` set), the sessions of one topic (`topic_id` set), or
+-- every session (neither set); the row goes with its session or its topic.
+CREATE TABLE remembered_answers (
+    id           TEXT NOT NULL PRIMARY KEY,
+    subject      TEXT NOT NULL,
+    session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    topic_id     TEXT REFERENCES topics(id) ON DELETE CASCADE,
+    approval_id  TEXT REFERENCES approval_requests(id) ON DELETE SET NULL,
+    created_at   TEXT NOT NULL,
+    CHECK (session_id IS NULL OR topic_id IS NULL)
+);
+
+CREATE UNIQUE INDEX idx_remembered_answers_identity
+        ON remembered_answers(subject, COALESCE(session_id, ''), COALESCE(topic_id, ''));
+
+CREATE INDEX idx_remembered_answers_session_id ON remembered_answers(session_id);
+
+CREATE INDEX idx_remembered_answers_topic_id ON remembered_answers(topic_id);
+
+CREATE TABLE thread_branches (
+    child_thread_id          TEXT NOT NULL PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    parent_thread_id         TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    -- The recorded branch point remains identifiable after its message is removed.
+    branched_from_message_id TEXT NOT NULL,
+    created_at               TEXT NOT NULL
+);
+
+CREATE INDEX idx_thread_branches_parent_thread_id ON thread_branches(parent_thread_id);
+
+CREATE INDEX idx_messages_turn_id ON messages(turn_id);
+
+-- The transition captures the explanation held by the turn at settlement.
+-- Some runtimes deliver an explanation after the state has been settled.
+-- Keep that as a later event under the same turn.
+CREATE TRIGGER trg_turns_state_audit
+    AFTER UPDATE OF state, failure_message ON turns
+    WHEN OLD.state <> NEW.state OR (
+        NEW.state IN ('failed', 'interrupted')
+        AND OLD.failure_message IS NULL AND NEW.failure_message IS NOT NULL
+    )
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (SELECT session_id FROM threads WHERE id = NEW.thread_id),
+            'turn',
+            NEW.id,
+            CASE WHEN OLD.state <> NEW.state THEN 'state_transition' ELSE 'ending_reason_recorded' END,
+            CASE WHEN OLD.state <> NEW.state THEN 'turn state ' || OLD.state || ' -> ' || NEW.state
+                 ELSE 'turn ending reason recorded' END,
+            json_patch(
+                json_object(
+                    'from_state', OLD.state,
+                    'to_state', NEW.state,
+                    'thread_id', NEW.thread_id,
+                    'agent_id', NEW.agent_id
+                ),
+                json_object('reason', CASE
+                    WHEN NEW.state IN ('failed', 'interrupted') THEN NEW.failure_message
+                    WHEN NEW.state IN ('refused', 'incomplete') THEN NEW.provider_ending_reason
+                    WHEN NEW.state = 'cancelled' THEN 'A cancellation request stopped the turn.'
+                END)
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+-- A queued input refused during admission can acquire a turn that is
+-- already failed. Branch copies describe an existing ending.
+CREATE TRIGGER trg_turns_insert_failed_audit
+    AFTER INSERT ON turns
+    WHEN NEW.state = 'failed' AND NEW.failure_message IS NOT NULL AND NEW.branch_source_turn_id IS NULL
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (SELECT session_id FROM threads WHERE id = NEW.thread_id),
+            'turn',
+            NEW.id,
+            'state_transition',
+            'turn recorded as ' || NEW.state,
+            json_object(
+                'to_state', NEW.state,
+                'thread_id', NEW.thread_id,
+                'agent_id', NEW.agent_id,
+                'reason', NEW.failure_message
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+-- A question is in the audit trail from the moment it is asked, with what
+-- the person was shown and the answers it offered; its settlement follows
+-- as a state transition.
+CREATE TRIGGER trg_approval_asked_audit
+    AFTER INSERT ON approval_requests
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (SELECT session_id FROM session_questions WHERE id = NEW.id),
+            'approval',
+            NEW.id,
+            'question_asked',
+            'question asked: ' || json_extract(NEW.subject, '$.kind'),
+            json_object(
+                'owner', json(NEW.owner),
+                'topic_id', (
+                    SELECT sessions.topic_id FROM session_questions
+                    JOIN sessions ON sessions.id = session_questions.session_id
+                    WHERE session_questions.id = NEW.id
+                ),
+                'agent_id', NEW.agent_id,
+                'kind', json_extract(NEW.subject, '$.kind'),
+                'subject', json(NEW.subject),
+                'offered', json(NEW.offered),
+                'tool_name', NEW.tool_name,
+                'tool_arguments', json(NEW.tool_arguments),
+                'hook_name', NEW.hook_name,
+                'prompt', NEW.prompt,
+                'context', json(NEW.context),
+                'timeout_at', NEW.timeout_at,
+                'timeout_policy', NEW.timeout_policy
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+CREATE TRIGGER trg_approval_state_audit
+    AFTER UPDATE OF state ON approval_requests
+    WHEN OLD.state <> NEW.state
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (SELECT session_id FROM session_questions WHERE id = NEW.id),
+            'approval',
+            NEW.id,
+            'state_transition',
+            'approval state ' || OLD.state || ' -> ' || NEW.state,
+            json_object(
+                'from_state', OLD.state,
+                'to_state', NEW.state,
+                'owner', json(NEW.owner),
+                'topic_id', (
+                    SELECT sessions.topic_id FROM session_questions
+                    JOIN sessions ON sessions.id = session_questions.session_id
+                    WHERE session_questions.id = NEW.id
+                ),
+                'kind', json_extract(NEW.subject, '$.kind'),
+                'subject', json(NEW.subject),
+                'decision_reason', COALESCE(NEW.decision_reason, '')
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+CREATE TRIGGER trg_remembered_answer_audit
+    AFTER INSERT ON remembered_answers
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            COALESCE(
+                NEW.session_id,
+                (
+                    SELECT session_id FROM session_questions WHERE id = NEW.approval_id
+                )
+            ),
+            'remembered_answer',
+            NEW.id,
+            'answer_remembered',
+            'answer remembered for ' || CASE
+                WHEN NEW.session_id IS NOT NULL THEN 'this session'
+                WHEN NEW.topic_id IS NOT NULL THEN 'this topic'
+                ELSE 'every session'
+            END,
+            json_object(
+                'kind', json_extract(NEW.subject, '$.kind'),
+                'subject', json(NEW.subject),
+                'session_id', NEW.session_id,
+                'topic_id', NEW.topic_id,
+                'remembered_for', json(CASE
+                    WHEN NEW.session_id IS NOT NULL THEN json_object('scope', 'session', 'session_id', NEW.session_id)
+                    WHEN NEW.topic_id IS NOT NULL THEN json_object('scope', 'topic', 'topic_id', NEW.topic_id)
+                    ELSE json_object('scope', 'everywhere')
+                END),
+                'approval_id', NEW.approval_id
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+CREATE TRIGGER trg_schedule_runs_state_audit
+    AFTER UPDATE OF state ON schedule_runs
+    WHEN OLD.state <> NEW.state
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            NEW.session_id,
+            'schedule_run',
+            NEW.id,
+            'state_transition',
+            'schedule run state ' || OLD.state || ' -> ' || NEW.state,
+            json_object(
+                'from_state', OLD.state,
+                'to_state', NEW.state,
+                'schedule_id', NEW.schedule_id,
+                'trigger', NEW.trigger_kind,
+                'skip_reason', COALESCE(NEW.skip_reason, ''),
+                'gate_verdict', COALESCE(NEW.gate_verdict, ''),
+                'turn_id', COALESCE(NEW.turn_id, ''),
+                'error_message', COALESCE(NEW.error_message, '')
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+CREATE TRIGGER trg_delivery_record_audit
+    AFTER INSERT ON delivery_records
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            NEW.session_id,
+            'delivery_record',
+            NEW.id,
+            'delivery_recorded',
+            'delivery recorded',
+            json_object(
+                'target', NEW.target_json,
+                'content', NEW.content,
+                'status', NEW.status,
+                'error', COALESCE(NEW.error, '')
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+CREATE TRIGGER trg_channel_inbound_state_audit
+    AFTER UPDATE OF state ON channel_inbound_messages
+    WHEN OLD.state <> NEW.state
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (
+                SELECT th.session_id
+                FROM turns t
+                INNER JOIN threads th ON th.id = t.thread_id
+                WHERE t.id = NEW.turn_id
+            ),
+            'channel_inbound_message',
+            NEW.id,
+            'state_transition',
+            'channel inbound message state ' || OLD.state || ' -> ' || NEW.state,
+            json_object(
+                'from_state', OLD.state,
+                'to_state', NEW.state,
+                'integration', NEW.integration,
+                'account', NEW.account,
+                'conversation', NEW.conversation,
+                'external_id', NEW.external_id,
+                'turn_id', COALESCE(NEW.turn_id, ''),
+                'discard_reason', COALESCE(NEW.discard_reason, '')
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+CREATE TABLE secrets (
+    id                 TEXT NOT NULL PRIMARY KEY,
+    name               TEXT NOT NULL,
+    material_kind      TEXT NOT NULL,
+    owner_kind         TEXT NOT NULL,
+    backend_kind       TEXT NOT NULL,
+    scope_kind         TEXT NOT NULL,
+    scope_id           TEXT,
+    reference          TEXT NOT NULL UNIQUE,
+    external_reference TEXT,
+    metadata_json      TEXT NOT NULL,
+    status             TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    revoked_at         TEXT
+);
+
+CREATE INDEX idx_secrets_scope
+        ON secrets(scope_kind, scope_id, created_at);
+
+CREATE INDEX idx_secrets_material_kind
+        ON secrets(material_kind, created_at);
+
+CREATE INDEX idx_secrets_status
+        ON secrets(status, created_at);
+
+CREATE TABLE managed_secret_values (
+    secret_id       TEXT NOT NULL PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
+    algorithm       TEXT NOT NULL,
+    key_source      TEXT NOT NULL,
+    nonce_b64       TEXT NOT NULL,
+    ciphertext_b64  TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE attachments (
+    id                TEXT NOT NULL PRIMARY KEY,
+    scope_kind        TEXT NOT NULL,
+    session_id        TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    topic_id        TEXT REFERENCES topics(id) ON DELETE CASCADE,
+    kind              TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    filename          TEXT NOT NULL,
+    mime_type         TEXT NOT NULL,
+    content_bytes     BLOB NOT NULL,
+    byte_count        INTEGER NOT NULL,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE INDEX idx_attachments_session_id
+        ON attachments(session_id, created_at);
+
+CREATE INDEX idx_attachments_topic_id
+        ON attachments(topic_id, created_at);
+
+CREATE TABLE background_jobs (
+    id             TEXT NOT NULL PRIMARY KEY,
+    kind           TEXT NOT NULL,
+    state          TEXT NOT NULL,
+    attachment_id  TEXT REFERENCES attachments(id) ON DELETE CASCADE,
+    payload_json   TEXT NOT NULL,
+    result_json    TEXT,
+    error_message  TEXT,
+    attempt_count  INTEGER NOT NULL,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    started_at     TEXT,
+    completed_at   TEXT
+);
+
+CREATE INDEX idx_background_jobs_state
+        ON background_jobs(state, updated_at);
+
+CREATE INDEX idx_background_jobs_attachment_id
+        ON background_jobs(attachment_id, created_at);
+
+CREATE TABLE materials (
+    id                   TEXT NOT NULL PRIMARY KEY,
+    scope_kind           TEXT NOT NULL,
+    session_id           TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    topic_id           TEXT REFERENCES topics(id) ON DELETE CASCADE,
+    source_kind          TEXT NOT NULL,
+    source_attachment_id TEXT REFERENCES attachments(id) ON DELETE SET NULL,
+    status               TEXT NOT NULL,
+    title                TEXT NOT NULL,
+    relative_path        TEXT NOT NULL,
+    mime_type            TEXT NOT NULL,
+    content_text         TEXT NOT NULL,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    archived_at          TEXT
+);
+
+CREATE INDEX idx_materials_session_id
+        ON materials(session_id, created_at);
+
+CREATE INDEX idx_materials_topic_id
+        ON materials(topic_id, created_at);
+
+CREATE UNIQUE INDEX idx_materials_source_attachment_id
+        ON materials(source_attachment_id)
+        WHERE source_attachment_id IS NOT NULL;
+
+CREATE UNIQUE INDEX idx_workspace_attachments_topic_canonical_path
+        ON workspace_attachments(topic_id, canonical_path);
+
+CREATE UNIQUE INDEX idx_workspace_attachments_one_default_per_topic
+        ON workspace_attachments(topic_id)
+        WHERE is_default = 1;
+
+CREATE INDEX idx_sessions_active_workspace_attachment_id
+        ON sessions(active_workspace_attachment_id);
+
+CREATE TABLE source_observations (
+    id                TEXT NOT NULL PRIMARY KEY,
+    topic_id          TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    origin_url        TEXT,
+    origin_local_path TEXT,
+    retrieved_at      TEXT NOT NULL,
+    body_sha256       TEXT NOT NULL,
+    body_bytes        INTEGER NOT NULL,
+    media_type        TEXT NOT NULL,
+    capture_scope     TEXT,
+    created_at        TEXT NOT NULL,
+    CHECK (origin_url IS NOT NULL OR origin_local_path IS NOT NULL)
+);
+
+CREATE UNIQUE INDEX idx_source_observations_topic_body
+        ON source_observations(topic_id, body_sha256);
+
+CREATE INDEX idx_source_observations_topic
+        ON source_observations(topic_id, retrieved_at DESC);
+
+CREATE TABLE source_captures (
+    id                TEXT NOT NULL PRIMARY KEY,
+    observation_id    TEXT NOT NULL REFERENCES source_observations(id) ON DELETE CASCADE,
+    topic_id          TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    origin_url        TEXT,
+    origin_local_path TEXT,
+    capture_scope     TEXT NOT NULL,
+    captured_at       TEXT NOT NULL,
+    CHECK (origin_url IS NOT NULL OR origin_local_path IS NOT NULL)
+);
+
+CREATE UNIQUE INDEX idx_source_captures_scope_origin
+        ON source_captures(
+            topic_id,
+            capture_scope,
+            COALESCE(origin_url, ''),
+            COALESCE(origin_local_path, '')
+        );
+
+CREATE INDEX idx_source_captures_topic_scope
+        ON source_captures(topic_id, capture_scope);
+
+CREATE TABLE extraction_derivations (
+    id             TEXT NOT NULL PRIMARY KEY,
+    observation_id TEXT NOT NULL REFERENCES source_observations(id) ON DELETE CASCADE,
+    version        INTEGER NOT NULL,
+    extracted_text TEXT NOT NULL,
+    extractor      TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    UNIQUE (observation_id, version)
+);
+
+CREATE VIRTUAL TABLE extraction_fts USING fts5(
+    extracted_text,
+    content='extraction_derivations',
+    content_rowid='rowid'
+);
+
+CREATE TRIGGER trg_extraction_fts_insert
+    AFTER INSERT ON extraction_derivations
+    BEGIN
+        INSERT INTO extraction_fts (rowid, extracted_text)
+        VALUES (NEW.rowid, NEW.extracted_text);
+    END;
+
+CREATE TRIGGER trg_extraction_fts_delete
+    AFTER DELETE ON extraction_derivations
+    BEGIN
+        INSERT INTO extraction_fts (extraction_fts, rowid, extracted_text)
+        VALUES ('delete', OLD.rowid, OLD.extracted_text);
+    END;
+
+CREATE TABLE agent_definitions (
+    id                    TEXT NOT NULL,
+    topic_id              TEXT REFERENCES topics(id) ON DELETE CASCADE,
+    display_name          TEXT NOT NULL,
+    description           TEXT NOT NULL DEFAULT '',
+    instructions          TEXT NOT NULL DEFAULT '',
+    model_id              TEXT,
+    tool_permissions_json TEXT,
+    skills_json           TEXT NOT NULL DEFAULT '[]',
+    output_schema_json    TEXT,
+    output_max_retries    INTEGER,
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL,
+    PRIMARY KEY (id, topic_id)
+);
+
+CREATE UNIQUE INDEX idx_agent_definitions_global
+        ON agent_definitions(id) WHERE topic_id IS NULL;
+
+CREATE INDEX idx_agent_definitions_topic
+        ON agent_definitions(topic_id);
+
+CREATE TABLE knowledge_curation_assertions (
+    id                    TEXT NOT NULL PRIMARY KEY,
+    topic_id              TEXT NOT NULL REFERENCES topics(id),
+    observation_id        TEXT NOT NULL REFERENCES source_observations(id),
+    kind                   TEXT NOT NULL CHECK (kind IN ('duplicate-of', 'superseded-by', 'stale')),
+    target_observation_id TEXT REFERENCES source_observations(id),
+    created_at             TEXT NOT NULL,
+    CHECK (
+        (kind = 'stale' AND target_observation_id IS NULL) OR
+        (kind IN ('duplicate-of', 'superseded-by') AND target_observation_id IS NOT NULL)
+    ),
+    CHECK (target_observation_id IS NULL OR target_observation_id <> observation_id)
+);
+
+CREATE INDEX idx_knowledge_curation_observation
+        ON knowledge_curation_assertions(observation_id, created_at DESC);
+
+CREATE TRIGGER trg_knowledge_curation_no_update
+    BEFORE UPDATE ON knowledge_curation_assertions
+    BEGIN
+        SELECT RAISE(ABORT, 'knowledge curation assertions are append-only');
+    END;
+
+CREATE TRIGGER trg_knowledge_curation_no_delete
+    BEFORE DELETE ON knowledge_curation_assertions
+    BEGIN
+        SELECT RAISE(ABORT, 'knowledge curation assertions are append-only');
+    END;
+
+CREATE TABLE knowledge_citations (
+    id                 TEXT NOT NULL PRIMARY KEY,
+    topic_id           TEXT NOT NULL REFERENCES topics(id),
+    observation_id     TEXT NOT NULL,
+    derivation_version INTEGER NOT NULL,
+    start_offset       INTEGER NOT NULL CHECK (start_offset >= 0),
+    end_offset         INTEGER NOT NULL CHECK (end_offset > start_offset),
+    quoted_text        TEXT NOT NULL CHECK (length(quoted_text) > 0),
+    created_at         TEXT NOT NULL,
+    FOREIGN KEY (observation_id, derivation_version)
+        REFERENCES extraction_derivations(observation_id, version)
+);
+
+CREATE INDEX idx_knowledge_citations_observation
+        ON knowledge_citations(observation_id, derivation_version, created_at DESC);
+
+CREATE TRIGGER trg_knowledge_citations_no_update
+    BEFORE UPDATE ON knowledge_citations
+    BEGIN
+        SELECT RAISE(ABORT, 'knowledge citations are append-only');
+    END;
+
+CREATE TRIGGER trg_knowledge_citations_no_delete
+    BEFORE DELETE ON knowledge_citations
+    BEGIN
+        SELECT RAISE(ABORT, 'knowledge citations are append-only');
+    END;
+
+CREATE UNIQUE INDEX idx_source_observations_id_topic
+        ON source_observations(id, topic_id);
+
+CREATE TABLE orientation_cards (
+    id                 TEXT NOT NULL PRIMARY KEY,
+    topic_id           TEXT NOT NULL REFERENCES topics(id),
+    title              TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    content            TEXT NOT NULL CHECK (length(trim(content)) > 0),
+    authored_by        TEXT NOT NULL CHECK (length(trim(authored_by)) > 0),
+    evidence_anchor_id TEXT NOT NULL UNIQUE,
+    created_at         TEXT NOT NULL,
+    UNIQUE (id, topic_id),
+    FOREIGN KEY (evidence_anchor_id, id, topic_id)
+        REFERENCES orientation_card_observations(id, card_id, topic_id)
+        DEFERRABLE INITIALLY DEFERRED
+);
+
+CREATE TABLE orientation_card_observations (
+    id             TEXT NOT NULL PRIMARY KEY,
+    card_id        TEXT NOT NULL,
+    topic_id       TEXT NOT NULL,
+    observation_id TEXT NOT NULL,
+    UNIQUE (id, card_id, topic_id),
+    UNIQUE (card_id, observation_id),
+    FOREIGN KEY (card_id, topic_id) REFERENCES orientation_cards(id, topic_id)
+        DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY (observation_id, topic_id)
+        REFERENCES source_observations(id, topic_id)
+);
+
+CREATE TABLE orientation_card_lifecycle (
+    id                  TEXT NOT NULL PRIMARY KEY,
+    card_id             TEXT NOT NULL UNIQUE REFERENCES orientation_cards(id),
+    action              TEXT NOT NULL CHECK (action IN ('superseded', 'retired')),
+    replacement_card_id TEXT REFERENCES orientation_cards(id),
+    actor               TEXT NOT NULL CHECK (length(trim(actor)) > 0),
+    created_at          TEXT NOT NULL,
+    CHECK ((action = 'superseded' AND replacement_card_id IS NOT NULL)
+        OR (action = 'retired' AND replacement_card_id IS NULL)),
+    CHECK (replacement_card_id IS NULL OR replacement_card_id <> card_id)
+);
+
+CREATE VIRTUAL TABLE orientation_card_fts USING fts5(
+    title, content, content='orientation_cards', content_rowid='rowid'
+);
+
+CREATE TRIGGER orientation_card_fts_insert AFTER INSERT ON orientation_cards BEGIN
+        INSERT INTO orientation_card_fts(rowid, title, content)
+        VALUES (new.rowid, new.title, new.content);
+    END;
+
+CREATE TRIGGER orientation_cards_no_update BEFORE UPDATE ON orientation_cards BEGIN
+        SELECT RAISE(ABORT, 'orientation cards are immutable');
+    END;
+
+CREATE TRIGGER orientation_cards_no_delete BEFORE DELETE ON orientation_cards BEGIN
+        SELECT RAISE(ABORT, 'orientation cards are append-only');
+    END;
+
+CREATE TRIGGER orientation_card_observations_no_update
+    BEFORE UPDATE ON orientation_card_observations BEGIN
+        SELECT RAISE(ABORT, 'orientation card evidence is immutable');
+    END;
+
+CREATE TRIGGER orientation_card_observations_no_delete
+    BEFORE DELETE ON orientation_card_observations BEGIN
+        SELECT RAISE(ABORT, 'orientation card evidence is append-only');
+    END;
+
+CREATE TRIGGER orientation_card_lifecycle_no_update
+    BEFORE UPDATE ON orientation_card_lifecycle BEGIN
+        SELECT RAISE(ABORT, 'orientation card lifecycle is append-only');
+    END;
+
+CREATE TRIGGER orientation_card_lifecycle_no_delete
+    BEFORE DELETE ON orientation_card_lifecycle BEGIN
+        SELECT RAISE(ABORT, 'orientation card lifecycle is append-only');
+    END;
+
+CREATE TABLE workflow_run_acknowledgements (
+    run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    consumer TEXT NOT NULL,
+    acknowledged_at TEXT NOT NULL,
+    PRIMARY KEY (consumer, run_id)
+);
+
+CREATE TABLE workflow_run_events (
+    id                 TEXT NOT NULL PRIMARY KEY,
+    run_id             TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    journal_entry_id   TEXT NOT NULL UNIQUE,
+    seq                INTEGER NOT NULL,
+    kind               TEXT NOT NULL,
+    payload_json       TEXT NOT NULL,
+    source_surface     TEXT NOT NULL,
+    source_agent_id    TEXT,
+    source_session_id  TEXT,
+    source_turn_id     TEXT,
+    posted_at          TEXT NOT NULL,
+    delivered_wake_seq INTEGER,
+    delivered_at       TEXT,
+    UNIQUE (run_id, seq)
+);
+
+CREATE INDEX idx_workflow_run_events_pending
+        ON workflow_run_events(run_id, seq)
+        WHERE delivered_at IS NULL;
+
+CREATE TABLE "workflow_runs" (
+    id                   TEXT NOT NULL PRIMARY KEY,
+    topic_id             TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    script_version_id    TEXT REFERENCES workflow_script_versions(id),
+    inline_workflow_id   TEXT,
+    inline_workflow_name TEXT,
+    inline_workflow_version INTEGER,
+    carrying_skill       TEXT,
+    task                 TEXT,
+    source               TEXT,
+    source_hash          TEXT NOT NULL,
+    args_json            TEXT NOT NULL,
+    budget_json          TEXT NOT NULL,
+    state                TEXT NOT NULL CHECK (state IN ('running', 'completed', 'failed', 'cancelled', 'interrupted', 'parked')),
+    final_output_json    TEXT,
+    handover_json        TEXT,
+    error_message        TEXT,
+    engine_version       TEXT NOT NULL,
+    created_at           TEXT NOT NULL,
+    completed_at         TEXT,
+    parent_run_id        TEXT REFERENCES workflow_runs(id),
+    parent_seq           INTEGER,
+    dispatch_bound_agent_ids_json TEXT NOT NULL,
+    dispatch_bound_task_definition_ids_json TEXT NOT NULL,
+    workflow_call_tools_json TEXT,
+    models_json TEXT NOT NULL,
+    wake_at              TEXT,
+    timer_wake_at        TEXT,
+    inherited_worker_placement_json TEXT,
+    -- The terminal account a run leaves when it ends by any path: the
+    -- ending, the partition of its workers, and the completed work
+    -- recoverable from a run that never returned. Generic JSON like
+    -- every other run blob; the contract lives in `swage-protocol` and
+    -- is enforced at the wire boundary.
+    terminal_account_json TEXT,
+    -- Every gateway interruption the run lived through, as a JSON list
+    -- of { detected_at, run_state } entries written by the boot that
+    -- found it running or parked with no gateway alive to serve it.
+    interruptions_json   TEXT NOT NULL DEFAULT '[]',
+    dispatching_session_id TEXT
+);
+
+CREATE INDEX idx_workflow_runs_topic_created
+        ON workflow_runs(topic_id, created_at DESC);
+
+CREATE INDEX idx_workflow_runs_state
+        ON workflow_runs(state);
+
+CREATE UNIQUE INDEX idx_workflow_runs_parent_call
+        ON workflow_runs(parent_run_id, parent_seq)
+        WHERE parent_run_id IS NOT NULL;
+
+CREATE TABLE task_definitions (
+    id TEXT PRIMARY KEY,
+    instructions TEXT NOT NULL DEFAULT '',
+    model_id TEXT,
+    tool_permissions_json TEXT,
+    output_schema_json TEXT,
+    output_max_retries INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE session_variables (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, name)
+);
+
+CREATE TABLE workflow_run_holds (
+    id                TEXT NOT NULL PRIMARY KEY,
+    run_id            TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    journal_entry_id  TEXT NOT NULL UNIQUE,
+    seq               INTEGER NOT NULL,
+    content           TEXT NOT NULL,
+    verdicts_json     TEXT NOT NULL,
+    state             TEXT NOT NULL CHECK (state IN ('open', 'answered', 'closed')),
+    verdict           TEXT,
+    answer_surface    TEXT,
+    answer_agent_id   TEXT,
+    answer_session_id TEXT,
+    answer_turn_id    TEXT,
+    raised_at         TEXT NOT NULL,
+    answered_at       TEXT,
+    UNIQUE (run_id, seq)
+);
+
+CREATE INDEX idx_workflow_run_holds_open
+        ON workflow_run_holds(run_id, seq)
+        WHERE state = 'open';
+
+CREATE TABLE workflow_run_hold_rejections (
+    id                TEXT NOT NULL PRIMARY KEY,
+    hold_id           TEXT NOT NULL REFERENCES workflow_run_holds(id) ON DELETE CASCADE,
+    attempted_verdict TEXT NOT NULL,
+    feedback          TEXT NOT NULL,
+    source_surface    TEXT NOT NULL,
+    source_agent_id   TEXT,
+    source_session_id TEXT,
+    source_turn_id    TEXT,
+    rejected_at       TEXT NOT NULL
+);
+
+CREATE INDEX idx_workflow_run_hold_rejections_hold
+        ON workflow_run_hold_rejections(hold_id, rejected_at);
+
+CREATE TABLE "workflow_journal" (
+    id                TEXT NOT NULL PRIMARY KEY,
+    run_id            TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    seq               INTEGER NOT NULL,
+    completed_order   INTEGER,
+    kind              TEXT NOT NULL CHECK (kind IN ('agent_call', 'worker_placement', 'effect', 'log', 'phase', 'workflow_call', 'timer', 'event', 'await_event', 'gate', 'hold', 'budget', 'terminal_budget', 'captured_sources', 'wind_down', 'worker')),
+    status            TEXT NOT NULL CHECK (status IN ('started', 'completed', 'failed')),
+    args_hash         TEXT NOT NULL,
+    request_json      TEXT NOT NULL,
+    result_json       TEXT,
+    terminal_metadata_json TEXT,
+    error_message     TEXT,
+    effect_kind       TEXT,
+    idempotency_key   TEXT,
+    target_kind       TEXT,
+    started_at        TEXT NOT NULL,
+    completed_at      TEXT, dispatch_json TEXT, dispatch_attempts_json TEXT, termination_json TEXT,
+    UNIQUE (run_id, seq),
+    UNIQUE (run_id, completed_order)
+);
+
+CREATE INDEX idx_workflow_journal_run_seq
+        ON workflow_journal(run_id, seq);
+
+CREATE TABLE provider_rounds (
+    id TEXT NOT NULL PRIMARY KEY,
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    outcome_json TEXT NOT NULL,
+    UNIQUE (turn_id, round)
+);
+
+CREATE INDEX idx_provider_rounds_turn ON provider_rounds(turn_id, round);
+
+-- The reasoning each provider round returned, in the provider's own form, so
+-- that later requests can send it back to the model that produced it. Kept
+-- apart from provider_rounds: the agent writes it as part of the
+-- conversation, while the round rows are the audit trail's account.
+CREATE TABLE provider_round_reasoning (
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    reasoning_json TEXT NOT NULL,
+    PRIMARY KEY (turn_id, round, seq)
+);
+
+-- The text a round that kept reasoning or called tools settled its reply on,
+-- so that a later request can put that text back in the round it came in,
+-- beside the reasoning that came with it, rather than only in the turn's
+-- reply. `emitted_text` is the reply text sent to views since the previous
+-- recorded round (empty when held back until a later round or turn end, NULL
+-- when carried from a release that did not record delivery order).
+CREATE TABLE provider_round_text (
+    turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    emitted_text TEXT,
+    PRIMARY KEY (turn_id, round)
+);
+
+CREATE INDEX idx_sessions_origin ON sessions(origin_kind, origin_source_id);
+
+CREATE INDEX idx_sessions_archived ON sessions(archived_at);
+
+CREATE INDEX idx_workflow_runs_dispatching_session
+        ON workflow_runs(dispatching_session_id);
+
+CREATE TABLE surfaces (
+    id               TEXT NOT NULL PRIMARY KEY,
+    session_id       TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    title            TEXT NOT NULL,
+    library_entry_id TEXT REFERENCES surface_library_entries(id) ON DELETE SET NULL,
+    seeded_from_name TEXT,
+    shape_only       INTEGER NOT NULL DEFAULT 0 CHECK (shape_only IN (0, 1)),
+    seeded_at        TEXT,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+
+CREATE INDEX idx_surfaces_session ON surfaces(session_id, created_at);
+
+CREATE TABLE surface_modules (
+    id            TEXT NOT NULL PRIMARY KEY,
+    surface_id    TEXT NOT NULL REFERENCES surfaces(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL,
+    position      INTEGER NOT NULL,
+    source        TEXT NOT NULL,
+    revision      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    -- The run or turn that delivered the module, as JSON of the wire
+    -- shape; NULL for a module written by hand.
+    delivery_json TEXT
+);
+
+CREATE INDEX idx_surface_modules_surface ON surface_modules(surface_id);
+
+CREATE TABLE surface_annotations (
+    id          TEXT NOT NULL PRIMARY KEY,
+    surface_id  TEXT NOT NULL REFERENCES surfaces(id) ON DELETE CASCADE,
+    module_id   TEXT NOT NULL REFERENCES surface_modules(id) ON DELETE CASCADE,
+    body        TEXT NOT NULL,
+    tags        TEXT NOT NULL,
+    author      TEXT NOT NULL,
+    resolved_at TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX idx_surface_annotations_surface ON surface_annotations(surface_id);
+
+CREATE INDEX idx_surface_annotations_module ON surface_annotations(module_id);
+
+CREATE TABLE surface_library_entries (
+    id                    TEXT NOT NULL PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    description           TEXT NOT NULL,
+    tags                  TEXT NOT NULL,
+    origin_topic_id       TEXT NOT NULL,
+    saved_from_surface_id TEXT,
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL
+);
+
+CREATE TABLE surface_library_entry_modules (
+    id          TEXT NOT NULL PRIMARY KEY,
+    entry_id    TEXT NOT NULL REFERENCES surface_library_entries(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,
+    position    INTEGER NOT NULL,
+    source      TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX idx_surface_library_entry_modules_entry
+        ON surface_library_entry_modules(entry_id, position);
+
+CREATE TABLE topic_default_surfaces (
+    topic_id      TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    entry_id      TEXT NOT NULL REFERENCES surface_library_entries(id) ON DELETE CASCADE,
+    designated_at TEXT NOT NULL,
+    PRIMARY KEY (topic_id, entry_id)
+);
+
+CREATE TRIGGER trg_tool_calls_settled_audit
+    AFTER UPDATE OF status ON tool_calls
+    WHEN NEW.status IS NOT NULL AND (OLD.status IS NULL OR OLD.status <> NEW.status)
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (SELECT threads.session_id FROM turns
+                JOIN threads ON threads.id = turns.thread_id
+                WHERE turns.id = NEW.turn_id),
+            'tool_call',
+            NEW.id,
+            'tool_call',
+            -- A call handed over as another tool and then stopped before
+            -- its execution began ran nothing, so it is not said to have
+            -- run as that tool.
+            'tool ' || NEW.tool
+                || CASE WHEN NEW.admitted_tool IS NULL OR NEW.admitted_tool = NEW.tool THEN ''
+                        WHEN json_extract(NEW.execution, '$.stage') = 'not_started'
+                            THEN ' handed over as ' || NEW.admitted_tool
+                        ELSE ' ran as ' || NEW.admitted_tool END
+                || ' ' || NEW.status,
+            json_object(
+                'tool', NEW.tool,
+                'status', NEW.status,
+                'turn_id', NEW.turn_id,
+                'call_id', NEW.call_id,
+                'agent_id', NEW.agent_id,
+                'duration_ms', NEW.duration_ms,
+                'parent_call_id', NEW.parent_call_id,
+                'display_summary', NEW.display_summary,
+                'arguments', NEW.arguments,
+                'result', NEW.result,
+                -- The call's outcome can be unknown even when the reason
+                -- its turn cut it off is known.
+                'reason', CASE WHEN NEW.status = 'interrupted' THEN (
+                    SELECT CASE
+                        WHEN state IN ('interrupted', 'failed') THEN failure_message
+                        WHEN state IN ('refused', 'incomplete') THEN provider_ending_reason
+                    END FROM turns WHERE id = NEW.turn_id
+                ) END,
+                'truncated', NEW.truncated <> 0,
+                'admitted_as', CASE WHEN NEW.admitted_tool IS NULL THEN NULL
+                    ELSE json_object(
+                        'tool', NEW.admitted_tool,
+                        'arguments', NEW.admitted_arguments
+                    ) END
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+CREATE TRIGGER trg_tool_calls_inserted_settled_audit
+    AFTER INSERT ON tool_calls
+    WHEN NEW.status IS NOT NULL
+        AND (SELECT state FROM turns WHERE id = NEW.turn_id)
+            IN ('pending', 'processing', 'awaiting_approval', 'delegating')
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (SELECT threads.session_id FROM turns
+                JOIN threads ON threads.id = turns.thread_id
+                WHERE turns.id = NEW.turn_id),
+            'tool_call',
+            NEW.id,
+            'tool_call',
+            'tool ' || NEW.tool || ' ' || NEW.status,
+            json_object(
+                'tool', NEW.tool,
+                'status', NEW.status,
+                'turn_id', NEW.turn_id,
+                'call_id', NEW.call_id,
+                'agent_id', NEW.agent_id,
+                'duration_ms', NEW.duration_ms,
+                'parent_call_id', NEW.parent_call_id,
+                'display_summary', NEW.display_summary,
+                'arguments', NEW.arguments,
+                'result', NEW.result,
+                'truncated', NEW.truncated <> 0
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+CREATE TABLE plugin_revisions (
+    id             TEXT    NOT NULL PRIMARY KEY,
+    plugin_name    TEXT    NOT NULL,
+    revision       INTEGER NOT NULL,
+    version        TEXT    NOT NULL,
+    description    TEXT    NOT NULL,
+    manifest       TEXT    NOT NULL,
+    installed_from TEXT    NOT NULL,
+    provenance     TEXT    NOT NULL CHECK (provenance IN ('shipped', 'installed')),
+    install_dir    TEXT    NOT NULL,
+    installed_at   TEXT    NOT NULL,
+    active         INTEGER NOT NULL CHECK (active IN (0, 1)),
+    removed        INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1) AND (removed = 0 OR active = 0)),
+    UNIQUE (plugin_name, revision)
+);
+
+CREATE UNIQUE INDEX plugin_revisions_one_active
+        ON plugin_revisions(plugin_name) WHERE active = 1;
+
+CREATE TABLE plugin_enablement (
+    plugin_name TEXT    NOT NULL,
+    scope       TEXT    NOT NULL,
+    enabled     INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    changed_at  TEXT    NOT NULL,
+    PRIMARY KEY (plugin_name, scope)
+);
+
+-- A row is the live grant. Its creation, replacement or removal shares a
+-- transaction with the audit event recording the old and new held-secret IDs.
+CREATE TABLE plugin_secret_grants (
+    plugin_name   TEXT    NOT NULL,
+    revision      INTEGER NOT NULL,
+    declared_name TEXT    NOT NULL,
+    secret_id     TEXT    NOT NULL REFERENCES secrets(id),
+    PRIMARY KEY (plugin_name, revision, declared_name),
+    FOREIGN KEY (plugin_name, revision) REFERENCES plugin_revisions(plugin_name, revision)
+);
+
+CREATE TABLE plugin_settings (
+    plugin_name    TEXT    NOT NULL,
+    section        TEXT    NOT NULL,
+    dimension      TEXT    NOT NULL,
+    target_key     TEXT    NOT NULL,
+    revision       INTEGER NOT NULL,
+    setting_values TEXT    NOT NULL,
+    changed_at     TEXT    NOT NULL,
+    CHECK ((dimension = '') = (target_key = '')),
+    PRIMARY KEY (plugin_name, section, dimension, target_key)
+);
+
+CREATE TABLE turn_graph_revisions (
+    revision   INTEGER NOT NULL PRIMARY KEY,
+    graph      TEXT    NOT NULL,
+    activation TEXT    NOT NULL CHECK (activation IN ('active', 'failed', 'superseded')),
+    failure    TEXT,
+    created_at TEXT    NOT NULL
+);
+
+CREATE UNIQUE INDEX turn_graph_revisions_one_active
+        ON turn_graph_revisions(activation) WHERE activation = 'active';

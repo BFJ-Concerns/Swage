@@ -7,6 +7,7 @@ use axum::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use swage_protocol::client::turn::TurnStateView;
 use swage_provider::LlmProvider;
 use swage_storage::store::{SessionStore, Storage, TopicStore, TurnStore};
 
@@ -133,14 +134,13 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         )
         .await
         .expect("submit focused async turn")
-        .turn_id
-        .expect("the turn opened");
+        .turn_id;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let turn = client.poll_turn(turn_id).await.expect("poll focused turn");
         if matches!(turn.state.as_str(), "completed" | "failed" | "interrupted") {
-            assert_eq!(turn.state, "completed");
+            assert_eq!(turn.state.as_str(), "completed");
             break;
         }
         assert!(
@@ -313,8 +313,8 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
 
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let body: SubmitTurnResponse = serde_json::from_value(body_json(resp).await).unwrap();
-    assert_eq!(body.status, "queued");
-    let turn_id = body.turn_id.expect("a queued submission has its own ID");
+    assert_eq!(body.status, TurnStateView::Queued);
+    let turn_id = body.turn_id;
     assert_ne!(turn_id, first.id);
     let queued = storage
         .list_queued_turn_inputs(conversation_id)
@@ -323,7 +323,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].content, "second message");
     assert!(!queued[0].attended);
-    assert!(queued[0].unattended_only);
+    assert!(queued[0].own_turn);
     let options = queued[0].turn_options.as_ref().unwrap();
     assert_eq!(options.output_schema.as_ref(), Some(&schema));
     assert_eq!(
@@ -348,7 +348,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
 
     let waiting = poll(&router, turn_id).await;
     assert_eq!(waiting.turn_id, turn_id);
-    assert_eq!(waiting.state, "queued");
+    assert_eq!(waiting.state, TurnStateView::Queued);
     storage
         .update_turn_state(first.id, TurnState::Completed)
         .await
@@ -363,7 +363,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
 
     let completed = poll(&router, turn_id).await;
     assert_eq!(completed.turn_id, turn_id);
-    assert_eq!(completed.state, "completed");
+    assert_eq!(completed.state, TurnStateView::Completed);
     assert_eq!(
         completed.structured_output,
         Some(serde_json::json!({"answer":"queued"}))
@@ -1147,4 +1147,116 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
         provider.reasoning[0].content,
         "thought about [REDACTED_SECRET]"
     );
+}
+
+#[test]
+fn serving_evidence_keeps_partial_output_and_distinguishes_same_model_on_two_providers() {
+    use serde_json::json;
+    use swage_protocol::client::turn::TurnServingModel;
+
+    let attempt = |id, provider_id, outcome, contributed_output| {
+        json!({
+            "id": id, "round": 1, "attempt": 1, "provider": "openai", "model_id": "shared",
+            "provider_id": provider_id, "route_id": "direct", "started_at_ms": 1,
+            "outcome": outcome, "contributed_output": contributed_output,
+        })
+    };
+    let snapshot = json!({
+        "provider_attempts": [
+            attempt("a", Some("refused"), "not_sent", false),
+            attempt("b", Some("first"), "failed", true),
+            attempt("c", Some("second"), "succeeded", true),
+            attempt("d", Some("second"), "succeeded", true),
+            attempt("e", Some("unreachable"), "failed", false),
+        ],
+    });
+    let models = super::serving_models(&snapshot.to_string()).unwrap();
+    assert_eq!(
+        models,
+        ["first", "second"].map(|id| TurnServingModel {
+            model_id: "shared".into(),
+            provider: "openai".into(),
+            provider_id: Some(id.into()),
+        })
+    );
+
+    let mut legacy = attempt("legacy", None, "succeeded", false);
+    legacy.as_object_mut().unwrap().remove("provider_id");
+    legacy.as_object_mut().unwrap().remove("contributed_output");
+    let snapshot = json!({"provider_attempts": [legacy]});
+    assert_eq!(
+        super::serving_models(&snapshot.to_string()).unwrap(),
+        [TurnServingModel {
+            model_id: "shared".into(),
+            provider: "openai".into(),
+            provider_id: None,
+        }]
+    );
+    assert!(
+        super::serving_models(
+            r#"{"provider_visible":{"effective_model":{"model_id":"selected"}}}"#
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn polling_does_not_expose_a_success_while_its_audit_is_pending() {
+    use swage_storage::model::{NewTurn, TurnState};
+
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: thread.agent_id,
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let events = crate::turn_queue::deliver_turn_to_session(&state, session_id, turn.id).await;
+    state
+        .storage
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+
+    let poll = || async {
+        let response = super::get_turn(
+            axum::extract::State(state.clone()),
+            crate::error::Path(turn.id),
+        )
+        .await
+        .unwrap();
+        serde_json::from_value::<super::TurnPollResponse>(body_json(response).await).unwrap()
+    };
+
+    assert_eq!(poll().await.state, TurnStateView::Processing);
+    state
+        .storage
+        .force_turn_failure(turn.id, "audit failed")
+        .await
+        .unwrap();
+    let relay = state
+        .turn_event_deliveries
+        .lock()
+        .await
+        .remove(&turn.id)
+        .unwrap();
+    drop(events);
+    let delivery = relay.lock().await.take().unwrap();
+    delivery.finish().await.unwrap();
+
+    let outcome = poll().await;
+    assert_eq!(outcome.state, TurnStateView::Failed);
+    assert_eq!(outcome.failure_message.as_deref(), Some("audit failed"));
 }

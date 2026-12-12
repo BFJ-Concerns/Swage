@@ -96,6 +96,8 @@ fn typescript_bindings_are_regenerated() {
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
     client::websocket::ClientEvent::export_all(&cfg).expect("export client events");
     client::websocket::ServerEvent::export_all(&cfg).expect("export server events");
+    client::websocket::ConversationSocketQuery::export_all(&cfg)
+        .expect("export conversation socket query");
     client::topic::CreateTopicRequest::export_all(&cfg).expect("export create topic");
     client::topic::UpdateTopicRequest::export_all(&cfg).expect("export update topic");
     client::topic::TopicListResponse::export_all(&cfg).expect("export topics");
@@ -172,6 +174,8 @@ fn typescript_bindings_are_regenerated() {
     client::turn::TurnListQuery::export_all(&cfg).expect("export turn filters");
     client::turn::TurnListResponse::export_all(&cfg).expect("export turn listing");
     client::turn::TurnPollResponse::export_all(&cfg).expect("export turn polling");
+    client::turn_follow::TurnFollowRequest::export_all(&cfg).expect("export follow request");
+    client::turn_follow::TurnFollowEvent::export_all(&cfg).expect("export follow events");
     client::turn::SendMessageRequest::export_all(&cfg).expect("export send message");
     client::turn::MessageResponse::export_all(&cfg).expect("export message response");
     client::settings::SettingsResponse::export_all(&cfg).expect("export settings");
@@ -276,6 +280,8 @@ fn typescript_bindings_are_regenerated() {
     hosting::RunListQuery::export_all(&cfg).expect("export supervised run query");
     hosting::RunListResponse::export_all(&cfg).expect("export supervised run list");
     hosting::RunDetailResponse::export_all(&cfg).expect("export supervised run detail");
+    hosting::OperatorUsageQuery::export_all(&cfg).expect("export operator usage query");
+    hosting::OperatorUsageResponse::export_all(&cfg).expect("export operator usage");
     hosting::AuditEventListResponse::export_all(&cfg).expect("export audit events");
     hosting::AgentDefinitionScopeQuery::export_all(&cfg).expect("export agent definition query");
     hosting::CreateAgentDefinitionRequest::export_all(&cfg)

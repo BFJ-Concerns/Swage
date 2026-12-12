@@ -790,7 +790,7 @@
               "type": "null"
             }
           ],
-          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
+          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, `off` is sent as a level, and reasoning is switched on\nonly by an endpoint's own switch (OpenRouter's `reasoning.enabled`)."
         }
       },
       "type": "object"
@@ -1397,6 +1397,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "contributed_output": {
+          "description": "Model output escaped this attempt into the turn before it ended.",
+          "type": "boolean"
+        },
         "destination": {
           "anyOf": [
             {
@@ -1434,6 +1438,13 @@
         "provider": {
           "description": "Provider adapter that opened this attempt (for example, `anthropic`).",
           "type": "string"
+        },
+        "provider_id": {
+          "description": "Swage's configured provider ID, when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "request": {
           "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."
@@ -1537,6 +1548,10 @@
           "description": "When the message was created (UTC).",
           "format": "date-time",
           "type": "string"
+        },
+        "delivered": {
+          "description": "Whether this user message is material delivered to the agent — a\ndelegated agent's result, a notice from the platform — and not\nsomeone's message to it. `role` cannot say so: a provider accepts\nsuch material on no other role. The mark is read on the user role\nalone, where an unmarked message is one addressed to the agent. A\nplugin's step receives the mark and may set it on a message of its\nown; no provider is sent it, and no adapter is handed it.",
+          "type": "boolean"
         },
         "id": {
           "description": "Provider-independent message identifier.",
@@ -1768,6 +1783,13 @@
         "responses": {
           "items": {
             "$ref": "#/$defs/ProviderResponseCapture"
+          },
+          "type": "array"
+        },
+        "runtime_serving_models": {
+          "description": "Serving identities reported by a runtime that owns its own calls.",
+          "items": {
+            "$ref": "#/$defs/TurnServingModel"
           },
           "type": "array"
         },
@@ -2026,6 +2048,9 @@
             "content": {
               "type": "string"
             },
+            "delivered": {
+              "type": "boolean"
+            },
             "role": {
               "$ref": "#/$defs/TextRole"
             },
@@ -2043,7 +2068,7 @@
           "type": "object"
         }
       ],
-      "description": "One message of a context a step or a context program hands on.\n\nAn assistant message may carry `supplied_reasoning`, in either shape:\nreasoning the plugin wrote or another model call produced, which the\nmodel is sent as reasoning that led to the message, in its provider's own\nform, where it accepts supplied reasoning (`swage.model()` says whether\nit does). Where it does not, the reasoning is left out and the turn's\nrecord says why. A message that also carries the model's own `reasoning`\ncannot take supplied reasoning: clear `reasoning` to supply it in its\nplace."
+      "description": "One message of a context a step or a context program hands on.\n\nAn assistant message may carry `supplied_reasoning`, in either shape:\nreasoning the plugin wrote or another model call produced, which the\nmodel is sent as reasoning that led to the message, in its provider's own\nform, where it accepts supplied reasoning (`swage.model()` says whether\nit does). Where it does not, the reasoning is left out and the turn's\nrecord says why. A message that also carries the model's own `reasoning`\ncannot take supplied reasoning: clear `reasoning` to supply it in its\nplace.\n\nA user message may carry `delivered: true`, in either shape: it is\nmaterial delivered to the agent, such as a delegated agent's result or\na notice, and not someone's message to it. A message the step received\ncarries the mark where the host holds it, and keeps it when handed back\nas it came. A step marks a user message it writes that nobody sent the\nagent, such as reference material it placed in the conversation, and\nleaves a request unmarked. When the conversation is cut down to fit,\nit opens on an unmarked user message, kept ahead of the latest messages\nwhere the cut falls after it, and on a marked one only where no user\nmessage is unmarked; a summary keeps such a message as the request it\nserves. The mark is refused on a message under another role."
     },
     "SuccessionAccount": {
       "anyOf": [
@@ -2423,6 +2448,30 @@
       "required": [
         "attached",
         "skipped"
+      ],
+      "type": "object"
+    },
+    "TurnServingModel": {
+      "description": "A model and provider that contributed to the turn's reply.",
+      "properties": {
+        "model_id": {
+          "type": "string"
+        },
+        "provider": {
+          "description": "The adapter, or the backend name when the runtime reports it.",
+          "type": "string"
+        },
+        "provider_id": {
+          "description": "Swage's configured provider ID, when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model_id",
+        "provider"
       ],
       "type": "object"
     }

@@ -102,9 +102,8 @@ struct AnthropicThinkingConfig {
 /// linked model pages (read 2026-10-19): 128K on the listed 5-generation ids,
 /// Opus 4.6–4.8 and Sonnet 4.6; 64K on Opus 4.5 and Haiku 4.5. An id matches
 /// exactly or with a dated snapshot suffix (`-` and eight ASCII digits).
-/// `None` for a model the table does not name — the catalogue's declaration
-/// governs there, else the limit the API states for it
-/// (`AnthropicProvider::max_tokens_for`).
+/// `None` for a model the table does not name. A limit the API states for a
+/// model stands over this figure (`AnthropicProvider::max_tokens_for`).
 pub(crate) fn anthropic_output_limit(model: &str) -> Option<u32> {
     const DOCUMENTED: &[(&str, u32)] = &[
         ("claude-fable-5-1", 128_000),
@@ -189,18 +188,19 @@ fn api_stated_output_limit(error: &ProviderError) -> Option<u32> {
         .filter(|&limit| limit > 0)
 }
 
-/// The output limits the Messages API has stated for models the documented
-/// table does not name, keyed by normalised model id, so that only the first
-/// request for such a model is refused.
+/// The output limits the Messages API has stated for models, keyed by
+/// normalised model id, so that only the first request for such a model is
+/// refused. A stated limit is the endpoint's own word, so it stands over the
+/// documented table's figure for a model that table names.
 #[derive(Default)]
-struct StatedOutputLimits(std::sync::Mutex<std::collections::HashMap<String, u32>>);
+pub struct StatedOutputLimits(std::sync::Mutex<std::collections::HashMap<String, u32>>);
 
 impl StatedOutputLimits {
     fn key(model: &str) -> String {
         model.trim().to_ascii_lowercase()
     }
 
-    fn get(&self, model: &str) -> Option<u32> {
+    pub fn get(&self, model: &str) -> Option<u32> {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -226,7 +226,9 @@ impl StatedOutputLimits {
             self.0
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .insert(Self::key(&body.model), stated);
+                .entry(Self::key(&body.model))
+                .and_modify(|limit| *limit = (*limit).min(stated))
+                .or_insert(stated);
         }
     }
 }
@@ -599,7 +601,7 @@ impl AnthropicStreamWitness {
         (self.witness, empty)
     }
 
-    fn terminal_chunks(self) -> impl IntoIterator<Item = StreamChunk> {
+    fn terminal_chunks(self) -> [StreamChunk; 2] {
         let (witness, empty) = self.finish();
         let finish_reason = map_stop_reason(witness.stop_reason.as_deref());
         let terminal = if empty
@@ -647,6 +649,7 @@ async fn forward_anthropic_stream(
                     &tx,
                     sse_stream.as_mut(),
                     crate::http::failure_chunk(error),
+                    metadata.wrapped.as_ref(),
                 )
                 .await;
             }
@@ -658,7 +661,13 @@ async fn forward_anthropic_stream(
             let error = StreamChunk::Error {
                 message: format!("failed to parse Anthropic SSE payload: {error}"),
             };
-            return crate::http::end_reply(&tx, sse_stream.as_mut(), error).await;
+            return crate::http::end_reply(
+                &tx,
+                sse_stream.as_mut(),
+                error,
+                metadata.wrapped.as_ref(),
+            )
+            .await;
         }
         if let Some(growth) = witness.witness.usage.clone().and_then(|u| usage.growth(u))
             && tx.send(StreamChunk::Usage(growth)).is_err()
@@ -680,7 +689,13 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    chunk,
+                    metadata.wrapped.as_ref(),
+                )
+                .await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -692,13 +707,22 @@ async fn forward_anthropic_stream(
             stopped = true;
             break;
         }
+        if event.data == crate::http::END_OF_EVENTS {
+            break;
+        }
 
         if let Some(chunk) = AnthropicProvider::parse_sse_event(&event) {
             if matches!(chunk, StreamChunk::Error { .. }) {
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    chunk,
+                    metadata.wrapped.as_ref(),
+                )
+                .await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -706,12 +730,8 @@ async fn forward_anthropic_stream(
         }
     }
 
-    if stopped && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await {
-        let _ = tx.send(witness.witness_chunk());
-        let _ = tx.send(crate::http::failure_chunk(error));
-        return;
-    }
-
+    // What the reply comes to is known here; a wrapped reply's rest is read
+    // in settling it, within the bound for what it came to.
     // A tool call the output limit cut off ends with its block left open, or
     // closed on arguments that do not parse; the reply reads as cut short,
     // not as a broken stream.
@@ -721,26 +741,33 @@ async fn forward_anthropic_stream(
             .is_some()
             .then(|| "Anthropic stream ended before its tool call finished".to_owned())
     });
-    if let Some(message) = unfinished
+    let terminal = if let Some(message) = unfinished
         && witness.witness.stop_reason.as_deref() != Some("max_tokens")
     {
-        let _ = tx.send(witness.witness_chunk());
-        let _ = tx.send(StreamChunk::Error { message });
-        return;
-    }
-
-    if !stopped {
-        let saw_output = witness.visible_text_bytes > 0 || witness.tool_outputs > 0;
-        let _ = tx.send(witness.witness_chunk());
-        let _ = tx.send(stream_ended_early("Anthropic", saw_output));
-        return;
-    }
-
-    for chunk in witness.terminal_chunks() {
-        if tx.send(chunk).is_err() {
+        if tx.send(witness.witness_chunk()).is_err() {
             return;
         }
-    }
+        StreamChunk::Error { message }
+    } else if !stopped {
+        let saw_output = witness.visible_text_bytes > 0 || witness.tool_outputs > 0;
+        if tx.send(witness.witness_chunk()).is_err() {
+            return;
+        }
+        stream_ended_early("Anthropic", saw_output)
+    } else {
+        let [witness, terminal] = witness.terminal_chunks();
+        if tx.send(witness).is_err() {
+            return;
+        }
+        terminal
+    };
+    crate::http::end_reply(
+        &tx,
+        sse_stream.as_mut(),
+        terminal,
+        metadata.wrapped.as_ref(),
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -974,6 +1001,12 @@ impl AnthropicProvider {
             config,
             stated_output_limits: Default::default(),
         }
+    }
+
+    /// Share learned limits between adapters connecting to the same endpoint.
+    pub fn with_stated_output_limits(mut self, limits: std::sync::Arc<StatedOutputLimits>) -> Self {
+        self.stated_output_limits = limits;
+        self
     }
 
     /// Build the default headers required by every Anthropic API request.
@@ -1503,8 +1536,8 @@ impl AnthropicProvider {
     }
 
     /// The `max_tokens` a request sends: the caller's own value, else the
-    /// documented limit of the model the request names, else the limit the
-    /// API has stated for it, else the largest documented limit. A caller
+    /// limit the API has stated for the model the request names, else its
+    /// documented limit, else the largest documented limit. A caller
     /// that set a limit — compaction, a gate, a bounded summary — is
     /// honoured as is; an interactive turn with none gets the whole of what
     /// the model can produce, which is also what leaves adaptive thinking
@@ -1524,12 +1557,21 @@ impl AnthropicProvider {
         report: &CallReport<'_>,
     ) -> Result<MessagesResponse, ProviderError> {
         let client = self.make_http_client(false)?;
-        report(CallObservation::RequestSent {
-            model: body.model.clone(),
-            request: Self::request_document(body, temperature, false),
-        });
-        let result: Result<MessagesResponse, _> =
-            client.post_json(ANTHROPIC_MESSAGES_PATH, body).await;
+        let result: Result<MessagesResponse, _> = client
+            .post_json(
+                ANTHROPIC_MESSAGES_PATH,
+                body,
+                |rewritten: Option<bytes::Bytes>| {
+                    report(CallObservation::RequestSent {
+                        model: body.model.clone(),
+                        request: crate::call_wrapper::as_sent(
+                            Self::request_document(body, temperature, false),
+                            rewritten.as_ref(),
+                        ),
+                    });
+                },
+            )
+            .await;
         match &result {
             Ok(response) => {
                 if let Some(model) = &response.model {
@@ -1608,7 +1650,9 @@ impl LlmProvider for AnthropicProvider {
     }
 
     fn output_limit(&self, model: &str) -> Option<u32> {
-        anthropic_output_limit(model).or_else(|| self.stated_output_limits.get(model))
+        self.stated_output_limits
+            .get(model)
+            .or_else(|| anthropic_output_limit(model))
     }
 
     fn provider_request_snapshot(
@@ -1637,8 +1681,9 @@ impl LlmProvider for AnthropicProvider {
     ) -> Result<Option<u64>, ProviderError> {
         let body = self.build_count_request(request);
         let client = self.make_http_client(false)?;
-        let response: CountTokensResponse =
-            client.post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body).await?;
+        let response: CountTokensResponse = client
+            .post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body, |_| {})
+            .await?;
         Ok(Some(response.input_tokens))
     }
 
@@ -1741,6 +1786,8 @@ impl LlmProvider for AnthropicProvider {
         let stated_output_limits = self.stated_output_limits.clone();
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
+        let document = Self::request_document(&body, request.temperature, true);
+
         spawn_stream_forwarder(move |tx| async move {
             let client = match client {
                 Ok(client) => client,
@@ -1749,15 +1796,20 @@ impl LlmProvider for AnthropicProvider {
                     return;
                 }
             };
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
-                .post_stream(ANTHROPIC_MESSAGES_PATH, &body, HeaderMap::new())
+                .post_stream(
+                    ANTHROPIC_MESSAGES_PATH,
+                    &body,
+                    HeaderMap::new(),
+                    departure.reporter(&tx, document),
+                )
                 .await
             {
                 Ok(s) => s,
                 Err(error) => {
                     stated_output_limits.learn_from_refusal(caller, &body, &error);
-                    let _ = tx.send(crate::http::failure_chunk(error));
-                    return;
+                    return departure.fail(&tx, crate::http::failure_chunk(error));
                 }
             };
 
@@ -1943,6 +1995,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_late_refusal_cannot_raise_a_learned_limit() {
+        let provider = provider_at("127.0.0.1:1".parse().unwrap(), "claude-haiku-4-5");
+        let request = provider
+            .build_request_for_completion(&crate::test_support::empty_completion_request(), false);
+        assert_eq!(request.max_tokens, 64_000);
+        for limit in [16_000, 32_000] {
+            let (_, _, body) = output_limit_refusal(request.max_tokens, limit);
+            provider.stated_output_limits.learn_from_refusal(
+                None,
+                &request,
+                &ProviderError::HttpError { status: 400, body },
+            );
+        }
+        assert_eq!(provider.output_limit(&request.model), Some(16_000));
+    }
+
     /// The retry layer over this adapter, with no transient retries: a
     /// resend at a learned output limit must not depend on that budget.
     fn retrying(provider: AnthropicProvider) -> crate::retry::RetryProvider {
@@ -2007,6 +2076,33 @@ mod tests {
                 32_000
             ]
         );
+    }
+
+    /// The endpoint's word stands over the documented table: a documented
+    /// model refused at its documented limit, by an endpoint that serves it
+    /// with less, is sent again at the stated limit, and later requests start
+    /// there.
+    #[tokio::test]
+    async fn a_documented_model_takes_a_lower_output_limit_the_api_states() {
+        let fixture = include_str!("../tests/fixtures/claude-succession-response.json");
+        let (address, server) = scripted_messages_server(vec![
+            output_limit_refusal(64_000, 16_000),
+            (200, "application/json", fixture.to_owned()),
+            (200, "application/json", fixture.to_owned()),
+        ]);
+        let limits = std::sync::Arc::new(StatedOutputLimits::default());
+        for expected in [64_000, 16_000] {
+            let provider = retrying(
+                provider_at(address, "claude-haiku-4-5").with_stated_output_limits(limits.clone()),
+            );
+            assert_eq!(provider.output_limit("claude-haiku-4-5"), Some(expected));
+            let reply = provider
+                .complete(crate::test_support::empty_completion_request())
+                .await;
+            assert!(reply.is_ok(), "{reply:?}");
+            assert_eq!(provider.output_limit("claude-haiku-4-5"), Some(16_000));
+        }
+        assert_eq!(sent_output_limits(server), [64_000, 16_000, 16_000]);
     }
 
     /// A limit the caller set is the caller's: a refusal of it is returned,
@@ -2106,6 +2202,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         forward_anthropic_stream(
             StreamResponseMetadata {
+                wrapped: None,
                 status: 200,
                 request_id: Some("req_fixture".to_owned()),
             },

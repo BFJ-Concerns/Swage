@@ -28,7 +28,7 @@ pub struct AgentBuilder {
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
     compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
-    records_failure_explanation: bool,
+    failure_explanation: Option<Arc<dyn crate::failure_explanation::FailureExplanation>>,
 }
 
 impl AgentBuilder {
@@ -47,7 +47,7 @@ impl AgentBuilder {
             delegation_handler: None,
             context_transfer_config: None,
             compaction_summariser: None,
-            records_failure_explanation: false,
+            failure_explanation: None,
         }
     }
 
@@ -137,10 +137,13 @@ impl AgentBuilder {
         self
     }
 
-    /// Have the agent record why its turn failed before marking it failed.
-    /// For a turn nothing else settles, such as a delegated child's.
-    pub fn records_failure_explanation(mut self) -> Self {
-        self.records_failure_explanation = true;
+    /// Word the explanation a failed turn records as the embedder shows it
+    /// to the person, in place of the agent's own wording.
+    pub fn failure_explanation(
+        mut self,
+        explanation: Arc<dyn crate::failure_explanation::FailureExplanation>,
+    ) -> Self {
+        self.failure_explanation = Some(explanation);
         self
     }
 
@@ -173,7 +176,7 @@ impl AgentBuilder {
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
             compaction_summariser: self.compaction_summariser,
-            records_failure_explanation: self.records_failure_explanation,
+            failure_explanation: self.failure_explanation,
         })
     }
 }

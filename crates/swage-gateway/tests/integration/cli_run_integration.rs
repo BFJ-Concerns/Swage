@@ -12,7 +12,7 @@ use axum::Router;
 
 use swage_client::{
     http::GatewayClient,
-    websocket::{ClientEvent, GatewayWebSocket, ServerEvent},
+    websocket::{ClientEvent, GatewayTurnFollower, GatewayWebSocket, ServerEvent},
 };
 use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
@@ -191,17 +191,36 @@ async fn run_exits_with_the_recorded_admission_refusal() {
         let [conversation] = conversations.as_slice() else {
             panic!("expected one CLI conversation");
         };
-        let (listener, mut events) = tokio::sync::mpsc::unbounded_channel();
-        state.listen_to_session(conversation.id, listener).await;
+        // The CLI has already submitted and is still following. A view can
+        // connect now and release the same barrier without taking its stream.
+        let mut view = GatewayWebSocket::connect(&url, conversation.id)
+            .await
+            .unwrap();
+        // It is told the turn runs and sent it from its opening.
+        let ServerEvent::Attached {
+            running_turn_id: Some(running),
+            ..
+        } = view.next_event().await.unwrap().unwrap()
+        else {
+            panic!("the view attaches while the CLI's turn runs");
+        };
+        assert!(matches!(
+            view.next_event().await.unwrap().unwrap(),
+            ServerEvent::TurnReplayStarted { turn_id } if turn_id == running
+        ));
+        assert!(matches!(
+            view.next_event().await.unwrap().unwrap(),
+            ServerEvent::TurnStarted { turn_id, .. } if turn_id == running
+        ));
         hook.proceed.cancel();
 
         loop {
             if let ServerEvent::TurnFailed {
                 turn_id, message, ..
-            } = events.recv().await.unwrap()
+            } = view.next_event().await.unwrap().unwrap()
             {
                 let turn = client.poll_turn(turn_id).await.unwrap();
-                assert_eq!(turn.state, "failed");
+                assert_eq!(turn.state.as_str(), "failed");
                 assert_eq!(turn.failure_message.as_deref(), Some(message.as_str()));
                 assert!(message.contains(ADMISSION_REFUSAL), "{message}");
                 break message;
@@ -223,7 +242,7 @@ async fn run_exits_with_the_recorded_admission_refusal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_admission_announces_the_recorded_cancellation() {
-    let (gateway, _, hook) = admission_gateway().await;
+    let (gateway, state, hook) = admission_gateway().await;
     let url = format!("http://{}", gateway.address);
     let client = GatewayClient::new(&url);
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -261,16 +280,142 @@ async fn stop_during_admission_announces_the_recorded_cancellation() {
                 _ => continue,
             };
             let turn = client.poll_turn(turn_id).await.unwrap();
-            assert_eq!(turn.state, "cancelled");
+            assert_eq!(turn.state.as_str(), "cancelled");
             assert!(
                 matches!(event, ServerEvent::Cancelled { .. }),
                 "recorded cancellation was announced as {event:?}"
+            );
+            let local = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert!(
+                local.user_input.is_none(),
+                "the stopped raw input was never admitted"
             );
             break;
         }
     })
     .await
     .expect("the stopped turn should publish its terminal event");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_queued_admission_restores_the_same_request_ahead_of_later_input() {
+    use swage_protocol::client::{
+        turn::{SubmitTurnRequest, TurnStateView},
+        turn_follow::TurnFollowEvent,
+    };
+    let (gateway, state, hook) = admission_gateway().await;
+    let url = format!("http://{}", gateway.address);
+    let client = GatewayClient::new(&url);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let conversation = client.create_conversation().await.unwrap();
+        state
+            .occupy_session(conversation.id, tokio_util::sync::CancellationToken::new())
+            .await;
+        let mut follower = GatewayTurnFollower::submit(
+            &url,
+            None,
+            SubmitTurnRequest {
+                conversation_id: conversation.id,
+                thread_id: None,
+                message: "first".into(),
+                attachments: Vec::new(),
+                output_schema: None,
+                compaction_focus: None,
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Some(TurnFollowEvent::Accepted {
+            turn_id,
+            state: TurnStateView::Queued,
+            ..
+        }) = follower.next_event().await.unwrap()
+        else {
+            panic!("the followed request should be queued")
+        };
+        let mut view = GatewayWebSocket::connect(&url, conversation.id)
+            .await
+            .unwrap();
+        // A Subscribe reply witnesses the browser's listener registration
+        // before the fixture lets the queue start.
+        view.subscribe(Vec::new()).await.unwrap();
+        loop {
+            if matches!(
+                view.next_event().await.unwrap().unwrap(),
+                ServerEvent::Subscribed { .. }
+            ) {
+                break;
+            }
+        }
+        state.vacate_session(conversation.id).await;
+        swage_gateway::turn_queue::spawn_drain(state.clone(), conversation.id);
+        tokio::time::timeout(Duration::from_secs(5), hook.entered.cancelled())
+            .await
+            .expect("the queued turn reaches its inbound hook");
+        let later = client
+            .submit_turn(conversation.id, None, "second", None)
+            .await
+            .unwrap();
+        assert_eq!(later.status, TurnStateView::Queued);
+        swage_gateway::turn::cancel_turn(&state, conversation.id)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let ServerEvent::QueueRestored { inputs, .. } =
+                    view.next_event().await.unwrap().unwrap()
+                {
+                    assert_eq!(inputs[0].id, turn_id);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the browser sees the restored queue");
+        assert_eq!(
+            client.poll_turn(turn_id).await.unwrap().state,
+            TurnStateView::Queued
+        );
+        let queued = state
+            .storage
+            .list_queued_turn_inputs(conversation.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            queued.iter().map(|input| input.id).collect::<Vec<_>>(),
+            [turn_id, later.turn_id]
+        );
+        assert!(state.storage.get_turn(turn_id).await.unwrap().is_none());
+        assert!(
+            matches!(
+                follower.next_event().await.unwrap(),
+                Some(TurnFollowEvent::Requeued)
+            ),
+            "a provisional attempt returned to the queue without starting"
+        );
+        let deleted = reqwest::Client::new()
+            .delete(format!("{url}/api/conversations/{}", conversation.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            client.poll_turn(turn_id).await.unwrap().state,
+            TurnStateView::Discarded
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let Some(TurnFollowEvent::Ended { outcome }) = follower.next_event().await.unwrap()
+            else {
+                panic!("a discarded submission ends without starting");
+            };
+            assert_eq!(outcome.state, TurnStateView::Discarded);
+        })
+        .await
+        .expect("the follower sees the discarded request");
+    })
+    .await
+    .expect("the restored and then discarded request should stay pollable");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -302,6 +447,47 @@ async fn run_command_streams_response_from_argument_prompt() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "hello cli\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_command_reports_why_an_incomplete_reply_stopped() {
+    let root = crate::support::scratch_tempdir();
+    for (finish, notice) in [
+        (swage_core::FinishReason::Length, "provider's output limit"),
+        (
+            swage_core::FinishReason::ContentFilter,
+            "provider's content filter",
+        ),
+    ] {
+        let addr = start_test_server(
+            MockProvider::new(vec![
+                StreamChunk::Delta {
+                    content: "partial reply".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(finish),
+                },
+            ]),
+            None,
+        )
+        .await;
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
+                .args(["run", "--url", &format!("http://{addr}"), "Reply"])
+                .env("SWAGE_HOME", root.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "partial reply\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(notice), "{stderr}");
+    }
 }
 
 /// A machine with no certificate store still runs a prompt through a
@@ -568,21 +754,24 @@ async fn cli_pairs_once_and_remembers_headers_for_http_and_websocket() {
             .count(),
         1
     );
-    let conversation_requests: Vec<_> = requests
-        .iter()
-        .filter(|(path, _)| path.starts_with("/api/conversations"))
-        .collect();
-    assert_eq!(
-        conversation_requests.len(),
-        4,
-        "two creates and two upgrades"
-    );
-    assert!(
-        conversation_requests
+    for path in [
+        "/api/conversations",
+        swage_protocol::client::turn_follow::TURN_FOLLOW_PATH,
+    ] {
+        let request_tokens: Vec<_> = requests
             .iter()
-            .all(|(_, token)| token.is_some()),
-        "every conversation request must carry the remembered token"
-    );
+            .filter_map(|(seen, token)| (seen == path).then_some(token))
+            .collect();
+        assert_eq!(
+            request_tokens.len(),
+            2,
+            "{path} must be reached by both CLI runs"
+        );
+        assert!(
+            request_tokens.iter().all(|token| token.is_some()),
+            "each {path} request carries the remembered pairing"
+        );
+    }
 }
 
 /// Run `swage run` unpaired against a gated LAN binding with no terminal,

@@ -111,11 +111,112 @@ pub struct LlmResponse {
     pub model: String,
 }
 
+/// Whether an attempt's request may have left for its endpoint, shared by
+/// the transport sending it and whoever reads the attempt's stream. The
+/// transport marks it once it is handed the request, from when the request
+/// may be on its way (a connection the client already holds sends it at
+/// once); nothing unmarks it. A reader that stops the stream reads it
+/// directly, so no chunk still on its way can leave it wrong.
+#[derive(Clone, Default)]
+pub struct RequestDeparture(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl RequestDeparture {
+    /// The transport has been handed the request.
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the request may have left: the transport was handed it.
+    pub fn may_have_left(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Debug for RequestDeparture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RequestDeparture")
+            .field(&self.may_have_left())
+            .finish()
+    }
+}
+
+/// Two departures are alike when they say the same of their requests.
+impl PartialEq for RequestDeparture {
+    fn eq(&self, other: &Self) -> bool {
+        self.may_have_left() == other.may_have_left()
+    }
+}
+
+impl Serialize for RequestDeparture {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(self.may_have_left())
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestDeparture {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let departure = Self::default();
+        if bool::deserialize(deserializer)? {
+            departure.mark();
+        }
+        Ok(departure)
+    }
+}
+
 /// A chunk from a streaming LLM response.
+///
+/// A stream only adds. Each chunk gives its reader something more, and none
+/// withdraws, moves or relabels what an earlier chunk gave: text sent as
+/// `Delta` is the reply's text, in the order it was sent, and reasoning sent
+/// as `Reasoning` is reasoning. Every reader of a stream is built on that:
+/// the reply is shown as it arrives and its secrets are masked across
+/// fragments, the turn's record takes each chunk as it comes, and the retry
+/// and failover wrappers commit an attempt once output has reached the
+/// caller, because it cannot be taken back.
+///
+/// So an adapter settles what a piece of output is before it sends it.
+/// Where it cannot tell yet, it holds that piece back until it can, as a
+/// fragment that may be the start of a tag is held, and sends on everything
+/// the question does not touch. What it has sent stands, whatever the
+/// provider sends afterwards: later evidence changes how the adapter reads
+/// the rest of the stream, never what the stream has already said.
+///
+/// Reply text held back that way is still what the model said, and a reader
+/// that stops reading before the stream ends would lose it. So the adapter
+/// says what it holds, in `HeldReplyText`. That chunk gives nothing: the
+/// text in it is not shown and commits no attempt, and the stream may
+/// restate it or let it go. [`ReportedHeldText`] is how a reader follows
+/// it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StreamChunk {
     /// A piece of the assistant's response text.
     Delta { content: String },
+    /// The reply text the adapter is holding back at this point, while it
+    /// settles what the text is: all of it, in place of whatever the stream
+    /// last said it held, and empty once nothing is held. It is text the
+    /// provider has sent that would follow everything given as `Delta`, and
+    /// it is the reply's unless the stream goes on to say otherwise.
+    ///
+    /// An adapter sends one each time what it holds changes. Text it
+    /// settles as the reply's goes out as a `Delta` and needs no chunk of
+    /// this kind beside it: a `Delta` that carries text ends what was held
+    /// before it, so the same text is never both held and given, and an
+    /// adapter still holding something after one says so again. Text it
+    /// settles as anything else, as a tag that opens reasoning is, is let
+    /// go with an empty one. It owes none before its terminal chunk: by
+    /// then it has settled everything it held.
+    ///
+    /// A reader keeps only the latest and uses it at one moment: when it
+    /// stops reading before the terminal chunk, what is held then ends the
+    /// partial reply it keeps. It never shows held text, which may yet turn
+    /// out not to be the reply's, and never counts it as output received.
+    /// A reader that reaches the terminal chunk has no use for it.
+    ///
+    /// A retry or failover wrapper passes one on as it comes, before its
+    /// attempt commits and without committing it, and where it gives up on
+    /// an attempt whose held text it passed on, it sends an empty one, so
+    /// that nothing of a discarded attempt is kept as the reply.
+    HeldReplyText { content: String },
     /// Provider reasoning side-channel content.
     ///
     /// This is not visible assistant text and must not be merged into the
@@ -133,8 +234,8 @@ pub enum StreamChunk {
     /// Tokens the provider has reported for the request. A stream may send
     /// several; each adds to the ones before, so their sum is the request's
     /// total. They come before the terminal chunk (`Done`, `Error` or
-    /// `ProviderAnomaly`, `ProviderClientUnavailable` or `ProviderCallStopped`), which ends the
-    /// caller's read. An adapter may send
+    /// `ProviderAnomaly`, `ProviderClientUnavailable`, `ProviderCallStopped`
+    /// or `ProviderRedirected`), which ends the caller's read. An adapter may send
     /// them as the provider reports them or only at the end, and a retry or
     /// failover wrapper holds them until its attempt commits, so a caller
     /// that stops reading early may not have every count reported.
@@ -158,6 +259,17 @@ pub enum StreamChunk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<swage_protocol::client::context::ProviderAttemptDestination>,
     },
+    /// The current attempt's request never reached its endpoint — its
+    /// address did not resolve, the endpoint refused the connection, or
+    /// the call ended before it was sent — so the attempt's record settles
+    /// as not sent. The failure itself follows as its own chunk.
+    ProviderRequestNotSent,
+    /// The current attempt's request is ready and has not left: a wrapper
+    /// may still be deciding on it. The transport marks the
+    /// [`RequestDeparture`] as soon as it is handed the request, so a
+    /// caller that stops the stream reads there, without waiting on a
+    /// later chunk, whether the attempt may have sent anything.
+    ProviderRequestHeld(RequestDeparture),
     /// A provider retry is waiting before the next attempt.
     ProviderRetryStarted {
         /// 1-indexed retry attempt number.
@@ -188,7 +300,14 @@ pub enum StreamChunk {
     /// with the reason in `message`. Like a client that could not be made,
     /// it ends the completion where it is: the same call would be stopped
     /// again, and another provider's endpoint is not this one's substitute.
-    ProviderCallStopped { message: String },
+    ProviderCallStopped {
+        message: String,
+        #[serde(default = "default_call_was_sent")]
+        sent: bool,
+    },
+    /// A wrapped request reached the endpoint and received a redirect.
+    /// The redirect ends this call without retry or failover.
+    ProviderRedirected { message: String },
     /// A completed provider response contained no usable model output.
     ProviderAnomaly { message: String },
     /// The model is invoking a tool. The turn processor uses this to trigger
@@ -202,9 +321,78 @@ pub enum StreamChunk {
     },
 }
 
+/// The reply text a stream last said it holds, as one reader of the stream
+/// follows it: what that reader would lose by stopping where it is.
+///
+/// Give it every chunk the reader takes, in order. A reader that stops
+/// before the stream's terminal chunk ends the partial reply it keeps with
+/// [`text`](Self::text); a wrapper that gives up on an attempt sends on what
+/// [`let_go`](Self::let_go) returns.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReportedHeldText(String);
+
+impl ReportedHeldText {
+    /// Take in `chunk`, which the reader has just been given.
+    ///
+    /// The match is exhaustive so that a new chunk kind says whether it
+    /// changes what is held.
+    pub fn follow(&mut self, chunk: &StreamChunk) {
+        match chunk {
+            StreamChunk::HeldReplyText { content } => self.0.clone_from(content),
+            // What was held is in this text or has been let go, and what
+            // is held after it is said again. A `Delta` with no text in it
+            // settles nothing.
+            StreamChunk::Delta { content } => {
+                if !content.is_empty() {
+                    self.0.clear();
+                }
+            }
+            StreamChunk::Reasoning { .. }
+            | StreamChunk::NativeReasoning(_)
+            | StreamChunk::Usage(_)
+            | StreamChunk::ProviderResponseWitness(_)
+            | StreamChunk::Done { .. }
+            | StreamChunk::ProviderAttempt(_)
+            | StreamChunk::ProviderRequestSent { .. }
+            | StreamChunk::ProviderRequestNotSent
+            | StreamChunk::ProviderRequestHeld(_)
+            | StreamChunk::ProviderRetryStarted { .. }
+            | StreamChunk::ProviderRetrySettled { .. }
+            | StreamChunk::Error { .. }
+            | StreamChunk::ProviderClientUnavailable { .. }
+            | StreamChunk::ProviderCallStopped { .. }
+            | StreamChunk::ProviderRedirected { .. }
+            | StreamChunk::ProviderAnomaly { .. }
+            | StreamChunk::ToolUse { .. } => {}
+        }
+    }
+
+    /// The text held where the reader now stands; empty when none is.
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+
+    /// Forget what is held, returning the chunk that tells a reader further
+    /// on the same; `None` where nothing was held, so that reader was told
+    /// of nothing.
+    pub fn let_go(&mut self) -> Option<StreamChunk> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.clear();
+        Some(StreamChunk::HeldReplyText {
+            content: String::new(),
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Completion request / response (lower-level API)
 // ---------------------------------------------------------------------------
+
+fn default_call_was_sent() -> bool {
+    true
+}
 
 /// A completion request sent to an LLM provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +611,9 @@ mod tests {
                 content: "private chain".into(),
                 details: Some(serde_json::json!([{"type": "summary"}])),
             },
+            StreamChunk::HeldReplyText {
+                content: "<thi".into(),
+            },
             StreamChunk::Usage(TokenUsage {
                 input_tokens: 5,
                 output_tokens: 3,
@@ -439,6 +630,53 @@ mod tests {
             let decoded: StreamChunk = serde_json::from_str(&json).unwrap();
             assert_eq!(chunk, decoded);
         }
+    }
+
+    fn held(content: &str) -> StreamChunk {
+        StreamChunk::HeldReplyText {
+            content: content.into(),
+        }
+    }
+
+    /// Each report of held text takes the place of the one before, and a
+    /// `Delta` that carries text ends it: text is never both held and given.
+    #[test]
+    fn held_text_is_the_latest_reported_until_reply_text_follows() {
+        let mut reported = ReportedHeldText::default();
+        assert_eq!(reported.text(), "");
+
+        reported.follow(&held("<t"));
+        reported.follow(&held("<thi"));
+        reported.follow(&StreamChunk::Reasoning {
+            content: "weighing".into(),
+            details: None,
+        });
+        reported.follow(&StreamChunk::Delta {
+            content: String::new(),
+        });
+        assert_eq!(reported.text(), "<thi");
+
+        reported.follow(&StreamChunk::Delta {
+            content: "<this".into(),
+        });
+        assert_eq!(reported.text(), "");
+
+        reported.follow(&held("<think>"));
+        reported.follow(&held(""));
+        assert_eq!(reported.text(), "");
+    }
+
+    /// Letting held text go yields the chunk that tells the next reader so,
+    /// once, and nothing where that reader was told of none.
+    #[test]
+    fn letting_held_text_go_tells_the_next_reader_once() {
+        let mut reported = ReportedHeldText::default();
+        assert_eq!(reported.let_go(), None);
+
+        reported.follow(&held("<thi"));
+        assert_eq!(reported.let_go(), Some(held("")));
+        assert_eq!(reported.text(), "");
+        assert_eq!(reported.let_go(), None);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use swage_core::SandboxError;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -26,7 +26,9 @@ const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
 /// independently in buffered I/O adapters.
 pub struct IpcTransport {
     reader: BufReader<OwnedReadHalf>,
-    writer: BufWriter<OwnedWriteHalf>,
+    writer: OwnedWriteHalf,
+    outgoing_frame: Vec<u8>,
+    outgoing_offset: usize,
     /// Bytes consumed from the socket for the frame not yet returned.
     incoming_frame: Vec<u8>,
     /// Tool calls the host stopped waiting for. Their results may still
@@ -41,7 +43,9 @@ impl IpcTransport {
         let (read_half, write_half) = stream.into_split();
         Self {
             reader: BufReader::new(read_half),
-            writer: BufWriter::new(write_half),
+            writer: write_half,
+            outgoing_frame: Vec::new(),
+            outgoing_offset: 0,
             incoming_frame: Vec::new(),
             abandoned_tool_calls: HashSet::new(),
         }
@@ -58,30 +62,52 @@ impl IpcTransport {
         self.abandoned_tool_calls.remove(request_id)
     }
 
-    /// Serialise `msg` to JSON, write it as a single line, and flush.
-    pub async fn send(&mut self, msg: &IpcMessage) -> Result<(), SandboxError> {
-        let mut line = serde_json::to_string(msg).map_err(|e| SandboxError::IpcError {
+    pub(super) fn has_abandoned_tool_calls(&self) -> bool {
+        !self.abandoned_tool_calls.is_empty()
+    }
+
+    /// Queue a frame without writing any bytes. False means it was too large.
+    pub(super) fn queue(&mut self, msg: &IpcMessage) -> Result<bool, SandboxError> {
+        debug_assert!(self.outgoing_frame.is_empty());
+        let mut frame = serde_json::to_vec(msg).map_err(|e| SandboxError::IpcError {
             message: format!("serialise failed: {e}"),
         })?;
-        if line.len() > MAX_IPC_MESSAGE_BYTES {
-            return Err(SandboxError::IpcError {
-                message: format!("IPC message exceeds {MAX_IPC_MESSAGE_BYTES} byte limit"),
-            });
+        if frame.len() > MAX_IPC_MESSAGE_BYTES {
+            return Ok(false);
         }
-        // Newline delimiter — NDJSON protocol.
-        line.push('\n');
-        self.writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| SandboxError::IpcError {
-                message: format!("write failed: {e}"),
-            })?;
-        self.writer
-            .flush()
-            .await
-            .map_err(|e| SandboxError::IpcError {
-                message: format!("flush failed: {e}"),
-            })
+        frame.push(b'\n');
+        self.outgoing_frame = frame;
+        Ok(true)
+    }
+
+    /// Complete the queued frame. The offset survives cancellation of the wait.
+    pub(super) async fn flush_frame(&mut self) -> Result<(), SandboxError> {
+        while self.outgoing_offset < self.outgoing_frame.len() {
+            let written = self
+                .writer
+                .write(&self.outgoing_frame[self.outgoing_offset..])
+                .await
+                .map_err(|e| SandboxError::IpcError {
+                    message: format!("write failed: {e}"),
+                })?;
+            if written == 0 {
+                return Err(SandboxError::IpcError {
+                    message: "socket stopped accepting IPC bytes".into(),
+                });
+            }
+            self.outgoing_offset += written;
+        }
+        self.outgoing_frame.clear();
+        self.outgoing_offset = 0;
+        Ok(())
+    }
+
+    pub async fn send(&mut self, msg: &IpcMessage) -> Result<(), SandboxError> {
+        self.flush_frame().await?;
+        if !self.queue(msg)? {
+            return Err(frame_too_large());
+        }
+        self.flush_frame().await
     }
 
     /// Read one line from the socket and deserialise it as an `IpcMessage`.
@@ -105,8 +131,12 @@ impl IpcTransport {
             });
         }
 
-        let ended_with_newline = self.incoming_frame.last() == Some(&b'\n');
-        if self.incoming_frame.len() > MAX_IPC_MESSAGE_BYTES || !ended_with_newline {
+        if self.incoming_frame.last() != Some(&b'\n') {
+            if self.incoming_frame.len() <= MAX_IPC_MESSAGE_BYTES {
+                return Err(SandboxError::IpcError {
+                    message: "connection closed before the IPC frame delimiter".into(),
+                });
+            }
             return Err(SandboxError::IpcError {
                 message: format!("IPC message exceeds {MAX_IPC_MESSAGE_BYTES} byte limit"),
             });
@@ -134,6 +164,12 @@ impl IpcTransport {
             .map_err(|_| SandboxError::IpcError {
                 message: "timeout waiting for IPC message".into(),
             })?
+    }
+}
+
+pub(super) fn frame_too_large() -> SandboxError {
+    SandboxError::IpcError {
+        message: format!("IPC message exceeds {MAX_IPC_MESSAGE_BYTES} byte limit"),
     }
 }
 
@@ -185,10 +221,9 @@ mod tests {
                 .is_err()
         );
         let writer = tokio::spawn(async move {
-            peer.write_all(&vec![b' '; MAX_IPC_MESSAGE_BYTES - 1])
+            peer.write_all(&vec![b' '; MAX_IPC_MESSAGE_BYTES])
                 .await
                 .unwrap();
-            peer.write_all(b"\n").await.unwrap();
         });
         let error = transport.receive().await.unwrap_err();
         assert!(error.to_string().contains("byte limit"), "{error}");
@@ -309,6 +344,34 @@ mod tests {
 
         let result = transport.receive().await;
         assert!(result.is_err(), "closed connection should return an error");
+    }
+
+    #[tokio::test]
+    async fn a_maximum_size_json_frame_round_trips() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let mut sender = IpcTransport::new(sender);
+        let mut receiver = IpcTransport::new(receiver);
+        let base = IpcMessage::ErrorMessage {
+            request_id: None,
+            category: crate::ipc::message::ErrorCategory::Protocol,
+            description: String::new(),
+        };
+        let bytes = MAX_IPC_MESSAGE_BYTES - serde_json::to_vec(&base).unwrap().len();
+        let frame = IpcMessage::ErrorMessage {
+            request_id: None,
+            category: crate::ipc::message::ErrorCategory::Protocol,
+            description: "x".repeat(bytes),
+        };
+        assert_eq!(
+            serde_json::to_vec(&frame).unwrap().len(),
+            MAX_IPC_MESSAGE_BYTES
+        );
+        let (sent, received) = tokio::join!(sender.send(&frame), receiver.receive());
+        sent.unwrap();
+        let received = received.unwrap();
+        assert!(
+            matches!(received, IpcMessage::ErrorMessage { description, .. } if description.len() == bytes)
+        );
     }
 
     #[tokio::test]

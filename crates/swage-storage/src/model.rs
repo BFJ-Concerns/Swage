@@ -366,6 +366,8 @@ pub struct Session {
     pub metadata: Option<serde_json::Value>,
     /// Optional configured model key selected for this conversation.
     pub selected_model_id: Option<String>,
+    /// Original selection set aside during release carry.
+    pub unmatched_model_choice: Option<String>,
     pub active_workspace_attachment_id: Option<Uuid>,
     /// Set when the inactivity sweep hid the session from the recent list.
     /// Archiving is visibility only: nothing about the session's threads,
@@ -1611,7 +1613,14 @@ pub enum QueuedInputAdmission {
     /// An inbound hook vetoed the input: the rows are removed, as a vetoed
     /// direct message is never recorded.
     Discarded,
+    /// The turn ended before its admission decided, as a turn cut off by a
+    /// gateway that stopped does: the rows stay in the transcript only, as
+    /// they were recorded, and their accounts say they were not admitted.
+    Unreached,
 }
+
+/// Transcript account of an inbound veto.
+pub const INBOUND_VETO_NOTICE: &str = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
 
 /// What becomes of one queued message refused at admission while others
 /// queued beside it go on to their turn (`refuse_queued_message`).
@@ -2682,8 +2691,8 @@ pub struct QueuedTurnInput {
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
-    /// An API submission runs in its own unattended turn, with this row's ID.
-    pub unattended_only: bool,
+    /// A submission that drains alone under the ID of this row.
+    pub own_turn: bool,
     pub id: Uuid,
     pub session_id: Uuid,
     pub thread_id: Uuid,
@@ -2706,18 +2715,25 @@ pub struct QueuedTurnInput {
 impl QueuedTurnInput {
     /// The ID reserved for an independently submitted API turn.
     pub fn reserved_turn_id(&self) -> Option<Uuid> {
-        self.unattended_only.then_some(self.id)
+        self.own_turn.then_some(self.id)
     }
 
     pub fn shares_turn_with(&self, other: &Self) -> bool {
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
-            && self.unattended_only == other.unattended_only
+            && self.own_turn == other.own_turn
             && (self.id == other.id
-                || (!self.unattended_only
-                    && self.turn_options.is_none()
-                    && other.turn_options.is_none()))
+                || (!self.own_turn && self.turn_options.is_none() && other.turn_options.is_none()))
     }
+}
+
+/// What became of an API request that has no turn yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedApiRequest {
+    /// It waits in its conversation's queue.
+    Waiting,
+    /// It was removed before it ran; `reason` says how.
+    Discarded { reason: String },
 }
 
 /// Input for queueing a message behind a running turn.
@@ -2726,7 +2742,8 @@ pub struct NewQueuedTurnInput {
     pub delivery_targets: Vec<serde_json::Value>,
     pub client_id: Option<Uuid>,
     pub attended: bool,
-    pub unattended_only: bool,
+    /// An API request: see `QueuedTurnInput::own_turn`.
+    pub own_turn: bool,
     pub session_id: Uuid,
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.
@@ -2753,6 +2770,13 @@ pub struct DrainedTurnQueue {
     pub messages: Vec<Message>,
     /// The inputs corresponding, in order, to the recorded messages.
     pub inputs: Vec<QueuedTurnInput>,
+}
+
+/// What a cancelled admission returned to the conversation's queue.
+pub struct RestoredTurnQueue {
+    pub session_id: Uuid,
+    pub inputs: Vec<QueuedTurnInput>,
+    pub removed_messages: Vec<Uuid>,
 }
 
 /// Input for appending a new message at the end of a thread.
@@ -3151,6 +3175,36 @@ pub struct ProviderRoundReasoning {
 pub struct ProviderRoundText {
     pub round: i64,
     pub text: String,
+    /// The reply text sent to views since the previous recorded round, in the
+    /// form views received it. Empty when held back until a later round or the
+    /// turn's end; `None` when carried from a release that did not record
+    /// delivery order.
+    pub emitted_text: Option<String>,
+}
+
+/// A run's outcome and the journal changes that must become visible with it.
+pub struct WorkflowRunFinalisation {
+    pub expected_state: &'static str,
+    pub state: &'static str,
+    pub output: Option<serde_json::Value>,
+    pub handover: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub account: serde_json::Value,
+    pub cut_short: Option<WorkflowCutShortSettlement>,
+    pub held_worker_closures: Vec<(NewWorkflowJournalIntent, serde_json::Value)>,
+    pub journal_len: usize,
+    pub journal_last_completion: u64,
+    pub budget_intent: NewWorkflowJournalIntent,
+    pub budget_reading: serde_json::Value,
+    /// The audit events that say what ended the run: written in the same
+    /// transaction as its state, account and budget reading, or not at all.
+    pub audit_events: Vec<NewAuditEvent>,
+}
+
+pub struct WorkflowCutShortSettlement {
+    pub error: &'static str,
+    pub termination: serde_json::Value,
+    pub metadata: std::collections::HashMap<Uuid, serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]

@@ -269,12 +269,20 @@ pub fn policy_command(
     // writable (the working directory only when the policy lists it), the
     // read-only paths overlay, a mask makes a directory an empty tmpfs and
     // a file read as /dev/null, and a substituted file shows its source. A
-    // masked path absent on the host needs no mask.
+    // masked path absent on the host needs no mask. A read-only path this
+    // process holds a checked file for shows that file, read from its
+    // descriptor and not from the path (`crate::held_file`).
     for (path, kind) in policy_mounts(config, sockets, executables, egress_socket) {
         let p = path.as_os_str();
         match kind {
             PolicyMount::Write => cmd.arg("--bind").arg(p).arg(p),
-            PolicyMount::ReadOnly => cmd.arg("--ro-bind").arg(p).arg(p),
+            PolicyMount::ReadOnly => match crate::held_file::held_at(path) {
+                Some(held) => {
+                    let descriptor = crate::held_file::pass_to(&mut cmd, &held)?;
+                    cmd.arg("--ro-bind-data").arg(descriptor.to_string()).arg(p)
+                }
+                None => cmd.arg("--ro-bind").arg(p).arg(p),
+            },
             PolicyMount::MaskDirectory => cmd.arg("--tmpfs").arg(p),
             PolicyMount::MaskFile => cmd.arg("--ro-bind").arg("/dev/null").arg(p),
             PolicyMount::Substitute(source) => cmd.arg("--ro-bind").arg(source).arg(p),
@@ -433,13 +441,10 @@ mod tests {
     fn probe_reports_a_bubblewrap_that_cannot_start_with_its_own_words() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(
+        crate::fixtures::write_executable(
             &fake,
             "#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        );
         let error = probe_with(&fake).unwrap_err().to_string();
         assert!(error.contains("cannot start a sandbox here"), "{error}");
         assert!(
@@ -452,9 +457,7 @@ mod tests {
     fn probe_accepts_a_bubblewrap_that_starts() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        crate::fixtures::write_executable(&fake, "#!/bin/sh\nexit 0\n");
         probe_with(&fake).unwrap();
     }
 
@@ -937,6 +940,65 @@ mod tests {
             })
             .expect("the read-only path is overlaid");
         assert!(write < read_only, "the overlay must follow the write bind");
+    }
+
+    /// A read-only path the host holds a file for shows that file, from
+    /// its descriptor: after the path has come to name another file the
+    /// sandbox still reads the one the host checked, cannot write or
+    /// replace the entry, and a second command is shown the same.
+    #[tokio::test]
+    async fn a_held_file_is_shown_from_its_descriptor_after_its_path_names_another() {
+        let Some(bwrap) = find_bwrap().ok().filter(|bwrap| probe_with(bwrap).is_ok()) else {
+            eprintln!("skipping: bubblewrap cannot start a sandbox here");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let path = root_path.join("placed.toml");
+        std::fs::write(&path, "checked by the host\n").unwrap();
+        let held = crate::HeldFile::hold(&path, std::fs::File::open(&path).unwrap());
+        std::fs::rename(&path, root_path.join("moved.toml")).unwrap();
+        std::fs::write(&path, "put there since\n").unwrap();
+
+        let config = SandboxConfig::builder()
+            .working_directory(&root_path)
+            .write_path(&root_path)
+            .read_only_path(held.path())
+            .build()
+            .unwrap();
+        let script = format!(
+            "cat {path} && ! echo changed 2>/dev/null >> {path} && ! mv {path} {path}.gone 2>/dev/null",
+            path = path.display()
+        );
+        for _ in 0..2 {
+            let mut command = policy_command(&bwrap, &config, &[], &[], None).unwrap();
+            let output = command
+                .arg("--")
+                .args(["sh", "-c", &script])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "checked by the host\n"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "put there since\n",
+            "the entry at the path is covered, not written"
+        );
+
+        // Once the hold is let go the path is bound as any other.
+        drop(held);
+        let command = policy_command(&bwrap, &config, &[], &[], None).unwrap();
+        assert!(!args_of(&command).contains(&OsStr::new("--ro-bind-data")));
     }
 
     #[test]

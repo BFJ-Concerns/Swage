@@ -23,6 +23,8 @@ const FRONTEND_DIR: &str = "frontend";
 const FRONTEND_SRC_DIR: &str = "frontend/src";
 const DESKTOP_DIR: &str = "desktop";
 const FRONTEND_DIST_INDEX: &str = "frontend/dist/index.html";
+// The stamps record a SHA-256 digest of a build's inputs so an unchanged
+// install is skipped; it detects change and guards nothing.
 const FRONTEND_DEPS_STAMP: &str = "target/xtask/frontend-deps.sha256";
 const FRONTEND_RELEASE_STAMP: &str = "target/xtask/frontend-release.sha256";
 const DESKTOP_DEPS_STAMP: &str = "target/xtask/desktop-deps.sha256";
@@ -672,7 +674,7 @@ fn check_frontend_design_tokens() -> Result<()> {
         Ok(())
     } else {
         Err(format!(
-            "off-palette hexadecimal or rgba() colours found in frontend component styles or app.css:\n  {}\nUse riso.css semantic tokens instead.",
+            "off-palette hexadecimal or rgba() colours found in frontend component styles or app.css:\n  {}\nUse the semantic tokens of frontend/src/lib/styles/tokens.css instead.",
             violations.join("\n  ")
         )
         .into())

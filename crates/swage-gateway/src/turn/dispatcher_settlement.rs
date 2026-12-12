@@ -14,9 +14,9 @@ use super::{
     AgentConfig, AppState, BuildAuditOwner, BuildScopes, CancellationToken, GatewayDispatcherBuild,
     GatewayDispatcherRequest, GatewayError, SandboxDegradationApproval,
     SandboxDegradationApprovalRequest, ServerEvent, TurnAttendance, TurnState, Uuid,
-    build_gateway_dispatcher, mpsc, record_build_audit, record_failed_turn_on_error,
-    record_sandbox_setup_failure, record_terminal_state, record_turn_isolation,
-    request_sandbox_degradation_approval, shutdown_sandbox_guard,
+    build_gateway_dispatcher, mpsc, record_build_audit, record_failed_state,
+    record_failed_turn_on_error, record_sandbox_setup_failure, record_terminal_state,
+    record_turn_isolation, request_sandbox_degradation_approval, shutdown_sandbox_guard,
 };
 use std::sync::Arc;
 use swage_protocol::client::permission::PermissionPreset;
@@ -109,8 +109,13 @@ pub(super) async fn settle_turn_dispatcher(
             )
             .await
             {
-                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
-                    .await?;
+                record_failed_state(
+                    state,
+                    session_id,
+                    prepared_turn_id,
+                    &audit_error.to_string(),
+                )
+                .await?;
                 return Err(audit_error);
             }
             let approval = record_failed_turn_on_error(
@@ -160,7 +165,7 @@ pub(super) async fn settle_turn_dispatcher(
                     } else {
                         "running without the sandbox was declined"
                     };
-                    if let Some(reason) = super::projection::record_failure_explanation(
+                    record_failed_state(
                         state,
                         session_id,
                         prepared_turn_id,
@@ -168,43 +173,52 @@ pub(super) async fn settle_turn_dispatcher(
                             "Sandbox setup failed and {why}; the turn was not executed: {error}"
                         ),
                     )
-                    .await
-                    {
-                        tracing::error!(%reason, turn_id = %prepared_turn_id, "turn record integrity lost");
-                    }
-                    record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
-                        .await?;
+                    .await?;
                     return Err(GatewayError::WebSocketError(format!(
                         "sandbox setup failed and {why}: {error}"
                     )));
                 }
                 outcome @ (SandboxDegradationApproval::Interrupted
+                | SandboxDegradationApproval::Shutdown
                 | SandboxDegradationApproval::Cancelled) => {
-                    record_terminal_state(
-                        state,
-                        session_id,
-                        prepared_turn_id,
+                    let timeout_reason =
+                        "Turn interrupted because approval to run without the sandbox timed out.";
+                    let shutdown = matches!(outcome, SandboxDegradationApproval::Shutdown)
+                        || state.shutdown_signal.is_cancelled();
+                    let (ending, reason) =
                         if matches!(outcome, SandboxDegradationApproval::Cancelled) {
-                            TurnState::Cancelled
+                            (TurnState::Cancelled, None)
+                        } else if shutdown {
+                            (
+                                TurnState::Interrupted,
+                                Some(crate::shutdown::TURN_SHUTDOWN_REASON),
+                            )
                         } else {
-                            TurnState::Interrupted
-                        },
-                    )
-                    .await?;
+                            (TurnState::Interrupted, Some(timeout_reason))
+                        };
+                    record_terminal_state(state, session_id, prepared_turn_id, ending, reason)
+                        .await?;
                     let recorded = state.storage.get_turn(prepared_turn_id).await?;
                     if let Some(turn) = recorded {
                         let event = match turn.state {
                             TurnState::Interrupted => {
-                                let message = turn.failure_message.unwrap_or_else(|| {
-                                    "Turn interrupted because approval to run without the sandbox timed out.".into()
-                                });
+                                let shutdown = shutdown
+                                    || turn.failure_message.as_deref()
+                                        == Some(crate::shutdown::TURN_SHUTDOWN_REASON);
+                                let (code, fallback) = if shutdown {
+                                    ("gateway_shutdown", crate::shutdown::TURN_SHUTDOWN_REASON)
+                                } else {
+                                    ("approval_timeout", timeout_reason)
+                                };
+                                let message =
+                                    turn.failure_message.unwrap_or_else(|| fallback.into());
                                 state
                                     .storage
                                     .record_turn_failure_message(prepared_turn_id, &message)
                                     .await?;
                                 Some(ServerEvent::TurnInterrupted {
                                     turn_id: prepared_turn_id,
-                                    code: "approval_timeout".into(),
+                                    code: code.into(),
                                     message,
                                 })
                             }
@@ -257,21 +271,15 @@ pub(super) async fn settle_turn_dispatcher(
                 }
                 None => format!("Sandbox setup failed; the turn was not executed: {error}"),
             };
-            if let Some(reason) = super::projection::record_failure_explanation(
-                state,
-                session_id,
-                prepared_turn_id,
-                &message,
-            )
-            .await
+
+            if record_failed_state(state, session_id, prepared_turn_id, &message).await?
+                == TurnState::Failed
             {
-                tracing::error!(%reason, turn_id = %prepared_turn_id, "turn record integrity lost");
+                let _ = ws_tx.send(ServerEvent::Error {
+                    code: "sandbox_unavailable".into(),
+                    message: message.clone(),
+                });
             }
-            let _ = ws_tx.send(ServerEvent::Error {
-                code: "sandbox_unavailable".into(),
-                message,
-            });
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
             record_sandbox_setup_failure(
                 state,
                 &error,
@@ -302,7 +310,7 @@ pub(super) async fn settle_turn_dispatcher(
             "failed to shut down sandbox after degradation audit failure",
         )
         .await;
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+        record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
         return Err(error);
     }
     // The turn's own statement of where it runs, written before anything
@@ -315,7 +323,7 @@ pub(super) async fn settle_turn_dispatcher(
             "failed to shut down sandbox after isolation record failure",
         )
         .await;
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+        record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
         return Err(error);
     }
     Ok(SettledDispatcher::Ready(Box::new(dispatcher_build)))

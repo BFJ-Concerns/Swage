@@ -731,11 +731,22 @@ pub(crate) fn private_path_covering(path: &Path, roots: &PolicyRoots) -> Option<
 /// private paths and the gateway's data root (unless a grant names it),
 /// writes the workspace as its grant allows, the workspace's git metadata,
 /// the shared caches, temporary space and any attachment granted write.
+#[cfg(test)]
 pub(crate) fn build_sandbox_config(
+    agent_config: &AgentConfig,
+    policy: Option<&TrustedWorkspacePolicy>,
+    roots: &PolicyRoots,
+    config: &swage_config::ResolvedConfig,
+) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
+    build_sandbox_config_with_placement(agent_config, policy, roots, config, None)
+}
+
+pub(super) fn build_sandbox_config_with_placement(
     agent_config: &AgentConfig,
     workspace_policy: Option<&TrustedWorkspacePolicy>,
     roots: &PolicyRoots,
     config: &swage_config::ResolvedConfig,
+    held_placement: Option<&swage_sandbox::HeldFile>,
 ) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
     let working_directory = sandbox_path(&agent_config.working_directory);
     let host_network = config.sandbox.network == swage_config::SandboxNetwork::Open;
@@ -913,19 +924,16 @@ pub(crate) fn build_sandbox_config(
     if shipped_skills.is_dir() {
         builder = builder.read_only_path(sandbox_path(&shipped_skills));
     }
-    // What stands around provider calls is placed only by the person at the
-    // machine: a grant that reaches the file, the data root's included,
-    // shows it read-only. A placement file that links elsewhere is read
-    // from where it leads, so that file is the one held read-only.
+    // A write grant reaching the placement needs a read-only mount over
+    // its entry. The running gateway holds the file it read at startup.
     let placement = swage_config::ProviderCallPlacement::path(&roots.data_root);
-    let placement = std::fs::canonicalize(&placement).unwrap_or(placement);
-    if placement.is_file()
-        && matches!(
-            authority.resolve(&placement, LocationAccess::Write),
-            LocationDecision::Granted(_)
-        )
-    {
-        builder = builder.read_only_path(sandbox_path(&placement));
+    let placement_path = held_placement.map_or(placement.as_path(), swage_sandbox::HeldFile::path);
+    if authority.sandbox_access(placement_path, preset) == Some(LocationAccess::Write) {
+        if held_placement.is_none() {
+            swage_config::ProviderCallPlacement::holdable(&roots.data_root)
+                .map_err(|message| swage_core::SandboxError::SpawnFailed { message })?;
+        }
+        builder = builder.read_only_path(placement_path);
     }
     let mut policy = builder
         .build()
@@ -1334,10 +1342,11 @@ impl Sandbox for PolicyEnforcingTestSandbox {
         Ok(())
     }
 
-    async fn execute_tool(
+    async fn execute_tool_with_stop(
         &self,
         tool_name: &str,
         params: serde_json::Value,
+        _stop: Option<&swage_tool::call_stop::CallStop>,
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
         let path = params
             .get("path")
@@ -1765,6 +1774,8 @@ impl DispatcherEnvironment {
         let state = &self.state;
         let call_policy = self.call_policy;
         let permissions = self.permissions.clone();
+        let can_read_topic_security =
+            crate::tool::topic::can_read_topic_security(&registry, &permissions, call_policy);
         let strategy = || {
             GatewayExecutionStrategy::new(
                 self.inner_strategy.clone(),
@@ -1777,6 +1788,7 @@ impl DispatcherEnvironment {
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
             .with_admission(admission.clone())
             .with_call_policy(call_policy)
+            .with_topic_security_read(can_read_topic_security)
         };
         let dispatcher = ToolDispatcher::new(
             Arc::clone(&registry),
@@ -2677,13 +2689,16 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let workspace = root.path().join("workspace");
             std::fs::create_dir(&workspace).unwrap();
-            let config_root = root.path().join("config");
-            std::fs::create_dir(&config_root).unwrap();
-            std::fs::write(swage_config::ProviderCallPlacement::path(&config_root), "").unwrap();
+            // A data root holds its placement file from the gateway's start.
+            // Where `TMPDIR` is anywhere but `/tmp` the command is granted
+            // it, and the data root beneath it, so the file must be there.
+            let data_root = root.path().join("config");
+            std::fs::create_dir(&data_root).unwrap();
+            swage_config::ProviderCallPlacement::settle(&data_root).unwrap();
             let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
                 Vec::new(),
                 Arc::new(MockStorage::new()),
-                Some(config_root),
+                Some(data_root),
             )
             .await;
             let mut config = swage_config::ResolvedConfig::default();

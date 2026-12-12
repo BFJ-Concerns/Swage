@@ -13,6 +13,8 @@ vi.mock("../api/turns", () => ({ fetchTurnContext: vi.fn() }));
 vi.mock("../api/plugins", () => ({ listReplyControls: vi.fn(), invokeReplyControl: vi.fn() }));
 
 let component: ReturnType<typeof mount> | undefined;
+const assistantArticle = 'article[aria-label="Assistant message"]';
+
 afterEach(async () => {
   if (component) await unmount(component);
   component = undefined;
@@ -43,28 +45,35 @@ it.each(["completed", "cancelled", "incomplete"] as const)(
       message: {
         id: "reply-1", position: 0, thread_id: "thread-1", turn_id: "turn-1",
         role: "assistant", origin: "assistant", content: "Recorded child reply",
-        timestamp: "2026-10-20T20:00:01Z", turn_state: ending, tool_calls: [],
+        timestamp: "2026-10-20T20:00:01Z", turn_state: ending, parts: [{ type: "text", text: "Recorded child reply" }],
         ...(ending === "completed" ? { step_failure_notices: ["Preparation failed."] } : {}),
       },
     };
+    const expectRecordedReply = () => {
+      const articles = document.querySelectorAll(assistantArticle);
+      expect(articles).toHaveLength(1);
+      const paragraphs = Array.from(articles[0].querySelectorAll("p"), (p) => p.textContent?.trim());
+      expect(paragraphs.filter((text) => text === "Recorded child reply")).toHaveLength(1);
+      expect(paragraphs).toContain({
+        completed: "Preparation failed.",
+        cancelled: "Stopped before the reply was finished.",
+        incomplete: "The reply is incomplete.",
+      }[ending]);
+    };
     streaming.handleServerEvent(reply, "child");
     await tick();
-    expect(document.querySelector(".assistant-content")?.textContent).toContain("Recorded child reply");
+    expectRecordedReply();
     streaming.handleServerEvent(ending === "cancelled"
       ? { type: "cancelled", turn_id: "turn-stopped" }
       : { type: "turn_complete", turn_id: "turn-1", incomplete_reason: ending === "incomplete" ? "length" : undefined }, "child");
     await tick();
-    expect(document.querySelectorAll(".assistant-content")).toHaveLength(1);
-    expect(document.querySelector(".assistant-content")?.textContent).toContain("Recorded child reply");
-    if (ending === "completed") {
-      expect(document.querySelector(".interrupted-notice")?.textContent).toBe("Preparation failed.");
-    }
-    expect(getConversation).toHaveBeenCalledTimes(1);
-    await unmount(component);
-    component = undefined;
+    expectRecordedReply();
     // The incomplete-turn recorder can announce the same persisted row.
     streaming.handleServerEvent(reply, "child");
     expect(conversations.activeConversation!.messages, "a recorded reply must have one visible identity").toHaveLength(1);
+    await tick();
+    expectRecordedReply();
+    expect(getConversation).toHaveBeenCalledTimes(1);
   },
 );
 
@@ -95,13 +104,14 @@ it.each(["replaced", "removed"])("keeps the opened reply offer after it is %s", 
   component = mount(MessageDisplay, {
     target: document.body, props: { store: conversations, streamingStore: streaming },
   });
-  const noteButton = () => Array.from(document.querySelectorAll("button")).find(
-    (button) => button.textContent === "Save note",
-  );
-  await vi.waitFor(() => expect(noteButton()).toBeDefined());
-  noteButton()!.click();
+  const earlierReply = document.querySelector(assistantArticle)!;
+  const buttonNamed = (within: Element, name: string) =>
+    Array.from(within.querySelectorAll("button")).find((button) => button.textContent === name);
+  const noteForm = () => earlierReply.querySelector<HTMLFormElement>('form[aria-label="Save note"]');
+  await vi.waitFor(() => expect(buttonNamed(earlierReply, "Save note")).toBeDefined());
+  buttonNamed(earlierReply, "Save note")!.click();
   await tick();
-  const textarea = document.querySelector("textarea")!;
+  const textarea = noteForm()!.querySelector("textarea")!;
   textarea.value = "draft about the earlier reply";
   textarea.dispatchEvent(new Event("input", { bubbles: true }));
 
@@ -109,27 +119,27 @@ it.each(["replaced", "removed"])("keeps the opened reply offer after it is %s", 
     type: "message_appended", session_id: "child",
     message: {
       id: "reply-2", position: 1, thread_id: "thread-1", turn_id: "turn-2", role: "assistant",
-      origin: "assistant", content: "Later reply", tool_calls: [], timestamp: "2026-10-20T20:00:02Z",
+      origin: "assistant", content: "Later reply", parts: [{ type: "text", text: "Later reply" }], timestamp: "2026-10-20T20:00:02Z",
     },
   }, "child");
   streaming.handleServerEvent({ type: "turn_complete", turn_id: "turn-2" }, "child");
   await vi.waitFor(() => expect(refresh).toBeTypeOf("function"));
-  expect(document.querySelector("textarea")?.value).toBe("draft about the earlier reply");
+  expect(noteForm()?.querySelector("textarea")?.value).toBe("draft about the earlier reply");
   const latest = { ...control, binding: "offer-2", control: { ...control.control, label: "Save updated note" } };
   refresh(change === "replaced" ? [latest] : []);
   await tick();
-  const form = document.querySelector<HTMLFormElement>('form[aria-label="Save note"]')!;
+  const form = noteForm()!;
   expect(form?.querySelector("textarea")?.value).toBe("draft about the earlier reply");
   form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
   await vi.waitFor(() => expect(invokeReplyControl).toHaveBeenCalledWith("child", "reply-1", control, "draft about the earlier reply"));
   expect(form.querySelector("textarea")?.value).toBe("draft about the earlier reply");
-  expect(document.querySelector(".reply-controls [role=alert]")?.textContent).toBe("The offer has expired.");
-  form.querySelector<HTMLButtonElement>('button[type="button"]')!.click();
+  expect(earlierReply.querySelector('[role="alert"]')?.textContent).toBe("The offer has expired.");
+  buttonNamed(form, "Cancel")!.click();
   await tick();
   expect(form.isConnected).toBe(false);
   if (change === "replaced") {
-    Array.from(document.querySelectorAll("button")).find((button) => button.textContent === latest.control.label)!.click();
+    buttonNamed(earlierReply, "Save updated note")!.click();
     await tick();
-    expect(document.querySelector<HTMLTextAreaElement>('form[aria-label="Save updated note"] textarea')?.value).toBe("");
+    expect(earlierReply.querySelector<HTMLTextAreaElement>('form[aria-label="Save updated note"] textarea')?.value).toBe("");
   }
 });

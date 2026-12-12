@@ -707,7 +707,9 @@ fn message_appended_serialises_the_recorded_view() {
             attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
             turn_state: None,
-            tool_calls: Vec::new(),
+            parts: vec![swage_protocol::client::conversation::MessagePart::Text {
+                text: "Summarise the inbox".into(),
+            }],
             failure_message: None,
             step_failure_notices: Vec::new(),
         },
@@ -738,7 +740,9 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
             attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
             turn_state: None,
-            tool_calls: Vec::new(),
+            parts: vec![swage_protocol::client::conversation::MessagePart::Text {
+                text: "Memory updated".into(),
+            }],
             failure_message: None,
             step_failure_notices: Vec::new(),
         },
@@ -1368,6 +1372,7 @@ async fn a_send_to_an_idle_session_runs_behind_input_a_stop_left_queued() {
         session_id,
         thread.id,
         crate::turn::TurnInput::text("left standing"),
+        None,
     )
     .await
     .unwrap();
@@ -1489,22 +1494,102 @@ async fn a_duplicate_socket_receives_the_reason_over_the_websocket() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let url = format!("ws://{address}/ws/{session_id}");
-    let (mut first, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    let duplicate = tokio_tungstenite::connect_async(&url).await;
-    assert!(
-        duplicate.is_ok(),
-        "the browser must receive the rejection reason on the socket: {duplicate:?}"
+    let (first, second) = tokio::join!(
+        tokio_tungstenite::connect_async(&url),
+        tokio_tungstenite::connect_async(&url),
     );
-    let (mut duplicate, _) = duplicate.unwrap();
-    let frame = timeout(Duration::from_secs(3), duplicate.next())
+    async fn observe(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> ServerEvent {
+        use futures::SinkExt;
+        // One socket may have already received its refusal and close.
+        let _ = ws
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"type":"subscribe","channels":[]}"#.into(),
+            ))
+            .await;
+        let frame = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+    let (mut first, _) = first.unwrap();
+    let (mut second, _) = second.unwrap();
+    let (a, b) = tokio::join!(observe(&mut first), observe(&mut second));
+    assert!(
+        matches!((&a, &b),
+            (ServerEvent::Attached { .. }, ServerEvent::Error { code, .. })
+            | (ServerEvent::Error { code, .. }, ServerEvent::Attached { .. })
+            if code == "already_connected"
+        ),
+        "{a:?}, {b:?}"
+    );
+    server.abort();
+}
+
+/// A socket mounted over the mock store connects and is re-sent the
+/// question its own session left open, and not another session's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_over_the_mock_store_is_re_sent_its_sessions_open_question() {
+    use axum::routing::get;
+    use futures::StreamExt;
+    use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
+    use swage_storage::NewApprovalRequest;
+    use tokio::time::{Duration, timeout};
+
+    let (state, session_id, _storage) = make_state_with_session_and_storage().await;
+    let question = |owner: Uuid, prompt: &str| NewApprovalRequest {
+        owner: QuestionOwner::Session(owner),
+        agent_id: "gateway".to_string(),
+        subject: QuestionSubject::ToolCall {
+            tool: "shell".to_string(),
+            action: None,
+        },
+        offered: vec![AnswerScope::Once],
+        tool_name: Some("shell".to_string()),
+        tool_arguments: None,
+        hook_name: None,
+        prompt: prompt.to_string(),
+        context: None,
+        timeout_at: None,
+        timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+    };
+    state
+        .storage
+        .create_approval(question(Uuid::new_v4(), "Another session's question"))
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
-    let event: ServerEvent = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-    assert!(matches!(event, ServerEvent::Error { code, .. } if code == "already_connected"));
-    assert!(first.close(None).await.is_ok());
-    let _ = duplicate.close(None).await;
+    let own = state
+        .storage
+        .create_approval(question(session_id, "Allow shell?"))
+        .await
+        .unwrap();
+    let router = axum::Router::new()
+        .route("/ws/{id}", get(super::ws_handler))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{address}/ws/{session_id}"))
+            .await
+            .unwrap();
+    let mut asked = Vec::new();
+    while let Ok(Some(frame)) = timeout(Duration::from_millis(500), socket.next()).await {
+        let frame = frame.expect("the socket stays open");
+        if let Ok(ServerEvent::ApprovalRequired { approval_id, .. }) =
+            serde_json::from_str(frame.to_text().unwrap())
+        {
+            asked.push(approval_id);
+        }
+    }
+    assert_eq!(asked, vec![own.id]);
+    let _ = socket.close(None).await;
     server.abort();
 }
 

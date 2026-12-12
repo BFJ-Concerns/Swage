@@ -1,23 +1,13 @@
-//! Tool dispatch result and the protocol messages used by the transport.
+//! The protocol messages used by the transport.
 
-use serde_json::Value;
 pub use swage_protocol::sandbox::{ErrorCategory, IpcMessage};
-
-/// Return value of `HostConnection::send_tool_call` and the corresponding
-/// data the host receives from the child in a `ToolCallResult` message.
-#[derive(Debug, Clone)]
-pub struct ToolCallResult {
-    /// JSON value returned by the tool (null on error).
-    pub output: Value,
-    /// Wall-clock execution time in milliseconds.
-    pub duration_ms: u64,
-    /// Present when the tool execution itself failed.
-    pub error: Option<String>,
-}
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Reserved result error sent when the child drops an execution on cancel.
+pub(crate) const TOOL_CALL_CANCELLED: &str = "tool call cancelled";
 
 #[cfg(test)]
 mod tests {

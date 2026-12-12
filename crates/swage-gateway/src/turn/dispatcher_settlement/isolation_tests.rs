@@ -113,18 +113,42 @@ async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
     state.fail_next_dispatcher_builds(1);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        process_turn(
-            &state,
-            session_id,
-            None,
-            "Read the workspace".to_owned(),
-            tx,
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-            None,
-        ),
-    )
+    let first = async {
+        let event = rx
+            .recv()
+            .await
+            .expect("the sandbox's failure is emitted live");
+        let thread = state
+            .storage
+            .list_by_session(session_id)
+            .await
+            .unwrap()
+            .remove(0);
+        let turn = state
+            .storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(turn.state, TurnState::Failed);
+        assert!(matches!(event, ServerEvent::Error { code, message }
+            if code == "sandbox_unavailable" && turn.failure_message.as_deref() == Some(message.as_str())));
+    };
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "Read the workspace".to_owned(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            ),
+            first
+        );
+        result
+    })
     .await
     .expect("the read-only turn must settle without waiting for an answer")
     .expect_err("the failed sandbox must block execution");
@@ -135,13 +159,6 @@ async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
     );
 
     let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            ServerEvent::Error { code, .. } if code == "sandbox_unavailable"
-        )),
-        "{events:?}"
-    );
     assert!(
         !events
             .iter()
@@ -597,12 +614,37 @@ async fn unattended_sandbox_failure_records_unattended_attendance() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
+    use swage_storage::{AuditEventFilter, SessionStore, ThreadStore, TopicStore};
+
     let mut config = sandboxed_turn_config();
     config.runtime.hitl.timeout = Some(0);
     config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
-    let (state, session_id) = make_state_with_config(vec![], config).await;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let session_id = session.id;
+    ThreadStore::create(
+        &*storage,
+        swage_storage::model::NewThread {
+            session_id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let state = AppState::for_test(
+        storage.clone(),
+        storage,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        config,
+        crate::tool::ToolDispatcher::allow_all([]),
+        None,
+    );
     state.fail_next_dispatcher_builds(1);
     let (listener, mut events) = mpsc::unbounded_channel();
     state.listen_to_session(session_id, listener).await;
@@ -625,8 +667,11 @@ async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
         match event {
             ServerEvent::Cancelled { .. } => panic!("sandbox expiry published cancellation"),
             ServerEvent::TurnInterrupted {
-                turn_id, message, ..
+                turn_id,
+                code,
+                message,
             } => {
+                assert_eq!(code, "approval_timeout");
                 assert!(ending.replace((turn_id, message)).is_none());
             }
             ServerEvent::RequestRecorded { message, .. } => {
@@ -640,6 +685,22 @@ async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
     let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
     assert_eq!(turn.state, TurnState::Interrupted);
     assert_eq!(turn.failure_message.as_deref(), Some(explanation.as_str()));
+    let audit = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some("turn".into()),
+            entity_id: Some(turn_id.to_string()),
+            event_kind: Some("state_transition".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let interruption = audit
+        .iter()
+        .find(|event| event.metadata["to_state"] == "interrupted")
+        .expect("the sandbox timeout interrupted the turn");
+    assert_eq!(interruption.metadata["reason"], explanation);
+
     let request = request.expect("the recorded request must reach open views");
     assert_eq!(request.turn_id, Some(turn_id));
     assert_eq!(
@@ -650,4 +711,63 @@ async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
         request.failure_message.as_deref(),
         Some(explanation.as_str())
     );
+}
+
+#[tokio::test]
+async fn shutdown_during_unsandboxed_approval_reports_gateway_shutdown() {
+    let mut config = sandboxed_turn_config();
+    config.runtime.hitl.timeout = None;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
+    state.fail_next_dispatcher_builds(1);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let turn_state = state.clone();
+    let turn = tokio::spawn(async move {
+        process_person_turn(
+            &turn_state,
+            session_id,
+            None,
+            TurnInput::text("wait for sandbox approval"),
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                events.recv().await.expect("session event"),
+                ServerEvent::ApprovalRequired {
+                    subject: QuestionSubject::Unsandboxed,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the sandbox question reached the client");
+    crate::shutdown::shutdown_active_turns(&state).await;
+    turn.await.unwrap().unwrap();
+
+    let mut ending = None;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ServerEvent::TurnInterrupted {
+                turn_id,
+                code,
+                message,
+            } => {
+                assert!(ending.replace((turn_id, code, message)).is_none());
+            }
+            ServerEvent::Cancelled { .. } => panic!("shutdown published cancellation"),
+            _ => {}
+        }
+    }
+    let (turn_id, code, message) = ending.expect("shutdown ending reached the client");
+    assert_eq!(code, "gateway_shutdown");
+    assert_eq!(message, crate::shutdown::TURN_SHUTDOWN_REASON);
+    let recorded = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(recorded.state, TurnState::Interrupted);
+    assert_eq!(recorded.failure_message.as_deref(), Some(message.as_str()));
 }

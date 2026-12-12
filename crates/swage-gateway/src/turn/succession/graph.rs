@@ -294,7 +294,7 @@ impl SummaryVisit {
         input: &Value,
         result: Result<Value, StepFailure>,
     ) {
-        crate::turn_graph::steps::record_step(
+        let _ = crate::turn_graph::steps::record_step(
             &self.state,
             call,
             StepRecord {

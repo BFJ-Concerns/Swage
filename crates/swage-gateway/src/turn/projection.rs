@@ -38,10 +38,61 @@ pub(super) struct TurnProjection<'a> {
     pub(super) activity_tracker: &'a ActivityTracker,
     pub(super) pricing_config: &'a PricingConfig,
     pub(super) model_name: &'a str,
-    /// The configured provider and endpoint serving the turn, named in the
-    /// error a provider failure shows.
-    pub(super) provider_route: Option<&'a str>,
+    pub(super) initial_model: Option<&'a str>,
+    /// How the turn's failure is worded for the person and its record.
+    pub(super) failure_wording: &'a TurnFailureWording,
     pub(super) workflow_observer: Option<&'a WorkflowTurnObserver>,
+}
+
+/// How a turn's failure is worded where the person reads it and where the
+/// turn's record keeps it: one wording, so the explanation the runtime
+/// records before it marks the turn failed is the one the view shows.
+#[derive(Clone)]
+pub(crate) struct TurnFailureWording {
+    /// The model serving the turn, named in a provider failure.
+    model_name: String,
+    /// The configured provider and endpoint serving the turn, named in a
+    /// provider failure.
+    provider_route: Option<String>,
+}
+
+impl TurnFailureWording {
+    pub(crate) fn new(model_name: &str, provider_route: Option<&str>) -> Self {
+        Self {
+            model_name: model_name.to_owned(),
+            provider_route: provider_route.map(str::to_owned),
+        }
+    }
+
+    /// A runtime's error: a provider failure names the model and the route
+    /// it went by.
+    fn error(&self, message: String, provider_failure: bool) -> String {
+        let model_name = &self.model_name;
+        if !provider_failure || model_name.is_empty() {
+            return message;
+        }
+        match &self.provider_route {
+            Some(route) => format!("Model {model_name}: {route}: {message}"),
+            None => format!("Model {model_name}: {message}"),
+        }
+    }
+}
+
+impl swage_agent::FailureExplanation for TurnFailureWording {
+    fn explain(&self, failure: &AgentEvent) -> Option<String> {
+        match failure {
+            AgentEvent::Error {
+                message,
+                provider_failure,
+            } => Some(self.error(message.clone(), *provider_failure)),
+            AgentEvent::OutputSchemaFailed {
+                attempts, errors, ..
+            } => Some(swage_agent::failure_explanation::describe_schema_failure(
+                *attempts, errors,
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// What the loop learned that the coordinator acts on after the agent
@@ -89,7 +140,8 @@ pub(super) async fn project_agent_events(
         activity_tracker,
         pricing_config,
         model_name,
-        provider_route,
+        initial_model,
+        failure_wording,
         workflow_observer,
     } = projection;
     let mut turn_id: Option<Uuid> = None;
@@ -110,6 +162,23 @@ pub(super) async fn project_agent_events(
             AgentEvent::TurnStarted {
                 turn_id: started_id,
             } => {
+                if let Some(model) = initial_model.filter(|_| turn_id.is_none()) {
+                    match state
+                        .storage
+                        .initialise_session_selected_model(session_id, model.to_owned())
+                        .await
+                    {
+                        Ok(true) => {
+                            crate::service::announce_session_updated(&state.broadcast, session_id)
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            record_integrity_lost.get_or_insert(format!(
+                                "could not pin the conversation's first model: {error}"
+                            ));
+                        }
+                    }
+                }
                 turn_id = Some(started_id);
                 // Record the turn_id in the tracing span now that the agent
                 // has created the Turn record.
@@ -259,7 +328,8 @@ pub(super) async fn project_agent_events(
             }
             event @ (AgentEvent::ProviderReasoningCaptured { .. }
             | AgentEvent::ProviderResponseCaptured { .. }
-            | AgentEvent::ProviderAttempt { .. }) => {
+            | AgentEvent::ProviderAttempt { .. }
+            | AgentEvent::RuntimeModelServed { .. }) => {
                 let (snapshot_turn_id, record_kind) = match &event {
                     AgentEvent::ProviderReasoningCaptured { turn_id, .. } => {
                         (*turn_id, "provider_reasoning_snapshot")
@@ -269,6 +339,9 @@ pub(super) async fn project_agent_events(
                     }
                     AgentEvent::ProviderAttempt { turn_id, .. } => {
                         (*turn_id, "provider_attempt_snapshot")
+                    }
+                    AgentEvent::RuntimeModelServed { turn_id, .. } => {
+                        (*turn_id, "runtime_serving_model")
                     }
                     _ => unreachable!(),
                 };
@@ -403,31 +476,16 @@ pub(super) async fn project_agent_events(
                 attempts,
                 errors,
             } => {
-                let message = format!(
-                    "Structured output validation failed after {attempts} attempts: {}",
-                    errors
-                        .iter()
-                        .map(|error| if error.path.is_empty() {
-                            error.message.clone()
-                        } else {
-                            format!("{}: {}", error.path, error.message)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                );
-                if let Some(reason) =
-                    record_failure_explanation(state, session_id, turn_id, &message).await
-                {
-                    record_integrity_lost.get_or_insert(reason);
+                let message =
+                    swage_agent::failure_explanation::describe_schema_failure(attempts, &errors);
+                if confirm_runtime_failure(state, session_id, turn_id, &message).await {
+                    let _ = ws_tx.send(ServerEvent::OutputSchemaFailed {
+                        failure_message: message,
+                        turn_id,
+                        attempts,
+                        errors,
+                    });
                 }
-                // Schema exhaustion is an error condition — always deliver regardless
-                // of subscription state.
-                let _ = ws_tx.send(ServerEvent::OutputSchemaFailed {
-                    failure_message: message,
-                    turn_id,
-                    attempts,
-                    errors,
-                });
             }
             AgentEvent::TurnCompleted {
                 turn_id,
@@ -486,38 +544,6 @@ pub(super) async fn project_agent_events(
                     (None, None, None)
                 };
 
-                if let Some(structured_output) = structured_output.as_ref() {
-                    // Constitutive record (record_durability.rs): the
-                    // structured output is the work, so its loss fails the
-                    // turn whether or not the gap event lands — the
-                    // contract's worked example of a class-1 seam.
-                    use swage_storage::store::TurnStore;
-                    if let Err(error) = TurnStore::update_structured_output(
-                        state.storage.as_ref(),
-                        turn_id,
-                        structured_output,
-                    )
-                    .await
-                    {
-                        tracing::error!(
-                            %error,
-                            %turn_id,
-                            "failed to persist structured_output"
-                        );
-                        let _ = record_durability::record_reconstruction_gap(
-                            state.storage.as_ref(),
-                            Some(session_id),
-                            turn_id,
-                            "structured_output",
-                            &error,
-                        )
-                        .await;
-                        record_integrity_lost.get_or_insert(format!(
-                            "structured output could not be persisted: {error}"
-                        ));
-                    }
-                }
-
                 let _ = ws_tx.send(ServerEvent::TurnComplete {
                     incomplete_reason,
                     turn_id,
@@ -559,21 +585,14 @@ pub(super) async fn project_agent_events(
                 message,
                 provider_failure,
             } => {
-                let message = if provider_failure && !model_name.is_empty() {
-                    match provider_route {
-                        Some(route) => format!("Model {model_name}: {route}: {message}"),
-                        None => format!("Model {model_name}: {message}"),
-                    }
-                } else {
-                    message
-                };
+                let message = failure_wording.error(message, provider_failure);
                 if provider_failure && let Some(observer) = workflow_observer {
                     observer
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
                         .provider_failure = Some(message.clone());
                 }
-                if let Some(reason) = record_failure_explanation(
+                if confirm_runtime_failure(
                     state,
                     session_id,
                     turn_id.unwrap_or(prepared_turn_id),
@@ -581,12 +600,11 @@ pub(super) async fn project_agent_events(
                 )
                 .await
                 {
-                    record_integrity_lost.get_or_insert(reason);
+                    let _ = ws_tx.send(ServerEvent::Error {
+                        code: "agent_error".to_string(),
+                        message,
+                    });
                 }
-                let _ = ws_tx.send(ServerEvent::Error {
-                    code: "agent_error".to_string(),
-                    message,
-                });
             }
             AgentEvent::RecordIntegrityLost { reason, .. } => {
                 // Constitutive record (record_durability.rs): the coordinator
@@ -704,6 +722,33 @@ pub(crate) fn route_approval_agent_event(
             true
         }
         _ => false,
+    }
+}
+
+/// A runtime can emit its last error after a failed terminal write. Keep
+/// the explanation for hand-off and emit only once the record has ended.
+async fn confirm_runtime_failure(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    message: &str,
+) -> bool {
+    use swage_storage::TurnState;
+    if let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
+        && turn.state.is_terminal()
+    {
+        return matches!(
+            turn.state,
+            TurnState::Failed | TurnState::Refused | TurnState::Interrupted
+        );
+    }
+    match super::turn_release::record_failed_state(state, session_id, turn_id, message).await {
+        Ok(TurnState::Failed | TurnState::Refused | TurnState::Interrupted) => true,
+        Ok(_) => false,
+        Err(error) => {
+            tracing::warn!(%turn_id, %error, "runtime failure awaits durable settlement");
+            false
+        }
     }
 }
 

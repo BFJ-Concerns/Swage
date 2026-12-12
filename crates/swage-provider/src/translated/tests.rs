@@ -76,9 +76,19 @@ impl EndpointRound for CatalogueTranslator {
 /// Serve one HTTP exchange with `status` and `body`, returning what the
 /// gateway sent: the request line and headers, and the body.
 fn serve_once(status: &str, body: Value) -> (String, std::thread::JoinHandle<(String, Value)>) {
+    serve_once_with_id(status, body, "req-7")
+}
+
+/// [`serve_once`], answering with `request_id` as the reply's id.
+fn serve_once_with_id(
+    status: &str,
+    body: Value,
+    request_id: &str,
+) -> (String, std::thread::JoinHandle<(String, Value)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let status = status.to_owned();
+    let request_id = request_id.to_owned();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         socket
@@ -104,7 +114,7 @@ fn serve_once(status: &str, body: Value) -> (String, std::thread::JoinHandle<(St
         let answer = body.to_string();
         write!(
             socket,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-request-id: req-7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-request-id: {request_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
             answer.len()
         )
         .unwrap();
@@ -144,6 +154,11 @@ async fn a_turn_round_sends_the_prepared_body_and_streams_the_translated_reply()
     let chunks: Vec<_> = provider.stream(request()).collect().await;
     let (head, sent) = server.join().unwrap();
 
+    let StreamChunk::ProviderRequestHeld(held) = &chunks[0] else {
+        panic!("the request is held first: {chunks:?}");
+    };
+    assert!(held.may_have_left(), "the transport was handed it");
+    let chunks = &chunks[1..];
     assert!(head.starts_with("POST /v1/generate "), "{head}");
     assert!(
         head.to_ascii_lowercase()
@@ -187,6 +202,32 @@ async fn a_turn_round_sends_the_prepared_body_and_streams_the_translated_reply()
         }
     ));
     assert_eq!(chunks.len(), 7);
+}
+
+/// A reply id repeating a key the adapter's address carries is recorded
+/// with the key masked.
+#[tokio::test]
+async fn a_reply_id_repeating_the_addresss_key_is_recorded_masked() {
+    let key = "notarealkeyatall";
+    let (base_url, server) = serve_once_with_id("200 OK", tool_reply(), &format!("req-{key}"));
+    let base_url = base_url.replacen("http://", &format!("http://user:{key}@"), 1);
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    server.join().unwrap();
+
+    let witness = chunks.iter().find_map(|chunk| match chunk {
+        StreamChunk::ProviderResponseWitness(witness) => Some(witness),
+        _ => None,
+    });
+    assert_eq!(
+        witness.and_then(|witness| witness.request_id.as_deref()),
+        Some("req-REDACTED"),
+        "{chunks:?}"
+    );
 }
 
 #[tokio::test]
@@ -241,9 +282,10 @@ async fn an_endpoint_refusal_ends_the_stream_with_its_status() {
     let chunks: Vec<_> = provider.stream(request()).collect().await;
     server.join().unwrap();
 
-    assert!(matches!(chunks[0], StreamChunk::ProviderRequestSent { .. }));
+    assert!(matches!(chunks[0], StreamChunk::ProviderRequestHeld(_)));
+    assert!(matches!(chunks[1], StreamChunk::ProviderRequestSent { .. }));
     assert!(
-        matches!(&chunks[1], StreamChunk::Error { message } if message.starts_with("HTTP error 400: ")),
+        matches!(&chunks[2], StreamChunk::Error { message } if message.starts_with("HTTP error 400: ")),
         "{chunks:?}"
     );
 }
@@ -286,7 +328,11 @@ async fn an_adapter_that_is_not_serving_sends_nothing() {
     let chunks: Vec<_> = provider.stream(request()).collect().await;
 
     assert!(
-        matches!(&chunks[..], [StreamChunk::Error { message }] if message.contains("is not installed")),
+        matches!(
+            &chunks[..],
+            [StreamChunk::ProviderRequestNotSent, StreamChunk::Error { message }]
+                if message.contains("is not installed")
+        ),
         "{chunks:?}"
     );
     assert_eq!(
@@ -327,10 +373,11 @@ async fn dropping_the_stream_abandons_the_request() {
     );
 
     let mut stream = provider.stream(request());
-    assert!(matches!(
-        stream.next().await,
-        Some(StreamChunk::ProviderRequestSent { .. })
-    ));
+    // The stream first says the request is held, with the departure the
+    // transport marks once it is handed it.
+    let Some(StreamChunk::ProviderRequestHeld(departure)) = stream.next().await else {
+        panic!("the stream opens by holding its request");
+    };
     // Keep the stream polled until the endpoint holds the request.
     let held =
         tokio::task::spawn_blocking(move || received_rx.recv_timeout(Duration::from_secs(5)));
@@ -338,6 +385,7 @@ async fn dropping_the_stream_abandons_the_request() {
         chunk = stream.next() => panic!("the endpoint never answers: {chunk:?}"),
         held = held => held.unwrap().expect("the request reaches the endpoint"),
     }
+    assert!(departure.may_have_left(), "the transport was handed it");
     drop(stream);
 
     tokio::task::spawn_blocking(move || closed_rx.recv_timeout(Duration::from_secs(5)))
@@ -562,4 +610,31 @@ fn the_adapter_is_handed_supplied_reasoning_only_where_the_model_accepts_it() {
     };
     assert_eq!(handed(true).as_deref(), Some(SUPPLIED));
     assert_eq!(handed(false), None);
+}
+
+/// A plugin's adapter is handed no mark of which user messages are
+/// delivered material: the mark says how a conversation is cut down, and
+/// is nothing a provider is sent.
+#[test]
+fn the_adapter_is_handed_no_mark_of_delivered_material() {
+    use crate::test_support::{empty_completion_request, local_provider_config};
+    let request = CompletionRequest {
+        messages: vec![
+            ChatMessage::new(Role::User, "Summarise the report."),
+            ChatMessage::new(Role::User, "The report runs to nine pages.").with_delivered(true),
+        ],
+        ..empty_completion_request()
+    };
+    let handed = TranslatedProvider::for_model(&local_provider_config(), request);
+    assert_eq!(handed.messages.len(), 2);
+    assert!(
+        handed
+            .messages
+            .iter()
+            .all(|message| !message.is_delivered())
+    );
+    assert_eq!(
+        handed.messages[1].text_content(),
+        "The report runs to nine pages."
+    );
 }

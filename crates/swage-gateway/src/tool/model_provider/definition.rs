@@ -9,7 +9,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      `list` returns every provider under its id with its display name, protocol, endpoint and \
      whether a credential is stored for it, and under each provider its models: every model the \
      person has set up on it and every model named by the provider's own model listing, which \
-     is what its endpoint reports it serves. Models the person has switched off are among them. \
+     is what its endpoint reports it serves, less any the listing says cannot hold a \
+     conversation, such as an embedding model. Models the person has switched off are among them. \
      Each model is given under its id in the catalogue, with the provider's own name for it \
      (`model_id`), its aliases, `capabilities`, which holds the settings made for the model \
      itself, and `offered`, which is false for a model the person has switched off and true for \
@@ -27,7 +28,20 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      false: `accepts_supplied_reasoning`, whether the model takes reasoning it did not produce, \
      which a plugin can put on an assistant message; `drops_earlier_reasoning`, whether its \
      provider drops reasoning from replies before the latest user message; `reads_images`, \
-     whether it reads images; and `supports_tools`, whether it takes tools. Reasoning cannot be \
+     whether it reads images; and `supports_tools`, whether it takes tools. `output_limit` alone \
+     has a fourth source, `provider`: the model's endpoint has itself stated the limit, in \
+     refusing a request that asked for more output than it allows, and that limit is the one a \
+     request to the model now carries. It is given where neither the model's settings nor the \
+     listing sets a limit, and stands in place of the higher figure `protocol_default` would \
+     give, or of none. No setting holds it and it is not saved. The gateway keeps it only until \
+     it next sets up its connections to the providers, which it does when it restarts, when a \
+     change to Settings is saved, and when a provider's stored credential or its listing \
+     changes. An `update` by this tool is a saved change, so its own result, like `list` \
+     afterwards, gives the `protocol_default` figure, or null, in place of a limit that was \
+     listed as `provider` before it. The endpoint's limit is then as it was, and only the \
+     gateway's note of it has gone: the endpoint states it again when a request next asks it \
+     for more. \
+     Reasoning cannot be \
      sent back through, and images cannot be carried by, a provider whose `protocol` is `codex` \
      or `plugin`: every model on one is listed as `off` and as reading no images, from \
      `protocol_default`, and no call changes that. A model the provider's listing no longer \
@@ -131,7 +145,7 @@ pub(super) fn parameters() -> Value {
             "default_effort": {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
-                "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. On a model that list gives with `effort_switches_reasoning: true`, which takes no level, `off` starts sessions with reasoning off and every other level starts them with it on, at a depth the model chooses. A model whose list is empty is served no effort control: going by its own effort setting, or, where it has none, by its provider's listing, or, where the listing says nothing of effort, by what its provider's `protocol` gives the model, no request to it would carry an effort setting. An update that sets a level on such a model, `off` included, or changes the level it has, is refused with nothing else in the call applied, and the error names the model and says to remove the setting. Call again without this argument to change that model's other settings; this tool cannot give a model an effort control. A level already saved is kept when the model's listing later stops serving it an effort control, and its requests then carry none. Null clears the model's own default and is never refused: the default its provider's listing declares then applies, if it declares one; otherwise requests to the model carry no effort setting."
+                "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. On a model that list gives with `effort_switches_reasoning: true`, which takes no level, `off` starts sessions with reasoning off and every other level starts them with it on, at a depth the model chooses. A model whose list is empty is served no effort control: going by its own effort setting, or, where it has none, by its provider's listing, or, where the listing says nothing of effort, by what its provider's `protocol` gives the model, no request to it would carry an effort setting. An update that sets a level on such a model, `off` included, or changes the level it has, is refused with nothing else in the call applied, and the error names the model and says to remove the setting. Call again without this argument to change that model's other settings; this tool cannot give a model an effort control. A level already saved is kept when the model's listing later stops serving it an effort control, and its requests then carry none. Null clears the model's own default and is never refused. The default its provider's listing declares then applies, if it declares one, with one exception. A listing that gives a model only a reasoning switch declares its default as on or off and names no level, so that default applies only where the switch is the control the model is served, which list shows as `effort_switches_reasoning: true`. Where the model is served named levels instead, because its own effort setting or its provider's `protocol` gives them, the listing has named none of them and gives the model no default. With no default from the model or its listing, the result gives `default_effort` as null with a null source, and requests to the model carry no effort setting unless one is chosen when the session starts."
             },
             "reasoning_replay": {
                 "type": ["string", "null"],
@@ -140,7 +154,7 @@ pub(super) fn parameters() -> Value {
             },
             "accepts_supplied_reasoning": {
                 "type": ["boolean", "null"],
-                "description": "For update: whether the model takes reasoning it did not produce. An installed plugin can put reasoning on an assistant message before a request is sent, reasoning the plugin wrote or another model produced. True sends that reasoning to this model in its provider's own form. False leaves it out of the request and records, beside the request, that it was left out and why. The model's own earlier reasoning is not affected: `reasoning_replay` governs that. Null clears the model's own answer, so that the default for its provider's `protocol` applies; the result names the answer then in force and its source. No protocol refuses this argument, though a model on a `codex` provider is sent no supplied reasoning whatever the answer. Most providers take reasoning back only in the form their own model returned it, which is why most protocols default to false: give true where the person says this model's endpoint takes reasoning written elsewhere, since an endpoint sent reasoning it does not take can refuse the request, and false where an endpoint refuses requests that carry it."
+                "description": "For update: whether the model takes reasoning it did not produce. An installed plugin can put reasoning on an assistant message before a request is sent, reasoning the plugin wrote or another model produced. True sends that reasoning to this model in its provider's own form. False leaves it out of the request and records, beside the request, that it was left out and why. The model's own earlier reasoning is not affected: `reasoning_replay` governs that. Null clears the model's own answer, so that false applies where its provider's listing says the model does not reason, else the default for its provider's `protocol`; the result names the answer then in force and its source. No protocol refuses this argument, though a model on a `codex` provider is sent no supplied reasoning whatever the answer. Most providers take reasoning back only in the form their own model returned it, which is why most protocols default to false: give true where the person says this model's endpoint takes reasoning written elsewhere, since an endpoint sent reasoning it does not take can refuse the request, and false where an endpoint refuses requests that carry it."
             },
             "drops_earlier_reasoning": {
                 "type": ["boolean", "null"],

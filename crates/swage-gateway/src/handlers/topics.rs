@@ -37,10 +37,9 @@ pub async fn create_topic(
 pub async fn list_topics(
     State(state): State<AppState>,
 ) -> Result<Json<TopicListResponse>, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    let resp = svc.list_topics().await?;
-    Ok(Json(resp))
+    Ok(Json(
+        crate::service::topic::list_topics(&state, true).await?,
+    ))
 }
 
 /// `GET /api/topics/:id` — get a topic by ID.
@@ -82,9 +81,7 @@ pub async fn delete_topic(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    svc.delete_topic(id).await?;
+    crate::plugin::installation::delete_topic(&state, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

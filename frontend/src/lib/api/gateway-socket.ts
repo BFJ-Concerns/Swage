@@ -24,11 +24,16 @@ function pageSocketBase(): string {
 
 /**
  * The address of the gateway WebSocket at `path` (`/api/…/ws`), carrying the
- * page token. `wsBaseUrl` replaces the page's own origin, for tests and for
- * a gateway reached at another address.
+ * page token beside whatever else `query` asks of that socket. `wsBaseUrl`
+ * replaces the page's own origin, for tests and for a gateway reached at
+ * another address.
  */
-export async function gatewaySocketUrl(path: string, wsBaseUrl?: string): Promise<string> {
+export async function gatewaySocketUrl(
+  path: string,
+  wsBaseUrl?: string,
+  query: Record<string, string> = {},
+): Promise<string> {
   const { page_token } = await getPageToken();
-  const query: PageTokenQuery = { page_token };
-  return `${wsBaseUrl ?? pageSocketBase()}${path}?${new URLSearchParams(query)}`;
+  const admission: PageTokenQuery = { page_token };
+  return `${wsBaseUrl ?? pageSocketBase()}${path}?${new URLSearchParams({ ...query, ...admission })}`;
 }

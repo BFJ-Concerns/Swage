@@ -32,10 +32,23 @@
 //! plugin serves in a turn, and this file alone governs what stands around
 //! providers.
 //!
-//! An absent file places nothing. A file that is present and cannot be
-//! read as this shape is an error, never an empty placement: the gateway
-//! does not start on one, since it could not say what its provider calls
-//! are meant to pass through.
+//! # What the file may be
+//!
+//! A regular file at that path, with no other name, and nothing else. A
+//! link is refused rather than followed, and so are a directory, a named
+//! pipe and every other kind of entry, each without reading it: the sandbox
+//! holds the file read-only by mounting over its entry, which fixes a
+//! regular file's entry and no other's. A file with a second name (a hard
+//! link) is refused too, since a command could write it through that other
+//! name. [`ProviderCallPlacement::load`] and
+//! [`ProviderCallPlacement::holdable`] are the one place that rule is kept,
+//! with [`ProviderCallPlacement::read_open_file`] for a caller holding the root's directory descriptor.
+//!
+//! An absent file places nothing; the gateway's start writes it, whole, as
+//! one that places nothing, so that a running gateway has a file to hold.
+//! A file that is present and cannot be read as this shape is an error,
+//! never an empty placement: the gateway does not start on one, since it
+//! could not say what its provider calls are meant to pass through.
 
 use std::path::{Path, PathBuf};
 
@@ -72,27 +85,36 @@ impl ProviderCallPlacement {
         root.join(PROVIDER_CALLS_FILE)
     }
 
-    /// Read the placement kept under `root`. An absent file places nothing;
-    /// one that cannot be read, or lists a wrapper twice, is a problem the
-    /// caller must not take for an empty placement.
+    /// Read the placement kept under `root`. An absent file places nothing.
+    /// Anything at the path but a regular file — a link, a directory, a
+    /// named pipe — is refused without being followed or read, and so is a
+    /// file that cannot be read as a placement or lists a wrapper twice: each
+    /// is a problem the caller must not take for an empty placement.
     pub fn load(root: &Path) -> Result<Self, ConfigProblem> {
         let path = Self::path(root);
-        let problem = |message: String| ConfigProblem {
-            file_path: path.clone(),
-            field_path: None,
-            kind: ConfigProblemKind::SemanticError { message },
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+        match open_regular_file(&path) {
+            Ok(mut file) => Self::read_open_file(&path, &mut file),
+            Err(Unread::Absent) => Ok(Self::default()),
+            Err(error) => Err(read_problem(&path, error)),
+        }
+    }
+
+    /// Validate and read the file already opened beneath the held data root.
+    /// The path identifies the file in diagnostics.
+    pub fn read_open_file(path: &Path, file: &mut std::fs::File) -> Result<Self, ConfigProblem> {
+        use std::io::Read as _;
+
+        let text = (|| {
+            let metadata = file.metadata().map_err(Unread::Failed)?;
+            if let Some(kind) = unholdable(&metadata) {
+                return Err(Unread::NotRegular(kind));
             }
-            Err(error) => {
-                return Err(problem(format!(
-                    "what stands around provider calls could not be read: {error}"
-                )));
-            }
-        };
+            let mut text = String::new();
+            file.read_to_string(&mut text).map_err(Unread::Failed)?;
+            Ok(text)
+        })()
+        .map_err(|error| read_problem(path, error))?;
+        let problem = |message| placement_problem(path, message);
         let placement: Self = toml::from_str(&text).map_err(|error| {
             problem(format!(
                 "what stands around provider calls could not be read: {}",
@@ -112,6 +134,226 @@ impl ProviderCallPlacement {
         }
         Ok(placement)
     }
+
+    /// Whether the entry at the placement's path under `root` is one the
+    /// sandbox can hold read-only: a regular file with no other name. Where
+    /// it is not — absent, a link, a directory, a file with a second name —
+    /// the reason, in words for the person at the machine.
+    pub fn holdable(root: &Path) -> Result<(), String> {
+        let path = Self::path(root);
+        let kind = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => match unholdable(&metadata) {
+                None => return Ok(()),
+                Some(kind) => kind,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+            Err(error) => {
+                return Err(format!("{} could not be read: {error}", path.display()));
+            }
+        };
+        Err(format!(
+            "{} is {kind}, where the file that places what stands around provider calls must be a regular file with no other name; restart Swage to have it written again, or put the file itself in its place",
+            path.display()
+        ))
+    }
+
+    /// Read the placement kept under `root` as [`Self::load`] does, first
+    /// writing one that places nothing where there is no file. The file is
+    /// written whole or not at all: its text goes to a file of its own
+    /// beside it, which takes the path only if nothing has meanwhile, so a
+    /// start that is killed part-way leaves either no placement or a valid
+    /// empty placement. Where something has taken the path first, that is
+    /// read under the same rule as any file.
+    pub fn settle(root: &Path) -> Result<Self, ConfigProblem> {
+        let path = Self::path(root);
+        if std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            let written = tempfile::Builder::new()
+                .prefix(".provider-calls.")
+                .suffix(".partial")
+                .tempfile_in(root)
+                .and_then(|mut file| {
+                    std::io::Write::write_all(&mut file, EMPTY_PLACEMENT.as_bytes())?;
+                    file.as_file().sync_all()?;
+                    Ok(file)
+                })
+                .and_then(|file| publish_empty_placement(file, &path));
+            match written {
+                Ok(_) => {}
+                // Something took the path first: read it as any file is read.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(ConfigProblem {
+                        file_path: path,
+                        field_path: None,
+                        kind: ConfigProblemKind::SemanticError {
+                            message: format!(
+                                "the file that places what stands around provider calls could not be written, and without it a command could place a wrapper: {error}"
+                            ),
+                        },
+                    });
+                }
+            }
+        }
+        Self::load(root)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_empty_placement(file: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io;
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    let source = CString::new(file.path().as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let target = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: both paths are NUL-terminated and valid for the call.
+    let renamed = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if renamed == 0 {
+        // The temporary name no longer exists and need not be unlinked.
+        let _published = file.into_parts().1.keep();
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    ) {
+        // An empty TOML document is a valid empty placement. Create it in
+        // one step on filesystems that lack a no-clobber rename, so a crash
+        // still cannot leave the placement with two names.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map(drop)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish_empty_placement(file: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    file.persist_noclobber(path)
+        .map(drop)
+        .map_err(|error| error.error)
+}
+
+/// The placement written where none exists: no wrappers, and how to add one.
+const EMPTY_PLACEMENT: &str = "\
+# What stands around every call Swage makes to a model provider: wrappers
+# that plugins provide, each a [[wrappers]] entry naming its plugin, its
+# wrapper and the plugin revision placed. Conversations that run in the
+# Codex app server pass none. Edit this file at the machine and restart
+# Swage; nothing Swage serves writes it.
+";
+
+/// Why [`read_regular_file`] read nothing.
+enum Unread {
+    Absent,
+    /// Something other than a regular file is at the path, named for the
+    /// person who is to replace it.
+    NotRegular(&'static str),
+    Failed(std::io::Error),
+}
+
+/// Open the entry without following a link in its last part or waiting
+/// on a pipe or device. The reader validates the opened descriptor.
+fn open_regular_file(path: &Path) -> Result<std::fs::File, Unread> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let kind_at = || match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Some(entry_kind(metadata.file_type())),
+        Err(_) => None,
+    };
+    match options.open(path) {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(Unread::Absent),
+        Err(error) => Err(match kind_at() {
+            Some(kind) if kind != REGULAR => Unread::NotRegular(kind),
+            _ => Unread::Failed(error),
+        }),
+    }
+}
+
+fn read_problem(path: &Path, error: Unread) -> ConfigProblem {
+    let message = match error {
+        Unread::Absent => "the provider call placement is missing".to_owned(),
+        Unread::NotRegular(kind) => format!(
+            "what stands around provider calls is read only from a regular file at this path, and this is {kind}; put the file itself in its place"
+        ),
+        Unread::Failed(error) => {
+            format!("what stands around provider calls could not be read: {error}")
+        }
+    };
+    placement_problem(path, message)
+}
+
+fn placement_problem(path: &Path, message: String) -> ConfigProblem {
+    ConfigProblem {
+        file_path: path.to_path_buf(),
+        field_path: None,
+        kind: ConfigProblemKind::SemanticError { message },
+    }
+}
+
+const REGULAR: &str = "a regular file";
+
+/// What the entry `metadata` describes is, where it is not a regular file
+/// with one name.
+fn unholdable(metadata: &std::fs::Metadata) -> Option<&'static str> {
+    if !metadata.is_file() {
+        return Some(entry_kind(metadata.file_type()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() > 1 {
+            return Some("a file that has another name as well");
+        }
+    }
+    None
+}
+
+fn entry_kind(file_type: std::fs::FileType) -> &'static str {
+    if file_type.is_file() {
+        return REGULAR;
+    }
+    if file_type.is_symlink() {
+        return "a link";
+    }
+    if file_type.is_dir() {
+        return "a directory";
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if file_type.is_fifo() {
+            return "a named pipe";
+        }
+        if file_type.is_socket() {
+            return "a socket";
+        }
+        if file_type.is_block_device() || file_type.is_char_device() {
+            return "a device";
+        }
+    }
+    "not a regular file"
 }
 
 #[cfg(test)]
@@ -176,5 +418,109 @@ mod tests {
         let twice = "[[wrappers]]\nplugin = \"a\"\nwrapper = \"w\"\nrevision = 1\n";
         let problem = load(Some(&format!("{twice}{twice}"))).expect_err("refused");
         assert!(problem.to_string().contains("placed twice"), "{problem}");
+    }
+
+    /// Only a regular file is read: a link is refused rather than followed,
+    /// and a directory or a named pipe is refused without being read, so
+    /// neither blocks the start.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_file_is_read_as_the_placement() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let path = ProviderCallPlacement::path(root.path());
+        let elsewhere = root.path().join("placed.toml");
+        std::fs::write(&elsewhere, "wrappers = []\n").expect("write file");
+
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("link");
+        let problem = ProviderCallPlacement::load(root.path()).expect_err("a link");
+        assert!(problem.to_string().contains("this is a link"), "{problem}");
+        let problem = ProviderCallPlacement::settle(root.path()).expect_err("a link");
+        assert!(problem.to_string().contains("this is a link"), "{problem}");
+        std::fs::remove_file(&path).expect("unlink");
+
+        std::fs::create_dir(&path).expect("directory");
+        let problem = ProviderCallPlacement::load(root.path()).expect_err("a directory");
+        assert!(
+            problem.to_string().contains("this is a directory"),
+            "{problem}"
+        );
+        std::fs::remove_dir(&path).expect("remove directory");
+
+        std::fs::hard_link(&elsewhere, &path).expect("second name");
+        let problem = ProviderCallPlacement::load(root.path()).expect_err("a second name");
+        assert!(problem.to_string().contains("another name"), "{problem}");
+        let refused = ProviderCallPlacement::holdable(root.path()).expect_err("a second name");
+        assert!(refused.contains("another name"), "{refused}");
+        std::fs::remove_file(&path).expect("remove second name");
+        let refused = ProviderCallPlacement::holdable(root.path()).expect_err("missing");
+        assert!(refused.contains("is missing"), "{refused}");
+
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("path");
+        // SAFETY: `fifo` is a valid NUL-terminated path for the call's span.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let problem = ProviderCallPlacement::load(root.path()).expect_err("a named pipe");
+        assert!(
+            problem.to_string().contains("this is a named pipe"),
+            "{problem}"
+        );
+    }
+
+    /// An absent file is written whole as one that places nothing; a file
+    /// already there is read as it stands and left as it was.
+    #[test]
+    fn settling_writes_an_absent_placement_whole_and_leaves_one_that_exists() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let path = ProviderCallPlacement::path(root.path());
+        assert_eq!(
+            ProviderCallPlacement::settle(root.path()).expect("settled"),
+            ProviderCallPlacement::default()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EMPTY_PLACEMENT);
+        assert_eq!(ProviderCallPlacement::holdable(root.path()), Ok(()));
+        // Nothing but the file itself is left beside it.
+        let entries: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from(PROVIDER_CALLS_FILE)]);
+
+        let placed = "[[wrappers]]\nplugin = \"a\"\nwrapper = \"w\"\nrevision = 1\n";
+        std::fs::write(&path, placed).unwrap();
+        assert_eq!(
+            ProviderCallPlacement::settle(root.path())
+                .expect("settled")
+                .wrappers
+                .len(),
+            1
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), placed);
+    }
+
+    /// A root the file cannot be written in is a problem, and no file is
+    /// left at the path.
+    #[cfg(unix)]
+    #[test]
+    fn a_placement_that_cannot_be_written_leaves_nothing_at_the_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("temporary root");
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let settled = ProviderCallPlacement::settle(root.path());
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if running_as_superuser() {
+            // Permissions do not bind the superuser; nothing to show here.
+            return;
+        }
+        let problem = settled.expect_err("unwritable root");
+        assert!(
+            problem.to_string().contains("could not be written"),
+            "{problem}"
+        );
+        assert!(!ProviderCallPlacement::path(root.path()).exists());
+    }
+
+    #[cfg(unix)]
+    fn running_as_superuser() -> bool {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
     }
 }

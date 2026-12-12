@@ -593,8 +593,8 @@ async fn session_config(
         crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None)
             .await
             .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
-    let config =
-        crate::turn::effective_session_config(config, session.selected_model_id.as_deref());
+    let config = crate::turn::conversation_model_config(config, session)
+        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
     Ok((topic, config))
 }
 
@@ -636,7 +636,7 @@ impl SessionScope {
         config: swage_config::ResolvedConfig,
         browser: Arc<crate::browser::BrowserTurn>,
     ) -> Self {
-        let (agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
+        let (mut agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
             session.agent_id.clone(),
             &config,
@@ -646,6 +646,12 @@ impl SessionScope {
             session.active_workspace_attachment_id,
         )
         .await;
+        agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
+            &state.config_root,
+            &topic.location(),
+            session.id,
+            session.metadata.as_ref(),
+        ));
         Self {
             browser,
             topic,

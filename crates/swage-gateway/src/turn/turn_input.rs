@@ -15,8 +15,7 @@ use swage_storage::MessageOrigin;
 use super::{
     AppState, ContentPart, GatewayError, MessageAttachment, Uuid, apply_dispatch_bounds,
     apply_dispatch_task_bounds, apply_task_definition, apply_workflow_call_tools,
-    effective_session_config, ensure_selected_model_available, load_agent_config,
-    resolve_model_catalogue_entry, resolve_requested_turn_model,
+    conversation_model_config, load_agent_config, resolve_requested_turn_model,
 };
 
 /// What a caller submits for one turn: the message text, the content parts
@@ -323,35 +322,32 @@ pub(crate) async fn resolve_turn_model_and_attachments(
     state: &AppState,
     config: swage_config::ResolvedConfig,
     requested_model: Option<&str>,
-    session_selected_model: Option<&str>,
-    session_id: Uuid,
+    session: &swage_storage::Session,
     attachments: &[MessageAttachment],
 ) -> Result<(swage_config::ResolvedConfig, &'static str, Option<String>), GatewayError> {
-    let selected_model_id = requested_model.or(session_selected_model);
-    if let Some(requested_model) = requested_model {
-        resolve_requested_turn_model(&config, requested_model)?;
-    }
-    ensure_selected_model_available(state, &config, selected_model_id, session_id)?;
-    let effective_model_source = match requested_model {
-        Some(_) => "request",
-        None if session_selected_model
-            .filter(|model_id| !model_id.trim().is_empty())
-            .is_some_and(|model_id| {
-                resolve_model_catalogue_entry(&config.models, model_id).is_some()
-            }) =>
-        {
-            "conversation"
+    let mut config = config;
+    let (source, selected_model_id) = match requested_model {
+        Some(requested) => {
+            let key = resolve_requested_turn_model(&config, requested)?;
+            config.models.default.clone_from(&key);
+            ("request", Some(key))
         }
-        None => "configured_default",
+        None => {
+            config = conversation_model_config(config, session)?;
+            let selected = session
+                .selected_model_id
+                .clone()
+                .filter(|key| !key.trim().is_empty());
+            let source = if selected.is_some() {
+                "conversation"
+            } else {
+                "configured_default"
+            };
+            (source, selected)
+        }
     };
-    let config = effective_session_config(config, selected_model_id);
-    admit_attachments(state, &config, session_id, attachments).await?;
-
-    Ok((
-        config,
-        effective_model_source,
-        selected_model_id.map(str::to_owned),
-    ))
+    admit_attachments(state, &config, session.id, attachments).await?;
+    Ok((config, source, selected_model_id))
 }
 
 /// Refuse `attachments` the turn's provider or the attachment policy does

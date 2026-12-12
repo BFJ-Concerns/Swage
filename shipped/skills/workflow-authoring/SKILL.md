@@ -107,7 +107,7 @@ from the session that started the run and can only be narrowed.
 | `model` | The id of a model in this installation's catalogue (*Choosing a model* below). |
 | `fallbackModel` | A catalogue id used only when `model` is unavailable, or its provider refuses or fails the call before any output. It is not tried after a failure that follows output, or when schema attempts run out. The call's record names the model that served it as `served_model`. |
 | `effort` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. A level the model lacks becomes the nearest lower one it has, or its lowest when none is lower, and the record shows what was used. `off` is never what another level becomes: only a call that asks for `off` runs with reasoning switched off. On a model whose reasoning is only on or off, every other level switches it on (*Choosing a model* below). Left out, the call runs at the default effort the model is configured with, or with no effort setting where it has none. |
-| `minEffort` | The least effort the call accepts, from the same seven levels. A call that would be served below it throws `EffortFloorError` before its worker exists: when its model would turn the call's `effort` into a level below this one, when no effort applies to the call, when the model takes no effort setting, or when its reasoning is only on or off and the call asks for any level but `off`. Give `effort` with it. A `fallbackModel` that ends up serving the call is not held to the floor. *Choosing a model* below says when a floor is worth setting. |
+| `minEffort` | The least effort the call accepts, from the same seven levels. A call that would be served below it throws `EffortFloorError` before its worker exists: when its model would turn the call's `effort` into a level below this one, when no effort applies to the call, when the model takes no effort setting, or when its reasoning is only on or off and the call asks for any level but `off` under a floor above `off`; a floor of `off` admits such a call. Give `effort` with it. A `fallbackModel` that ends up serving the call is not held to the floor. *Choosing a model* below says when a floor is worth setting. |
 | `schema` | A JSON Schema the reply must satisfy (*What a call returns* below). |
 | `maxAttempts` | How many attempts the worker has to produce a reply that satisfies `schema`. Default 3. |
 | `label` | The worker's name in the run record. |
@@ -383,21 +383,95 @@ number is a non-negative integer.
 A run's limits come from the `budget` given to `workflow_run`:
 `max_agent_calls`, `max_total_tokens`, `reserved_closing_tokens` (part of the
 total, kept back for finishing) and `max_concurrent_agent_calls` (four when
-unset). The host enforces them. When the tokens for ordinary work run out,
-the run winds down: the call that crosses the line throws
-`BudgetWindDownError`, later calls draw on the closing reserve, and a call
-that no allowance covers throws `BudgetExceededError`. A script that wants to
-finish cleanly catches the first of these and spends the reserve on its
-closing step.
+unset). The host enforces them. What a script meets when the tokens run out
+depends on whether a closing reserve was set:
 
-- **`budgetSnapshot()`** is the journalled reading and the one to branch on.
-  It resolves to `{ spent, remaining, working_remaining, closing_remaining,
-  winding_down, usage_unavailable_calls }`, with a `per_route` map of the
-  same balances when the run has budgets for separate provider routes.
+- **With a reserve**, the run winds down when the tokens for ordinary work
+  run out. The call that crosses the line throws `BudgetWindDownError`, later
+  calls draw on the reserve, and a call the reserve cannot cover throws
+  `BudgetExceededError`. A script that wants to finish cleanly catches the
+  first of these and spends the reserve on its closing step.
+- **With no reserve** there is no wind-down and no `BudgetWindDownError`. The
+  first call the remaining tokens cannot cover throws `BudgetExceededError`,
+  and so does every call after it, so the script closes with what it already
+  holds.
+
+The token limit is the run's shared budget: every call draws on it unless
+its model's provider route was given a token budget of its own. Such a route
+is counted apart and runs out apart, by the same rule. Where it has a closing
+reserve of its own, a call on it throws `BudgetWindDownError` when its tokens
+for ordinary work run out, and later calls on that route draw on that
+reserve. Where it has none, calls on it throw `BudgetExceededError` once its
+tokens are spent. Either way calls everywhere else carry on as ordinary
+work.
+
+- **`budgetSnapshot()`** is the journalled reading and the one to branch on:
+  a replay returns the figures the first run read, so the branch goes the
+  same way. It resolves to `{ spent, remaining, working_remaining,
+  closing_remaining, winding_down, usage_unavailable_calls, per_route }`.
+  The figures at the top are the shared budget's. `remaining` is what calls
+  on it may still spend: up to `max_total_tokens` while it is working, and
+  what is left of its closing reserve from the reading that shows
+  `winding_down: true`.
+- **`per_route`** in that reading holds `{ spent, remaining,
+  closing_remaining, usage_unavailable_calls }` for each route with a budget
+  of its own, keyed by route, and is empty when there is none. A route's
+  spend is not in the top `spent`, and `winding_down` says nothing of a
+  route. So a snapshot taken after a `BudgetWindDownError` that still shows
+  `winding_down: false` means a route's budget refused the call, and that
+  route's `closing_remaining` is what its closing calls may spend.
+- **A balance is `null` when it is not known.** `remaining` is `null` in two
+  cases: the budget has no `max_total_tokens`, or it has lost count, because
+  a provider request made under it came back with no token count. Each call
+  that cost it the count is one of its `usage_unavailable_calls`. Tokens a
+  provider did report are counted whatever became of the call afterwards, so
+  a failure, a fallback, a cut-short worker or a resumed run does not lose
+  count where the provider reported its usage. `closing_remaining` is also
+  `null` where no reserve was set. Test for `null` before comparing, because
+  in a comparison `null` counts as zero. Once a budget with a token limit has
+  lost count this way it admits no further calls: each throws
+  `AgentCallError` with a message that starts `BudgetUsageUnavailableError:`.
 - **`budget.spent()`** and **`budget.remaining()`** are live readings for a
-  log line. `remaining()` is `undefined` when the run has no token limit. A
-  replay sees their final values, so a branch on one can go the other way
-  the second time.
+  log line. `spent()` adds the shared budget's spend and every route's.
+  `remaining()` is the shared budget's `remaining` as it stands now, which a
+  route's wind-down does not move, and it is `undefined` in the two cases
+  where the snapshot's is `null`. A replay sees their final values, so a
+  branch on one can go the other way the second time.
+
+A budget admits and charges attempts. A call usually makes one. It makes
+another when its `fallbackModel` takes over, and when a resumed run
+dispatches again a call that a gateway restart interrupted. Each attempt is
+admitted by the budget of the route its own model is on, as ordinary work or
+as closing work according to whether that budget was winding down when it
+admitted the attempt. The tokens the attempt's provider reported are charged
+there, once, whether the call went on to complete, fail or be cut short by
+the run's end. A script meets this in three places:
+
+- A call whose fallback is on another route spends from two budgets: the
+  first attempt's tokens from the first route's, the fallback's from its own.
+- What was admitted as ordinary work never comes out of a closing reserve,
+  however late it settles, so `closing_remaining` is the closing step's to
+  spend.
+- A fallback is admitted like any other attempt. When its budget refuses it,
+  the call fails as the first model's failure: it throws `AgentCallError`,
+  and the message gives what the first provider said, followed by the
+  budget's refusal. It does not throw `BudgetExceededError` or
+  `BudgetWindDownError` and it starts no wind-down. To tell a spent budget
+  from a failing provider after catching it, read `budgetSnapshot()`.
+
+`workflow_run_account` on a run that has not ended lists each worker's
+record, and the record's `agent_call.usage` says what the call cost over all
+its attempts, whichever budgets they were charged to:
+
+- `{ availability: "known", input_tokens, output_tokens }` when the
+  completed call has full input and output counts.
+- `{ availability: "recorded_spend", tokens, incomplete }` counts input
+  and output together, over every attempt the call made. With
+  `incomplete: false`, `tokens` is all it spent, and `0` there means it is
+  known to have spent nothing. With `incomplete: true` a provider request
+  reported no usage, and `tokens` is the least the call can have spent.
+- `{ availability: "unavailable", reason }` when there is no figure. That is
+  an unknown cost and not a zero.
 
 ### Placement, delivery and progress
 
@@ -468,8 +542,8 @@ reasoning is only on or off, and its `effort_levels` holds `off` alone.
 reasoning on, at a depth the model chooses, so `low` and `max` buy the same
 thing there and the call's record shows no level for it. A leg that needs a
 known depth belongs on a model whose `effort_levels` names that depth: a call
-that gives `minEffort` and asks such a model for any level but `off` throws
-`EffortFloorError`.
+that gives a `minEffort` above `off` and asks such a model for any level but
+`off` throws `EffortFloorError`.
 
 ## Briefing a worker
 
