@@ -183,21 +183,238 @@ fn embedded_document(text: &str, secrets: &[serde_json::Value]) -> Option<std::o
     document_spans(text, secrets).next()
 }
 
-fn document_spans<'a>(
+fn document_spans<'a>(text: &'a str, secrets: &'a [serde_json::Value]) -> DocumentSpans<'a> {
+    let may_embed_in_string = secrets.iter().any(is_quoteless_document);
+    DocumentSpans {
+        text,
+        secrets,
+        may_embed_in_string,
+        cursor: 0,
+    }
+}
+
+struct DocumentSpans<'a> {
     text: &'a str,
     secrets: &'a [serde_json::Value],
-) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
-    (!secrets.is_empty())
-        .then_some(text)
-        .into_iter()
-        .flat_map(|text| text.match_indices(['{', '[']))
-        .filter_map(move |(start, _)| {
-            let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter();
-            let value = values.next()?.ok()?;
-            secrets
-                .contains(&value)
-                .then(|| start..start + values.byte_offset())
-        })
+    may_embed_in_string: bool,
+    cursor: usize,
+}
+
+impl Iterator for DocumentSpans<'_> {
+    type Item = std::ops::Range<usize>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.secrets.is_empty() {
+            return None;
+        }
+        while self.cursor < self.text.len() {
+            let Some(rel) = self.text[self.cursor..].find(['{', '[']) else {
+                self.cursor = self.text.len();
+                return None;
+            };
+            let start = self.cursor + rel;
+            let mut values = serde_json::Deserializer::from_str(&self.text[start..])
+                .into_iter::<ParsedDocument>();
+            if let Some(Ok(parsed)) = values.next() {
+                let end = start + values.byte_offset();
+                let has_nested = has_nested_document_match(
+                    &parsed.value,
+                    &parsed.overwritten,
+                    self.secrets,
+                    self.may_embed_in_string,
+                );
+                if self.secrets.contains(&parsed.value) {
+                    self.cursor = if has_nested { start + 1 } else { end };
+                    return Some(start..end);
+                }
+                // None of the inner objects/arrays (including overwritten
+                // duplicate-key members) matched any registered JSON secret, so
+                // skip the entire parsed value instead of reparsing every
+                // nested `{` or `[` inside it.
+                if !has_nested {
+                    self.cursor = end;
+                    continue;
+                }
+            }
+            self.cursor = start + 1;
+        }
+        None
+    }
+}
+
+/// A parsed JSON document together with any object-member values overwritten by
+/// duplicate keys so `DocumentSpans` never skips a secret hidden in a discarded
+/// member.
+struct ParsedDocument {
+    value: serde_json::Value,
+    overwritten: Vec<serde_json::Value>,
+}
+
+impl ParsedDocument {
+    fn leaf(value: serde_json::Value) -> Self {
+        Self {
+            value,
+            overwritten: Vec::new(),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ParsedDocument {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ParsedDocumentVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ParsedDocumentVisitor {
+            type Value = ParsedDocument;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Number(
+                    value.into(),
+                )))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Number(
+                    value.into(),
+                )))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                let number = serde_json::Number::from_f64(value)
+                    .map_or(serde_json::Value::Null, serde_json::Value::Number);
+                Ok(ParsedDocument::leaf(number))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::String(
+                    value.to_owned(),
+                )))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::String(value)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Null))
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                serde::Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                let mut overwritten = Vec::new();
+                while let Some(item) = seq.next_element::<ParsedDocument>()? {
+                    overwritten.extend(item.overwritten);
+                    items.push(item.value);
+                }
+                Ok(ParsedDocument {
+                    value: serde_json::Value::Array(items),
+                    overwritten,
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = serde_json::Map::new();
+                let mut overwritten = Vec::new();
+                while let Some((key, item)) = map.next_entry::<String, ParsedDocument>()? {
+                    overwritten.extend(item.overwritten);
+                    if let Some(previous) = entries.insert(key, item.value) {
+                        overwritten.push(previous);
+                    }
+                }
+                Ok(ParsedDocument {
+                    value: serde_json::Value::Object(entries),
+                    overwritten,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(ParsedDocumentVisitor)
+    }
+}
+
+/// Whether `value` serialises without any `"` character (e.g. `[1, 2, 3]`),
+/// meaning it could appear unescaped inside a JSON string literal.
+fn is_quoteless_document(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().all(is_quoteless_document),
+        serde_json::Value::Object(map) => map.is_empty(),
+        serde_json::Value::String(_) => false,
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+    }
+}
+
+/// Whether any proper descendant of `value` or any overwritten duplicate-key
+/// member equals one of `secrets` (or, when a quoteless document secret is
+/// registered, whether a string or object-key descendant contains `{` or `[`
+/// and could hold one raw).
+fn has_nested_document_match(
+    value: &serde_json::Value,
+    overwritten: &[serde_json::Value],
+    secrets: &[serde_json::Value],
+    may_embed_in_string: bool,
+) -> bool {
+    fn has_child_match(
+        node: &serde_json::Value,
+        secrets: &[serde_json::Value],
+        may_embed_in_string: bool,
+    ) -> bool {
+        match node {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .any(|item| visit(item, secrets, may_embed_in_string)),
+            serde_json::Value::Object(map) => map.iter().any(|(key, item)| {
+                (may_embed_in_string && key.contains(['{', '[']))
+                    || visit(item, secrets, may_embed_in_string)
+            }),
+            _ => false,
+        }
+    }
+
+    fn visit(
+        node: &serde_json::Value,
+        secrets: &[serde_json::Value],
+        may_embed_in_string: bool,
+    ) -> bool {
+        if (node.is_object() || node.is_array()) && secrets.contains(node) {
+            return true;
+        }
+        match node {
+            serde_json::Value::String(text) if may_embed_in_string => text.contains(['{', '[']),
+            _ => has_child_match(node, secrets, may_embed_in_string),
+        }
+    }
+
+    has_child_match(value, secrets, may_embed_in_string)
+        || overwritten
+            .iter()
+            .any(|item| visit(item, secrets, may_embed_in_string))
 }
 
 /// One decoding pass, with the byte offsets that the pass changed. A
@@ -265,6 +482,115 @@ fn touches_change(changed: &[usize], span: std::ops::Range<usize>) -> bool {
         .is_some_and(|index| *index < span.end)
 }
 
+enum JsonStringScan {
+    Closed {
+        end: usize,
+        has_backslash: bool,
+        first_changed_escaped_quote: Option<usize>,
+    },
+    Aborted(usize),
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    let mut value = 0u16;
+    for &byte in bytes.get(..4)? {
+        let digit = match byte {
+            b'0'..=b'9' => (byte - b'0') as u16,
+            b'a'..=b'f' => (byte - b'a' + 10) as u16,
+            b'A'..=b'F' => (byte - b'A' + 10) as u16,
+            _ => return None,
+        };
+        value = (value << 4) | digit;
+    }
+    Some(value)
+}
+
+/// Scan a candidate JSON string starting at `bytes[start] == b'"'` in a single
+/// linear pass. Any internal escaped quote (`\"`) inside a valid string parses
+/// to a strict suffix of the outer string, so skipping straight to the closing
+/// quote avoids O(quotes * length) reparsing while still recording the first
+/// decoded-into-existence `\"` delimiter in case it activates later escapes.
+fn scan_json_string(bytes: &[u8], start: usize, changed: &[usize]) -> JsonStringScan {
+    let mut i = start + 1;
+    let mut has_backslash = false;
+    let mut first_changed_escaped_quote = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                return JsonStringScan::Closed {
+                    end: i,
+                    has_backslash,
+                    first_changed_escaped_quote,
+                };
+            }
+            b'\\' => {
+                has_backslash = true;
+                let Some(&escaped) = bytes.get(i + 1) else {
+                    return JsonStringScan::Aborted(bytes.len());
+                };
+                match escaped {
+                    b'"' => {
+                        if first_changed_escaped_quote.is_none()
+                            && touches_change(changed, i + 1..i + 2)
+                        {
+                            first_changed_escaped_quote = Some(i + 1);
+                        }
+                        i += 2;
+                    }
+                    b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        i += 2;
+                    }
+                    b'u' => {
+                        let Some(code) = bytes.get(i + 2..i + 6).and_then(parse_hex4) else {
+                            return JsonStringScan::Aborted(i + 1);
+                        };
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            let valid_pair = bytes.get(i + 6..i + 8) == Some(b"\\u")
+                                && bytes
+                                    .get(i + 8..i + 12)
+                                    .and_then(parse_hex4)
+                                    .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
+                            if valid_pair {
+                                i += 12;
+                            } else {
+                                return JsonStringScan::Aborted(i + 6);
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return JsonStringScan::Aborted(i + 6);
+                        } else {
+                            i += 6;
+                        }
+                    }
+                    _ => return JsonStringScan::Aborted(i + 1),
+                }
+            }
+            0x00..=0x1F => return JsonStringScan::Aborted(i + 1),
+            _ => i += 1,
+        }
+    }
+    JsonStringScan::Aborted(bytes.len())
+}
+
+fn check_json_string_span(
+    text: &str,
+    start: usize,
+    end: usize,
+    changed: &[usize],
+    forms: &[String],
+    documents: &[serde_json::Value],
+    delimiter_changed: bool,
+) -> bool {
+    let Ok(decoded) = serde_json::from_str::<String>(&text[start..=end]) else {
+        return false;
+    };
+    let decoded_changes =
+        json_string_changes(text, start + 1, &decoded, changed, delimiter_changed);
+    // This also covers a JSON document serialised inside a string.
+    // Each unquoting step shortens the input.
+    !decoded_changes.is_empty()
+        && decoded_layer_matches(&decoded, &decoded_changes, forms, documents)
+}
+
 fn decoded_layer_matches(
     text: &str,
     changed: &[usize],
@@ -277,24 +603,51 @@ fn decoded_layer_matches(
     if !text.contains('\\') {
         return false;
     }
-    text.match_indices('"').any(|(start, _)| {
-        let mut strings = serde_json::Deserializer::from_str(&text[start..]).into_iter::<String>();
-        let Some(Ok(decoded)) = strings.next() else {
-            return false;
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let Some(rel) = text[cursor..].find('"') else {
+            break;
         };
-        let end = start + strings.byte_offset() - 1;
-        if !text[start + 1..end].contains('\\') || !touches_change(changed, start..end + 1) {
-            return false;
+        let start = cursor + rel;
+        match scan_json_string(bytes, start, changed) {
+            JsonStringScan::Closed {
+                end,
+                has_backslash,
+                first_changed_escaped_quote,
+            } => {
+                if has_backslash && touches_change(changed, start..end + 1) {
+                    let delimiter_changed = touches_change(changed, start..start + 1)
+                        || touches_change(changed, end..end + 1);
+                    if check_json_string_span(
+                        text,
+                        start,
+                        end,
+                        changed,
+                        forms,
+                        documents,
+                        delimiter_changed,
+                    ) {
+                        return true;
+                    }
+                    if !delimiter_changed
+                        && let Some(esc_start) = first_changed_escaped_quote
+                        && text[esc_start + 1..end].contains('\\')
+                        && check_json_string_span(
+                            text, esc_start, end, changed, forms, documents, true,
+                        )
+                    {
+                        return true;
+                    }
+                }
+                cursor = end;
+            }
+            JsonStringScan::Aborted(next_cursor) => {
+                cursor = next_cursor;
+            }
         }
-        let delimiter_changed =
-            touches_change(changed, start..start + 1) || touches_change(changed, end..end + 1);
-        let decoded_changes =
-            json_string_changes(text, start + 1, &decoded, changed, delimiter_changed);
-        // This also covers a JSON document serialised inside a string.
-        // Each unquoting step shortens the input.
-        !decoded_changes.is_empty()
-            && decoded_layer_matches(&decoded, &decoded_changes, forms, documents)
-    })
+    }
+    false
 }
 
 fn matches_at_changed_bytes(
@@ -978,6 +1331,113 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({ "[REDACTED_SECRET]": ["a [REDACTED_SECRET] b"] })
+        );
+    }
+
+    #[test]
+    fn decoded_escaped_quote_inside_outer_json_string_still_masks_activated_escape() {
+        let values = vec!["password".to_string()];
+        let mut text = r#""abc\%22\u0070assword""#.to_string();
+        assert_eq!(
+            mask_record_text_with_reason(&mut text, &values),
+            RecordMask::Secret
+        );
+        assert_eq!(text, REDACTED_SECRET);
+    }
+
+    #[test]
+    fn large_escaped_json_tool_result_with_encodings_scans_linearly() {
+        // Mirrors a large `[tool_result ... content="{...}"]` history line with
+        // thousands of escaped quotes alongside `%` and `+` characters.
+        let mut inner = String::with_capacity(200_000);
+        inner.push_str(r#"{"note":"testing"#);
+        for i in 0..3_000 {
+            if i % 50 == 0 {
+                inner.push_str(r#"","k":"a+b %20 val"#);
+            } else {
+                inner.push_str(r#"","k":"some text val"#);
+            }
+        }
+        inner.push_str(r#""}"#);
+        let escaped = serde_json::to_string(&inner).unwrap();
+        let mut text = format!("[tool_result tool_use_id=c1 content={escaped}]");
+        let secrets = vec!["sk-live-never-present-token-9999".to_string()];
+
+        let started = std::time::Instant::now();
+        assert!(!mask_record_text(&mut text, &secrets));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "linear scan should finish promptly even in debug builds (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn embedded_document_scan_skips_non_matching_nested_objects_and_still_catches_nested_secrets() {
+        let secret_obj = r#"{"token":"nested-secret"}"#.to_string();
+        let secret_arr = "[1,2,3]".to_string();
+        let values = vec![secret_obj.clone(), secret_arr];
+
+        let mut large_clean = String::from("prefix ");
+        large_clean.push('[');
+        for i in 0..500 {
+            if i > 0 {
+                large_clean.push(',');
+            }
+            large_clean.push_str(r#"{"a":{"b":1}}"#);
+        }
+        large_clean.push(']');
+        let started = std::time::Instant::now();
+        assert!(!mask_record_text(&mut large_clean, &values));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "nested non-matching JSON should skip cleanly (took {:?})",
+            started.elapsed()
+        );
+
+        let mut nested = r#"outer {"wrap": {"token": "nested-secret"}, "ok": true}"#.to_string();
+        assert!(mask_record_text(&mut nested, &values));
+        assert_eq!(nested, r#"outer {"wrap": [REDACTED_SECRET], "ok": true}"#);
+
+        let mut in_string = r#"outer {"s": "val [1, 2, 3] end"}"#.to_string();
+        assert!(mask_record_text(&mut in_string, &values));
+        assert_eq!(in_string, r#"outer {"s": "val [REDACTED_SECRET] end"}"#);
+
+        let mut in_key = r#"prefix {"[1, 2, 3]":true}"#.to_string();
+        assert!(mask_record_text(&mut in_key, &values));
+        assert_eq!(in_key, r#"prefix {"[REDACTED_SECRET]":true}"#);
+
+        let mut in_nested_key = r#"prefix {"outer": {"[1, 2, 3]": true}}"#.to_string();
+        assert!(mask_record_text(&mut in_nested_key, &values));
+        assert_eq!(
+            in_nested_key,
+            r#"prefix {"outer": {"[REDACTED_SECRET]": true}}"#
+        );
+
+        let mut dup_key_arr = r#"prefix {"x":[1, 2, 3],"x":false}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_arr, &values));
+        assert_eq!(dup_key_arr, r#"prefix {"x":[REDACTED_SECRET],"x":false}"#);
+
+        let mut dup_key_obj =
+            r#"prefix {"outer":{"x":{"token": "nested-secret"},"x":false}}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_obj, &values));
+        assert_eq!(
+            dup_key_obj,
+            r#"prefix {"outer":{"x":[REDACTED_SECRET],"x":false}}"#
+        );
+
+        let mut dup_key_str = r#"prefix {"x":"val [1, 2, 3]","x":false}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_str, &values));
+        assert_eq!(
+            dup_key_str,
+            r#"prefix {"x":"val [REDACTED_SECRET]","x":false}"#
+        );
+
+        let mut dup_key_nested_key = r#"prefix {"x":{"[1, 2, 3]":true},"x":false}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_nested_key, &values));
+        assert_eq!(
+            dup_key_nested_key,
+            r#"prefix {"x":{"[REDACTED_SECRET]":true},"x":false}"#
         );
     }
 }

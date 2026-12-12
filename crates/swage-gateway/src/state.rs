@@ -135,11 +135,37 @@ const REPLAY_TRUNCATED_NOTICE: &str =
 /// Every frame is retained so no text, call or question is ever dropped; only
 /// oversized tool arguments and results are compacted to a short notice once
 /// retained tool payloads reach `max_tool_bytes`.
+#[derive(Default, Clone, Copy)]
+struct TokenEncodingFlags {
+    has_percent: bool,
+    has_plus: bool,
+    has_backslash: bool,
+}
+
+impl TokenEncodingFlags {
+    fn from_text(text: &str) -> Self {
+        let mut flags = Self::default();
+        flags.observe(text);
+        flags
+    }
+
+    fn observe(&mut self, text: &str) {
+        self.has_percent |= text.contains('%');
+        self.has_plus |= text.contains('+');
+        self.has_backslash |= text.contains('\\');
+    }
+
+    fn may_close_decoded_json_string(self, delta: &str) -> bool {
+        delta.contains('"') && (self.has_percent || (self.has_plus && self.has_backslash))
+    }
+}
+
 struct RunningTurn {
     turn_id: Uuid,
     frames: Vec<ServerEvent>,
     retained_tool_bytes: usize,
     max_tool_bytes: usize,
+    last_token_encoding: TokenEncodingFlags,
 }
 
 impl RunningTurn {
@@ -153,6 +179,7 @@ impl RunningTurn {
             frames: Vec::new(),
             retained_tool_bytes: 0,
             max_tool_bytes,
+            last_token_encoding: TokenEncodingFlags::default(),
         }
     }
 
@@ -160,9 +187,11 @@ impl RunningTurn {
         if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content }) =
             (self.frames.last_mut(), event)
         {
+            let prev_len = kept.len();
             kept.push_str(content);
+            self.last_token_encoding.observe(content);
             if !secrets.is_empty() {
-                swage_core::secret_masking::mask_record_text(kept, secrets);
+                mask_joined_token(kept, prev_len, secrets, &mut self.last_token_encoding);
             }
             return;
         }
@@ -201,6 +230,10 @@ impl RunningTurn {
             }
             self.retained_tool_bytes = self.retained_tool_bytes.saturating_add(incoming_bytes);
         }
+        self.last_token_encoding = match &kept_event {
+            ServerEvent::Token { content } => TokenEncodingFlags::from_text(content),
+            _ => TokenEncodingFlags::default(),
+        };
         self.frames.push(kept_event);
     }
 
@@ -217,6 +250,47 @@ impl RunningTurn {
             | ServerEvent::Cancelled { turn_id } => *turn_id == self.turn_id,
             _ => false,
         }
+    }
+}
+
+fn mask_joined_token(
+    kept: &mut String,
+    prev_len: usize,
+    secrets: &[String],
+    encoding_flags: &mut TokenEncodingFlags,
+) {
+    // Both `kept[..prev_len]` and the incoming delta `kept[prev_len..]` have
+    // already been masked individually; only a match spanning `prev_len` can
+    // be newly formed. Scan a bounded overlap window for ordinary prose so
+    // streaming a long reply stays O(token + max_secret) instead of O(N^2).
+    // Include a 32-byte margin beyond the longest JSON-escaped form so even
+    // a multi-layer `%25...` sequence reaching the decode limit stays inside
+    // the window.
+    let max_overlap = secrets
+        .iter()
+        .map(|secret| secret.len().saturating_mul(6))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(32);
+    let window_start = kept.floor_char_boundary(prev_len.saturating_sub(max_overlap));
+    let delta = &kept[prev_len..];
+    let has_json_secret = secrets
+        .iter()
+        .any(|secret| secret.trim_start().starts_with(['{', '[']));
+    let needs_full = window_start == 0
+        || kept.trim_start().starts_with(['{', '['])
+        || (has_json_secret && delta.contains(['}', ']']))
+        || kept[window_start..].contains(['%', '+'])
+        || encoding_flags.may_close_decoded_json_string(delta);
+    if needs_full {
+        if swage_core::secret_masking::mask_record_text(kept, secrets) {
+            *encoding_flags = TokenEncodingFlags::from_text(kept);
+        }
+        return;
+    }
+    let mut tail = kept[window_start..].to_owned();
+    if swage_core::secret_masking::mask_record_text(&mut tail, secrets) {
+        kept.replace_range(window_start.., &tail);
     }
 }
 
@@ -1360,6 +1434,88 @@ mod tests {
             &turn.frames[4],
             ServerEvent::Token { content } if content == "After."
         ));
+    }
+
+    #[test]
+    fn running_turn_masks_split_secrets_without_quadratic_rescanning() {
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        let secrets = vec!["secret-canary-42".to_string()];
+
+        for _ in 0..200 {
+            turn.keep(
+                &ServerEvent::Token {
+                    content: "ordinary prose token ".into(),
+                },
+                &secrets,
+            );
+        }
+        turn.keep(
+            &ServerEvent::Token {
+                content: "before secret-".into(),
+            },
+            &secrets,
+        );
+        turn.keep(
+            &ServerEvent::Token {
+                content: "canary-42 after".into(),
+            },
+            &secrets,
+        );
+
+        assert_eq!(turn.frames.len(), 1);
+        let ServerEvent::Token { content } = &turn.frames[0] else {
+            panic!("expected coalesced token frame");
+        };
+        assert!(!content.contains("secret-canary-42"));
+        assert!(content.ends_with("before [REDACTED_SECRET] after"));
+    }
+
+    #[test]
+    fn running_turn_preserves_decoding_context_outside_overlap_window() {
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        let secrets = vec!["password".to_string()];
+
+        let first = format!("prefix %22{}\\u0070ass", "x".repeat(100));
+        let mut first_masked = first.clone();
+        assert!(!swage_core::secret_masking::mask_record_text(
+            &mut first_masked,
+            &secrets
+        ));
+        turn.keep(&ServerEvent::Token { content: first }, &secrets);
+
+        let second = "word\"".to_string();
+        let mut second_masked = second.clone();
+        assert!(!swage_core::secret_masking::mask_record_text(
+            &mut second_masked,
+            &secrets
+        ));
+        turn.keep(&ServerEvent::Token { content: second }, &secrets);
+
+        assert_eq!(turn.frames.len(), 1);
+        let ServerEvent::Token { content } = &turn.frames[0] else {
+            panic!("expected coalesced token frame");
+        };
+        assert_eq!(content, swage_core::secret_masking::REDACTED_SECRET);
+    }
+
+    #[test]
+    fn running_turn_masks_escaped_quote_decoding_context_outside_overlap_window() {
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        let secrets = vec!["password".to_string()];
+
+        let first = format!(r#"prefix "a\%22{}\u0070ass"#, "x".repeat(100));
+        turn.keep(&ServerEvent::Token { content: first }, &secrets);
+        turn.keep(
+            &ServerEvent::Token {
+                content: r#"word""#.to_string(),
+            },
+            &secrets,
+        );
+
+        let ServerEvent::Token { content } = &turn.frames[0] else {
+            panic!("expected coalesced token frame");
+        };
+        assert_eq!(content, swage_core::secret_masking::REDACTED_SECRET);
     }
 }
 

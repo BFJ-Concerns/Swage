@@ -845,3 +845,165 @@ async fn provider_visible_capture_fails_closed_when_secret_inventory_is_unavaila
         serde_json::json!(1)
     );
 }
+
+#[tokio::test]
+async fn streaming_reasoning_and_usage_deltas_do_not_rewrite_snapshot_or_tokens_per_chunk() {
+    let mut chunks = Vec::new();
+    for i in 0..100 {
+        chunks.push(StreamChunk::Reasoning {
+            content: format!("w{i} "),
+            details: None,
+        });
+        chunks.push(StreamChunk::Usage(swage_core::TokenUsage {
+            input_tokens: if i == 0 { 100 } else { 0 },
+            output_tokens: 1,
+        }));
+    }
+    chunks.push(StreamChunk::Delta {
+        content: "Final answer".into(),
+    });
+    chunks.push(StreamChunk::Done {
+        finish_reason: None,
+    });
+
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage(chunks, Arc::clone(&storage)).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Reason at length",
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    assert!(
+        storage.snapshot_write_count() <= 6,
+        "reasoning deltas must not trigger per-chunk snapshot rewrites (saw {} writes)",
+        storage.snapshot_write_count()
+    );
+    assert!(
+        storage.update_tokens_count() <= 2,
+        "streaming usage deltas must batch per round instead of committing per chunk (saw {} writes)",
+        storage.update_tokens_count()
+    );
+
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .expect("list threads")
+        .into_iter()
+        .next()
+        .expect("thread");
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("list turns")
+        .into_iter()
+        .next()
+        .expect("turn");
+    assert_eq!(turn.input_tokens, Some(100));
+    assert_eq!(turn.output_tokens, Some(100));
+
+    let snapshot = state
+        .storage
+        .get_snapshot(turn.id)
+        .await
+        .expect("get snapshot")
+        .expect("snapshot exists");
+    let parsed: serde_json::Value = serde_json::from_str(&snapshot).expect("valid snapshot JSON");
+    let reasoning = parsed["provider_visible"]["reasoning"]
+        .as_array()
+        .expect("reasoning array");
+    assert_eq!(
+        reasoning.len(),
+        1,
+        "same-round plain reasoning deltas should coalesce into one entry"
+    );
+    let expected: String = (0..100).map(|i| format!("w{i} ")).collect();
+    assert_eq!(reasoning[0]["content"], expected);
+}
+
+#[tokio::test]
+async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
+    let turn_id = Uuid::new_v4();
+    let mut report_json = serde_json::json!({
+        "assembly_name": "default",
+        "elements": [],
+        "total_tokens": 0,
+        "compaction_applied": [],
+        "warnings": [],
+        "errors": [],
+        "declared_omissions": [],
+        "provider_attempts": [],
+        "duration": { "secs": 0, "nanos": 0 }
+    });
+    let assembly_report: swage_protocol::client::context::AssemblyReport =
+        serde_json::from_value(report_json.clone()).expect("assembly report");
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+    let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
+    let activity = crate::lifecycle::ActivityTracker::new();
+    let pricing = swage_config::PricingConfig::default();
+    let wording = crate::turn::TurnFailureWording::new("mock", None);
+
+    for i in 0..50 {
+        event_tx
+            .send(AgentEvent::ProviderReasoningCaptured {
+                turn_id,
+                round: 1,
+                content: format!("chunk-{i} "),
+                details: None,
+            })
+            .unwrap();
+    }
+    event_tx
+        .send(AgentEvent::ProviderRoundSettled {
+            turn_id,
+            round: 1,
+            outcome: swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 },
+        })
+        .unwrap();
+    drop(event_tx);
+
+    let _ = crate::turn::projection::project_agent_events(
+        &state,
+        crate::turn::projection::TurnProjection {
+            session_id,
+            workflow_run_id: None,
+            prepared_turn_id: turn_id,
+            report_json: &mut report_json,
+            assembly_report: &assembly_report,
+            ws_tx: &ws_tx,
+            subscription: &subscription,
+            activity_tracker: &activity,
+            pricing_config: &pricing,
+            model_name: "mock",
+            initial_model: None,
+            failure_wording: &wording,
+            workflow_observer: None,
+        },
+        event_rx,
+    )
+    .await;
+
+    assert_eq!(
+        storage.snapshot_write_count(),
+        1,
+        "50 reasoning events should flush as a single snapshot write on round settlement"
+    );
+    let reasoning = report_json["provider_visible"]["reasoning"]
+        .as_array()
+        .expect("reasoning array");
+    assert_eq!(reasoning.len(), 1);
+    let expected: String = (0..50).map(|i| format!("chunk-{i} ")).collect();
+    assert_eq!(reasoning[0]["content"], expected);
+}

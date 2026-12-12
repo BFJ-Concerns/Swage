@@ -41,6 +41,8 @@ pub mod workflow;
 pub mod workspace_attachment;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use rusqlite::{Connection, ErrorCode};
 use swage_core::StorageError;
@@ -56,6 +58,9 @@ pub struct SqliteStorage {
     /// Every registered secret value, masked out of each conversation record
     /// this store writes. The secret store keeps it current.
     secret_values: swage_core::RegisteredSecretValues,
+    /// Set only while `store_snapshot` holds `conn` after pre-masking the
+    /// snapshot outside the connection lock with the current secret set.
+    skip_context_snapshot_trigger: Arc<AtomicBool>,
 }
 
 /// Create `path` readable and writable by the account alone, when it does
@@ -215,12 +220,14 @@ impl SqliteStorage {
 
         ensure_schema(&conn)?;
         let secret_values = swage_core::RegisteredSecretValues::default();
-        record_masking::install(&conn, &secret_values)
+        let skip_context_snapshot_trigger = Arc::new(AtomicBool::new(false));
+        record_masking::install(&conn, &secret_values, &skip_context_snapshot_trigger)
             .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
 
         Ok(Self {
             conn: Mutex::new(conn),
             secret_values,
+            skip_context_snapshot_trigger,
         })
     }
 

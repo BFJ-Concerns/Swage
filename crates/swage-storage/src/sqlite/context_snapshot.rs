@@ -1,5 +1,8 @@
 pub(super) mod redaction;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -23,12 +26,27 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 // ContextSnapshotStore
 // ---------------------------------------------------------------------------
 
+struct SkipTriggerGuard<'a>(&'a AtomicBool);
+
+impl Drop for SkipTriggerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+struct PreparedSnapshot {
+    report_json: String,
+    secrets_at_mask: Arc<Vec<String>>,
+    history_compacted: Option<bool>,
+}
+
 /// Write `turn_id`'s report, replacing any earlier one, with the turn's
 /// compaction fact beside it.
 fn write_snapshot(
     tx: &rusqlite::Transaction<'_>,
     turn_id: Uuid,
     report_json: &str,
+    history_compacted: Option<bool>,
 ) -> rusqlite::Result<()> {
     // INSERT OR REPLACE: one snapshot per turn; newer report wins.
     tx.execute(
@@ -38,24 +56,90 @@ fn write_snapshot(
     )?;
     // Keep the small compaction fact with the turn for branch copies
     // and position queries, without reading context report bodies.
-    tx.execute(
-        "UPDATE turns SET history_compacted = EXISTS (
-            SELECT 1 FROM json_each(?2, '$.compaction_applied') AS record
-            WHERE record.value ->> 'element' IN ('history', 'agent_history')
-              AND CAST(record.value ->> 'messages_removed' AS INTEGER) > 0
-         ) WHERE id = ?1",
-        params![turn_id.to_string(), report_json],
-    )?;
+    match history_compacted {
+        Some(compacted) => {
+            tx.execute(
+                "UPDATE turns SET history_compacted = ?2 WHERE id = ?1",
+                params![turn_id.to_string(), compacted],
+            )?;
+        }
+        None => {
+            tx.execute(
+                "UPDATE turns SET history_compacted = EXISTS (
+                    SELECT 1 FROM json_each(?2, '$.compaction_applied') AS record
+                    WHERE record.value ->> 'element' IN ('history', 'agent_history')
+                      AND CAST(record.value ->> 'messages_removed' AS INTEGER) > 0
+                 ) WHERE id = ?1",
+                params![turn_id.to_string(), report_json],
+            )?;
+        }
+    }
     Ok(())
+}
+
+impl SqliteStorage {
+    async fn prepare_snapshot(&self, report_json: &str) -> Result<PreparedSnapshot, StorageError> {
+        let mut report_json = report_json.to_owned();
+        let secrets_at_mask = self.secret_values.current();
+        let history_compacted = if secrets_at_mask.is_empty() {
+            None
+        } else {
+            let secrets = Arc::clone(&secrets_at_mask);
+            let (masked, compacted) = tokio::task::spawn_blocking(move || {
+                let compacted = redaction::prepare_for_store(&mut report_json, &secrets);
+                (report_json, compacted)
+            })
+            .await
+            .map_err(|error| {
+                StorageError::QueryFailed(format!("snapshot masking task failed: {error}"))
+            })?;
+            report_json = masked;
+            compacted
+        };
+        Ok(PreparedSnapshot {
+            report_json,
+            secrets_at_mask,
+            history_compacted,
+        })
+    }
+
+    fn write_prepared_snapshot(
+        tx: &rusqlite::Transaction<'_>,
+        turn_id: Uuid,
+        prepared: &PreparedSnapshot,
+        secret_values: &swage_core::RegisteredSecretValues,
+        skip_trigger: &AtomicBool,
+    ) -> rusqlite::Result<()> {
+        // Skip the SQLite trigger only when the registered secret set has
+        // not changed since we pre-masked `report_json` outside `conn`.
+        let _skip_guard = if Arc::ptr_eq(&prepared.secrets_at_mask, &secret_values.current()) {
+            skip_trigger.store(true, Ordering::Relaxed);
+            Some(SkipTriggerGuard(skip_trigger))
+        } else {
+            None
+        };
+        write_snapshot(
+            tx,
+            turn_id,
+            &prepared.report_json,
+            _skip_guard
+                .is_some()
+                .then_some(prepared.history_compacted)
+                .flatten(),
+        )
+    }
 }
 
 #[async_trait]
 impl ContextSnapshotStore for SqliteStorage {
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
-        let report_json = report_json.to_owned();
+        let prepared = self.prepare_snapshot(report_json).await?;
+        let secret_values = self.secret_values.clone();
+        let skip_trigger = Arc::clone(&self.skip_context_snapshot_trigger);
+
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            write_snapshot(&tx, turn_id, &report_json)?;
+            Self::write_prepared_snapshot(&tx, turn_id, &prepared, &secret_values, &skip_trigger)?;
             tx.commit()?;
             Ok(())
         })
@@ -69,10 +153,13 @@ impl ContextSnapshotStore for SqliteStorage {
         session_id: Uuid,
         model_key: String,
     ) -> Result<bool, StorageError> {
-        let report_json = report_json.to_owned();
+        let prepared = self.prepare_snapshot(report_json).await?;
+        let secret_values = self.secret_values.clone();
+        let skip_trigger = Arc::clone(&self.skip_context_snapshot_trigger);
+
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            write_snapshot(&tx, turn_id, &report_json)?;
+            Self::write_prepared_snapshot(&tx, turn_id, &prepared, &secret_values, &skip_trigger)?;
             let pinned = tx.execute(
                 "UPDATE sessions SET selected_model_id = ?2, updated_at = ?3
                  WHERE id = ?1 AND unmatched_model_choice IS NULL
@@ -325,5 +412,88 @@ mod tests {
             retrieved, r#"{"v":2}"#,
             "newer snapshot should replace the old one"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn store_snapshot_masks_secrets_and_preserves_clean_snapshot_without_reordering() {
+        let (storage, turn_id) = make_turn().await;
+        storage
+            .secret_values
+            .replace(vec!["top-secret-token-777".into()]);
+
+        // Alphabetical key order (as `serde_json::Value::to_string()` emits):
+        // clean snapshots must stay bit-for-bit identical rather than being
+        // rewritten into struct field order by the masking trigger.
+        let clean = serde_json::json!({
+            "assembly_name": "default",
+            "budget": 8000,
+            "budget_remaining": 7000,
+            "compaction_applied": [{
+                "element": "history",
+                "requested_strategy": "trim",
+                "actual_strategy": "trim",
+                "tokens_before": 1000,
+                "tokens_after": 500,
+                "messages_removed": 2
+            }],
+            "declared_omissions": [],
+            "duration": {"secs": 0, "nanos": 1000},
+            "elements": [],
+            "errors": [],
+            "provider_attempts": [],
+            "total_tokens": 1000,
+            "warnings": []
+        })
+        .to_string();
+        storage.store_snapshot(turn_id, &clean).await.unwrap();
+        let stored = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+        assert_eq!(stored, clean);
+        let history_compacted: bool = storage
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT history_compacted FROM turns WHERE id = ?1",
+                    rusqlite::params![turn_id.to_string()],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert!(history_compacted);
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+
+        // Snapshots containing a secret must still be masked before resting in SQLite.
+        let dirty = clean.replace("default", "has top-secret-token-777 inside");
+        storage.store_snapshot(turn_id, &dirty).await.unwrap();
+        let masked = storage.get_snapshot(turn_id).await.unwrap().unwrap();
+        assert!(!masked.contains("top-secret-token-777"));
+        assert!(masked.contains("[REDACTED_SECRET]"));
+
+        // Direct SQL writes bypassing `store_snapshot` are still covered by the trigger.
+        let raw_turn = storage
+            .create_turn(NewTurn {
+                thread_id: turn.thread_id,
+                agent_id: "agent".to_string(),
+                state: TurnState::Completed,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let raw_dirty = dirty.clone();
+        let now = chrono::Utc::now().to_rfc3339();
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO context_snapshots (turn_id, report_json, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![raw_turn.id.to_string(), &raw_dirty, &now],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let raw_stored = storage.get_snapshot(raw_turn.id).await.unwrap().unwrap();
+        assert!(!raw_stored.contains("top-secret-token-777"));
+        assert!(raw_stored.contains("[REDACTED_SECRET]"));
     }
 }
