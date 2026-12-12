@@ -1391,3 +1391,126 @@ async fn a_reply_of_the_wrong_shape_fails_the_round_naming_what_was_wrong() {
         "the failure names what the reply lacked: {error}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalogue_routes_apply_the_same_settings_to_requests_and_replies() {
+    use swage_protocol::client::plugin::SavePluginSettingsSection;
+
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let sent = Arc::clone(&seen);
+    let app = Router::new()
+        .route(
+            "/v1/catalogue",
+            get(|| async { Json(json!({ "engines": [{ "key": "upstream" }] })) }),
+        )
+        .route(
+            "/v1/generate",
+            post(move |Json(body): Json<Value>| async move {
+                sent.lock().unwrap().bodies.push(body);
+                Json(json!({ "text": "reply" }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let manifest = format!(
+        "{MANIFEST}\n{}",
+        r#"
+        [[provides.settings_sections]]
+        name = "labelling"
+        label = "Labelling"
+        varies_by = "model"
+        [provides.settings_sections.fields.suffix]
+        label = "Suffix"
+        default = "-manifest"
+    "#
+    );
+    let script = r#"swage.provide.provider("catalogue", {
+        models: (body, { settings }) => body.engines.map(model => ({
+            id: model.key, name: model.key + settings.labelling.suffix, context_window: null,
+        })),
+        request: (input, { settings }) => ({ engine: input.model, suffix: settings.labelling.suffix }),
+        reply: (body, { settings }) => ({
+            output: [{ kind: "text", content: body.text + settings.labelling.suffix }],
+            finish_reason: "stop", provider_stop_reason: null, usage: null,
+        }),
+    });"#;
+    let (state, storage, session_id) =
+        gateway_with_package_config(&base_url, &manifest, script, |config| {
+            let default = config.models.entries.get_mut("engine-a").unwrap();
+            default.model_id = "upstream".into();
+            default.capabilities.accepts_supplied_reasoning = Some(true);
+            let fast = default.clone();
+            config.models.entries.insert("fast".into(), fast);
+        })
+        .await;
+
+    for (key, suffix) in [(None, "-shared"), (Some("fast"), "-fast")] {
+        let request: SavePluginSettingsSection =
+            serde_json::from_value(json!({"revision": 1, "values": {"suffix": suffix}})).unwrap();
+        crate::plugin::settings::save(
+            &state,
+            "catalogue-provider",
+            "labelling",
+            key,
+            request,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+    }
+
+    let request = |model: Option<&str>| swage_core::CompletionRequest {
+        messages: vec![swage_core::ChatMessage::new(swage_core::Role::User, "hi")],
+        model: model.map(str::to_owned),
+        effort: None,
+        max_tokens: None,
+        temperature: None,
+        stop_sequences: None,
+        metadata: None,
+        tool_definitions: Vec::new(),
+    };
+    let provider = state.active_provider();
+    let reply = provider.complete(request(None)).await.unwrap();
+    assert_eq!(reply.content, "reply-shared");
+    storage
+        .set_session_selected_model(session_id, Some("fast".into()))
+        .await
+        .unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    crate::turn::process_turn(
+        &state,
+        session_id,
+        None,
+        crate::turn::TurnInput::text("Show the adapter settings"),
+        tx,
+        Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut content = String::new();
+    while let Ok(event) = events.try_recv() {
+        if let ServerEvent::Token { content: delta } = event {
+            content.push_str(&delta);
+        }
+    }
+    assert_eq!(content, "reply-fast");
+    assert_eq!(
+        seen.lock().unwrap().bodies.as_slice(),
+        [
+            json!({"engine": "upstream", "suffix": "-shared"}),
+            json!({"engine": "upstream", "suffix": "-fast"}),
+        ]
+    );
+    let listing = crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        listing.models[0].listed.name.as_deref(),
+        Some("upstream-shared")
+    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}

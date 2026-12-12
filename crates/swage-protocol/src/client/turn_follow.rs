@@ -12,47 +12,24 @@
 //! # The exchange
 //!
 //! The follower opens a WebSocket at [`TURN_FOLLOW_PATH`], admitted as any
-//! socket to the gateway is, and sends one text frame: a
-//! [`TurnFollowRequest`]. The gateway reads no other frame. It answers with
-//! [`TurnFollowEvent`] text frames in this order, then closes the stream:
+//! socket to the gateway is. The gateway sends `ready` with the ID to
+//! poll if the connection drops. The client then sends one submission frame.
 //!
-//! 1. `accepted`, naming the submission; or `not_accepted`, after which
-//!    nothing follows.
-//! 2. `started`, when the submission's turn opens. A submission accepted as
-//!    `queued` waits here for as long as the queue holds it.
-//! 3. `token`, `approval_required` and `approval_settled`, as the turn
-//!    runs.
-//! 4. `ended`, carrying what became of the submission.
+//! The gateway replies `accepted` or `not_accepted`. After acceptance it
+//! sends `started` when execution begins, followed by tokens and any
+//! approval events. `requeued` reports a provisional admission returned to
+//! the queue. If that input later runs, it receives `started` at that point.
+//! An input discarded before execution receives no `started`.
 //!
-//! A submission removed from the queue before it ran is told `ended` with
-//! no `started` before it.
+//! The last frame is `ended`, with the settled result, or `record_lost`,
+//! with the audit failure. If the socket drops first, poll
+//! `GET /api/turns/{turn_id}` using the ID from `ready`. A connection closing
+//! during submission may leave no record if the gateway did not accept it.
+//! Closing the stream leaves any accepted submission queued or running.
 //!
-//! # What the stream promises
-//!
-//! - **The stream is bound before the submission exists.** The submission
-//!   is made on the stream that follows it, so the gateway registers the
-//!   follower before it opens or queues the request. No frame precedes
-//!   `accepted`, nothing is lost between acceptance and the first output,
-//!   and every frame is about this submission: no other turn's output, and
-//!   none of the conversation-wide signals a view receives.
-//! - **Frames arrive in order with none dropped.** A gateway that cannot
-//!   keep that closes the stream.
-//! - **`ended` is the record's answer.** It is sent after the ending is
-//!   written and carries what `GET /api/turns/{turn_id}` answers from then
-//!   on, so the stream's last word and a later poll cannot differ.
-//! - **Closing the stream changes nothing.** The submission stays queued or
-//!   running and its record is kept. A stream that closes before `ended`
-//!   has said nothing about how the submission ends; the follower polls
-//!   `GET /api/turns/{turn_id}` to learn it.
-//!
-//! The submission is otherwise an ordinary one. It joins its conversation's
-//! one queue in the order it was accepted, runs as a turn of its own under
-//! the ID `accepted` gave, and is shown by an open view of the conversation
-//! as any turn is. Its turn has someone following it, so it asks its
-//! questions and waits for the answers, where a request made with
-//! `POST /api/turns` runs unattended. The follower answers nothing on this
-//! stream: a question is answered in the conversation's view or with
-//! `POST /api/approvals/{id}`.
+//! The submission joins the conversation's queue and runs unattended like
+//! `POST /api/turns`. A follower holds no conversation view and answers no
+//! approval questions on the stream.
 //!
 //! A new thing a follower is told is a new variant of [`TurnFollowEvent`],
 //! placed in the order above.
@@ -86,6 +63,8 @@ pub enum TurnFollowRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(optional_fields = nullable)]
 pub enum TurnFollowEvent {
+    /// The gateway reserved an ID for this connection's submission.
+    Ready { turn_id: Uuid },
     /// The gateway holds the submission.
     Accepted {
         /// Names the submission for the whole of its life: the ID to poll,
@@ -102,6 +81,12 @@ pub enum TurnFollowEvent {
     NotAccepted { error: ApiErrorBody },
     /// The submission's turn has opened; live output may follow.
     Started,
+    /// A provisional admission returned the submission to the queue.
+    Requeued,
+    /// The provider stopped the reply early.
+    Incomplete { reason: String },
+    /// The gateway could not keep a complete audit record for this turn.
+    RecordLost { message: String },
     /// A piece of the reply's text, in the order the model produced it.
     Token { content: String },
     /// The turn raised a question and waits for a person's answer. The
@@ -164,12 +149,14 @@ mod tests {
         let turn_id = "0d6f2c1e-58a3-4e0b-9d57-6a1c2b7e9f40";
         let approval_id = "c7a9e6b2-3f14-4d8a-8b06-1e5d9a4c2f73";
         let frames = [
+            json!({"type": "ready", "turn_id": turn_id}),
             json!({
                 "type": "accepted",
                 "turn_id": turn_id,
                 "thread_id": "a3c1d5e7-9b2f-4c68-8e0a-7d4f6b1c2e95",
                 "state": "queued"
             }),
+            json!({"type": "requeued"}),
             json!({"type": "started"}),
             json!({"type": "token", "content": "Checking the "}),
             json!({

@@ -522,6 +522,20 @@ async fn run_turn_inner(
         let mut active_items = HashMap::<String, Value>::new();
         let mut tool_tasks = JoinSet::new();
         let mut step_failure = None;
+        let mut pending_reasoning = String::new();
+        let flush_reasoning = |pending: &mut String| {
+            if !pending.is_empty() {
+                let _ = request
+                    .event_tx
+                    .send(AgentEvent::ProviderReasoningCaptured {
+                        turn_id: request.turn_id,
+                        round,
+                        content: std::mem::take(pending),
+                        details: None,
+                    });
+            }
+        };
+
         loop {
             tokio::select! {
                 // Drain buffered requests and notifications before reporting
@@ -533,6 +547,7 @@ async fn run_turn_inner(
                     if let Some(turn_id) = codex_turn_id.as_deref() {
                         let _ = client.request("turn/interrupt", json!({"threadId":codex_thread_id,"turnId":turn_id})).await;
                     }
+                    flush_reasoning(&mut pending_reasoning);
                     settle_cancelled_turn(&state, &request).await?;
                     settle_provider_round(
                         &request,
@@ -545,6 +560,7 @@ async fn run_turn_inner(
                     if let Some(turn_id) = codex_turn_id.as_deref() {
                         let _ = client.request("turn/interrupt", json!({"threadId":codex_thread_id,"turnId":turn_id})).await;
                     }
+                    flush_reasoning(&mut pending_reasoning);
                     settle_provider_round(&request, round, swage_agent::ProviderRoundOutcome::Interrupted);
                     step_failure = Some(AgentError::RequiredStepFailed(reason));
                     break;
@@ -556,6 +572,7 @@ async fn run_turn_inner(
                             let error = AgentError::ProviderFailed(swage_core::ProviderError::InvalidResponse(
                                 "Codex App Server transport closed mid-turn".to_string(),
                             ));
+                            flush_reasoning(&mut pending_reasoning);
                             settle_provider_round(
                                 &request,
                                 round,
@@ -595,6 +612,7 @@ async fn run_turn_inner(
                             let error = AgentError::ProviderFailed(swage_core::ProviderError::InvalidResponse(
                                 "Codex App Server transport closed mid-turn".to_string(),
                             ));
+                            flush_reasoning(&mut pending_reasoning);
                             settle_provider_round(
                                 &request,
                                 round,
@@ -630,12 +648,7 @@ async fn run_turn_inner(
                         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                             if let Some(delta) = incoming.params.get("delta").and_then(Value::as_str) {
                                 record_output_model(&incoming.params, &serving_model);
-                                let _ = request.event_tx.send(AgentEvent::ProviderReasoningCaptured {
-                                    turn_id: request.turn_id,
-                                    round,
-                                    content: delta.to_string(),
-                                    details: None,
-                                });
+                                pending_reasoning.push_str(delta);
                             }
                         }
                         "item/completed" => {
@@ -671,6 +684,7 @@ async fn run_turn_inner(
                             }).or(attempt_usage);
                         }
                         "turn/completed" => {
+                            flush_reasoning(&mut pending_reasoning);
                             let status = incoming.params.pointer("/turn/status").and_then(Value::as_str).unwrap_or("failed");
                             if status != "completed" {
                                 let message = incoming.params.pointer("/turn/error/message").and_then(Value::as_str).unwrap_or("Codex turn failed");
@@ -694,6 +708,7 @@ async fn run_turn_inner(
                     }
                 }
                 () = client.closed() => {
+                    flush_reasoning(&mut pending_reasoning);
                     let error = AgentError::ProviderFailed(swage_core::ProviderError::InvalidResponse(
                         "Codex App Server transport closed mid-turn".to_string(),
                     ));

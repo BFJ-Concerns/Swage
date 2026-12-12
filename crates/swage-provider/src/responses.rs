@@ -845,11 +845,17 @@ impl ResponsesProvider {
         report: &CallReport<'_>,
     ) -> Result<ResponsesResponse, ProviderError> {
         let client = self.make_http_client(false)?;
-        report(CallObservation::RequestSent {
-            model: body.model.clone(),
-            request: Self::request_document(body, false),
-        });
-        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, body).await?;
+        let response: ResponsesResponse = client
+            .post_json(RESPONSES_PATH, body, |rewritten: Option<bytes::Bytes>| {
+                report(CallObservation::RequestSent {
+                    model: body.model.clone(),
+                    request: crate::call_wrapper::as_sent(
+                        Self::request_document(body, false),
+                        rewritten.as_ref(),
+                    ),
+                });
+            })
+            .await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -989,6 +995,8 @@ impl LlmProvider for ResponsesProvider {
         let client = self.make_http_client(true);
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
+        let document = Self::request_document(&body, true);
+
         spawn_stream_forwarder(move |tx| async move {
             let client = match client {
                 Ok(client) => client,
@@ -997,15 +1005,18 @@ impl LlmProvider for ResponsesProvider {
                     return;
                 }
             };
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
-                .post_stream(RESPONSES_PATH, &body, HeaderMap::new())
+                .post_stream(
+                    RESPONSES_PATH,
+                    &body,
+                    HeaderMap::new(),
+                    departure.reporter(&tx, document),
+                )
                 .await
             {
                 Ok(s) => s,
-                Err(error) => {
-                    let _ = tx.send(crate::http::failure_chunk(error));
-                    return;
-                }
+                Err(error) => return departure.fail(&tx, crate::http::failure_chunk(error)),
             };
             forward_responses_stream(metadata, origin, sse_stream, tx).await;
         })
@@ -1025,7 +1036,7 @@ async fn forward_responses_stream(
     tokio::pin!(sse_stream);
     let mut saw_tool_call = false;
     let mut output = ModelOutputWitness::default();
-    let wrapped = metadata.wrapped;
+    let wrapped = metadata.wrapped.clone();
     let mut witness = ResponsesStreamWitness::new(metadata);
     // Give the consumer the current account before the frame's content, so
     // it can settle the round even when Stop drops this stream.
@@ -1052,10 +1063,11 @@ async fn forward_responses_stream(
                     &tx,
                     sse_stream.as_mut(),
                     StreamChunk::Error { message },
-                    wrapped,
+                    wrapped.as_ref(),
                 )
                 .await;
             }
+            Ok(event) if event.data == crate::http::END_OF_EVENTS => break,
             Ok(mut event) => {
                 if event
                     .event_type
@@ -1092,23 +1104,27 @@ async fn forward_responses_stream(
                     &tx,
                     sse_stream.as_mut(),
                     output.anomaly("Responses"),
-                    wrapped,
+                    wrapped.as_ref(),
                 )
                 .await;
             };
             if settles {
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, wrapped).await;
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, wrapped.as_ref())
+                    .await;
             }
             if tx.send(chunk).is_err() {
                 return;
             }
         }
     }
-    let _ = tx.send(if witness.has_content() {
+    // An end before the provider's last word is a known failure, and the
+    // rest is read as one's is, for a wrapper's stop in it.
+    let early = if witness.has_content() {
         stream_ended_early("Responses", true)
     } else {
         output.anomaly("Responses")
-    });
+    };
+    crate::http::end_reply(&tx, sse_stream.as_mut(), early, wrapped.as_ref()).await;
 }
 
 /// The provider's account of a Responses reply, without its content: the
@@ -2207,7 +2223,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         forward_responses_stream(
             StreamResponseMetadata {
-                wrapped: false,
+                wrapped: None,
                 status: 200,
                 request_id: Some("req_fixture".to_owned()),
             },
@@ -2411,6 +2427,49 @@ mod tests {
                 Some(StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. })
             ));
         }
+    }
+
+    /// A wrapped stream whose `[DONE]` comes before the provider's last
+    /// word is read on as a known failure's is, so a wrapper's stop in what
+    /// follows ends the call in place of the early end.
+    #[tokio::test]
+    async fn a_wrappers_stop_after_an_early_done_ends_the_call() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        forward_responses_stream(
+            StreamResponseMetadata {
+                wrapped: Some(crate::call_wrapper::WrappedReply::default()),
+                status: 200,
+                request_id: None,
+            },
+            local_provider_config().reasoning_origin(ADAPTER, "gpt-test"),
+            futures::stream::iter(vec![
+                Ok(item_event(
+                    "response.output_item.added",
+                    0,
+                    serde_json::json!({"type": "message", "id": "msg_1", "content": []}),
+                )),
+                Ok(SseEvent {
+                    event_type: None,
+                    data: crate::http::END_OF_EVENTS.to_owned(),
+                }),
+                Err(ProviderError::CallStopped {
+                    provider: "openai".to_owned(),
+                    reason: "stopped at the reply's end".to_owned(),
+                    sent: true,
+                }),
+            ]),
+            tx,
+        )
+        .await;
+        let mut chunks = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            chunks.push(chunk);
+        }
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { message, .. })
+                if message.contains("stopped at the reply's end")),
+            "{chunks:?}"
+        );
     }
 
     /// A reply cut off part-way through an item still shows the item and

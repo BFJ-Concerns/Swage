@@ -1,0 +1,709 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+
+import { compile } from "svelte/compiler";
+
+import type { WorkSurfaceChannel } from "../api/work-surface";
+import type { ServerEvent } from "../types";
+
+import ActivityPage from "../components/ActivityPage.svelte";
+import activityPageSource from "../components/ActivityPage.svelte?raw";
+import * as operatorApi from "../api/operator";
+import type { OperatorOverview } from "../types";
+import { UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
+import { momentWords } from "../schedule-words";
+import { makeSchedule } from "./fixtures/schedules";
+
+type MountedComponent = ReturnType<typeof mount>;
+
+vi.mock("../api/operator", () => ({
+  fetchAuditEvents: vi.fn(async () => ({ events: [], next_cursor: null })),
+  fetchOperatorOverview: vi.fn(),
+  fetchOperatorHistory: vi.fn(),
+  fetchScheduleRuns: vi.fn(),
+  approvePendingAction: vi.fn(),
+  rejectPendingAction: vi.fn(),
+  pauseSchedule: vi.fn(),
+  resumeSchedule: vi.fn(),
+  triggerSchedule: vi.fn(),
+}));
+
+// The gateway's signal channel, driven by the test. Every page mounts one;
+// the module default never opens a socket here.
+interface FakeChannel extends WorkSurfaceChannel {
+  signal(event: ServerEvent): void;
+  reconnect(): void;
+  closed: boolean;
+}
+
+function fakeChannel(): FakeChannel {
+  const handlers: ((event: ServerEvent) => void)[] = [];
+  const reconnectHandlers: (() => void)[] = [];
+  return {
+    closed: false,
+    onSignal: (handler) => handlers.push(handler),
+    onReconnect: (handler) => reconnectHandlers.push(handler),
+    close() { this.closed = true; },
+    signal: (event) => handlers.forEach((handler) => handler(event)),
+    reconnect: () => reconnectHandlers.forEach((handler) => handler()),
+  };
+}
+
+vi.mock("../api/work-surface", () => ({
+  openSharedWorkSurfaceChannel: () => fakeChannel(),
+}));
+
+function makeOverview(overrides: Partial<OperatorOverview> = {}): OperatorOverview {
+  return {
+    gateway: {
+      status: "running",
+      health: "busy",
+      shutdown_requested: false,
+      seconds_since_activity: 5,
+      active_turn_count: 2,
+      active_connection_count: 1,
+    },
+    workflow_runs: [],
+    sessions: [
+      {
+        id: "conv-1",
+        topic_id: "proj-1",
+        topic_name: "default",
+        created_at: "2026-04-07T12:00:00Z",
+        last_activity: "2026-04-07T12:02:00Z",
+        message_preview: "Busy session",
+        has_interrupted_turn: false,
+        has_active_connection: true,
+        has_running_turn: true,
+        awaiting_approval: false,
+        agent_id: "gateway",
+        activity: "processing",
+      },
+    ],
+    approvals: [
+      {
+        id: "approval-1",
+        turn_id: "turn-1",
+        agent_id: "gateway",
+        subject: { kind: "tool_call", tool: "shell" },
+        offered: ["once", "session", "everywhere"],
+        tool_name: "shell",
+        tool_arguments: { command: "make test" },
+        prompt: "Allow shell command",
+        timeout_at: "2026-04-07T12:10:00Z",
+      },
+    ],
+    schedules: {
+      schedules: [
+        makeSchedule({
+          message: "Daily digest",
+          spec: { kind: "interval", every: "every 5 minutes" },
+          session: { policy: "continuation", session_id: "conv-1" },
+          creator: { kind: "agent", agent_id: "researcher" },
+          gate: { model: "cheap", criteria: null },
+          next_run_at: null,
+          created_at: "2026-04-07T12:00:00Z",
+          updated_at: "2026-04-07T12:00:00Z",
+        }),
+      ],
+    },
+    channels: {
+      channels: [
+        {
+          integration: "dev_dm",
+          status: "active",
+          route_count: 1,
+          delivery_count: 3,
+          last_delivery_at: "2026-04-07T12:03:00Z",
+        },
+      ],
+    },
+    devices: [
+      {
+        device_id: "docker-a",
+        label: "Build device",
+        kind: "docker",
+        workspace_root: "/srv/work",
+        capabilities: ["shell"],
+        registered_at: "2026-04-07T12:00:00Z",
+        state: "connected",
+        last_seen_at: "2026-04-07T12:03:00Z",
+        disconnected_at: null,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+async function settleUi(): Promise<void> {
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await Promise.resolve();
+}
+
+/** The control a person reads by this name: its visible text, or its label. */
+function buttonNamed(name: string, within: ParentNode = document): HTMLButtonElement | undefined {
+  return [...within.querySelectorAll<HTMLButtonElement>("button")].find(
+    (button) => (button.getAttribute("aria-label") ?? button.textContent?.trim()) === name,
+  );
+}
+
+/** The page's section headed `heading`. */
+function sectionHeaded(heading: string): HTMLElement {
+  const section = [...document.querySelectorAll<HTMLElement>("section[aria-labelledby]")].find(
+    (candidate) => document.getElementById(candidate.getAttribute("aria-labelledby")!)?.textContent?.startsWith(heading),
+  );
+  expect(section, `the ${heading} section is rendered`).toBeDefined();
+  return section!;
+}
+
+/** The row whose title links to `href`. */
+function rowLinkingTo(href: string): HTMLElement {
+  const row = document.querySelector<HTMLElement>(`a.row-title[href="${href}"]`)?.closest<HTMLElement>("li");
+  expect(row, `a row for ${href} is rendered`).toBeTruthy();
+  return row!;
+}
+
+function badgeLabels(within: ParentNode): (string | undefined)[] {
+  return [...within.querySelectorAll(".badge")].map((badge) => badge.textContent?.trim());
+}
+
+describe("ActivityPage", () => {
+  let component: MountedComponent | undefined;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    if (component) {
+      unmount(component);
+      component = undefined;
+    }
+
+    document.head.querySelectorAll("style").forEach((style) => style.remove());
+    while (document.body.firstChild) {
+      document.body.removeChild(document.body.firstChild);
+    }
+  });
+
+  it.each([
+    ["cancelled", "Stopped"],
+    ["failed", "Failed"],
+    ["interrupted", "Cut off"],
+  ] as const)("renders the %s session ending badge", async (ending, words) => {
+    const overview = makeOverview();
+    overview.sessions[0] = { ...overview.sessions[0], has_running_turn: false, has_interrupted_turn: false, ending };
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const row = rowLinkingTo("/conversations/conv-1");
+    expect(sectionHeaded("Last active").contains(row)).toBe(true);
+    const labels = badgeLabels(row);
+    expect(labels).toContain(words);
+    if (ending !== "interrupted") expect(labels).not.toContain("Cut off");
+  });
+
+  function liveFleet(): OperatorOverview {
+    const overview = makeOverview();
+    overview.sessions[0] = { ...overview.sessions[0], id: "child-1", agent_id: "researcher", parent_session_id: "parent-1" };
+    overview.workflow_runs = [
+      { id: "run-1", name: "Research sweep", state: "running", agent_id: "researcher", parent_session_id: "parent-1", activity: "Executing" },
+      { id: "run-2", name: "Second sweep", state: "running", agent_id: "researcher", parent_session_id: "parent-1", activity: "Executing" },
+    ];
+    return overview;
+  }
+
+  it("attributes live runs and child sessions and sends their wind-down commands", async () => {
+    vi.useFakeTimers();
+    const channel = fakeChannel();
+    const overview = liveFleet();
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    const onNavigate = vi.fn();
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      component = mount(ActivityPage, { target: document.body, props: { onNavigate, channelFactory: () => channel } });
+      await vi.advanceTimersByTimeAsync(0);
+      const running = sectionHeaded("Running");
+      const run = rowLinkingTo("/workflow-runs/run-1");
+      expect(running.contains(run)).toBe(true);
+      expect(run.textContent).toContain("Research sweep");
+      expect(run.textContent).toContain("Workflow run");
+      expect(run.textContent).toContain("researcher");
+      expect(run.querySelector("a:not(.row-title)")?.textContent).toBe("The session that started it");
+      expect(run.querySelector("a:not(.row-title)")?.getAttribute("href")).toBe("/conversations/parent-1");
+      expect(badgeLabels(run)).toEqual(["Running"]);
+      const child = rowLinkingTo("/conversations/child-1");
+      expect(running.contains(child)).toBe(true);
+      expect(child.textContent).toContain("researcher");
+      expect(child.textContent).toContain("Started by another session");
+
+      // Stop goes to the gateway's route, not through a conversation socket
+      // another client may hold.
+      const stop = buttonNamed("Stop", child);
+      expect(stop).toBeDefined();
+      flushSync(() => stop!.click());
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/conversations/child-1/cancel", { method: "POST", headers: { "x-swage-page-request": "1" } }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(child.querySelector('[role="alert"]')).toBeNull();
+
+      // Each cancelled run keeps its own account link once it leaves the
+      // running work.
+      for (const id of ["run-1", "run-2"]) {
+        const cancel = buttonNamed("Cancel the run", rowLinkingTo(`/workflow-runs/${id}`));
+        expect(cancel).toBeDefined();
+        flushSync(() => cancel!.click());
+        await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith(`/api/workflow-runs/${id}/cancel`, { method: "POST", headers: { "x-swage-page-request": "1" } }));
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({ ...overview, sessions: [], workflow_runs: [] });
+      channel.signal({ type: "workflow_run_updated", run_id: "run-1" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(document.querySelector('a.row-title[href="/workflow-runs/run-1"]')).toBeNull();
+      expect(sectionHeaded("Running").textContent).toContain("Nothing is running.");
+      const accountLinks = Array.from(document.querySelectorAll("a"))
+        .filter((link) => link.textContent === "Read what it did");
+      expect(accountLinks.map((link) => link.getAttribute("href"))).toEqual(["/workflow-runs/run-2", "/workflow-runs/run-1"]);
+      flushSync(() => accountLinks[1].click());
+      expect(onNavigate).toHaveBeenCalledWith("/workflow-runs/run-1");
+      expect(document.querySelector('a[href="/conversations/child-1"]')).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels the run a session belongs to rather than stopping the session alone", async () => {
+    const overview = makeOverview();
+    overview.sessions[0] = { ...overview.sessions[0], workflow_run_id: "run-9" };
+    overview.workflow_runs = [
+      { id: "run-10", name: "Parked sweep", state: "parked", parent_run_id: "run-9", activity: "Waiting" },
+    ];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      component = mount(ActivityPage, { target: document.body });
+      await settleUi();
+      const parked = rowLinkingTo("/workflow-runs/run-10");
+      expect(badgeLabels(parked)).toEqual(["Waiting"]);
+      expect(parked.querySelector('a[href="/workflow-runs/run-9"]')?.textContent).toBe("The run that started it");
+
+      const session = rowLinkingTo("/conversations/conv-1");
+      expect(session.textContent).toContain("Started by a workflow run");
+      expect(buttonNamed("Stop", session)).toBeUndefined();
+      flushSync(() => buttonNamed("Cancel the run", session)!.click());
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-9/cancel", { method: "POST", headers: { "x-swage-page-request": "1" } }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps a session running and says why when its Stop is refused", async () => {
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(liveFleet());
+    const fetch = vi.fn(async () => new Response(
+      JSON.stringify({ code: "conflict", message: "Nothing is running in this conversation to stop." }),
+      { status: 409, headers: { "Content-Type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      component = mount(ActivityPage, { target: document.body });
+      await settleUi();
+      flushSync(() => buttonNamed("Stop", rowLinkingTo("/conversations/child-1"))!.click());
+      await vi.waitFor(() => expect(rowLinkingTo("/conversations/child-1").querySelector('[role="alert"]')?.textContent)
+        .toContain("Nothing is running in this conversation to stop."));
+      const child = rowLinkingTo("/conversations/child-1");
+      expect(badgeLabels(child)).toContain("Running");
+      expect(buttonNamed("Stop", child)?.disabled).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("follows the gateway's signals without a refresh", async () => {
+    vi.useFakeTimers();
+    const channel = fakeChannel();
+    const overview = liveFleet();
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    try {
+      component = mount(ActivityPage, { target: document.body, props: { channelFactory: () => channel } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(badgeLabels(rowLinkingTo("/conversations/child-1"))).toContain("Running");
+
+      // Nothing changes on a timer: reads follow signals.
+      const reads = vi.mocked(operatorApi.fetchOperatorOverview).mock.calls.length;
+      await vi.advanceTimersByTimeAsync(UNSETTLED_RUN_REFRESH_MS * 2);
+      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads);
+
+      // A child settling elsewhere reaches the open page.
+      vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({
+        ...overview,
+        sessions: [{ ...overview.sessions[0], has_running_turn: false, ending: "failed", activity: "idle" }],
+      });
+      channel.signal({ type: "session_updated", session_id: "child-1" });
+      channel.signal({ type: "session_updated", session_id: "parent-1" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 1);
+      const settled = rowLinkingTo("/conversations/child-1");
+      expect(sectionHeaded("Last active").contains(settled)).toBe(true);
+      expect(badgeLabels(settled)).toEqual(["Failed"]);
+      expect(settled.querySelector("button")).toBeNull();
+
+      vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({
+        ...overview,
+        sessions: [{ ...overview.sessions[0], topic_name: "Fieldwork" }],
+      });
+      channel.signal({ type: "settings_changed" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(rowLinkingTo("/conversations/child-1").textContent).toContain("Fieldwork");
+
+      // A run ending, a run parking, a dropped burst and a reconnect each
+      // re-read the page.
+      vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({ ...overview, workflow_runs: [] });
+      channel.signal({ type: "workflow_run_updated", run_id: "run-1" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(document.querySelector('a[href="/workflow-runs/run-1"]')).toBeNull();
+      channel.signal({ type: "workflow_run_updated", run_id: "run-2" });
+      await vi.advanceTimersByTimeAsync(100);
+      channel.signal({ type: "lagged", dropped: 3 });
+      await vi.advanceTimersByTimeAsync(100);
+      channel.reconnect();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 6);
+
+      // Signals that say nothing about running work are ignored.
+      channel.signal({ type: "library_updated", entry_id: "entry-1" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(reads + 6);
+
+      unmount(component);
+      component = undefined;
+      expect(channel.closed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a refused Cancel's reason through the reloads signals cause", async () => {
+    vi.useFakeTimers();
+    const channel = fakeChannel();
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(liveFleet());
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 409 })));
+    try {
+      component = mount(ActivityPage, { target: document.body, props: { channelFactory: () => channel } });
+      await vi.advanceTimersByTimeAsync(0);
+      flushSync(() => buttonNamed("Cancel the run", rowLinkingTo("/workflow-runs/run-1"))!.click());
+      await vi.advanceTimersByTimeAsync(0);
+      const alert = () => document.querySelector('[role="alert"]')?.textContent ?? "";
+      expect(alert()).toContain("HTTP 409");
+
+      channel.signal({ type: "session_updated", session_id: "child-1" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(2);
+      expect(alert()).toContain("HTTP 409");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a request waiting on the person as it arrives, and its session as waiting on them", async () => {
+    vi.useFakeTimers();
+    const channel = fakeChannel();
+    const overview = { ...liveFleet(), approvals: [] };
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    try {
+      component = mount(ActivityPage, { target: document.body, props: { channelFactory: () => channel } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sectionHeaded("Waiting on you").textContent).toContain("Nothing is waiting on you.");
+
+      vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({
+        ...overview,
+        sessions: [{ ...overview.sessions[0], awaiting_approval: true, activity: "awaiting_approval" }],
+        approvals: makeOverview().approvals,
+      });
+      channel.signal({ type: "session_updated", session_id: "child-1" });
+      await vi.advanceTimersByTimeAsync(100);
+      const waiting = sectionHeaded("Waiting on you");
+      expect(waiting.textContent).not.toContain("Nothing is waiting on you.");
+      expect(waiting.textContent).toContain("Allow shell command");
+      const labels = badgeLabels(rowLinkingTo("/conversations/child-1"));
+      expect(labels).toContain("Waiting on you");
+      expect(labels).not.toContain("Running");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])("counts only an active schedule's next run in the schedules line (gated: %s)", async (gated) => {
+    const nextRun = "2026-01-01T01:00:00Z";
+    const paused = makeSchedule({
+      id: "paused-schedule",
+      message: "Paused reminder",
+      status: "paused",
+      spec: { kind: "interval", every: "every 1 minutes" },
+      gate: gated ? { model: "cheap", criteria: null } : null,
+      next_run_at: nextRun,
+    });
+    const active = {
+      ...paused,
+      id: "active-schedule",
+      message: "Active reminder",
+      status: "active" as const,
+      next_run_at: "2026-01-01T02:00:00Z",
+    };
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(
+      makeOverview({ schedules: { schedules: [paused, active] } }),
+    );
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    const line = () => document.querySelector('a[href="/schedules"]')?.textContent ?? "";
+    expect(line()).toContain(`1 active · 1 paused · next run ${momentWords(active.next_run_at)}`);
+    expect(line()).not.toContain(momentWords(nextRun));
+
+    unmount(component);
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(
+      makeOverview({ schedules: { schedules: [paused] } }),
+    );
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    expect(line()).toContain("0 active · 1 paused");
+    expect(line()).not.toContain("next run");
+  });
+
+  it("summarises schedules, channels and devices with a way to where each is set up", async () => {
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValueOnce(makeOverview());
+    const onNavigate = vi.fn();
+
+    component = mount(ActivityPage, { target: document.body, props: { onNavigate } });
+    await settleUi();
+
+    const elsewhere = sectionHeaded("Set up elsewhere");
+    const place = (href: string) => elsewhere.querySelector<HTMLAnchorElement>(`a[href="${href}"]`);
+    expect(place("/schedules")?.textContent).toContain("Schedules");
+    expect(place("/schedules")?.textContent).toContain("1 active");
+    expect(place("/settings/channels")?.textContent).toContain("Development direct messages active, 1 linked chat");
+    expect(place("/settings/devices")?.textContent).toContain("1 connected");
+    expect(place("/settings/devices")?.textContent).not.toContain("No other device is attached.");
+    expect(sectionHeaded("Waiting on you").textContent).toContain("Allow shell command");
+
+    flushSync(() => place("/settings/devices")!.click());
+    expect(onNavigate).toHaveBeenCalledWith("/settings/devices");
+  });
+
+  it("says when nothing is scheduled, no channel is set up and no other device is attached", async () => {
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValueOnce(
+      makeOverview({ schedules: { schedules: [] }, channels: { channels: [] }, devices: [] }),
+    );
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    const elsewhere = sectionHeaded("Set up elsewhere").textContent;
+    expect(elsewhere).toContain("Nothing is scheduled.");
+    expect(elsewhere).toContain("No channel is set up.");
+    expect(elsewhere).toContain("No other device is attached.");
+  });
+
+  it("states the gateway's health and names what counts against it, with where to mend it", async () => {
+    const overview = makeOverview({
+      channels: {
+        channels: [{ integration: "dev_dm", status: "degraded", route_count: 2, delivery_count: 0, last_delivery_at: null }],
+      },
+    });
+    overview.gateway = { ...overview.gateway, health: "degraded", shutdown_requested: true };
+    overview.devices[0] = { ...overview.devices[0], state: "disconnected" };
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValueOnce(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    const gateway = document.querySelector(".gateway")!;
+    expect(badgeLabels(gateway)).toEqual(["Needs a look"]);
+    expect(gateway.textContent?.replace(/\s+/g, " ")).toContain("2 turns running · 1 window open");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("The gateway is shutting down.");
+
+    const notices = [...document.querySelectorAll(".notice.warning")];
+    const device = notices.find((notice) => notice.textContent?.includes("Build device is not connected."));
+    expect(device?.querySelector("a")?.getAttribute("href")).toBe("/settings/devices");
+    const channel = notices.find((notice) => notice.textContent?.includes("Development direct messages is not delivering."));
+    expect(channel?.querySelector("a")?.getAttribute("href")).toBe("/settings/channels");
+    expect(document.querySelector('a[href="/settings/devices"]:not(.notice a)')?.textContent).toContain("0 connected · 1 away");
+  });
+
+  it("says why the activity could not be read and reads it again on request", async () => {
+    vi.mocked(operatorApi.fetchOperatorOverview)
+      .mockRejectedValueOnce(new Error("gateway unreachable"))
+      .mockResolvedValueOnce(makeOverview());
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("gateway unreachable");
+    const again = buttonNamed("Read it again");
+    expect(again).toBeDefined();
+    flushSync(() => again!.click());
+    await settleUi();
+
+    expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(sectionHeaded("Waiting on you").textContent).toContain("Allow shell command");
+  });
+
+  it("opens the read-only record on demand", async () => {
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValueOnce(makeOverview());
+    vi.mocked(operatorApi.fetchOperatorHistory).mockResolvedValueOnce({
+      configuration_changes: [],
+      variant_selections: [],
+      assembly_reports: [],
+    });
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    expect(operatorApi.fetchOperatorHistory).not.toHaveBeenCalled();
+    const record = buttonNamed("Record");
+    expect(record).toBeDefined();
+    expect(record!.getAttribute("aria-pressed")).toBe("false");
+    flushSync(() => record!.click());
+    await settleUi();
+
+    expect(record!.getAttribute("aria-pressed")).toBe("true");
+    expect(buttonNamed("Now")?.getAttribute("aria-pressed")).toBe("false");
+    expect(operatorApi.fetchOperatorHistory).toHaveBeenCalledOnce();
+    expect(document.querySelector('[aria-label="Record"]')).not.toBeNull();
+    expect(document.querySelector("section[aria-labelledby]")).toBeNull();
+    flushSync(() => buttonNamed("Setting changes")!.click());
+    expect(document.body.textContent).toContain("No setting has been changed.");
+  });
+
+  it("allows a waiting question from the activity page", async () => {
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(makeOverview());
+    vi.mocked(operatorApi.approvePendingAction).mockResolvedValueOnce();
+
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    const approve = buttonNamed("Allow shell for this session");
+    expect(approve).toBeDefined();
+    flushSync(() => approve!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await settleUi();
+    expect(operatorApi.approvePendingAction).toHaveBeenCalledWith(
+      "approval-1",
+      "allowed from the activity page",
+      "session",
+    );
+    expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledTimes(2);
+  });
+
+  it("denies a waiting question from the activity page", async () => {
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(makeOverview());
+    vi.mocked(operatorApi.rejectPendingAction).mockResolvedValueOnce();
+
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    flushSync(() => buttonNamed("Deny")!.click());
+    await settleUi();
+    expect(operatorApi.rejectPendingAction).toHaveBeenCalledWith("approval-1", "denied from the activity page");
+    expect(operatorApi.approvePendingAction).not.toHaveBeenCalled();
+  });
+
+  it("answers a question with exactly the scopes it offers and shows the call", async () => {
+    const overview = makeOverview();
+    const fallback = {
+      ...overview.approvals[0],
+      id: "approval-2",
+      subject: { kind: "unsandboxed" as const },
+      offered: ["session" as const],
+      tool_name: null,
+      tool_arguments: null,
+      prompt: "Run this turn without the sandbox?",
+    };
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({
+      ...overview,
+      approvals: [overview.approvals[0], fallback],
+    });
+    vi.mocked(operatorApi.approvePendingAction).mockResolvedValueOnce();
+
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    const labels = Array.from(sectionHeaded("Waiting on you").querySelectorAll("button")).map(
+      (button) => button.textContent?.trim(),
+    );
+    expect(labels).toEqual([
+      "Allow once",
+      "Allow shell for this session",
+      "Allow shell everywhere",
+      "Deny",
+      "Run without the sandbox for this session",
+      "Deny",
+    ]);
+    expect(document.querySelector('[aria-label="Call arguments"]')?.textContent).toContain(
+      '"command": "make test"',
+    );
+
+    const runUnsandboxed = buttonNamed("Run without the sandbox for this session");
+    flushSync(() => runUnsandboxed!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await settleUi();
+    expect(operatorApi.approvePendingAction).toHaveBeenCalledWith(
+      "approval-2",
+      "allowed from the activity page",
+      "session",
+    );
+  });
+});
+
+describe("ActivityPage session summaries", () => {
+  let component: MountedComponent | undefined;
+  let stylesheet: HTMLStyleElement | undefined;
+
+  beforeEach(() => vi.clearAllMocks());
+  afterEach(() => {
+    if (component) unmount(component);
+    component = undefined;
+    stylesheet?.remove();
+    stylesheet = undefined;
+    document.body.replaceChildren();
+  });
+
+  it.each([
+    ["**Amber Cabinet** - **Size:** `120 × 60 cm`", "Amber Cabinet - Size: 120 × 60 cm"],
+    ["## Ingredients\n\n| Name | ID |\n| --- | --- |\n| Lentils | 42 |", "Ingredients Name ID Lentils 42"],
+    ["[Open child](swage://session/child-id)", "Open child"],
+  ])("renders the session's latest message as plain text: %s", async (source, expected) => {
+    const overview = makeOverview();
+    overview.sessions[0].message_preview = source;
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValueOnce(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const row = rowLinkingTo("/conversations/conv-1");
+    expect(row.querySelector(".row-title")?.textContent).toBe(expected);
+    expect(row.querySelector(".row-meta")?.textContent).toContain("default");
+  });
+
+  it("keeps a long session summary to one line", async () => {
+    const overview = makeOverview();
+    overview.sessions[0].message_preview = Array.from({ length: 300 }, (_, i) => `Line ${i}: **${"Amber".repeat(50)}**`).join("\n");
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValueOnce(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    // Vitest does not install Svelte's component CSS. Install the compiled
+    // stylesheet under the scope class the mounted title carries, so the
+    // assertions read styles applied to its real DOM.
+    const summary = document.querySelector<HTMLElement>("a.row-title")!;
+    const scope = Array.from(summary.classList).find((name) => name.startsWith("svelte-"));
+    expect(scope).toBeDefined();
+    const { css } = compile(activityPageSource, { filename: "ActivityPage.svelte" });
+    stylesheet = document.createElement("style");
+    stylesheet.textContent = (css?.code ?? "").replace(/svelte-[a-z0-9]+/g, scope!);
+    document.head.append(stylesheet);
+
+    const style = getComputedStyle(summary);
+    expect(style.display).toBe("block");
+    expect(style.overflow).toBe("hidden");
+    expect(style.whiteSpace).toBe("nowrap");
+    expect(style.getPropertyValue("text-overflow")).toBe("ellipsis");
+  });
+});

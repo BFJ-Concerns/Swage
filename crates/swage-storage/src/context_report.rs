@@ -10,20 +10,32 @@ use swage_protocol::client::{
 /// enum discriminants and measured metadata belong to the report itself.
 /// Opaque documents and free text can contain supplied values.
 pub fn mask_context_report(report: &mut AssemblyReport, secrets: &[String]) {
+    mask_context_report_changed(report, secrets);
+}
+
+/// [`mask_context_report`], returning whether any field changed.
+pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: &[String]) -> bool {
     if secrets.is_empty() {
-        return;
+        return false;
     }
+    let changed = std::cell::Cell::new(false);
     let text = |text: &mut String| {
-        mask_record_text(text, secrets);
+        if mask_record_text(text, secrets) {
+            changed.set(true);
+        }
     };
-    let optional = |value: &mut Option<String>| value.iter_mut().for_each(text);
+    let optional = |value: &mut Option<String>| value.iter_mut().for_each(&text);
     let document = |value: &mut Value| {
-        mask_json_strings(value, secrets);
+        if mask_json_strings(value, secrets) {
+            changed.set(true);
+        }
     };
 
     text(&mut report.assembly_name);
-    mask_elements(&mut report.elements, secrets);
-    report.warnings.iter_mut().for_each(text);
+    if mask_elements(&mut report.elements, secrets) {
+        changed.set(true);
+    }
+    report.warnings.iter_mut().for_each(&text);
     for error in &mut report.errors {
         text(&mut error.assembly_name);
         text(&mut error.error_kind);
@@ -44,19 +56,19 @@ pub fn mask_context_report(report: &mut AssemblyReport, secrets: &[String]) {
             text(&mut call.model);
             optional(&mut call.report);
             optional(&mut call.failure_reason);
-            call.request.iter_mut().for_each(document);
+            call.request.iter_mut().for_each(&document);
             optional(&mut call.response);
             optional(&mut call.provider_stop_reason);
         }
         if let Some(diagnosis) = &mut record.diagnosis {
             text(&mut diagnosis.signal);
-            diagnosis.walls.iter_mut().for_each(text);
+            diagnosis.walls.iter_mut().for_each(&text);
             optional(&mut diagnosis.synthesis);
         }
     }
     if let Some(permissions) = &mut report.effective_tool_permissions {
-        permissions.allow.iter_mut().for_each(text);
-        permissions.deny.iter_mut().for_each(text);
+        permissions.allow.iter_mut().for_each(&text);
+        permissions.deny.iter_mut().for_each(&text);
         for approval in &mut permissions.require_approval {
             text(match approval {
                 RequireApprovalEntry::Simple(name) => name,
@@ -66,8 +78,10 @@ pub fn mask_context_report(report: &mut AssemblyReport, secrets: &[String]) {
     }
     if let Some(scope) = &mut report.tool_scope {
         let mut path = scope.effective_root.to_string_lossy().into_owned();
-        text(&mut path);
-        scope.effective_root = path.into();
+        if mask_record_text(&mut path, secrets) {
+            scope.effective_root = path.into();
+            changed.set(true);
+        }
     }
     if let Some(graph) = &mut report.turn_graph {
         let filler = |filler: &mut StepFiller| {
@@ -99,7 +113,7 @@ pub fn mask_context_report(report: &mut AssemblyReport, secrets: &[String]) {
         {
             text(&mut hook.plugin);
         }
-        graph.branches.iter_mut().for_each(text);
+        graph.branches.iter_mut().for_each(&text);
     }
     for attempt in &mut report.provider_attempts {
         text(&mut attempt.id);
@@ -110,7 +124,7 @@ pub fn mask_context_report(report: &mut AssemblyReport, secrets: &[String]) {
         if let Some(destination) = &mut attempt.destination {
             text(&mut destination.url);
         }
-        attempt.request.iter_mut().for_each(document);
+        attempt.request.iter_mut().for_each(&document);
         optional(&mut attempt.error);
     }
     if let Some(visible) = &mut report.provider_visible {
@@ -143,26 +157,29 @@ pub fn mask_context_report(report: &mut AssemblyReport, secrets: &[String]) {
         }
         for reasoning in &mut visible.reasoning {
             text(&mut reasoning.content);
-            reasoning.details.iter_mut().for_each(document);
+            reasoning.details.iter_mut().for_each(&document);
         }
     }
+    changed.get()
 }
 
-fn mask_elements(elements: &mut [ElementReport], secrets: &[String]) {
+fn mask_elements(elements: &mut [ElementReport], secrets: &[String]) -> bool {
+    let mut changed = false;
     for element in elements {
         for field in [&mut element.name, &mut element.source] {
-            mask_record_text(field, secrets);
+            changed |= mask_record_text(field, secrets);
         }
         for text in [&mut element.preview, &mut element.full_text]
             .into_iter()
             .flatten()
         {
-            mask_record_text(text, secrets);
+            changed |= mask_record_text(text, secrets);
         }
         if let Some(nested) = &mut element.named_assembly {
-            mask_record_text(&mut nested.assembly_name, secrets);
-            mask_record_text(&mut nested.resolved_level, secrets);
-            mask_elements(&mut nested.child_elements, secrets);
+            changed |= mask_record_text(&mut nested.assembly_name, secrets);
+            changed |= mask_record_text(&mut nested.resolved_level, secrets);
+            changed |= mask_elements(&mut nested.child_elements, secrets);
         }
     }
+    changed
 }

@@ -16,6 +16,7 @@ import messageDisplaySource from "../components/MessageDisplay.svelte?raw";
 import { renderedStyles } from "./rendered-styles";
 import { createConversationStore } from "../stores/conversations";
 import * as conversationApi from "../api/conversations";
+import * as pluginApi from "../api/plugins";
 import SurfacesPane from "../components/SurfacesPane.svelte";
 import surfacesPaneSource from "../components/SurfacesPane.svelte?raw";
 import type { SurfacesStore } from "../stores/surfaces";
@@ -26,6 +27,7 @@ type MountedComponent = ReturnType<typeof mount>;
 
 const SURFACE_ID = "11111111-1111-4111-8111-111111111111";
 const SESSION_ID = "33333333-3333-4333-8333-333333333333";
+const MODULE_EDITOR = 'article textarea[aria-label="Module source, in Markdown"]';
 
 function module(id: string, source: string, position: number): SurfaceModuleView {
   return {
@@ -68,7 +70,7 @@ function fakeStore(initial: SurfaceResponse) {
     loadSurfaces: vi.fn(async () => {}),
     openSurface: vi.fn(async () => {}),
     closeSurface: vi.fn(),
-    createSurface: vi.fn(async () => null),
+    createSurface: vi.fn(async (): Promise<SurfaceResponse | null> => null),
     refreshLibrary: vi.fn(async () => {}),
     saveToLibrary: vi.fn(async () => {}),
     writeModule: vi.fn(async (): Promise<SurfaceModuleView | null> => null),
@@ -98,6 +100,17 @@ async function settled(): Promise<void> {
   flushSync();
 }
 
+function tableStyles(componentCss = ""): HTMLStyleElement {
+  const style = renderedStyles(componentCss);
+  // The rule and border tokens themselves refer to colour tokens.
+  const theme = getComputedStyle(document.documentElement);
+  style.textContent = style.textContent!.replace(
+    /var\((--rule-faint|--rule-soft)\)/g,
+    (original, token) => theme.getPropertyValue(token).trim() || original,
+  );
+  return style;
+}
+
 describe("SurfacesPane module controls", () => {
   let component: MountedComponent | undefined;
 
@@ -105,6 +118,67 @@ describe("SurfacesPane module controls", () => {
     if (component) unmount(component);
     component = undefined;
     document.body.innerHTML = "";
+  });
+
+  it("opens the library and hides the surfaces pane from the header", () => {
+    const onOpenLibrary = vi.fn();
+    const onClose = vi.fn();
+    component = mount(SurfacesPane, {
+      target: document.body,
+      props: { store: fakeStore(surface([])), sessionId: SESSION_ID, onOpenLibrary, onClose },
+    });
+    flushSync();
+
+    button("Library").click();
+    expect(onOpenLibrary).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+
+    button("Hide surfaces").click();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onOpenLibrary).toHaveBeenCalledOnce();
+  });
+
+  it("opens and cancels the new surface form, then creates a named surface", async () => {
+    const store = fakeStore(surface([]));
+    const created = { ...surface([]), id: "new-surface", title: "Boreal plan" };
+    store.createSurface.mockResolvedValueOnce(created);
+    const onOpenSurface = vi.fn();
+    component = mount(SurfacesPane, {
+      target: document.body,
+      props: { store, sessionId: SESSION_ID, onOpenSurface },
+    });
+    flushSync();
+
+    const newSurface = button("New");
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="New surface"]');
+    expect(newSurface.getAttribute("aria-expanded")).toBe("false");
+    expect(form()).toBeNull();
+
+    newSurface.click();
+    flushSync();
+    expect(newSurface.getAttribute("aria-expanded")).toBe("true");
+    expect(button("Create", form()!).disabled).toBe(true);
+
+    button("Cancel", form()!).click();
+    flushSync();
+    expect(form()).toBeNull();
+    expect(newSurface.getAttribute("aria-expanded")).toBe("false");
+    expect(store.createSurface).not.toHaveBeenCalled();
+
+    newSurface.click();
+    flushSync();
+    const title = form()!.querySelector<HTMLInputElement>("label input")!;
+    expect(title.labels?.[0]?.textContent?.trim()).toBe("New surface title");
+    title.value = "  Boreal plan  ";
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    button("Create", form()!).click();
+    await settled();
+
+    expect(store.createSurface).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "Boreal plan", undefined);
+    expect(onOpenSurface).toHaveBeenCalledExactlyOnceWith(created.id);
+    expect(newSurface.getAttribute("aria-expanded")).toBe("false");
+    expect(form()).toBeNull();
   });
 
   it("names the schedule and run that delivered a module, and says nothing on one written by hand", async () => {
@@ -124,12 +198,17 @@ describe("SurfacesPane module controls", () => {
     });
     flushSync();
 
-    const lines = Array.from(document.querySelectorAll(".module-delivery"));
-    expect(lines).toHaveLength(1);
-    const text = lines[0].textContent!.replace(/\s+/g, " ").trim();
-    expect(text).toContain("Delivered by schedule 22222222, run 44444444 at");
-    expect(lines[0].querySelector("time")?.getAttribute("datetime")).toBe("2026-10-04T10:05:00Z");
-    expect(document.querySelectorAll(".module")[1].querySelector(".module-delivery")).toBeNull();
+    const [deliveredArticle, manualArticle] = document.querySelectorAll("article");
+    const times = document.querySelectorAll<HTMLTimeElement>("article time");
+    expect(times).toHaveLength(1);
+    const [time] = times;
+    expect(deliveredArticle.contains(time)).toBe(true);
+    expect(time.dateTime).toBe("2026-10-04T10:05:00Z");
+    expect(time.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toBe(
+      `Written by schedule 22222222, run 44444444, ${new Date(time.dateTime).toLocaleString()}`,
+    );
+    expect(manualArticle.querySelector("time")).toBeNull();
+    expect(manualArticle.textContent).not.toContain("Written by schedule");
   });
 
   it("offers move and delete on every module, and calls the store with the module's place", async () => {
@@ -140,7 +219,7 @@ describe("SurfacesPane module controls", () => {
     });
     flushSync();
 
-    const articles = document.querySelectorAll("article.module");
+    const articles = document.querySelectorAll("article");
     expect(articles).toHaveLength(2);
     expect(button("Move module up", articles[0]).disabled).toBe(true);
     expect(button("Move module down", articles[1]).disabled).toBe(true);
@@ -170,7 +249,7 @@ describe("SurfacesPane module controls", () => {
     ));
     expect.soft(links).toHaveLength(7);
     for (const index of modules.keys()) {
-      const article = document.querySelectorAll("article.module")[index];
+      const article = document.querySelectorAll("article")[index];
       const link = links[index];
       expect.soft(link?.textContent ?? "").toContain(`Harbour ${index + 1}`);
       expect.soft(link?.getAttribute("href")).toBe(`#${article.id || "missing-target"}`);
@@ -188,7 +267,7 @@ describe("SurfacesPane module controls", () => {
     expect.soft(reordered[1]?.textContent ?? "").toContain("Harbour 1");
   });
 
-  it("offers move and delete on every module, and calls the store with the module's place", async () => {
+  it("moves the second module up and deletes the first by its own ID", async () => {
     const store = fakeStore(surface([module("m-1", "# First", 0), module("m-2", "# Second", 1)]));
     component = mount(SurfacesPane, {
       target: document.body,
@@ -196,18 +275,17 @@ describe("SurfacesPane module controls", () => {
     });
     flushSync();
 
-    const articles = document.querySelectorAll("article.module");
+    const articles = document.querySelectorAll("article");
     expect(articles).toHaveLength(2);
-    expect(button("Move module up", articles[0]).disabled).toBe(true);
-    expect(button("Move module down", articles[1]).disabled).toBe(true);
+    expect(button("Move module up", articles[1]).disabled).toBe(false);
 
-    button("Move module down", articles[0]).click();
+    button("Move module up", articles[1]).click();
     await settled();
-    expect(store.moveModule).toHaveBeenCalledWith(SURFACE_ID, "m-1", 1);
+    expect(store.moveModule).toHaveBeenCalledWith(SURFACE_ID, "m-2", 0);
 
-    button("Delete module", articles[1]).click();
+    button("Delete module", articles[0]).click();
     await settled();
-    expect(store.deleteModule).toHaveBeenCalledWith(SURFACE_ID, "m-2");
+    expect(store.deleteModule).toHaveBeenCalledWith(SURFACE_ID, "m-1");
   });
 
   it("keeps a draft whose module was removed meanwhile, as a new module or discarded", async () => {
@@ -228,7 +306,7 @@ describe("SurfacesPane module controls", () => {
 
     button("Edit").click();
     flushSync();
-    const textarea = document.querySelector("article.module textarea") as HTMLTextAreaElement;
+    const textarea = document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)!;
     textarea.value = "# Mine, edited";
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();
@@ -260,7 +338,7 @@ describe("SurfacesPane module controls", () => {
     await settled();
 
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("no module m-1 on surface");
-    expect(document.querySelector("article.module textarea")).toBeNull();
+    expect(document.querySelector("article textarea")).toBeNull();
     expect(store.openSurface).toHaveBeenCalledWith(SURFACE_ID);
 
     store.deleteModule.mockRejectedValueOnce(new Error("surface belongs to another session"));
@@ -283,7 +361,7 @@ describe("SurfacesPane module controls", () => {
 
     button("Edit").click();
     flushSync();
-    const textarea = document.querySelector("article.module textarea") as HTMLTextAreaElement;
+    const textarea = document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)!;
     textarea.value = "# Mine, edited";
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();
@@ -294,9 +372,9 @@ describe("SurfacesPane module controls", () => {
     const notice = document.querySelector('[role="alert"]');
     expect(notice?.textContent).toContain("changed while you were editing");
     expect(notice?.textContent).toContain("The agent's, meanwhile");
-    expect(document.querySelector("article.module textarea")).not.toBeNull();
+    expect(document.querySelector(MODULE_EDITOR)).not.toBeNull();
     expect(
-      Array.from(document.querySelectorAll("article.module button")).some(
+      Array.from(document.querySelectorAll("article button")).some(
         (candidate) => candidate.textContent?.trim() === "Save",
       ),
     ).toBe(false);
@@ -304,7 +382,7 @@ describe("SurfacesPane module controls", () => {
     button("Replace it with my edit").click();
     await settled();
     expect(store.writeModule).toHaveBeenLastCalledWith(SURFACE_ID, "m-1", "# Mine, edited", 4);
-    expect(document.querySelector("article.module textarea")).toBeNull();
+    expect(document.querySelector("article textarea")).toBeNull();
   });
 
   it("updates conversation and surface cells through one shared table rule", async () => {
@@ -316,6 +394,7 @@ describe("SurfacesPane module controls", () => {
       messages: [{ role: "assistant", content: source, timestamp: "2026-10-20T12:00:00Z", turn_state: "completed" }],
     });
     vi.spyOn(conversationApi, "listBranches").mockResolvedValue([]);
+    vi.spyOn(pluginApi, "listReplyControls").mockResolvedValue([]);
     onTestFinished(() => { vi.restoreAllMocks(); });
     await conversations.selectConversation(SESSION_ID);
     const conversation = mount(MessageDisplay, { target: document.body, props: { store: conversations } });
@@ -325,36 +404,34 @@ describe("SurfacesPane module controls", () => {
       props: { store: fakeStore(surface([module("m-1", source, 0)])), sessionId: SESSION_ID },
     });
     flushSync();
-    const styles: HTMLStyleElement[] = [];
-    onTestFinished(() => styles.forEach((style) => style.remove()));
-    for (const [source, root, filename] of [
+    const componentStyles = [
       [messageDisplaySource, ".message-display", "MessageDisplay.svelte"],
       [surfacesPaneSource, ".module-content", "SurfacesPane.svelte"],
-    ]) {
+    ].map(([source, root, filename]) => {
       const scope = [...document.querySelector(root)!.classList].find((name) => name.startsWith("svelte-")) ?? "svelte-unstyled";
       const { css } = compile(source, { filename, css: "external", cssHash: () => scope });
-      const style = renderedStyles(css!.code);
-      styles.push(style);
-    }
-    const shared = renderedStyles();
-    styles.push(shared);
-    const cells = [".assistant-content", ".module-content"].flatMap((root) =>
-      [...document.querySelectorAll(`${root} th, ${root} td`)],
-    );
-    expect(cells).toHaveLength(8);
+      return css!.code;
+    });
+    const shared = tableStyles(componentStyles.join("\n"));
+    onTestFinished(() => shared.remove());
+    const conversationCells = document.querySelectorAll(".message-display table :is(th, td)");
+    const surfaceCells = document.querySelectorAll('section[aria-label="Surface"] table :is(th, td)');
+    expect(conversationCells).toHaveLength(4);
+    expect(surfaceCells).toHaveLength(4);
+    const cells = [...conversationCells, ...surfaceCells];
     for (const cell of cells) {
-      expect(getComputedStyle(cell).borderLeftStyle).toBe("solid");
-      expect(getComputedStyle(cell).borderLeftWidth).toBe("1px");
+      expect(getComputedStyle(cell).borderBottomStyle).toBe("solid");
+      expect(getComputedStyle(cell).borderBottomWidth).toBe("1px");
     }
     // Change the production stylesheet's shared cell rule, never a rule
     // supplied by this test. Independently owned rules will not follow it.
     for (const rule of shared.sheet!.cssRules) {
-      if (rule instanceof CSSStyleRule && rule.selectorText.includes(".riso-tables td")) {
+      if (rule instanceof CSSStyleRule && rule.selectorText.includes(".prose-tables td")) {
         rule.style.setProperty("padding", "17px");
       }
     }
     shared.textContent = [...shared.sheet!.cssRules].map((rule) => rule.cssText).join("\n");
-    for (const cell of cells) expect(getComputedStyle(cell).paddingLeft).toBe("17px");
+    for (const cell of cells) expect(getComputedStyle(cell).paddingRight).toBe("17px");
   });
 
   it("renders document tables as padded, separated cells", () => {
@@ -366,30 +443,27 @@ describe("SurfacesPane module controls", () => {
     });
     flushSync();
 
-    const content = document.querySelector("article.module .module-content");
-    const table = content?.querySelector("table");
+    const content = document.querySelector("article .module-content");
+    const table = document.querySelector("article table");
     expect(table).not.toBeNull();
     expect(Array.from(table!.querySelectorAll("th")).map((cell) => cell.textContent)).toEqual([
       "Name", "Shift", "Cost", "Status",
     ]);
 
-    // Vitest does not load component styles, so apply the pane's own
-    // stylesheet under the scope class the mounted pane carries (Svelte adds
-    // none to an element no rule targets, leaving the cells unstyled).
+    // Apply the shared rules and the pane's scoped stylesheet, as the
+    // application does. Vitest does not apply either of them by default.
     const scope = Array.from(content!.classList).find((name) => name.startsWith("svelte-")) ??
       "svelte-unstyled";
     const { css } = compile(surfacesPaneSource, { filename: "SurfacesPane.svelte", css: "external", cssHash: () => scope });
-    const style = renderedStyles(css?.code ?? "");
+    const style = tableStyles(css?.code ?? "");
     try {
       for (const cell of table!.querySelectorAll("th, td")) {
         const computed = getComputedStyle(cell);
-        expect(computed.borderLeftStyle).toBe("solid");
-        expect(computed.borderLeftWidth).toBe("1px");
-        expect(computed.borderTopStyle).toBe("solid");
-        expect(computed.borderTopWidth).toBe("1px");
-        // Beyond the browser default's 1px, which lets cell texts touch.
-        expect(parseFloat(computed.paddingLeft)).toBeGreaterThanOrEqual(4);
-        expect(parseFloat(computed.paddingRight)).toBeGreaterThanOrEqual(4);
+        expect(computed.borderBottomStyle).toBe("solid");
+        expect(computed.borderBottomWidth).toBe("1px");
+        expect(computed.paddingRight).toBe("0.75rem");
+        expect(computed.paddingTop).toBe("0.4rem");
+        expect(computed.paddingBottom).toBe("0.4rem");
       }
     } finally {
       style.remove();
@@ -408,23 +482,30 @@ describe("surface workspace corrections", () => {
   it("keeps visible save labels and reviewable values with a preservation statement", async () => {
     show(fakeStore(surface([])));
     button("Save to library").click(); await settled();
-    for (const name of ["Library name", "Library description", "Library tags"]) {
-      const field = document.querySelector(`[aria-label="${name}"]`) as HTMLInputElement;
-      expect(field?.labels?.length, name).toBeGreaterThan(0);
-      expect(field.labels![0].textContent).toContain(name);
+    const form = document.querySelector('form[aria-label="Save to the library"]')!;
+    for (const [name, label, value] of [
+      ["Library name", "Name", "Planning"],
+      ["Library description", "Description", ""],
+      ["Library tags", "Tags, separated by commas", ""],
+    ]) {
+      const field = form.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${name}"]`);
+      expect(field?.labels?.[0]?.textContent?.trim(), name).toBe(label);
+      expect(field?.value, name).toBe(value);
     }
-    expect(document.querySelector('[aria-label="Library description"]')?.tagName).toBe("TEXTAREA");
+    expect(form.querySelector('[aria-label="Library description"]')).toBeInstanceOf(HTMLTextAreaElement);
     expect(document.body.textContent).toContain("Notes stay with this session");
   });
   it("explains that a repeated name creates a separate library entry", async () => {
     const store = fakeStore(surface([]));
     Object.assign(store, { library: [{ id: "saved", name: "Planning", description: "Plan", tags: [], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
     show(store); button("Save to library").click(); await settled();
-    const description = document.querySelector('[aria-label="Library description"]') as HTMLInputElement;
+    const description = document.querySelector<HTMLTextAreaElement>('[aria-label="Library description"]')!;
     description.value = "A plan"; description.dispatchEvent(new Event("input", { bubbles: true }));
     await settled(); button("Save").click(); await settled();
-    expect(store.saveToLibrary).toHaveBeenCalled();
-    expect(document.body.textContent).toContain("separate entry");
+    expect(store.saveToLibrary).toHaveBeenCalledWith(SURFACE_ID, "Planning", "A plan", []);
+    expect(document.querySelector('[role="status"]')?.textContent).toBe(
+      "Saved to the library as a second entry named “Planning”. The earlier one is unchanged.",
+    );
   });
   it("explains shape-only seeding but does not label a populated copy as empty", async () => {
     const store = fakeStore(Object.assign(surface([]), { shape_only: true, seeded_from_name: "Atlas" }));
@@ -437,7 +518,11 @@ describe("surface workspace corrections", () => {
   it("renames from the header through the store", async () => {
     const renameSurface = vi.fn(async () => {});
     const store = Object.assign(fakeStore(surface([])), { renameSurface });
-    show(store); expect(document.body.textContent).toContain("Rename surface"); button("Rename surface").click(); await settled();
+    show(store);
+    const renameButton = button("Rename surface");
+    expect(renameButton.textContent?.trim()).toBe("Rename");
+    renameButton.click();
+    await settled();
     const title = document.querySelector('[aria-label="Surface title"]') as HTMLInputElement;
     title.value = "Boreal plan"; title.dispatchEvent(new Event("input", { bubbles: true }));
     await settled(); button("Save title").click(); await settled();
@@ -478,12 +563,12 @@ describe("surface workspace corrections", () => {
     show(store);
     button("Add note").click();
     await settled();
-    const note = document.querySelector('input[placeholder="Note on this module"]') as HTMLInputElement;
+    const note = document.querySelector('input[aria-label="Note on this module"]') as HTMLInputElement;
     note.value = "Unsaved note";
     note.dispatchEvent(new Event("input", { bubbles: true }));
     button("Edit", document.querySelector(".module-actions")!).click();
     await settled();
-    const editor = document.querySelector("article.module textarea") as HTMLTextAreaElement;
+    const editor = document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)!;
     editor.value = "# Unsaved module edit";
     editor.dispatchEvent(new Event("input", { bubbles: true }));
     await settled();
@@ -501,8 +586,8 @@ describe("surface workspace corrections", () => {
 
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(failure.message);
     expect(store.openSurface).toHaveBeenCalledWith(SURFACE_ID);
-    expect.soft(document.querySelector<HTMLTextAreaElement>("article.module textarea")?.value, "module draft").toBe("# Unsaved module edit");
-    expect.soft(document.querySelector<HTMLInputElement>('input[placeholder="Note on this module"]')?.value, "note draft").toBe("Unsaved note");
+    expect.soft(document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)?.value, "module draft").toBe("# Unsaved module edit");
+    expect.soft(document.querySelector<HTMLInputElement>('input[aria-label="Note on this module"]')?.value, "note draft").toBe("Unsaved note");
     expect(store.writeModule).not.toHaveBeenCalled();
     expect(store.annotate).not.toHaveBeenCalled();
   });
@@ -514,7 +599,7 @@ describe("surface workspace corrections", () => {
     store.openSurface.mockImplementationOnce(async () => { store.setActive({ ...initial }); });
     show(store);
     button("Add note").click(); await settled();
-    const note = document.querySelector<HTMLInputElement>('input[placeholder="Note on this module"]')!;
+    const note = document.querySelector<HTMLInputElement>('input[aria-label="Note on this module"]')!;
     note.value = "Unsaved checklist note";
     note.dispatchEvent(new Event("input", { bubbles: true }));
     await settled();
@@ -523,7 +608,7 @@ describe("surface workspace corrections", () => {
     expect(store.writeModule).toHaveBeenCalledWith(SURFACE_ID, "m", "- [x] Draft approved by Maya", 0);
     expect(store.openSurface).toHaveBeenCalledWith(SURFACE_ID);
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("Checklist save unavailable");
-    expect(document.querySelector<HTMLInputElement>('input[placeholder="Note on this module"]')?.value, "open note draft").toBe("Unsaved checklist note");
+    expect(document.querySelector<HTMLInputElement>('input[aria-label="Note on this module"]')?.value, "open note draft").toBe("Unsaved checklist note");
   });
 
   it.each(["rename", "resolution"] as const)("clears the failure notice after a successful %s retry", async (operation) => {
@@ -604,12 +689,14 @@ it("distinguishes identical library cards by their recorded save times", () => {
   const component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
   flushSync();
   try {
-    const cards = Array.from(document.querySelectorAll(".entry"));
+    const cards = Array.from(document.querySelectorAll('section[aria-label="Surface library"] li'));
     expect(cards).toHaveLength(times.length);
     cards.forEach((card, index) => {
       const savedAt = card.querySelector("time");
       expect(savedAt?.dateTime, `save time on card ${index}`).toBe(times[index]);
-      expect(savedAt?.textContent).toContain(times[index]);
+      expect(savedAt?.textContent).toBe(
+        new Date(times[index]).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }),
+      );
     });
   }
   finally { unmount(component); document.body.innerHTML = ""; }

@@ -64,7 +64,7 @@ use std::time::{Duration, Instant};
 use swage_config::HierarchyLevel;
 use swage_config::model::ContextConfig;
 use swage_core::{ChatMessage, Role, incomplete_tool_round};
-use swage_isolate::{IsolateLimits, Program};
+use swage_isolate::{IsolateLimits, Program, on_engine_thread};
 
 use crate::assembly::{
     default_assembly_carries, default_assembly_with_variables, safe_metadata_preview,
@@ -578,20 +578,6 @@ fn run_script(
     variables: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Result<ScriptOutcome, String> {
-    // The isolate cages the engine (no `Date` or `Math.random`, so wall-clock
-    // time and randomness are constructively absent) and bounds
-    // the script: `timeout` is the fail-open boundary a runaway script hits,
-    // terminated so the default assembly can serve.
-    let mut program = Program::new(
-        IsolateLimits {
-            heap_bytes: MEMORY_LIMIT_BYTES,
-            continuous_execution: timeout,
-        },
-        None,
-        None,
-    )
-    .map_err(|error| error.to_string())?;
-
     // Taken once: the projection the script reads and the messages a
     // supplied message resolves back to are the same.
     let contents: Vec<Vec<ChatMessage>> =
@@ -622,23 +608,35 @@ fn run_script(
     )
     .map_err(|error| error.to_string())?;
     let variables_json = serde_json::to_string(variables).map_err(|error| error.to_string())?;
-    program
-        .set_global_json("elements", &elements_json)
-        .map_err(|error| error.to_string())?;
-    program
-        .set_global_json("__variables", &variables_json)
-        .map_err(|error| error.to_string())?;
-
     // Compile the source as a function body in the global scope. Passing it
     // as a string keeps its syntax separate from the host's runner and keeps
     // the runner and its bookkeeping out of the script's scope.
     let body = serde_json::to_string(source).map_err(|error| error.to_string())?;
-    let bookkeeping_json = program
-        .execute_for_string(
+
+    // A turn composes its context deep inside its own futures, so the script
+    // runs on a thread of its own, where the engine has its whole stack.
+    let bookkeeping_json = on_engine_thread(|| {
+        // The isolate cages the engine (no `Date` or `Math.random`, so
+        // wall-clock time and randomness are constructively absent) and
+        // bounds the script: `timeout` is the fail-open boundary a runaway
+        // script hits, terminated so the default assembly can serve.
+        let mut program = Program::new(
+            IsolateLimits {
+                heap_bytes: MEMORY_LIMIT_BYTES,
+                continuous_execution: timeout,
+            },
+            None,
+            None,
+        )?;
+        program.set_global_json("elements", &elements_json)?;
+        program.set_global_json("__variables", &variables_json)?;
+        program.execute_for_string(
             "swage:assembly",
             format!("({HOST_PRELUDE})(Function({body}))"),
         )
-        .map_err(|error| error.to_string())?;
+    })
+    .and_then(|ran| ran)
+    .map_err(|error| error.to_string())?;
     let ScriptBookkeeping {
         output,
         added,
@@ -801,6 +799,34 @@ mod tests {
             Duration::from_secs(5),
         )
         .map(|outcome| outcome.messages)
+    }
+
+    /// The engine counts the stack it may use down from the top of the
+    /// thread it is entered on, and a turn composes its context deep inside
+    /// its own futures. So a script runs however much of its caller's stack
+    /// is already in use — here, more than the engine's whole allowance.
+    #[test]
+    #[expect(
+        clippy::large_stack_arrays,
+        reason = "the caller's stack has to be in use for the test to mean anything"
+    )]
+    fn a_script_runs_however_deep_its_caller_stands() {
+        const HELD: usize = 1536 * 1024;
+        let messages = std::thread::Builder::new()
+            .stack_size(HELD + 4 * 1024 * 1024)
+            .spawn(|| {
+                let mut held = [0u8; HELD];
+                std::hint::black_box(&mut held);
+                let messages = run("add(elements[0]);");
+                std::hint::black_box(&mut held);
+                messages
+            })
+            .expect("a thread with room for the held stack")
+            .join()
+            .expect("the script's caller")
+            .expect("the script");
+
+        assert_eq!(messages[0].text_content(), "operator instructions");
     }
 
     #[test]

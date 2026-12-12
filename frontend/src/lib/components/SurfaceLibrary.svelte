@@ -12,6 +12,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { deleteLibraryEntry } from "../api/surfaces";
+  import { momentWords } from "../schedule-words";
+  import Icon from "./Icon.svelte";
   import type { SurfacesStore } from "../stores/surfaces";
   import type { Topic } from "../types";
 
@@ -29,8 +31,8 @@
   let { store, sessionId, topics = [], onClose, onSurfaceAdded }: Props = $props();
 
   function originName(topicId: string | undefined): string {
-    if (!topicId) return "General";
-    return topics.find((topic) => topic.id === topicId)?.name ?? "Another topic";
+    if (!topicId) return "a session without a topic";
+    return topics.find((topic) => topic.id === topicId)?.name ?? "another topic";
   }
 
   let filter = $state("");
@@ -61,7 +63,7 @@
       const surface = await store.createSurface(sessionId, name, entryId);
       if (surface) onSurfaceAdded?.(surface.id);
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to add the surface.";
+      error = err instanceof Error ? err.message : "The surface could not be added to the session.";
     } finally {
       busyEntryId = null;
     }
@@ -74,7 +76,7 @@
       await deleteLibraryEntry(entryId);
       await store.refreshLibrary();
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to remove the entry.";
+      error = err instanceof Error ? err.message : "The surface could not be removed from the library.";
     } finally {
       busyEntryId = null;
       pendingRemove = null;
@@ -82,72 +84,77 @@
   }
 </script>
 
-<section class="surface-library" aria-label="Surface library">
-  <header class="head">
+<section class="page-column surface-library" aria-label="Surface library">
+  <header class="page-head">
     <div>
-      <p class="eyebrow">Shared library</p>
-      <h1 class="title">Surfaces to reuse</h1>
-      <p class="lede">
-        Saved surfaces, described by what they do and when to use them. Adding one gives this session its own copy; the entry stays as it was.
+      <h1>Surface library</h1>
+      <p>
+        Surfaces saved to use again. Adding one gives a session its own copy to change; the saved one stays as it was.
       </p>
     </div>
     {#if onClose}
-      <button type="button" class="close" onclick={onClose} aria-label="Close library">×</button>
+      <button type="button" class="btn quiet" onclick={onClose} aria-label="Close library">
+        <Icon name="back" /><span>Back to the session</span>
+      </button>
     {/if}
   </header>
 
   <div class="tools">
     <input
       type="search"
+      class="input"
       aria-label="Filter the library"
-      placeholder="Filter by name, description or tag"
+      placeholder="Find by name, description or tag"
       bind:value={filter}
     />
     {#if !sessionId}
-      <p class="note">Open or start a session to add a surface from here.</p>
+      <p class="note">Open a session to add one of these to it.</p>
     {/if}
   </div>
 
   {#if error}
-    <p class="error" role="alert">{error}</p>
+    <p class="notice error" role="alert"><span>{error}</span></p>
   {/if}
 
   {#if store.library.length === 0}
-    <p class="empty">Nothing is saved yet. Save a surface from a session to see it here.</p>
+    <div class="empty">
+      <p class="empty-title">Nothing is saved yet</p>
+      <p>In a session, open a surface and save it to the library. It is then listed here for every session to use.</p>
+    </div>
   {:else if entries.length === 0}
-    <p class="empty">No entry matches the filter.</p>
+    <p class="empty">Nothing in the library matches “{filter.trim()}”.</p>
   {:else}
-    <ul class="entries">
+    <ul class="ruled-list entries">
       {#each entries as entry (entry.id)}
         <li class="entry">
           <div class="entry-text">
             <strong class="entry-name">{entry.name}</strong>
-            <time datetime={entry.updated_at}>Saved {entry.updated_at}</time>
-            <span class="entry-description">{entry.description}</span>
-            {#if entry.tags.length > 0}
-              <span class="entry-tags">
-                {#each entry.tags as tag (tag)}
-                  <span class="tag">{tag}</span>
-                {/each}
-              </span>
-            {/if}
-            <span class="entry-origin">Saved from {entry.origin_topic_deleted ? "a deleted topic" : originName(entry.origin_topic_id ?? undefined)}</span>
+            {#if entry.description}<span class="entry-description">{entry.description}</span>{/if}
+            <span class="entry-meta">
+              <span class="entry-origin">Saved from {entry.origin_topic_deleted ? "a topic since deleted" : originName(entry.origin_topic_id ?? undefined)}</span>
+              <time datetime={entry.updated_at}>{momentWords(entry.updated_at)}</time>
+              {#each entry.tags as tag (tag)}
+                <span class="tag">{tag}</span>
+              {/each}
+            </span>
           </div>
           <div class="entry-actions">
-            {#if sessionId}
-              <button
-                type="button"
-                disabled={busyEntryId === entry.id}
-                onclick={() => void addToSession(entry.id, entry.name)}
-              >
-                Add to session
-              </button>
-            {/if}
             {#if pendingRemove === entry.id}
-              <button type="button" class="danger" disabled={busyEntryId === entry.id} onclick={() => void remove(entry.id)}>Remove</button>
-              <button type="button" onclick={() => (pendingRemove = null)}>Keep</button>
+              <span class="confirm">Remove it from the library? Copies in sessions are kept.</span>
+              <button type="button" class="btn small danger" disabled={busyEntryId === entry.id} onclick={() => void remove(entry.id)}>Remove</button>
+              <button type="button" class="btn small quiet" onclick={() => (pendingRemove = null)}>Keep</button>
             {:else}
-              <button type="button" class="quiet" onclick={() => (pendingRemove = entry.id)}>Remove…</button>
+              {#if sessionId}
+                <button
+                  type="button"
+                  class="btn small"
+                  disabled={busyEntryId === entry.id}
+                  onclick={() => void addToSession(entry.id, entry.name)}
+                >
+                  <Icon name="plus" /><span>Add to session</span>
+                </button>
+              {/if}
+              <button type="button" class="text-btn" onclick={() => (pendingRemove = entry.id)}>Remove…</button>
             {/if}
           </div>
         </li>
@@ -157,190 +164,100 @@
 </section>
 
 <style>
-  .surface-library {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-    padding: 32px 40px;
-    color: var(--ink);
-    font-family: var(--font-body);
-  }
-
-  .head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 16px;
-  }
-
-  .eyebrow {
-    margin: 0;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: var(--font-label-sm);
-    line-height: 1;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-  }
-
-  .title {
-    margin: 6px 0 0;
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: var(--font-display-2);
-    line-height: 1;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-  }
-
-  .lede {
-    margin: 8px 0 0;
-    color: var(--ink-soft);
-    font-size: var(--font-body-sm);
-    line-height: 1.55;
-    max-width: 60ch;
-  }
-
-  .close {
-    background: none;
-    border: 1px solid var(--ink);
-    color: var(--ink);
-    width: 28px;
-    height: 28px;
-    font-size: var(--font-body-lg);
-    line-height: 1;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
   .tools {
     display: flex;
-    align-items: center;
-    gap: 14px;
     flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3) var(--space-4);
+    padding-bottom: var(--space-4);
   }
 
-  .tools input {
-    min-width: 18rem;
-    border: 1px solid var(--rule-soft);
-    background: var(--paper);
-    color: var(--ink);
-    padding: 5px 8px;
-    font: inherit;
+  .tools .input {
+    width: 22rem;
+    max-width: 100%;
   }
 
   .note,
   .empty {
-    margin: 0;
-    color: var(--ink-soft);
-    font-family: var(--font-mono);
-    font-size: var(--font-label-sm);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    max-width: var(--measure);
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
   }
 
-  .error {
-    margin: 0;
-    color: var(--error);
+  .empty {
+    padding: var(--space-5) 0;
   }
 
-  .entries {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
+  .empty-title {
+    padding-bottom: var(--space-1);
+    color: var(--ink);
+    font-size: var(--font-title-3);
+    font-weight: 600;
   }
 
   .entry {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    gap: 16px;
-    align-items: start;
-    padding: 12px 0;
-    border-bottom: 1px dotted var(--rule-soft);
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-4);
+    padding: var(--space-4) 0;
   }
 
   .entry-text {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+    flex: 1;
+    display: grid;
+    gap: var(--space-1);
     min-width: 0;
   }
 
   .entry-name {
-    font-size: var(--font-body-md);
+    color: var(--ink);
+    font-weight: 500;
   }
 
   .entry-description {
+    max-width: var(--measure);
+    color: var(--ink-soft);
     font-size: var(--font-body-sm);
     line-height: 1.5;
   }
 
-  .entry-tags {
+  .entry-meta {
     display: flex;
-    gap: 6px;
     flex-wrap: wrap;
-  }
-
-  .tag,
-  .entry-origin {
-    font-family: var(--font-mono);
-    font-size: var(--font-meta);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-  }
-
-  .tag {
-    border: 1px solid var(--rule-soft);
-    padding: 1px 6px;
+    align-items: center;
+    gap: var(--space-1) var(--space-3);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
   }
 
   .entry-actions {
     display: flex;
-    gap: 6px;
+    flex: none;
     flex-wrap: wrap;
+    align-items: center;
     justify-content: flex-end;
+    gap: var(--space-2);
+    max-width: 24rem;
   }
 
-  .entry-actions button {
-    border: 1px solid var(--ink);
-    background: var(--paper);
-    color: var(--ink);
-    padding: 4px 10px;
-    font-family: var(--font-mono);
-    font-size: var(--font-label-sm);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    cursor: pointer;
-  }
-
-  .entry-actions button:hover:not(:disabled) {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  .entry-actions button.quiet {
-    border-color: var(--rule-soft);
+  .confirm {
+    flex-basis: 100%;
     color: var(--ink-soft);
+    font-size: var(--font-label-md);
+    text-align: right;
   }
 
-  .entry-actions button.danger {
-    border-color: var(--error);
-    color: var(--error);
-  }
+  @media (max-width: 640px) {
+    .entry {
+      flex-direction: column;
+    }
 
-  .entry-actions button.danger:hover:not(:disabled) {
-    background: var(--error);
-    color: var(--paper);
-  }
+    .entry-actions {
+      justify-content: flex-start;
+    }
 
-  @media (max-width: 720px) {
-    .surface-library { padding: 16px; }
-    .entry { grid-template-columns: 1fr; }
-    .entry-actions { justify-content: flex-start; }
-    .tools input { min-width: 0; width: 100%; }
+    .confirm {
+      text-align: left;
+    }
   }
 </style>

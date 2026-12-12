@@ -99,6 +99,7 @@ pub fn load_resolved_config_from(
         root,
         None,
         &configuration_hierarchy(root, scope, Some(agent)),
+        None,
     )
 }
 
@@ -120,6 +121,20 @@ pub fn load_running_config_from(root: &Path) -> Result<ResolvedConfig, ConfigErr
         root,
         None,
         &configuration_hierarchy(root, &ScopeLocation::General, None),
+        None,
+    )
+}
+
+/// Load configuration for a store carry. A saved listing that cannot be
+/// read cannot establish what a stored choice meant.
+pub fn load_running_config_for_carry(root: &Path) -> Result<ResolvedConfig, ConfigError> {
+    let listings =
+        crate::ModelListings::load(root).map_err(|problem| ConfigError::new(vec![problem]))?;
+    resolve_layers(
+        root,
+        None,
+        &configuration_hierarchy(root, &ScopeLocation::General, None),
+        Some(listings),
     )
 }
 
@@ -139,11 +154,21 @@ pub fn overlay_scope_layers(
     scope: &ScopeLocation,
     agent: &str,
 ) -> Result<ResolvedConfig, ConfigError> {
-    let scope_layers = configuration_hierarchy(root, scope, Some(agent))
+    overlay_scope_configuration(running, root, scope, Some(agent))
+}
+
+/// Overlay the authored files for a scope, with an agent layer when selected.
+pub fn overlay_scope_configuration(
+    running: ResolvedConfig,
+    root: &Path,
+    scope: &ScopeLocation,
+    agent: Option<&str>,
+) -> Result<ResolvedConfig, ConfigError> {
+    let scope_layers = configuration_hierarchy(root, scope, agent)
         .into_iter()
         .filter(|(level, _)| *level != HierarchyLevel::Global)
         .collect::<Vec<_>>();
-    resolve_layers(root, Some(running), &scope_layers)
+    resolve_layers(root, Some(running), &scope_layers, None)
 }
 
 /// Read each layer's `config.toml` and merge them, innermost last, over the
@@ -154,6 +179,7 @@ fn resolve_layers(
     root: &Path,
     base: Option<ResolvedConfig>,
     layers: &[(HierarchyLevel, PathBuf)],
+    saved_listings: Option<crate::ModelListings>,
 ) -> Result<ResolvedConfig, ConfigError> {
     let mut problems: Vec<ConfigProblem> = Vec::new();
     let has_base = base.is_some();
@@ -203,7 +229,8 @@ fn resolve_layers(
             0,
             PartialConfig {
                 model_listings: Some(
-                    crate::model_listing::ModelListings::load(root).unwrap_or_default(),
+                    saved_listings
+                        .unwrap_or_else(|| crate::ModelListings::load(root).unwrap_or_default()),
                 ),
                 ..PartialConfig::default()
             },
@@ -263,13 +290,11 @@ fn resolve_layers(
 }
 
 /// Name each catalogue refusal of an overlay against the layer files that
-/// bring it. A file brings a refusal that it makes alone, laid over the
-/// running base (`chain[0]`) where the base alone does not, or whose field
-/// it sets itself ([`layer_sets`]): so a topic file and an agent file
-/// beneath it that each break the same way are both named, and so is a
-/// file that sets the same broken value as the base. A refusal the base
-/// alone makes is still named against the data root as well. One no file
-/// brings is named against the first file whose chain makes it. Each of
+/// bring it. Removing a file that contributes to a refusal clears that
+/// refusal. Where several layers independently bring the same refusal,
+/// use the last file setting its field or the first layer whose chain
+/// introduces it. A refusal already in
+/// the running base is named against the data root. Each of
 /// `files` carries the length of `chain` that ends with it.
 fn name_layer_files(
     problems: &mut Vec<ConfigProblem>,
@@ -286,11 +311,12 @@ fn name_layer_files(
             .collect()
     };
     let base = refused(chain[..1].to_vec());
-    let alone: Vec<(&PathBuf, &PartialConfig, Vec<_>)> = files
+    let without: Vec<(&PathBuf, Vec<_>)> = files
         .iter()
         .map(|(length, file)| {
-            let layer = &chain[length - 1];
-            (file, layer, refused(vec![chain[0].clone(), layer.clone()]))
+            let mut remaining = chain.to_vec();
+            remaining.remove(length - 1);
+            (file, refused(remaining))
         })
         .collect();
     let cumulative: Vec<(&PathBuf, Vec<_>)> = files
@@ -301,24 +327,27 @@ fn name_layer_files(
     for problem in problems.drain(..) {
         let problem_key = key(&problem);
         let base_refuses = base.contains(&problem_key);
-        let mut bringing: Vec<&PathBuf> = alone
+        let mut bringing: Vec<&PathBuf> = without
             .iter()
-            .filter(|(_, layer, refused)| {
-                (!base_refuses && refused.contains(&problem_key))
-                    || problem
-                        .field_path
-                        .as_deref()
-                        .is_some_and(|field| layer_sets(layer, field))
-            })
-            .map(|(file, _, _)| *file)
+            .filter(|(_, refusals)| !refusals.contains(&problem_key))
+            .map(|(file, _)| *file)
             .collect();
-        if bringing.is_empty() && !base_refuses {
-            bringing.extend(
-                cumulative
-                    .iter()
-                    .find(|(_, refused)| refused.contains(&problem_key))
-                    .map(|(file, _)| *file),
-            );
+        if bringing.is_empty() {
+            let last_setting = files.iter().rev().find(|(length, _)| {
+                problem
+                    .field_path
+                    .as_deref()
+                    .is_some_and(|field| layer_sets(&chain[*length - 1], field))
+            });
+            bringing.extend(last_setting.map(|(_, file)| file));
+            if bringing.is_empty() && !base_refuses {
+                bringing.extend(
+                    cumulative
+                        .iter()
+                        .find(|(_, refused)| refused.contains(&problem_key))
+                        .map(|(file, _)| *file),
+                );
+            }
         }
         let copies = bringing.iter().map(|file| ConfigProblem {
             file_path: (*file).clone(),
@@ -544,6 +573,32 @@ mod tests {
         assert_eq!(loaded.models.default, "local/beta");
         assert!(loaded.models.entries["local/beta"].missing_from_listing);
         assert!(!loaded.models.default_is_automatic());
+    }
+
+    #[test]
+    fn an_owner_row_can_supply_the_automatic_default_after_the_listing_cache_is_lost() {
+        let root = TempDir::new().unwrap();
+        fs::write(
+            root.path().join("config.toml"),
+            r#"
+            [providers.entries.local]
+            protocol = "openai"
+            base_url = "http://127.0.0.1:65535/v1"
+            [models.entries.spare]
+            provider_id = "local"
+            model_id = "spare-wire"
+        "#,
+        )
+        .unwrap();
+        let cache = crate::model_listing::ModelListings::path(root.path());
+        for corrupt in [false, true] {
+            if corrupt {
+                fs::write(&cache, "not json").unwrap();
+            }
+            let config = load_running_config_from(root.path()).unwrap();
+            assert_eq!(config.models.default, "spare");
+            assert!(config.models.default_is_automatic());
+        }
     }
 
     fn build_fixture(
@@ -1053,6 +1108,36 @@ model_id = "extra"
                 .iter()
                 .any(|problem| { problem.field_path.as_deref() == Some("models.default") })
         );
+    }
+
+    #[test]
+    fn catalogue_refusal_names_the_topic_that_selects_an_agents_broken_row() {
+        let root = TempDir::new().unwrap();
+        let scope = ScopeLocation::topic("orchard");
+        let topic = scope.data_dir(root.path()).join("config.toml");
+        let agent = scope.agent_dir(root.path(), "scribe").join("config.toml");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&topic, "[models]\ndefault = 'worker'\n").unwrap();
+        fs::write(
+            &agent,
+            "[models.entries.worker]\nprovider_id = 'absent'\nmodel_id = 'wire'\n",
+        )
+        .unwrap();
+        let base = validation::parse_and_validate(
+            "[providers.entries.local]\nprotocol = 'openai'\n[models]\ndefault = 'safe'\n[models.entries.safe]\nprovider_id = 'local'\nmodel_id = 'safe'\n",
+            &root.path().join("config.toml"),
+        ).unwrap();
+        let error =
+            overlay_scope_layers(merge::resolve(base), root.path(), &scope, "scribe").unwrap_err();
+        let files: Vec<_> = error
+            .problems
+            .iter()
+            .filter(|problem| {
+                problem.field_path.as_deref() == Some("models.entries.worker.provider_id")
+            })
+            .map(|problem| &problem.file_path)
+            .collect();
+        assert_eq!(files, [&topic, &agent], "{error}");
     }
 
     #[test]

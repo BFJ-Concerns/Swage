@@ -97,7 +97,12 @@ pub(crate) async fn switch(
     session_id: Uuid,
     request: SwitchPermissionPresetRequest,
 ) -> Result<PermissionPresetResponse, ApiError> {
-    switch_from(state, session_id, request.preset, SwitchOrigin::Operator).await
+    Ok(
+        match switch_from(state, session_id, request.preset, SwitchOrigin::Operator).await? {
+            SwitchOutcome::Settled { preset, .. } => PermissionPresetResponse::Current { preset },
+            SwitchOutcome::ConfirmationRequired(response) => response,
+        },
+    )
 }
 
 pub(crate) enum SwitchOrigin<'a> {
@@ -108,20 +113,32 @@ pub(crate) enum SwitchOrigin<'a> {
     },
 }
 
+pub(crate) enum SwitchOutcome {
+    Settled {
+        previous_preset: PermissionPreset,
+        preset: PermissionPreset,
+    },
+    ConfirmationRequired(PermissionPresetResponse),
+}
+
 pub(crate) async fn switch_from(
     state: &AppState,
     session_id: Uuid,
     next: PermissionPreset,
     origin: SwitchOrigin<'_>,
-) -> Result<PermissionPresetResponse, ApiError> {
+) -> Result<SwitchOutcome, ApiError> {
     let mut transition = match &origin {
         SwitchOrigin::Operator => state.session_authority.transition(session_id).await,
         SwitchOrigin::Tool { admission, .. } => admission.transition().await,
     };
     let session = read_session(state, session_id).await?;
     let prior = session_preset(state, &session).await?;
+    let settled = SwitchOutcome::Settled {
+        previous_preset: prior,
+        preset: next,
+    };
     if prior == next && matches!(origin, SwitchOrigin::Tool { .. }) {
-        return Ok(PermissionPresetResponse::Current { preset: prior });
+        return Ok(settled);
     }
     let pending = pending_confirmation(state, session_id).await?;
 
@@ -132,11 +149,15 @@ pub(crate) async fn switch_from(
             .cover(&QuestionSubject::Unrestricted)
     {
         if let Some(question) = pending {
-            return Ok(confirmation_required(&question, prior));
+            return Ok(SwitchOutcome::ConfirmationRequired(confirmation_required(
+                &question, prior,
+            )));
         }
         let question = ask_confirmation(state, &session, prior).await?;
         crate::service::announce_session_updated(&state.broadcast, session_id);
-        return Ok(confirmation_required(&question, prior));
+        return Ok(SwitchOutcome::ConfirmationRequired(confirmation_required(
+            &question, prior,
+        )));
     }
 
     // Any other switch settles the matter the open question asked about.
@@ -159,7 +180,7 @@ pub(crate) async fn switch_from(
         publish_switch(state, session_id, prior, next, None, caller).await?;
     }
     crate::service::announce_session_updated(&state.broadcast, session_id);
-    Ok(PermissionPresetResponse::Current { preset: next })
+    Ok(settled)
 }
 
 /// Settle the person's answer to a session's unrestricted confirmation. The
@@ -466,7 +487,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result, current(PermissionPreset::Unrestricted));
+        assert!(matches!(
+            result,
+            SwitchOutcome::Settled {
+                previous_preset: PermissionPreset::Workspace,
+                preset: PermissionPreset::Unrestricted,
+            }
+        ));
         assert!(!admission.is_superseded());
         assert!(
             pending_confirmation(&state, session_id)

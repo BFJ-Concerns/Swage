@@ -111,6 +111,58 @@ pub struct LlmResponse {
     pub model: String,
 }
 
+/// Whether an attempt's request may have left for its endpoint, shared by
+/// the transport sending it and whoever reads the attempt's stream. The
+/// transport marks it once it is handed the request, from when the request
+/// may be on its way (a connection the client already holds sends it at
+/// once); nothing unmarks it. A reader that stops the stream reads it
+/// directly, so no chunk still on its way can leave it wrong.
+#[derive(Clone, Default)]
+pub struct RequestDeparture(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl RequestDeparture {
+    /// The transport has been handed the request.
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the request may have left: the transport was handed it.
+    pub fn may_have_left(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Debug for RequestDeparture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RequestDeparture")
+            .field(&self.may_have_left())
+            .finish()
+    }
+}
+
+/// Two departures are alike when they say the same of their requests.
+impl PartialEq for RequestDeparture {
+    fn eq(&self, other: &Self) -> bool {
+        self.may_have_left() == other.may_have_left()
+    }
+}
+
+impl Serialize for RequestDeparture {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(self.may_have_left())
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestDeparture {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let departure = Self::default();
+        if bool::deserialize(deserializer)? {
+            departure.mark();
+        }
+        Ok(departure)
+    }
+}
+
 /// A chunk from a streaming LLM response.
 ///
 /// A stream only adds. Each chunk gives its reader something more, and none
@@ -207,6 +259,17 @@ pub enum StreamChunk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<swage_protocol::client::context::ProviderAttemptDestination>,
     },
+    /// The current attempt's request never reached its endpoint — its
+    /// address did not resolve, the endpoint refused the connection, or
+    /// the call ended before it was sent — so the attempt's record settles
+    /// as not sent. The failure itself follows as its own chunk.
+    ProviderRequestNotSent,
+    /// The current attempt's request is ready and has not left: a wrapper
+    /// may still be deciding on it. The transport marks the
+    /// [`RequestDeparture`] as soon as it is handed the request, so a
+    /// caller that stops the stream reads there, without waiting on a
+    /// later chunk, whether the attempt may have sent anything.
+    ProviderRequestHeld(RequestDeparture),
     /// A provider retry is waiting before the next attempt.
     ProviderRetryStarted {
         /// 1-indexed retry attempt number.
@@ -291,6 +354,8 @@ impl ReportedHeldText {
             | StreamChunk::Done { .. }
             | StreamChunk::ProviderAttempt(_)
             | StreamChunk::ProviderRequestSent { .. }
+            | StreamChunk::ProviderRequestNotSent
+            | StreamChunk::ProviderRequestHeld(_)
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. }
             | StreamChunk::Error { .. }

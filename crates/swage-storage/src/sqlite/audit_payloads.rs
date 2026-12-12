@@ -209,6 +209,8 @@ fn compact_string(text: &mut String, pointer: &str, packed: &mut PackedMetadata)
             }
         };
         search_from = url.body_end;
+        // A content address that shares one copy of a payload between
+        // events; nothing is checked against it, so it stays SHA-256.
         let mut digest = String::with_capacity(64);
         for byte in Sha256::digest(&decoded) {
             write!(digest, "{byte:02x}").expect("writing to a String cannot fail");

@@ -29,6 +29,7 @@ pub(super) enum SandboxDegradationApproval {
     /// policy ends the turn as a refusal would — but nobody refused.
     Expired,
     Interrupted,
+    Shutdown,
     Cancelled,
 }
 
@@ -131,6 +132,8 @@ pub(super) async fn request_sandbox_degradation_approval(
     }
 
     let wait_result = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => ApprovalWait::Cancelled,
         decision = decision_rx => match decision {
             Ok(decision) => ApprovalWait::Decision(decision),
             Err(_) => ApprovalWait::Timeout,
@@ -141,7 +144,6 @@ pub(super) async fn request_sandbox_degradation_approval(
                 None => std::future::pending().await,
             }
         } => ApprovalWait::Timeout,
-        _ = cancel_token.cancelled() => ApprovalWait::Cancelled,
     };
 
     let outcome = match wait_result {
@@ -204,17 +206,31 @@ pub(super) async fn request_sandbox_degradation_approval(
                 .session(session_id)
                 .cancellation_reason(turn_id)
                 .await;
+            let shutting_down = reason != super::STOPPED_BY_PERSON
+                && state
+                    .turn_shutdown_started
+                    .load(std::sync::atomic::Ordering::Acquire);
+            let (outcome, reason) = if shutting_down {
+                (
+                    SandboxDegradationApproval::Shutdown,
+                    crate::shutdown::TURN_SHUTDOWN_REASON,
+                )
+            } else {
+                (SandboxDegradationApproval::Cancelled, reason)
+            };
             state
                 .storage
                 .update_approval_state(approval.id, ApprovalState::Expired, Some(reason))
                 .await?;
-            SandboxDegradationApproval::Cancelled
+            outcome
         }
     };
 
     if !matches!(
         outcome,
-        SandboxDegradationApproval::Interrupted | SandboxDegradationApproval::Cancelled
+        SandboxDegradationApproval::Interrupted
+            | SandboxDegradationApproval::Shutdown
+            | SandboxDegradationApproval::Cancelled
     ) {
         state
             .storage

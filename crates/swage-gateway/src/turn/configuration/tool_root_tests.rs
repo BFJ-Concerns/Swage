@@ -311,7 +311,7 @@ fn a_recorded_tool_output_directory_is_taken_only_among_the_managed_ones() {
     let scope = swage_core::ScopeLocation::topic("notes");
     let session_id = Uuid::new_v4();
     let own = managed_scratch_workspace(root, &scope, session_id);
-    let sender = managed_scratch_workspace(root, &scope, Uuid::new_v4());
+    let name = delegated_tool_output_name(Uuid::new_v4());
     let read = |recorded: &str| {
         session_tool_output_directory(
             root,
@@ -321,13 +321,16 @@ fn a_recorded_tool_output_directory_is_taken_only_among_the_managed_ones() {
         )
     };
 
-    assert_eq!(read(&sender.to_string_lossy()), sender);
+    assert_eq!(read(&name), own.parent().unwrap().join(&name));
     assert_eq!(
         session_tool_output_directory(root, &scope, session_id, None),
         own
     );
     for elsewhere in [
         "/elsewhere".to_owned(),
+        managed_scratch_workspace(root, &scope, Uuid::new_v4())
+            .to_string_lossy()
+            .into_owned(),
         own.join("nested").to_string_lossy().into_owned(),
         own.parent()
             .unwrap()
@@ -337,4 +340,40 @@ fn a_recorded_tool_output_directory_is_taken_only_among_the_managed_ones() {
     ] {
         assert_eq!(read(&elsewhere), own, "{elsewhere}");
     }
+}
+
+#[test]
+fn an_upgraded_delegation_keeps_shared_images_as_references() {
+    use swage_tool::context::TOOL_OUTPUT_ROOT;
+    use swage_tool::result_images::load_saved_result_image;
+
+    let root = tempfile::tempdir().unwrap();
+    let scope = ScopeLocation::General;
+    let session_id = Uuid::new_v4();
+    let shared = managed_scratch_workspace(root.path(), &scope, Uuid::new_v4());
+    let legacy_metadata = serde_json::json!({ TOOL_OUTPUT_DIRECTORY_METADATA_KEY: shared });
+    let file = shared.join(TOOL_OUTPUT_ROOT).join("turn/call/image.png");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03").unwrap();
+    let mut image = swage_core::ToolResultImage {
+        path: file.to_string_lossy().into_owned(),
+        media_type: "image/png".into(),
+        width: Some(2),
+        height: Some(3),
+        data: None,
+    };
+    let current =
+        session_tool_output_directory(root.path(), &scope, session_id, Some(&legacy_metadata));
+
+    assert!(load_saved_result_image(
+        &mut image.clone(),
+        &shared.join(TOOL_OUTPUT_ROOT)
+    ));
+    assert!(!load_saved_result_image(
+        &mut image,
+        &current.join(TOOL_OUTPUT_ROOT)
+    ));
+    assert_eq!(image.path, file.to_string_lossy());
+    assert!(image.data.is_none());
+    assert!(file.is_file());
 }

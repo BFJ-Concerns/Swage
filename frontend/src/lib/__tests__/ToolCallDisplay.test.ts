@@ -10,10 +10,14 @@
  *   - Toggle: clicking toggle changes expanded/collapsed state
  *   - Arguments summary: platform-supplied summary with generic fallback
  *   - Truncation notice: shown when result was truncated
+ *   - Opening the call: its line opens and closes the result and arguments
  */
 import { describe, it, expect, afterEach } from "vitest";
 import { mount, unmount, flushSync } from "svelte";
-import ToolCallDisplay from "../components/ToolCallDisplay.svelte";
+import ToolCallDisplay, {
+  TOOL_CALL_OPEN_CONTEXT,
+  type ToolCallOpenState,
+} from "../components/ToolCallDisplay.svelte";
 import type { ToolCallView } from "../types";
 import capturedSnapshot from "./fixtures/browser-nested-json.json";
 
@@ -63,6 +67,29 @@ function makeErrorCall(overrides: Partial<ToolCallView> = {}): ToolCallView {
     total_bytes: null,
     ...overrides,
   };
+}
+
+/** The call's own line: the button naming the tool, which opens its detail. */
+function callLine(tool: string): HTMLButtonElement {
+  const line = [...document.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find(
+    (button) => button.querySelector(".tool-name")?.textContent === tool,
+  );
+  expect(line, `the line for ${tool}`).toBeDefined();
+  return line!;
+}
+
+/** Open a call's result and arguments by clicking its line. */
+function openCall(tool = "read_file"): void {
+  const line = callLine(tool);
+  expect(line.getAttribute("aria-expanded")).toBe("false");
+  flushSync(() => line.click());
+}
+
+/** The button that shows or folds a long result, found by what it says. */
+function resultToggle(): HTMLButtonElement | undefined {
+  return [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+    (button) => button.textContent?.trim() === "Show all of the result" || button.textContent?.trim() === "Show less",
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +144,7 @@ describe("in-progress state (isLive=true, no result)", () => {
       target: document.body,
       props: { toolCall: makeInProgressCall(), isLive: true },
     });
+    openCall();
 
     // No result block when there's nothing to show.
     const resultEl = document.querySelector(".tool-result");
@@ -156,6 +184,7 @@ describe("completed state (status='success')", () => {
         isLive: false,
       },
     });
+    openCall();
 
     const resultEl = document.querySelector(".tool-result");
     expect(resultEl).not.toBeNull();
@@ -279,6 +308,7 @@ describe("collapsible result", () => {
         isLive: false,
       },
     });
+    openCall();
 
     // Full content visible — not hidden behind a collapsed state.
     const resultEl = document.querySelector(".tool-result");
@@ -296,6 +326,7 @@ describe("collapsible result", () => {
         isLive: false,
       },
     });
+    openCall();
 
     const resultEl = document.querySelector(".tool-result");
     expect(resultEl).not.toBeNull();
@@ -312,9 +343,11 @@ describe("collapsible result", () => {
         isLive: false,
       },
     });
+    openCall();
 
-    const toggleBtn = document.querySelector(".toggle-btn");
-    expect(toggleBtn).not.toBeNull();
+    const toggleBtn = resultToggle();
+    expect(toggleBtn?.textContent?.trim()).toBe("Show all of the result");
+    expect(toggleBtn?.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("expands a collapsed result when the toggle is clicked", () => {
@@ -326,12 +359,16 @@ describe("collapsible result", () => {
         isLive: false,
       },
     });
+    openCall();
 
-    const toggleBtn = document.querySelector(".toggle-btn") as HTMLButtonElement;
+    const toggleBtn = resultToggle()!;
     flushSync(() => toggleBtn.click());
 
     const resultEl = document.querySelector(".tool-result");
     expect(resultEl!.classList.contains("collapsed")).toBe(false);
+    expect(resultEl!.textContent).toContain(longResult);
+    expect(toggleBtn.textContent?.trim()).toBe("Show less");
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
   });
 
   it("collapses an expanded long result when the toggle is clicked again", () => {
@@ -343,8 +380,9 @@ describe("collapsible result", () => {
         isLive: false,
       },
     });
+    openCall();
 
-    const toggleBtn = document.querySelector(".toggle-btn") as HTMLButtonElement;
+    const toggleBtn = resultToggle()!;
     // Expand.
     flushSync(() => toggleBtn.click());
     // Collapse.
@@ -352,6 +390,7 @@ describe("collapsible result", () => {
 
     const resultEl = document.querySelector(".tool-result");
     expect(resultEl!.classList.contains("collapsed")).toBe(true);
+    expect(toggleBtn.textContent?.trim()).toBe("Show all of the result");
   });
 
   it("does not show a toggle button for short results", () => {
@@ -362,9 +401,10 @@ describe("collapsible result", () => {
         isLive: false,
       },
     });
+    openCall();
 
-    const toggleBtn = document.querySelector(".toggle-btn");
-    expect(toggleBtn).toBeNull();
+    expect(document.querySelector(".tool-result")).not.toBeNull();
+    expect(resultToggle()).toBeUndefined();
   });
 });
 
@@ -449,9 +489,10 @@ describe("truncation notice", () => {
         isLive: false,
       },
     });
+    openCall();
 
     const notice = document.querySelector(".truncated-notice");
-    expect(notice).not.toBeNull();
+    expect(notice?.textContent?.replace(/\s+/g, " ").trim()).toBe("Output cut short (4.0 KB in all)");
   });
 
   it("does not show a truncation notice when result was not truncated", () => {
@@ -462,6 +503,8 @@ describe("truncation notice", () => {
         isLive: false,
       },
     });
+    openCall();
+    expect(document.querySelector(".tool-result")).not.toBeNull();
 
     const notice = document.querySelector(".truncated-notice");
     expect(notice).toBeNull();
@@ -521,6 +564,7 @@ describe("readable result payloads", () => {
       target: document.body,
       props: { toolCall: makeCompletedCall({ result }), isLive: false },
     });
+    openCall();
     expect(document.querySelector(".tool-result .result-content")!.textContent).toBe(expected);
     const disclosure = document.querySelector("details");
     expect(disclosure).not.toBeNull();
@@ -538,6 +582,7 @@ describe("readable result payloads", () => {
       target: document.body,
       props: { toolCall: makeCompletedCall({ tool: "file_read", result }), isLive: false },
     });
+    openCall("file_read");
     const displayed = document.querySelector(".tool-result .result-content")!.textContent!;
     expect(displayed).toContain('"output"');
     expect(displayed).toContain('"version"');
@@ -550,6 +595,7 @@ describe("readable result payloads", () => {
       target: document.body,
       props: { toolCall: makeCompletedCall({ result: { output: "plain text" } }), isLive: false },
     });
+    openCall();
     expect(document.querySelector(".tool-result .result-content")!.textContent).toBe("plain text");
   });
 
@@ -559,6 +605,7 @@ describe("readable result payloads", () => {
       target: document.body,
       props: { toolCall: makeCompletedCall({ result: JSON.stringify(value) }), isLive: false },
     });
+    openCall();
     expect(document.querySelector(".tool-result .result-content")!.textContent).toBe(JSON.stringify(value, null, 2));
   });
 });
@@ -598,6 +645,7 @@ describe("arguments and results that are not objects", () => {
       target: document.body,
       props: { toolCall: makeCompletedCall({ result }), isLive: false },
     });
+    openCall();
     expect(document.querySelector(".tool-result .result-content")!.textContent).toBe(expected);
   });
 });
@@ -609,8 +657,8 @@ describe("JSON embedded in result text", () => {
       target: document.body,
       props: { toolCall: makeCompletedCall({ result: capturedSnapshot }), isLive: false },
     });
-    flushSync(() => {});
-    const toggle = document.querySelector(".toggle-btn") as HTMLButtonElement;
+    openCall();
+    const toggle = resultToggle()!;
     flushSync(() => toggle.click());
     const text = document.querySelector(".tool-result .result-content")!.textContent!;
     expect(text).toContain('- StaticText {\n  "args": {');
@@ -630,6 +678,7 @@ describe("JSON embedded in result text", () => {
       target: document.body,
       props: { toolCall: makeCompletedCall({ tool: "unknown", result: { output } }), isLive: false },
     });
+    openCall("unknown");
     expect(document.querySelector(".tool-result .result-content")!.textContent).toBe(
       'Before [\n  {\n    "path": "a"\n  }\n] after.',
     );
@@ -643,6 +692,7 @@ describe("JSON embedded in result text", () => {
       target: document.body,
       props: { toolCall: makeCompletedCall({ result: { output } }), isLive: false },
     });
+    openCall();
     expect(document.querySelector(".tool-result .result-content")!.textContent).toBe(output);
   });
 });
@@ -651,10 +701,14 @@ describe("recorded result navigation", () => {
   it.each([false, true])("links a run result in live and persisted form (string=%s)", (asString) => {
     const result = { id: "run-linked", view_url: "/workflow-runs/run-linked" };
     component = mount(ToolCallDisplay, { target: document.body, props: { toolCall: makeCompletedCall({ result: asString ? JSON.stringify(result) : result }), isLive: !asString } });
+    openCall();
+    expect(document.querySelector("a.result-link")?.textContent).toBe("Open result");
     expect(document.querySelector("a.result-link")?.getAttribute("href")).toBe("/workflow-runs/run-linked");
   });
   it.each(["//elsewhere.invalid", "/\n/elsewhere.invalid", "/\t\\elsewhere.invalid"])("rejects off-origin result addresses (%j)", (view_url) => {
     component = mount(ToolCallDisplay, { target: document.body, props: { toolCall: makeCompletedCall({ result: { view_url } }), isLive: false } });
+    openCall();
+    expect(document.querySelector(".tool-result")).not.toBeNull();
     expect(document.querySelector("a.result-link")).toBeNull();
   });
 
@@ -668,6 +722,7 @@ describe("readable edit arguments", () => {
         changes: [{ path: "notes.txt", edits: [{ type: "replace", old_text: "Before the edit", new_text: "After the edit" }] }],
       } }), isLive: false },
     });
+    openCall("file_edit");
     expect(document.body.textContent).toContain("Before the edit");
     expect(document.body.textContent).toContain("After the edit");
     const details = document.querySelector("details.tool-arguments") as HTMLDetailsElement;
@@ -685,8 +740,94 @@ describe("model replay evidence", () => {
       target: document.body,
       props: { toolCall: makeCompletedCall({ model_replay_truncated: preview, truncated: false }), isLive: false },
     });
+    openCall();
     expect(document.querySelector(".model-delivery")?.textContent).toBe(
-      preview ? "Later turns receive a preview." : "Later turns receive the full result.",
+      preview ? "Later turns are given a preview of this result." : "Later turns are given this result in full.",
     );
+  });
+
+  it.each(["cancelled", "interrupted"])("does not offer a %s call's account as its full result", (status) => {
+    const account = "tool call was cancelled when its turn was stopped. What it had done by then: "
+      + "clicked link \"Scotland\" on https://en.wikipedia.org/wiki/United_Kingdom";
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: {
+        toolCall: makeCompletedCall({
+          status,
+          result: account,
+          model_replay_truncated: false,
+          truncated: false,
+          execution: { outcome: "cancelled", stage: "unknown", completion: "unknown" },
+        }),
+        isLive: false,
+      },
+    });
+    expect(callLine("read_file").getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".model-delivery")).toBeNull();
+    expect(document.querySelector("[role=status]")?.textContent).toContain("Completion unconfirmed.");
+    expect(document.body.textContent).toContain('clicked link "Scotland"');
+  });
+});
+
+describe("opening the call", () => {
+  it("keeps a successful call's result and arguments closed until its line is clicked", () => {
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: { toolCall: makeCompletedCall({ result: "file contents here" }), isLive: false },
+    });
+    const line = callLine("read_file");
+    expect(line.getAttribute("aria-expanded")).toBe("false");
+    expect(document.body.textContent).not.toContain("file contents here");
+    expect(document.querySelector("details.tool-arguments")).toBeNull();
+
+    flushSync(() => line.click());
+    expect(line.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".tool-result")!.textContent).toContain("file contents here");
+    expect(document.querySelector("details.tool-arguments summary")!.textContent).toBe("Arguments");
+
+    flushSync(() => line.click());
+    expect(line.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector(".tool-result")).toBeNull();
+  });
+
+  it("starts a failed call open so the reason shows without a click", () => {
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: { toolCall: makeErrorCall({ result: "Permission denied" }), isLive: false },
+    });
+    const line = callLine("write_file");
+    expect(line.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector("[role=status]")?.textContent).toBe("Call failed.");
+    expect(document.querySelector(".tool-result")!.textContent).toContain("Permission denied");
+
+    flushSync(() => line.click());
+    expect(line.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector(".tool-result")).toBeNull();
+    expect(document.querySelector("[role=status]")?.textContent).toBe("Call failed.");
+  });
+
+  it("offers nothing to open when the call has no arguments and no result", () => {
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: { toolCall: makeInProgressCall({ arguments: null }), isLive: true },
+    });
+    const line = document.querySelector<HTMLButtonElement>(".tool-call button")!;
+    expect(line.textContent).toContain("read_file");
+    expect(line.disabled).toBe(true);
+    expect(line.hasAttribute("aria-expanded")).toBe(false);
+  });
+
+  it("remembers the person's choice for the call across a redraw", () => {
+    const openStates = new Map<string, ToolCallOpenState>();
+    const context = new Map<symbol, unknown>([[TOOL_CALL_OPEN_CONTEXT, openStates]]);
+    const toolCall = makeCompletedCall({ call_id: "remembered" });
+    component = mount(ToolCallDisplay, { target: document.body, props: { toolCall, isLive: false }, context });
+    openCall();
+    expect(openStates.get("remembered")?.detail).toBe(true);
+
+    unmount(component);
+    component = mount(ToolCallDisplay, { target: document.body, props: { toolCall, isLive: false }, context });
+    expect(callLine("read_file").getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".tool-result")).not.toBeNull();
   });
 });

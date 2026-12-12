@@ -16,8 +16,6 @@ for (const outcome of ["success", "provider failure", "gateway crash"] as const)
       const marker = `memory belongs to ${invocation}`;
       await writeFile(memory, `summary: Isolated profile\n\n${marker}\n`);
       await page.goto(baseUrl);
-      await page.getByRole("region", { name: "Start a session" })
-        .getByRole("button", { name: "Start", exact: true }).click();
       const prompt = outcome === "provider failure" ? "controlled provider failure" : "read my isolated profile";
       await page.getByRole("textbox", { name: "Message" }).fill(prompt);
       await page.getByRole("button", { name: "Send" }).click();

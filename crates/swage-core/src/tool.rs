@@ -5,7 +5,7 @@
 //! lives in swage-provider.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use uuid::Uuid;
 
 pub use swage_protocol::provider::{ToolCall, ToolResult};
@@ -45,7 +45,10 @@ pub struct CompactToolReplay {
     pub note: Option<String>,
     pub kind: String,
     pub bytes: usize,
-    pub sha256: String,
+    /// [`replay_digest`] of the whole result the preview opens: what a later
+    /// read checks a stored result against before it replays that result in
+    /// place of the preview.
+    pub sha384: String,
     pub truncated: bool,
     pub preview: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,7 +104,7 @@ impl CompactToolReplay {
         };
         format!(
             "This is a shortened copy of a tool result. `preview` holds the first {shown} \
-             characters of the result as the tool returned it; `bytes` ({bytes}) and `sha256` \
+             characters of the result as the tool returned it; `bytes` ({bytes}) and `sha384` \
              describe that whole result. The whole result was handed back when the call \
              returned, and whatever was written next was written with all of it available: \
              the shortening was made afterwards, for this conversation's history, and says \
@@ -286,7 +289,7 @@ fn compact_tool_replay(
     CompactToolReplay {
         kind: kind.to_string(),
         bytes: raw.len(),
-        sha256: sha256_hex(raw.as_bytes()),
+        sha384: replay_digest(raw),
         truncated: preview.len() < raw.len(),
         preview,
         note: None,
@@ -321,9 +324,15 @@ fn preview_chars(raw: &str, max_chars: usize) -> String {
     raw.chars().take(max_chars).collect()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+/// The lowercase hex SHA-384 of `text`, as a compact replay records it. A
+/// stored result stands in for its replay's preview only where this digest
+/// of it is the replay's, so it protects the model-facing form of a result
+/// and is SHA-384.
+pub fn replay_digest(text: &str) -> String {
+    Sha384::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Build the message pair needed to continue a conversation after tool execution.

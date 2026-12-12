@@ -6,6 +6,9 @@ pub use swage_protocol::sandbox::{ErrorCategory, IpcMessage};
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Reserved result error sent when the child drops an execution on cancel.
+pub(crate) const TOOL_CALL_CANCELLED: &str = "tool call cancelled";
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};

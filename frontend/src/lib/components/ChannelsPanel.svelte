@@ -6,6 +6,7 @@
   import type { ChannelLinkCodeResponse } from "../protocol/ChannelLinkCodeResponse";
   import type { ExternalChannelIntegration } from "../protocol/ExternalChannelIntegration";
   import type { Topic } from "../types";
+  import { CHANNEL_NAMES, channelName } from "../channel-names";
 
   interface Props {
     topicId?: string | null;
@@ -13,6 +14,7 @@
   }
 
   let { topicId = null, topics = [] }: Props = $props();
+
   const scopeName = $derived(topicId ? topics.find((topic) => topic.id === topicId)?.name ?? topicId : "General");
 
   let channels = $state<ChannelStatusResponse[]>([]);
@@ -55,94 +57,175 @@
 </script>
 
 <section class="channels" aria-label="Channel inventory">
-  <button type="button" onclick={load} disabled={loading || issuing}>Refresh</button>
   {#if loading}
-    <p>Loading channels…</p>
+    <p class="settings-empty" role="status">Loading channels…</p>
   {:else if error}
-    <p role="alert">{error}</p>
+    <div class="notice error" role="alert"><span>{error}</span><button type="button" class="btn small" onclick={load}>Try again</button></div>
   {:else}
-    <section aria-label="Channel statuses">
-      {#each channels as channel (channel.integration)}
-        <article>
-          <h2>{channel.integration}</h2>
-          <dl>
-            <div><dt>Status</dt><dd>{channel.status}</dd></div>
-            <div><dt>Routes</dt><dd>{channel.route_count}</dd></div>
-            <div><dt>Deliveries</dt><dd>{channel.delivery_count}</dd></div>
-            <div><dt>Last delivery</dt><dd>{channel.last_delivery_at ? new Date(channel.last_delivery_at).toLocaleString() : "None"}</dd></div>
-          </dl>
-        </article>
-      {:else}
-        <p>No channels reported.</p>
-      {/each}
+    <section class="settings-group" aria-label="Channel statuses">
+      <div class="settings-group-head">
+        <h2>Channels</h2>
+        <button type="button" class="btn small quiet" onclick={load} disabled={loading || issuing}>Refresh</button>
+      </div>
+      <ul class="ruled-list">
+        {#each channels as channel (channel.integration)}
+          <li class="channel">
+            <article>
+              <h3>{channelName(channel.integration)}</h3>
+              <dl>
+                <div><dt>Status</dt><dd>{channel.status}</dd></div>
+                <div><dt>Routes</dt><dd>{channel.route_count}</dd></div>
+                <div><dt>Deliveries</dt><dd>{channel.delivery_count}</dd></div>
+                <div><dt>Last delivery</dt><dd>{channel.last_delivery_at ? new Date(channel.last_delivery_at).toLocaleString() : "None"}</dd></div>
+              </dl>
+            </article>
+          </li>
+        {:else}
+          <li class="none">No channels reported.</li>
+        {/each}
+      </ul>
     </section>
-    <section aria-label="Channel links">
-      <h2>Links</h2>
-      {#each links as link (JSON.stringify([link.integration, link.account, link.conversation]))}
-        <article>
-          <h3>{link.integration} · {link.conversation}</h3>
-          <dl>
-            <div><dt>Account</dt><dd>{link.account}</dd></div>
-            <div><dt>Topic</dt><dd>{link.topic_id}</dd></div>
-            <div><dt>Agent</dt><dd>{link.agent_id}</dd></div>
-            <div><dt>Session</dt><dd>{link.session_id ?? "None"}</dd></div>
-            <div><dt>Linked</dt><dd>{new Date(link.linked_at).toLocaleString()}</dd></div>
-          </dl>
-        </article>
-      {:else}
-        <p>No channel links.</p>
-      {/each}
+    <section class="settings-group" aria-label="Channel links">
+      <div class="settings-group-head"><h2>Linked chats</h2></div>
+      <ul class="ruled-list">
+        {#each links as link (JSON.stringify([link.integration, link.account, link.conversation]))}
+          <li class="channel">
+            <article>
+              <h3>{channelName(link.integration)} · {link.conversation}</h3>
+              <dl>
+                <div><dt>Account</dt><dd>{link.account}</dd></div>
+                <div><dt>Topic</dt><dd>{topics.find((topic) => topic.id === link.topic_id)?.name ?? link.topic_id}</dd></div>
+                <div><dt>Agent</dt><dd>{link.agent_id}</dd></div>
+                <div><dt>Session</dt><dd>{link.session_id ?? "None"}</dd></div>
+                <div><dt>Linked</dt><dd>{new Date(link.linked_at).toLocaleString()}</dd></div>
+              </dl>
+            </article>
+          </li>
+        {:else}
+          <li class="none">No chat is linked yet.</li>
+        {/each}
+      </ul>
     </section>
-    <section aria-label="Unredeemed link codes">
-      <h2>Link codes</h2>
-      <p aria-label="Link destination">New codes link chats to {scopeName}.</p>
-      <form onsubmit={(event) => { event.preventDefault(); void issueCode(); }}>
+    <section class="settings-group" aria-label="Unredeemed link codes">
+      <div class="settings-group-head"><h2>Link a chat</h2></div>
+      <p class="settings-group-lead" aria-label="Link destination">A link code ties a chat on a messaging service to Swage. New codes link chats to {scopeName}.</p>
+      <form class="issue" onsubmit={(event) => { event.preventDefault(); void issueCode(); }}>
         <label for="link-integration">Integration</label>
-        <select id="link-integration" bind:value={integration} disabled={issuing}>
-          <option value="telegram">Telegram</option>
-          <option value="dev_dm">Development direct messages</option>
-          <option value="dev_thread">Development threads</option>
+        <select id="link-integration" class="input" bind:value={integration} disabled={issuing}>
+          {#each Object.entries(CHANNEL_NAMES) as [value, label] (value)}
+            <option {value}>{label}</option>
+          {/each}
         </select>
-        <button type="submit" disabled={issuing}>{issuing ? "Issuing…" : "Issue link code"}</button>
+        <button type="submit" class="btn primary reactive" disabled={issuing}>{issuing ? "Issuing…" : "Issue link code"}</button>
       </form>
-      {#if issueError}<p role="alert">{issueError}</p>{/if}
-      <p>Expiry times are shown in your local time.</p>
-      {#each codes as code (code.link_code)}
-        <article>
-          <h3>{code.integration}</h3>
-          {#if code.integration === "telegram"}
-            <p>Send this command to your Telegram bot to link your chat.</p>
-            <code>{`/link ${code.link_code}`}</code>
-          {:else if code.integration === "dev_dm"}
-            <p>This code belongs to the development direct-message integration. Its inbound API links conversations directly; code redemption is not available.</p>
-            <code>{code.link_code}</code>
-          {:else if code.integration === "dev_thread"}
-            <p>This code belongs to the development thread integration. Its inbound API links threads directly; code redemption is not available.</p>
-            <code>{code.link_code}</code>
-          {:else}
-            <p>Redeem this code through the {code.integration} integration.</p>
-            <code>{code.link_code}</code>
-          {/if}
-          <p>Expires <time datetime={code.expires_at}>{new Date(code.expires_at).toLocaleString()}</time></p>
-        </article>
-      {:else}
-        <p>No unredeemed link codes.</p>
-      {/each}
+      {#if issueError}<p class="notice error" role="alert"><span>{issueError}</span></p>{/if}
+      <ul class="ruled-list">
+        {#each codes as code (code.link_code)}
+          <li class="channel">
+            <article>
+              <h3>{channelName(code.integration)}</h3>
+              {#if code.integration === "telegram"}
+                <p>Send this command to your Telegram bot to link your chat.</p>
+                <code>{`/link ${code.link_code}`}</code>
+              {:else if code.integration === "dev_dm"}
+                <p>This code belongs to the development direct-message integration. Its inbound API links conversations directly; code redemption is not available.</p>
+                <code>{code.link_code}</code>
+              {:else if code.integration === "dev_thread"}
+                <p>This code belongs to the development thread integration. Its inbound API links threads directly; code redemption is not available.</p>
+                <code>{code.link_code}</code>
+              {:else}
+                <p>Redeem this code through the {code.integration} integration.</p>
+                <code>{code.link_code}</code>
+              {/if}
+              <p class="expiry">Expires <time datetime={code.expires_at}>{new Date(code.expires_at).toLocaleString()}</time>, in your local time.</p>
+            </article>
+          </li>
+        {:else}
+          <li class="none">No unredeemed link codes.</li>
+        {/each}
+      </ul>
     </section>
   {/if}
 </section>
 
 <style>
-  .channels, section, form { display: grid; gap: 14px; }
-  article { border: 1px solid var(--rule-soft); padding: 16px; min-width: 0; }
-  h2, h3, p { margin: 0; }
-  h2, h3 { font-family: var(--font-display); font-weight: 400; }
-  dl { margin-bottom: 0; }
-  dl div { display: grid; grid-template-columns: minmax(6rem, 1fr) minmax(0, 3fr); gap: 12px; padding: 6px 0; }
-  dt { color: var(--ink-soft); }
-  dd { margin: 0; overflow-wrap: anywhere; }
-  code { font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
-  select { font: inherit; color: var(--ink); background: var(--paper); padding: 8px; border: 1px solid var(--rule-soft); }
-  button { justify-self: start; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); padding: 8px 16px; cursor: pointer; }
-  [role="alert"] { color: var(--error); }
+  .channel {
+    padding: var(--space-3) 0;
+  }
+
+  article {
+    display: grid;
+    gap: 0.35rem;
+    min-width: 0;
+  }
+
+  h3 {
+    font-size: var(--font-body-md);
+    font-weight: 500;
+  }
+
+  dl {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.2rem var(--space-5);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  dl div {
+    display: flex;
+    gap: 0.4rem;
+    min-width: 0;
+  }
+
+  dt {
+    color: var(--ink-mute);
+  }
+
+  dd {
+    overflow-wrap: anywhere;
+  }
+
+  p {
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  code {
+    justify-self: start;
+    padding: 0.3rem 0.55rem;
+    border: var(--border);
+    background: var(--surface);
+    font-family: var(--font-mono);
+    font-size: var(--font-body-sm);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
+  .expiry,
+  .none {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .none {
+    padding: var(--space-3) 0;
+    font-size: var(--font-body-sm);
+  }
+
+  .issue {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    margin-bottom: var(--space-3);
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
+  }
+
+  .issue select {
+    width: auto;
+    min-width: 14rem;
+  }
 </style>

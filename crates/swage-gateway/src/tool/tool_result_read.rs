@@ -186,8 +186,6 @@ fn replays_as_delivered_material(call: &swage_storage::ToolCallRecord) -> bool {
 /// hash ties the expansion to the exact bytes recorded for the model; raw rows
 /// that differ from that safe representation must never replace it.
 pub(crate) fn recovered_model_result(record: &swage_storage::ToolCallRecord) -> Option<String> {
-    use sha2::{Digest, Sha256};
-
     if record.tool != TOOL_RESULT_READ_TOOL || record.status.as_deref() != Some("success") {
         return None;
     }
@@ -197,11 +195,7 @@ pub(crate) fn recovered_model_result(record: &swage_storage::ToolCallRecord) -> 
     // when expanding the result, without interpreting or changing its text.
     let (prefix, envelope) = encoded.rsplit_once('\n').unwrap_or(("", encoded));
     let replay: swage_core::CompactToolReplay = serde_json::from_str(envelope).ok()?;
-    let sha256: String = Sha256::digest(raw.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    if replay.kind != "tool_result" || replay.sha256 != sha256 {
+    if replay.kind != "tool_result" || replay.sha384 != swage_core::replay_digest(raw) {
         return None;
     }
     Some(if prefix.is_empty() {

@@ -17,7 +17,11 @@ topic_name: string, agent_id: string, origin: SessionOrigin, created_at: string,
 /**
  * When the latest user or assistant message landed — the list's order.
  */
-last_activity: string, message_preview?: string | null, has_interrupted_turn: boolean, latest_turn_state?: TurnState | null,
+last_activity: string, message_preview?: string | null,
+/**
+ * The first non-empty message the person sent, for naming the session.
+ */
+opening_message?: string | null, has_interrupted_turn: boolean, latest_turn_state?: TurnState | null,
 /**
  * A turn is executing on the session right now.
  */

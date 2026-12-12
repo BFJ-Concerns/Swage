@@ -116,9 +116,9 @@ pub async fn submit_turn(
 
 pub(crate) async fn accept_submission(
     state: AppState,
-    req: SubmitTurnRequest,
+    mut req: SubmitTurnRequest,
     id: Uuid,
-    attended: bool,
+    activate_named_skill: bool,
 ) -> Result<(SubmitTurnResponse, Uuid), ApiError> {
     use swage_storage::model::{NewQueuedTurnInput, NewTurn, TurnAttribution};
 
@@ -152,15 +152,32 @@ pub(crate) async fn accept_submission(
             .await
             .map_err(ApiError::from)?;
 
+    // The name the caller sent resolves to its catalogue key here, once:
+    // the turn, at once or from the queue, runs on that key, so a name that
+    // later comes to mean another model never moves the request to it.
+    let model = req
+        .model
+        .as_deref()
+        .map(|name| crate::turn::resolve_requested_turn_model(&config, name))
+        .transpose()
+        .map_err(ApiError::from)?;
     crate::turn::resolve_turn_model_and_attachments(
         &state,
         config,
-        req.model.as_deref(),
+        model.as_deref(),
         &session,
         &req.attachments,
     )
     .await
     .map_err(ApiError::from)?;
+    if activate_named_skill
+        && let Some((_, _, Some(message))) =
+            crate::websocket::activate_message_skill(&state, req.conversation_id, &req.message)
+                .await
+                .map_err(|(_, message)| ApiError::internal(message))?
+    {
+        req.message = message;
+    }
     // A message that arrives while a turn is running is held for the next
     // turn, as is one behind a standing queue: the store records no turn of
     // its own while messages wait. A turn started here holds the session
@@ -183,10 +200,7 @@ pub(crate) async fn accept_submission(
                         user_input: Some(req.message.clone()),
                         parent_turn_id: None,
                     },
-                    TurnAttribution {
-                        attended,
-                        ..Default::default()
-                    },
+                    TurnAttribution::default(),
                 )
                 .await
                 .map(|turn| Some((turn, claim))),
@@ -218,9 +232,9 @@ pub(crate) async fn accept_submission(
                                 origin: swage_storage::MessageOrigin::User,
                                 content: req.message,
                                 attachments: crate::turn::attachment_records(&req.attachments),
-                                attended,
+                                attended: false,
                                 own_turn: true,
-                                requested_model: req.model,
+                                requested_model: model,
                                 turn_options,
                                 delivery_targets: Vec::new(),
                                 schedule_run_id: None,
@@ -255,7 +269,6 @@ pub(crate) async fn accept_submission(
     let input = crate::turn::TurnInput::with_attachments(req.message, req.attachments);
     let output_schema = req.output_schema;
     let compaction_focus = req.compaction_focus;
-    let model = req.model;
     let session_id = req.conversation_id;
     let bg_state = state.clone();
     tokio::spawn(async move {
@@ -282,11 +295,7 @@ pub(crate) async fn accept_submission(
             None,
             None,
             crate::turn::TurnAuthority::Owned(owner),
-            if attended {
-                crate::turn::TurnAttendance::Attended
-            } else {
-                crate::turn::TurnAttendance::Unattended
-            },
+            crate::turn::TurnAttendance::Unattended,
             compaction_focus,
             model,
         )
@@ -318,9 +327,32 @@ pub async fn get_turn(
     State(state): State<AppState>,
     Path(turn_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
+    let mut outcome = poll_submission(&state, turn_id).await?;
+    if matches!(
+        outcome.state,
+        TurnStateView::Completed | TurnStateView::Incomplete
+    ) {
+        // A session relay is kept through the coordinator's audit and ending.
+        // Read the row again once it is gone, since the audit can replace a
+        // provisional success with failure between our reads.
+        if state
+            .turn_event_deliveries
+            .lock()
+            .await
+            .contains_key(&turn_id)
+        {
+            outcome = TurnPollResponse {
+                turn_id,
+                state: TurnStateView::Processing,
+                ..Default::default()
+            };
+        } else {
+            outcome = poll_submission(&state, turn_id).await?;
+        }
+    }
     Ok(typed_response(
         state.storage.as_ref(),
-        poll_submission(&state, turn_id).await?,
+        outcome,
         mask_turn_poll,
     ))
 }

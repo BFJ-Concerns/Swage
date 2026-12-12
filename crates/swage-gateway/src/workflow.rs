@@ -73,6 +73,7 @@ mod host;
 mod journal;
 mod launcher;
 mod parking;
+mod reached_ending;
 mod resolution;
 mod resumption;
 mod run_event;
@@ -98,6 +99,7 @@ pub use start::{start_inline_run, start_saved_run};
 pub use swage_protocol::client::workflow::WorkflowRunListQuery;
 
 pub(crate) use agent_call::session_agent_display_name;
+pub(crate) use engine_supervision::ActiveWorkflowRun;
 pub(crate) use hold::{answer_run_hold, hold_projection};
 pub(crate) use journal::{journal_with_live_workers, resolve_agent_call_attempt};
 pub(crate) use resumption::spawn_workflow_wake_loop;

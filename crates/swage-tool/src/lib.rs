@@ -10,6 +10,7 @@
 
 pub mod admission;
 pub mod approval_subject;
+pub mod call_stop;
 pub mod configuration;
 pub mod context;
 pub mod delegate;

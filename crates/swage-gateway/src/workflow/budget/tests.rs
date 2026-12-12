@@ -1988,7 +1988,7 @@ async fn finalisation_replaces_an_old_terminal_budget_reading() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupted_finalisation_leaves_workers_replayable_and_completes_the_old_budget_intent() {
+async fn a_failed_ending_write_settles_nothing_until_it_is_written_with_the_old_budget_intent() {
     let (state, storage) = crate::workflow::test_support::workflow_test_state();
     let topic = storage.general_scope().await.expect("topic");
     let source = "return { settled: true };";
@@ -2018,6 +2018,7 @@ async fn interrupted_finalisation_leaves_workers_replayable_and_completes_the_ol
         .await
         .expect("interrupt finalisation after worker settlement");
 
+    let mut events = state.broadcast.subscribe();
     crate::workflow::engine_supervision::launch_existing_run(
         state.clone(),
         run.clone(),
@@ -2026,10 +2027,25 @@ async fn interrupted_finalisation_leaves_workers_replayable_and_completes_the_ol
     )
     .await
     .expect("launch");
-    crate::workflow::test_support::wait_for_run_state(&storage, run.id, "interrupted").await;
-    crate::workflow::test_support::wait_for_active_workflow_run_release(&state, run.id).await;
-    let interrupted = storage.get_workflow_run(run.id).await.unwrap().unwrap();
-    assert!(interrupted.terminal_account.is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::websocket::ServerEvent::WorkflowRunUpdated { run_id })
+                    if run_id == run.id => {}
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(error) => panic!("broadcast closed: {error}"),
+            }
+            let journal = storage.list_workflow_journal(run.id).await.unwrap();
+            if journal.len() == 2 {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("open views are told the ending is still being written");
+    let settling = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(settling.state, "running");
+    assert!(settling.terminal_account.is_none());
     let journal = storage.list_workflow_journal(run.id).await.unwrap();
     assert_eq!(journal.len(), 2);
     assert!(journal.iter().all(|entry| entry.status == "started"));
@@ -2040,9 +2056,6 @@ async fn interrupted_finalisation_leaves_workers_replayable_and_completes_the_ol
         })
         .await
         .expect("restore durable writes");
-    resume_run(State(state.clone()), Path(run.id))
-        .await
-        .expect("resume");
     wait_for_terminal(&state, run.id).await;
 
     let run = storage.get_workflow_run(run.id).await.unwrap().unwrap();

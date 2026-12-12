@@ -268,7 +268,10 @@ async fn closing_account_fallback_reaches_the_live_and_reloaded_conversation() {
             .unwrap();
     let reply = conversation.messages.last().unwrap();
     assert_eq!(reply.content, live);
-    assert_eq!(reply.tool_calls[0].call_id, "closing-account-tool");
+    assert_eq!(
+        reply.tool_calls().next().unwrap().call_id,
+        "closing-account-tool"
+    );
 }
 
 #[tokio::test]

@@ -118,6 +118,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Err(error) = swage_gateway::outbound_tls::install() {
+        eprintln!("swage: {error}");
+        std::process::exit(1);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -39,6 +39,7 @@ tracing = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 swage-sandbox = { path = ".", features = ["test-fixtures"] }
 swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 chrono = { workspace = true }

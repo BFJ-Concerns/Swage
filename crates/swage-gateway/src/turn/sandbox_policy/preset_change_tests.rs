@@ -119,6 +119,21 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
             arguments: json!({"action": "save", "scope": "topic", "topic_id": topic.id, "sandbox_enabled": false}),
         },
         StreamChunk::ToolUse {
+            call_id: "same-preset".into(),
+            name: "session_permission_preset".into(),
+            arguments: json!({"action": "switch", "preset": "workspace"}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "loosen".into(),
+            name: "session_permission_preset".into(),
+            arguments: json!({"action": "switch", "preset": "unrestricted"}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "repeat-loosening".into(),
+            name: "session_permission_preset".into(),
+            arguments: json!({"action": "switch", "preset": "unrestricted"}),
+        },
+        StreamChunk::ToolUse {
             call_id: "switch".into(),
             name: "session_permission_preset".into(),
             arguments: json!({"action": "switch", "preset": "read_only"}),
@@ -232,9 +247,27 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
         assert_eq!(refused.status.as_deref(), Some("error"));
         assert!(refused.model_result.as_deref().unwrap().contains(guidance));
     }
-    let switched = call("switch");
+    for (id, status, previous_preset, preset) in [
+        ("same-preset", "unchanged", "workspace", "workspace"),
+        ("loosen", "changed", "workspace", "unrestricted"),
+        (
+            "repeat-loosening",
+            "unchanged",
+            "unrestricted",
+            "unrestricted",
+        ),
+        ("switch", "changed", "unrestricted", "read_only"),
+    ] {
+        let result = call(id);
+        assert_eq!(result.status.as_deref(), Some("success"));
+        let replay: swage_core::CompactToolReplay =
+            serde_json::from_str(result.model_result.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&replay.preview).unwrap(),
+            json!({"status": status, "previous_preset": previous_preset, "preset": preset}),
+        );
+    }
     let refused = call("later");
-    assert_eq!(switched.status.as_deref(), Some("success"));
     assert_eq!(
         serde_json::to_value(refused.execution).unwrap()["stage"],
         "not_started"
@@ -262,11 +295,16 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
         })
         .await
         .unwrap();
-    assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0].session_id, Some(session.id));
-    assert_eq!(changes[0].metadata["source"], "session_permission_preset");
-    assert_eq!(changes[0].metadata["prior_state"]["preset"], "workspace");
-    assert_eq!(changes[0].metadata["new_state"]["preset"], "read_only");
+    assert_eq!(changes.len(), 2);
+    for (prior, next) in [("workspace", "unrestricted"), ("unrestricted", "read_only")] {
+        let change = changes
+            .iter()
+            .find(|change| change.metadata["prior_state"]["preset"] == prior)
+            .unwrap();
+        assert_eq!(change.session_id, Some(session.id));
+        assert_eq!(change.metadata["source"], "session_permission_preset");
+        assert_eq!(change.metadata["new_state"]["preset"], next);
+    }
 
     for (kind, setting, prior, new) in [
         (

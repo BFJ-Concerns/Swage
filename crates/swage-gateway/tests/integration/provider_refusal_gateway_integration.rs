@@ -187,7 +187,9 @@ async fn account_for_response(
             .unwrap()
             .iter()
             .filter(|message| message["role"] == "assistant")
-            .flat_map(|message| message["tool_calls"].as_array().unwrap())
+            .flat_map(|message| message["parts"].as_array().unwrap())
+            .filter(|part| part["type"] == "tool_call")
+            .map(|part| &part["call"])
             .collect::<Vec<_>>();
         assert_eq!(
             projected.len(),
@@ -315,6 +317,24 @@ async fn account_for_response(
             text
         },
         "a terminal platform account must preserve the person's preview"
+    );
+    let (_, audit) = crate::support::live_http_json(
+        address,
+        reqwest::Method::GET,
+        &format!("/api/operator/audit-events?entity_kind=turn&entity_id={turn_id}"),
+        None,
+    )
+    .await;
+    assert!(
+        audit["events"].as_array().unwrap().iter().any(|event| {
+            event["event_kind"] == "state_transition"
+                && event["metadata"]["to_state"] == expected_state
+                && event["metadata"]["reason"].as_str().is_some_and(|cause| {
+                    cause.contains(expected_notice)
+                        && (expected_state != "refused" || cause.contains(reason))
+                })
+        }),
+        "{audit}"
     );
     let snapshot: Value = client
         .get(format!("{base}/api/turns/{turn_id}/context"))

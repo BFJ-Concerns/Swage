@@ -43,6 +43,8 @@ struct RunningWork {
     /// Which admission registered the work, unique within the gateway.
     admission: u64,
     stop: CancellationToken,
+    /// Set when a transition stops the work, shared with its admission.
+    stopped_by_transition: Arc<AtomicBool>,
     ended: CancellationToken,
 }
 
@@ -62,11 +64,13 @@ impl SessionAuthority {
         let gate = self.gate(session);
         let ended = CancellationToken::new();
         let id = self.admitted.fetch_add(1, Ordering::Relaxed);
+        let stopped_by_transition = Arc::new(AtomicBool::new(false));
         let mut running = gate.lock().await;
         running.retain(|work| !work.ended.is_cancelled());
         running.push(RunningWork {
             admission: id,
             stop,
+            stopped_by_transition: Arc::clone(&stopped_by_transition),
             ended: ended.clone(),
         });
         drop(running);
@@ -74,6 +78,7 @@ impl SessionAuthority {
             id,
             gate,
             superseded: AtomicBool::new(false),
+            stopped_by_transition,
             _ended: ended.drop_guard(),
         })
     }
@@ -91,6 +96,7 @@ pub(crate) struct Admission {
     id: u64,
     gate: Arc<SessionGate>,
     superseded: AtomicBool,
+    stopped_by_transition: Arc<AtomicBool>,
     _ended: DropGuard,
 }
 
@@ -109,6 +115,12 @@ impl Admission {
     /// admitted under. Superseded work starts no further call.
     pub(crate) fn is_superseded(&self) -> bool {
         self.superseded.load(Ordering::Acquire)
+    }
+
+    /// Whether a change to the session's authority stopped this work, as
+    /// against a person's Stop or a shutdown cancelling it.
+    pub(crate) fn is_stopped_by_transition(&self) -> bool {
+        self.stopped_by_transition.load(Ordering::Acquire)
     }
 }
 
@@ -141,6 +153,7 @@ impl SessionTransition {
             .iter()
             .filter(|work| !work.ended.is_cancelled() && !superseded_here(work))
         {
+            work.stopped_by_transition.store(true, Ordering::Release);
             work.stop.cancel();
         }
         for work in self.running.iter().filter(|work| !superseded_here(work)) {

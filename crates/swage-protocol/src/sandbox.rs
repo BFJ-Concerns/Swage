@@ -9,8 +9,8 @@ pub use crate::hosting::sandbox::SandboxPolicy;
 /// Environment variable containing a JSON-encoded [`SandboxPolicy`].
 pub const SANDBOX_CONFIG_ENV: &str = "SWAGE_SANDBOX_CONFIG_JSON";
 
-/// Diagnostic category of a child error. The host reports its description
-/// without choosing a recovery action based on the category.
+/// Diagnostic category of a child error. Recovery depends on the request ID
+/// and which exchange is running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCategory {
@@ -51,11 +51,13 @@ pub enum IpcMessage {
         error: Option<String>,
     },
 
-    /// Host stops waiting for an in-flight tool invocation.
+    /// Host asks the child to stop an in-flight tool invocation.
     ///
-    /// The agent drops the running execution, which stops any processes it
-    /// started, and answers with a `ToolCallResult` carrying an error. A
-    /// cancel naming a call that already finished is ignored.
+    /// The child drops a matching execution and returns a `ToolCallResult`
+    /// with the error "tool call cancelled". Processes that left the
+    /// execution's process group may survive. The child ignores a cancel
+    /// for a call already answered. A host still waiting for the call
+    /// takes its reply. A host that abandoned the call discards the reply.
     ToolCallCancel { request_id: String },
 
     // --- Lifecycle signals --------------------------------------------------
@@ -71,9 +73,14 @@ pub enum IpcMessage {
     // --- Error reporting ----------------------------------------------------
     /// Child reports a protocol or dispatch error to the host.
     ///
-    /// `request_id` identifies the call when the error answers one.
-    /// The child reports a protocol error if the host sends this frame,
-    /// and any running call continues.
+    /// An error with the current call's request ID settles that call.
+    /// The host discards errors for abandoned calls and rejects replies
+    /// with an unrelated ID. An error without an ID reports a fault in
+    /// the exchange. A tool that ran and failed returns `ToolCallResult` with
+    /// an error. When its result exceeds the IPC frame limit, the child
+    /// sends an error with the call's request ID instead. If the host
+    /// sends an error frame, the child reports a
+    /// protocol error and keeps any running call.
     ErrorMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,

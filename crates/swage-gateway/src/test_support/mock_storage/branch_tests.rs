@@ -351,7 +351,13 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
         .await
         .unwrap();
     storage
-        .record_provider_round_reply(turn.id, 1, "Looking.".into(), vec![native_reasoning()])
+        .record_provider_round_reply(
+            turn.id,
+            1,
+            "Looking.".into(),
+            Some("Looking.".into()),
+            vec![native_reasoning()],
+        )
         .await
         .unwrap();
     storage
@@ -391,7 +397,13 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
             .id,
     );
     storage
-        .record_provider_round_reply(turn.id, 2, "After.".into(), vec![native_reasoning()])
+        .record_provider_round_reply(
+            turn.id,
+            2,
+            "After.".into(),
+            Some("After.".into()),
+            vec![native_reasoning()],
+        )
         .await
         .unwrap();
     storage
@@ -795,7 +807,7 @@ async fn branch_copies_keep_history_with_default_execution_metadata() {
             .await
             .unwrap();
         storage
-            .interrupt_turn_for_shutdown(delegating)
+            .interrupt_turn_for_shutdown(delegating, crate::shutdown::TURN_SHUTDOWN_REASON)
             .await
             .unwrap();
         // The test double seeds the recovery flag on the source record.

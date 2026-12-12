@@ -126,6 +126,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
             workflow::mask_entry(&mut event.entry, secrets)
         }
         ServerEvent::Error { message, .. }
+        | ServerEvent::MessageRefused { message, .. }
         | ServerEvent::TurnFailed { message, .. }
         | ServerEvent::TurnInterrupted { message, .. }
         | ServerEvent::Shutdown { reason: message }
@@ -184,7 +185,11 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                 mask_queued_message(queued, secrets);
             }
         }
-        ServerEvent::Subscribed { .. }
+        ServerEvent::Attached { .. }
+        | ServerEvent::TurnReplayStarted { .. }
+        | ServerEvent::TurnReplayEnded { .. }
+        | ServerEvent::Heartbeat
+        | ServerEvent::Subscribed { .. }
         | ServerEvent::Lagged { .. }
         | ServerEvent::SurfaceUpdated { .. }
         | ServerEvent::LibraryUpdated { .. }

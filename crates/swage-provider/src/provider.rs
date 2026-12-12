@@ -32,6 +32,8 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderRetrySettled { .. }
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
+        | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
         | StreamChunk::ProviderClientUnavailable { .. }
@@ -40,9 +42,19 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     }
 }
 
-/// The position of the provider that serves a request naming `model`: the
-/// first one configured for it. A request naming a model is answered by
-/// that provider alone, never by one configured for another model.
+/// `text` with every occurrence of `key` replaced by `REDACTED`, so an
+/// endpoint's words that echo the key they were sent keep none of it,
+/// whether or not the key is still one the gateway masks.
+pub(crate) fn without_key(text: &str, key: Option<&str>) -> String {
+    match key.filter(|key| !key.is_empty()) {
+        Some(key) => text.replace(key, "REDACTED"),
+        None => text.to_owned(),
+    }
+}
+
+/// The position of the first provider configured for `model`, or `None`
+/// where none is. What a request naming a model no provider is configured
+/// for is answered by is each caller's own to say.
 pub(crate) fn provider_for_model(
     providers: &[std::sync::Arc<dyn LlmProvider>],
     model: &str,
@@ -83,6 +95,8 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderRetrySettled { .. }
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
+        | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::ProviderResponseWitness(_) => true,
         // A caller that stops before the attempt commits keeps the text it
         // holds, so the caller is told of it as it changes. A wrapper that
@@ -246,10 +260,11 @@ fn forwarder_panic_message(error: tokio::task::JoinError) -> String {
 ///
 /// The task belongs to the returned stream: dropping the stream aborts the
 /// forwarder even when it is waiting for provider output or a retry timer.
-/// The task runs under the completion attribution of the code that asked for
-/// the stream, so a provider it calls still records the turn it serves. A
-/// task that panics ends the stream on a failure (`ForwarderFailure`) that
-/// says so.
+/// The task runs under the completion attribution and the attempt of the
+/// code that asked for the stream (`attribution::CallPurpose`), so a
+/// provider it calls still records the turn it serves and a request it
+/// sends still names the attempt it is sent for. A task that panics ends
+/// the stream on a failure (`ForwarderFailure`) that says so.
 pub(crate) fn spawn_stream_forwarder<T, F, Fut>(
     forwarder: F,
 ) -> Pin<Box<dyn Stream<Item = T> + Send>>
@@ -258,14 +273,18 @@ where
     F: FnOnce(tokio::sync::mpsc::UnboundedSender<T>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let attribution = crate::attribution::current_attribution();
+    let purpose = crate::attribution::CallPurpose::current();
+    // Dropping the stream withdraws every call made for it at once, before
+    // the aborts reach the tasks beneath.
+    let withdrawn = crate::withdrawal::child_of_current();
+    let withdraw_on_drop = withdrawn.clone().drop_guard();
     let lazy_receiver = futures::stream::once(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut task = Some(AbortTaskOnDrop(tokio::spawn(crate::attribution::carried(
-            attribution,
-            forwarder(tx),
-        ))));
+        let mut task = Some(AbortTaskOnDrop(tokio::spawn(
+            purpose.carried(crate::withdrawal::within(withdrawn, forwarder(tx))),
+        )));
         futures::stream::poll_fn(move |cx| {
+            let _ = &withdraw_on_drop;
             use std::task::Poll;
             if let Some(item) = std::task::ready!(rx.poll_recv(cx)) {
                 return Poll::Ready(Some(item));

@@ -363,6 +363,13 @@ impl DataRootHold {
         self.locks.root.open_entry(name, libc::O_RDONLY, 0)
     }
 
+    /// Create a vacant private file within the held directory.
+    pub(crate) fn create_empty_entry(&self, name: &str) -> io::Result<File> {
+        self.locks
+            .root
+            .open_entry(name, libc::O_RDONLY | libc::O_CREAT | libc::O_EXCL, 0o600)
+    }
+
     /// Whether this hold has the directory's own lock, which keeps out a
     /// start that takes that lock alone. It has not where another account
     /// had the lock when the hold was taken: worth a line in the gateway's

@@ -192,29 +192,26 @@ pub(crate) fn requested_effort(
     selected_model_id: Option<&str>,
     config: &swage_config::ResolvedConfig,
 ) -> Result<Option<swage_core::Effort>, GatewayError> {
-    Ok(match effort_override {
-        Some(effort) => Some(effort),
-        None => session_metadata
-            .and_then(|metadata| metadata.get("effort"))
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|error| {
-                GatewayError::ConfigError(format!("session effort is invalid: {error}"))
-            })?
-            .or_else(|| {
-                match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
-                    Some(model_id) => resolve_model_catalogue_entry(&config.models, model_id)
-                        .and_then(|(_, model)| config.model_default_effort(model)),
-                    None => config
-                        .models
-                        .entries
-                        .get(&config.models.default)
-                        .and_then(|model| config.model_default_effort(model)),
-                }
-                .map(|default| default.value)
-            }),
-    })
+    if let Some(effort) = effort_override {
+        return Ok(Some(effort));
+    }
+    if let Some(effort) = session_metadata.and_then(|metadata| metadata.get("effort")) {
+        return serde_json::from_value(effort.clone()).map_err(|error| {
+            GatewayError::ConfigError(format!("session effort is invalid: {error}"))
+        });
+    }
+    Ok(
+        match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
+            Some(model_id) => resolve_model_catalogue_entry(&config.models, model_id)
+                .and_then(|(_, model)| config.model_default_effort(model)),
+            None => config
+                .models
+                .entries
+                .get(&config.models.default)
+                .and_then(|model| config.model_default_effort(model)),
+        }
+        .map(|default| default.value),
+    )
 }
 
 /// What the coordinator resolved for starting the turn's runtime: borrowed
@@ -250,6 +247,8 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) compaction_focus: Option<String>,
     pub(super) event_tx: mpsc::UnboundedSender<AgentEvent>,
     pub(super) cancel_token: CancellationToken,
+    /// Withdraws the turn's provider calls ahead of `cancel_token`.
+    pub(super) provider_withdrawal: CancellationToken,
     pub(super) admission: Arc<crate::session_authority::Admission>,
 }
 
@@ -286,6 +285,7 @@ pub(super) async fn launch_turn_runtime(
         compaction_focus,
         event_tx,
         cancel_token,
+        provider_withdrawal,
         admission,
     } = launch;
     let dispatcher = tools_offered(config, dispatcher, report_json);
@@ -457,6 +457,7 @@ pub(super) async fn launch_turn_runtime(
             existing_turn_id: Some(prepared_turn_id),
             effort,
             cancellation_token: cancel_token,
+            provider_withdrawal: Some(provider_withdrawal),
         };
         tokio::spawn(async move {
             let _admission = admission;

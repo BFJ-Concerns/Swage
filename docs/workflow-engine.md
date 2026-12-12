@@ -239,8 +239,10 @@ checked against the floor.
 run's `composition` capability is enabled. Child runs have composition
 disabled, so nesting stops after one level. Each child receives a copy of
 the parent's budget settings and spends against its own ledger.
-If the parent sees the child parked on a timer, hold or event wait, its
-call rejects with `WorkflowCompositionError`.
+The call waits while the child runs, is parked on a timer, hold or event
+wait, or is interrupted and waiting to resume, and returns the child's
+output once it completes; a child that fails or is cancelled rejects the
+call with `WorkflowCompositionError`.
 
 ### Utilities
 
@@ -267,12 +269,6 @@ settles an open entry, the gateway stores it as `failed` with termination
 metadata and shows it as `cut_short` in the run detail. If the gateway crashes
 before settlement, replay re-executes work whose row is still `started`.
 
-### Sequence numbering
-
-Sequence numbers are assigned in the host-command loop — the deterministic
-boundary — not inside spawned tasks. This ensures the journal's ordering is
-independent of Tokio's scheduler timing.
-
 ### Replay matching
 
 Replay normally compares the current request with the journal at the same
@@ -283,11 +279,9 @@ the recorded kind. Keep those calls in the same positions on replay.
 ### Completion-order preservation
 
 Concurrent host calls (agent calls, workflow calls, gate evaluations) can
-complete in any order. The original run records the order in a
-`completed_order` column. On replay, completed entries wait until a rank
-counter reaches their position, so the script sees the same interleaving it
-saw originally. Without this, a script that branches on which call finished
-first could diverge on replay.
+complete in any order. Replay hands their results to the script in the
+order they completed on the original run, so a script that branches on
+which call finished first takes the same branch on replay.
 
 ### Timer journal entries
 
@@ -316,10 +310,31 @@ A run's token budget is carved into two partitions from a single
 - **Closing partition** (`reserved_closing_tokens`): held back for agent calls
   after wind-down, so the script can still perform summary or clean-up work.
 
-The split is configured through `WorkflowBudget`, which also carries
-`max_agent_calls` (a hard cap on the number of calls) and
-`max_concurrent_agent_calls` (the concurrency semaphore size, defaulting
-to 4).
+Set the budget in the `budget` field of the body that starts a run,
+beside `args`, for inline source (`POST /api/topics/{id}/workflow-runs`,
+which also carries `source`) or a saved script
+(`POST /api/workflow-scripts/{id}/runs`):
+
+```json
+{
+  "args": {},
+  "budget": {
+    "max_total_tokens": 400000,
+    "reserved_closing_tokens": 40000,
+    "max_agent_calls": 30,
+    "max_concurrent_agent_calls": 4,
+    "per_route": {
+      "local": { "max_total_tokens": 200000, "reserved_closing_tokens": 20000 }
+    }
+  }
+}
+```
+
+Every field may be left out. With no `max_total_tokens` the run has no
+token ceiling; with no `max_agent_calls` it has no cap on the number of
+agent calls; `max_concurrent_agent_calls` defaults to 4. A closing reserve
+needs a ceiling beside it and may not exceed it, or the start is refused.
+`per_route` keys name provider entries, as the next section describes.
 
 ### Per-route budgets
 
@@ -460,11 +475,16 @@ If further timers drain from the queue while parking is in progress, they join:
 
 ### The wake loop
 
-A background loop ticks every five seconds. Each pass lists interrupted runs
-and parked runs whose `wake_at` has arrived, and relaunches each by replaying
-its journal. The first pass runs immediately at gateway startup — the boot
-resume — picking up both stale interrupted runs and any parked runs that
-became due while the gateway was down.
+A background loop ticks every five seconds. Each pass first ends every
+parked run owed an ending — one its engine reached, or a cancellation —
+whether or not it is due (see Cancellation). It then lists interrupted runs
+and parked runs whose `wake_at` has arrived, ends those owed an ending and
+relaunches the rest by replaying their journals. A relaunch that fails
+before the script starts returns the run to interrupted for the next pass,
+trying that write again until it succeeds. The first pass runs
+immediately at gateway startup — the boot resume — picking up both stale
+interrupted runs and any parked runs that became due while the gateway was
+down.
 
 ### Timer replay
 
@@ -545,16 +565,41 @@ hash would change and replay would fail with a non-deterministic-call error.
 ## Cancellation
 
 Cancelling a running workflow stops the script while it runs or waits for a
-host call. Finalisation records the ending and settles open journal entries
-as cut short. If the run is still parked, the gateway writes the account,
-settles open entries and changes the state to `cancelled` in one transaction.
-An interrupted run needs to resume before it can be cancelled.
+host call, and halts the work it has in flight. A cancellation is accepted
+for as long as anything of the run is still working: one that arrives after
+the script has returned or thrown, while its workers are still finishing,
+halts them and leaves the run's ending the script's own; the audit trail
+records it as a Stop during the drain, not as a cancellation. Finalisation records
+the ending and settles open journal entries as cut short.
 
-To cancel a run, use **Cancel** on its row under *Fleet* in the **Operator**
-view, or send `POST /api/workflow-runs/{id}/cancel` with no body. The request
+A parked run, or one a gateway stop interrupted and that has not resumed yet,
+has no engine to signal. The gateway ends it in its record: it writes the
+account, settles open entries, records who cancelled it and changes the state
+to `cancelled` in one transaction, so the run never wakes.
+
+A cancelled parent stops its composed child too. A parked or interrupted
+child is ended in its record, and the parent's own ending waits until that
+is written. A running child is stopped through its engine and ends on its
+own, possibly after the parent: the parent's ending does not wait for it,
+and where the child's record of the Stop cannot be written, the child
+carries the parent's Stop until its ending can be written with it.
+
+A run whose ending fails to write keeps the outcome its script reached and
+writes it again until it succeeds; meanwhile the run stays `running`, with
+nothing of its ending visible, and open views are told it changed. The
+gateway also records that outcome on its own, so a gateway that stops
+before the ending is written writes that same ending the next time the run
+is taken up, and the script never runs again. Only if neither could be
+written is the run treated as after a crash: a cancelled run is still ended
+as cancelled, and any other is replayed from its journal. A composed child
+whose parent has been stopped, has ended, or has reached an ending not yet
+written is ended rather than woken or resumed.
+
+To cancel a run, use **Cancel the run** on its row under *Running* on the
+**Activity** page, or send `POST /api/workflow-runs/{id}/cancel` with no body. The request
 returns the run as it stood when the cancellation was accepted; a running
-run settles a moment later. To confirm, open the run's page (the Operator
-view links it as *View account of cancelled run*) or fetch
+run settles a moment later. To confirm, open the run's page (Activity
+links it as *Read what it did*) or fetch
 `GET /api/workflow-runs/{id}` until its state reads `cancelled`. Cancelling
 an interrupted run returns HTTP 409.
 
@@ -676,10 +721,10 @@ carries that termination.
 
 Each call detail carries liveness timestamps: `started_at` is when the
 call's journal entry was created, before the worker started (a call run
-again after a restart keeps its entry's time), and `first_evidence_at` marks when the first provider
-evidence arrived. `first_evidence_at` is absent when the worker settled
-without producing any evidence — refused at admission, or cut short before a
-response. The stamps are persisted at settlement and appear on the live run
+again after a restart keeps its entry's time), and `first_evidence_at` marks when the worker
+first streamed reply text or started a tool. `first_evidence_at` is absent
+when the worker settled having done neither — refused at admission, or cut
+short before a response. The stamps are persisted at settlement and appear on the live run
 surface during execution.
 
 ### Worktree completion
@@ -696,8 +741,11 @@ record.
 
 When a run ends, the gateway assembles a terminal account — a single record
 of what ended it, where every worker stood at that moment, and what completed
-work survived. The gateway writes the account before updating the run state,
-so it can appear before the terminal state does.
+work survived. The gateway writes the account, the run's terminal state, its
+last budget reading and the audit event naming the ending in one transaction,
+so a reader finds all of them or none. The one exception is a run the gateway
+could not resume after an interruption: its account says so while the run
+keeps the state it was found in.
 
 ### How a run ended
 

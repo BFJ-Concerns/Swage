@@ -104,11 +104,11 @@
       kernel without Landlock leaves their writes unconfined.
     </p>
     <div class="actions">
-      <button type="button" disabled={busy} onclick={runWithoutSandbox}>
+      <button type="button" class="btn small" disabled={busy} onclick={runWithoutSandbox}>
         Run without the sandbox
       </button>
-      <button type="button" class="quiet" onclick={() => (dismissed = true)}>Not now</button>
-      <span class="aside">Recorded as a security relaxation; Settings → Security turns it back on.</span>
+      <button type="button" class="btn small quiet" onclick={() => (dismissed = true)}>Not now</button>
+      <span class="aside">This is recorded as a relaxed security check. Security, in Settings, turns the sandbox back on.</span>
     </div>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   </div>
@@ -117,40 +117,40 @@
 <style>
   .host-sandbox {
     display: grid;
-    gap: var(--topic-2);
-    padding: var(--topic-3) var(--topic-5);
+    gap: var(--space-2);
     flex-shrink: 0;
-    background: var(--paper);
-    color: var(--ink);
+    padding: var(--space-3) var(--space-5);
     border-bottom: 2px solid var(--error);
-    font-family: var(--font-body);
+    background: var(--surface);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    line-height: 1.5;
   }
+
   .host-sandbox p {
-    margin: 0;
+    max-width: 62rem;
   }
+
+  .finding {
+    color: var(--ink);
+  }
+
   .finding strong {
     color: var(--error);
   }
+
   .actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--topic-3);
+    gap: var(--space-3);
   }
-  .actions button {
-    padding: var(--topic-1) var(--topic-3);
-    background: transparent;
-    color: var(--ink);
-    border: var(--border-strong);
-    cursor: pointer;
-  }
-  .actions button.quiet {
-    border: var(--border);
-  }
+
   .aside {
-    font-family: var(--font-mono);
-    font-size: 0.8em;
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
   }
+
   .error {
     color: var(--error);
   }

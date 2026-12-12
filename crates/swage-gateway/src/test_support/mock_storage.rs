@@ -51,6 +51,8 @@ pub(crate) struct MockStorage {
     pub(crate) fail_audit_reads: AtomicBool,
     fail_audit_writes_of_kind: std::sync::Mutex<Option<&'static str>>,
     fail_snapshot_writes: AtomicBool,
+    snapshot_write_count: AtomicUsize,
+    update_tokens_count: AtomicUsize,
     fail_tool_call_settlement: AtomicBool,
     fail_tool_call_creates: AtomicBool,
     fail_provider_round_writes: AtomicBool,
@@ -173,13 +175,20 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         turn_id: Uuid,
         round: i64,
         text: String,
+        emitted_text: Option<String>,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), swage_core::StorageError> {
         let mut db = self.db.lock().await;
         db.provider_round_text
             .retain(|(turn, kept)| !(*turn == turn_id && kept.round == round));
-        db.provider_round_text
-            .push((turn_id, swage_storage::ProviderRoundText { round, text }));
+        db.provider_round_text.push((
+            turn_id,
+            swage_storage::ProviderRoundText {
+                round,
+                text,
+                emitted_text,
+            },
+        ));
         db.provider_round_text_recorded_at
             .insert((turn_id, round), chrono::Utc::now());
         db.provider_round_reasoning
@@ -978,6 +987,8 @@ impl MockStorage {
             fail_audit_reads: AtomicBool::new(false),
             fail_audit_writes_of_kind: std::sync::Mutex::new(None),
             fail_snapshot_writes: AtomicBool::new(false),
+            snapshot_write_count: AtomicUsize::new(0),
+            update_tokens_count: AtomicUsize::new(0),
             fail_tool_call_settlement: AtomicBool::new(false),
             fail_tool_call_creates: AtomicBool::new(false),
             fail_provider_round_writes: AtomicBool::new(false),
@@ -1088,6 +1099,14 @@ impl MockStorage {
 
     pub(crate) fn fail_snapshot_writes(&self) {
         self.fail_snapshot_writes.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn snapshot_write_count(&self) -> usize {
+        self.snapshot_write_count.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn update_tokens_count(&self) -> usize {
+        self.update_tokens_count.load(Ordering::SeqCst)
     }
 
     /// Refuse every tool-call row creation from now on.
@@ -1592,28 +1611,6 @@ impl SessionStore for MockStorage {
         session.selected_model_id = selected_model_id;
         session.updated_at = chrono::Utc::now();
         Ok(session.clone())
-    }
-
-    async fn initialise_session_selected_model(
-        &self,
-        id: Uuid,
-        model_key: String,
-    ) -> Result<bool, StorageError> {
-        let mut db = self.db.lock().await;
-        let Some(session) = db.sessions.get_mut(&id) else {
-            return Ok(false);
-        };
-        if session.unmatched_model_choice.is_some()
-            || session
-                .selected_model_id
-                .as_deref()
-                .is_some_and(|key| !key.trim().is_empty())
-        {
-            return Ok(false);
-        }
-        session.selected_model_id = Some(model_key);
-        session.updated_at = chrono::Utc::now();
-        Ok(true)
     }
 
     async fn set_session_permission_preset(
@@ -3347,6 +3344,7 @@ impl TurnStore for MockStorage {
     }
 
     async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+        self.update_tokens_count.fetch_add(1, Ordering::SeqCst);
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
             t.input_tokens = Some(input);
             t.output_tokens = Some(output);
@@ -3433,6 +3431,7 @@ impl TurnStore for MockStorage {
 #[async_trait]
 impl ContextSnapshotStore for MockStorage {
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
+        self.snapshot_write_count.fetch_add(1, Ordering::SeqCst);
         if self.fail_snapshot_writes.load(Ordering::SeqCst) {
             return Err(StorageError::QueryFailed(
                 "injected snapshot write failure".into(),
@@ -3461,6 +3460,31 @@ impl ContextSnapshotStore for MockStorage {
             db.history_compacted.remove(&turn_id);
         }
         Ok(())
+    }
+
+    async fn store_snapshot_pinning_model(
+        &self,
+        turn_id: Uuid,
+        report_json: &str,
+        session_id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError> {
+        self.store_snapshot(turn_id, report_json).await?;
+        let mut db = self.db.lock().await;
+        let Some(session) = db.sessions.get_mut(&session_id) else {
+            return Ok(false);
+        };
+        if session.unmatched_model_choice.is_some()
+            || session
+                .selected_model_id
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        session.selected_model_id = Some(model_key);
+        session.updated_at = chrono::Utc::now();
+        Ok(true)
     }
 
     async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError> {
@@ -4306,6 +4330,25 @@ impl ApprovalStore for MockStorage {
         }
     }
 
+    async fn record_turn_questions_stopped(
+        &self,
+        turn_id: Uuid,
+        reason: &str,
+    ) -> Result<u64, StorageError> {
+        let mut db = self.db.lock().await;
+        let mut recorded = 0;
+        for approval in db.approvals.values_mut().filter(|approval| {
+            approval.owner == swage_protocol::client::question::QuestionOwner::Turn(turn_id)
+                && approval.state == ApprovalState::Pending
+        }) {
+            approval.decided_at = Some(chrono::Utc::now());
+            approval.state = ApprovalState::Expired;
+            approval.decision_reason = Some(reason.to_owned());
+            recorded += 1;
+        }
+        Ok(recorded)
+    }
+
     async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError> {
         let mut db = self.db.lock().await;
         let expired_ids: Vec<_> = db
@@ -4722,6 +4765,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
         use swage_storage::ChannelInboundMessageState::{Pending, Presented};
@@ -4762,6 +4806,9 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         }
         let parent = db.turns.get_mut(&parent_turn_id).unwrap();
         parent.state = TurnState::Interrupted;
+        parent
+            .failure_message
+            .get_or_insert_with(|| reason.to_owned());
         parent.resume_delegation = false;
         parent.completed_at = Some(chrono::Utc::now());
         Ok(enqueue_mock_turn_input(&mut db, input, Uuid::new_v4()))

@@ -2,11 +2,7 @@ import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgen
 import type { EffectiveAgentDefinitionListResponse } from "../protocol/EffectiveAgentDefinitionListResponse";
 import { ApiError } from "./error";
 
-/**
- * The agent definitions a new session may run under: the topic's effective
- * set, or — with no topic — the general scope's (the global definitions and
- * the built-in default).
- */
+/** The scope's effective definitions and model catalogues for existing sessions. */
 export async function listEffectiveAgentDefinitions(
   topicId: string | null,
 ): Promise<EffectiveAgentDefinitionResponse[]> {

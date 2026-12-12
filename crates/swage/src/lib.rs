@@ -70,7 +70,7 @@
 //! | [`safety`] | Credential leak detection and automatic redaction |
 //! | [`storage`] | Persistence traits and SQLite backend; conversation, thread, and message models |
 //! | [`agent`] | [`agent::Agent`] execution loop and [`agent::AgentBuilder`] |
-//! | [`sandbox`] | Process-level isolation via bubblewrap + Landlock (Linux) or in-process fallback |
+//! | [`sandbox`] | Child process with bubblewrap and Landlock on Linux, or a separate fallback child |
 //! | [`config`] | Hierarchical TOML configuration (global → topic → agent) |
 //! | [`prelude`] | `use swage::prelude::*` — common imports for a minimal agent |
 //!

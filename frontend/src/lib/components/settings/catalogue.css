@@ -1,0 +1,146 @@
+/*
+  A catalogue page of Settings: a list of things on the left, and beside it
+  the one that is chosen, set out as facts. Agents, skills, commands, plugins
+  and the turn graph are all read this way.
+
+    .catalogue            the two columns
+    .catalogue-list       the list; its buttons carry aria-pressed
+    .catalogue-name       a row's name, with .catalogue-meta and .catalogue-about under it
+    .catalogue-detail     the chosen one: a header, then .facts
+    .facts                a <dl> of <div><dt><dd> rows
+    .catalogue-state      the line shown while loading, when empty, or on failure (.error)
+*/
+
+.catalogue {
+  display: grid;
+  grid-template-columns: minmax(13rem, 17rem) minmax(0, 1fr);
+  gap: var(--space-6);
+  align-items: start;
+}
+
+.catalogue-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  border-top: var(--rule);
+}
+
+.catalogue-list > button {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.2rem;
+  padding: 0.6rem 0.75rem;
+  border-bottom: var(--rule);
+  color: var(--ink-soft);
+  text-align: left;
+  transition: background 0.15s, color 0.15s;
+}
+
+.catalogue-list > button:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.catalogue-list > button[aria-pressed="true"] {
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--accent);
+  color: var(--ink);
+}
+
+.catalogue-name {
+  overflow: hidden;
+  color: var(--ink);
+  font-size: var(--font-body-md);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.catalogue-meta {
+  color: var(--ink-mute);
+  font-size: var(--font-label-md);
+}
+
+/* The list says what a thing is in two lines; all of it is in the detail. */
+.catalogue-about {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--ink-mute);
+  font-size: var(--font-label-md);
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.catalogue-detail {
+  min-width: 0;
+}
+
+.catalogue-detail > header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding-bottom: var(--space-3);
+  border-bottom: var(--border);
+}
+
+.catalogue-detail > header h2,
+.catalogue-detail > header h3 {
+  font-size: var(--font-title-3);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.catalogue-detail > header p {
+  margin-top: 0.15rem;
+  color: var(--ink-mute);
+  font-size: var(--font-label-md);
+}
+
+.facts > div {
+  display: grid;
+  grid-template-columns: minmax(7rem, 11rem) minmax(0, 1fr);
+  gap: var(--space-4);
+  padding: 0.65rem 0;
+  border-bottom: var(--rule);
+}
+
+.facts dt {
+  color: var(--ink-mute);
+  font-size: var(--font-body-sm);
+}
+
+.facts dd {
+  min-width: 0;
+  color: var(--ink);
+  font-size: var(--font-body-sm);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.facts dd pre,
+.facts dd code {
+  font-family: var(--font-mono);
+  font-size: var(--font-label-md);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.catalogue-state {
+  grid-column: 1 / -1;
+  color: var(--ink-mute);
+  font-size: var(--font-body-sm);
+}
+
+.catalogue-state.error {
+  color: var(--error);
+}
+
+@media (max-width: 760px) {
+  .catalogue {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

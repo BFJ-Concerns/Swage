@@ -1,8 +1,10 @@
 //! Cancelling a run.
 //!
-//! A cancellation is claimed in the record before it takes effect, so a
-//! cancellation and a wake that race settle one way. It settles the entries
-//! it caught in flight and writes the run's terminal records.
+//! A running run is stopped through its engine generation, whose supervisor
+//! writes the ending. A run with no engine, parked or interrupted, is ended
+//! in its record by a claim on the state it was read in, so a cancellation
+//! and a wake that race settle one way. Either way the ending settles the
+//! entries it caught in flight and writes the run's terminal records.
 
 use axum::extract::State;
 use swage_protocol::client::workflow::WorkflowRun;
@@ -10,12 +12,12 @@ use swage_storage::{NewAuditEvent, Storage};
 use uuid::Uuid;
 
 use super::ending::{WorkflowRunOutcome, finalise_workflow_run};
+use super::engine_supervision::announce_ending;
 use super::internal;
 use super::run_projection::{budget_wire, run_wire};
 
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
-use crate::websocket::ServerEvent;
 
 #[cfg(test)]
 use super::staged_pauses::{
@@ -23,9 +25,36 @@ use super::staged_pauses::{
     workflow_test_hook,
 };
 
+/// The cancellation recorded for run `run_id`, if a Stop that ends it as
+/// cancelled was accepted.
 pub(super) async fn recorded_cancellation(
     storage: &dyn Storage,
     run_id: Uuid,
+) -> Result<
+    Option<swage_protocol::client::workflow::WorkflowRunCancellation>,
+    swage_core::StorageError,
+> {
+    recorded_request(storage, run_id, "cancellation_requested").await
+}
+
+/// The Stop recorded for run `run_id` while its work drained after its
+/// script returned, if one was accepted.
+pub(super) async fn recorded_drain_stop(
+    storage: &dyn Storage,
+    run_id: Uuid,
+) -> Result<
+    Option<swage_protocol::client::workflow::WorkflowRunCancellation>,
+    swage_core::StorageError,
+> {
+    recorded_request(storage, run_id, DRAIN_STOP_REQUESTED).await
+}
+
+const DRAIN_STOP_REQUESTED: &str = "drain_stop_requested";
+
+async fn recorded_request(
+    storage: &dyn Storage,
+    run_id: Uuid,
+    event_kind: &str,
 ) -> Result<
     Option<swage_protocol::client::workflow::WorkflowRunCancellation>,
     swage_core::StorageError,
@@ -34,7 +63,7 @@ pub(super) async fn recorded_cancellation(
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
             entity_kind: Some("workflow_run".into()),
             entity_id: Some(run_id.to_string()),
-            event_kind: Some("cancellation_requested".into()),
+            event_kind: Some(event_kind.into()),
             limit: 1,
             ..Default::default()
         })
@@ -49,21 +78,46 @@ pub(super) async fn recorded_cancellation(
         .transpose()
 }
 
-async fn record_cancellation_request(
+pub(super) fn cancellation_request_event(
+    id: Uuid,
+    cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: None,
+        entity_kind: "workflow_run".into(),
+        entity_id: id.to_string(),
+        event_kind: "cancellation_requested".into(),
+        summary: format!("Workflow cancellation requested ({})", cancellation.source),
+        metadata: serde_json::to_value(cancellation).expect("cancellation serialises"),
+    }
+}
+
+/// A Stop that reached a run after its script had returned or thrown: it
+/// halts the work still draining and leaves the ending the script's own, so
+/// it is recorded apart from a cancellation request and never makes a run
+/// whose ending was not written end as cancelled.
+fn drain_stop_event(
+    id: Uuid,
+    cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        event_kind: DRAIN_STOP_REQUESTED.into(),
+        summary: format!(
+            "Workflow Stop requested while its work drained ({})",
+            cancellation.source
+        ),
+        ..cancellation_request_event(id, cancellation)
+    }
+}
+
+pub(super) async fn record_cancellation_request(
     storage: &dyn Storage,
     id: Uuid,
     cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
 ) -> Result<(), ApiError> {
     storage
-        .create_audit_event(NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id: None,
-            entity_kind: "workflow_run".into(),
-            entity_id: id.to_string(),
-            event_kind: "cancellation_requested".into(),
-            summary: format!("Workflow cancellation requested ({})", cancellation.source),
-            metadata: serde_json::to_value(cancellation).expect("cancellation serialises"),
-        })
+        .create_audit_event(cancellation_request_event(id, cancellation))
         .await
         .map_err(internal)?;
     Ok(())
@@ -84,102 +138,176 @@ pub async fn cancel_run(
         .map(Json)
 }
 
+/// How many times a Stop reads a run again that is recorded as running with
+/// no engine generation installed, before it reports the conflict.
+const CANCELLATION_ATTEMPTS: usize = 20;
+
+/// The pause between those reads while a run is between generations.
+const CANCELLATION_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// Cancel run `id` for `cancellation`'s requester: a running run through its
-/// engine, a parked one in its record so the waker never relaunches it. A
-/// run already ended is returned as it stands.
+/// engine, a parked or interrupted one in its record so the waker never
+/// relaunches it. A run already ended is returned as it stands.
+///
+/// The cancellation runs apart from its caller: a caller that goes away
+/// cannot leave a run with its ending written and its workers' provider
+/// rounds still open, or a worktree claim kept for an ending never written.
 pub(crate) async fn cancel_workflow_run(
     state: &AppState,
     id: Uuid,
     cancellation: swage_protocol::client::workflow::WorkflowRunCancellation,
 ) -> Result<WorkflowRun, ApiError> {
-    let run = state
-        .storage
-        .get_workflow_run(id)
+    let state = state.clone();
+    tokio::spawn(async move { cancel_detached(&state, id, cancellation).await })
         .await
         .map_err(internal)?
-        .ok_or_else(|| ApiError::not_found("workflow run", id))?;
-    if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
-        return run_wire(run);
-    }
-    if run.state == "interrupted" {
-        return Err(ApiError::conflict(
-            "interrupted workflow runs must resume before cancellation".into(),
-        ));
-    }
-    if run.state != "parked" {
-        let active = state.active_workflow_runs.lock().await;
-        let token = active
-            .get(&id)
-            .filter(|token| !token.is_cancelled())
-            .ok_or_else(|| {
-                ApiError::conflict(format!(
-                    "workflow run {id} has no active execution to cancel"
-                ))
-            })?;
-        record_cancellation_request(state.storage.as_ref(), id, &cancellation).await?;
-        token.cancel();
-    }
-    #[cfg(test)]
-    workflow_test_hook::pause_once(id).await;
-    // A parked run has no engine to signal: cancel it in the record so the
-    // waker never relaunches it.
-    if run.state == "parked" {
-        #[cfg(test)]
-        workflow_pause_test_hook::pause(PAUSE_BEFORE_CANCELLATION_CLAIM, id).await;
-        let claimed = finalise_workflow_run(
-            state,
-            id,
-            &budget_wire(&run.budget),
-            WorkflowRunOutcome {
-                expected_state: "parked",
-                state: "cancelled",
-                output: None,
-                handover: None,
-                error: None,
-                cancellation: Some(cancellation.clone()),
-            },
-        )
-        .await
-        .map_err(internal)?;
-        if !claimed {
-            let run = state
-                .storage
-                .get_workflow_run(id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| ApiError::not_found("workflow run", id))?;
-            // A completed run may already have swept while the stale claim
-            // was present. Repeating its owner cleanup after withdrawing the
-            // claim is idempotent; a running generation performs the cleanup
-            // itself after it records completion.
-            if run.state == "completed" {
-                state.worktree_host.cleanup_owner(id).await;
-            }
-            return Err(ApiError::conflict(format!(
-                "workflow run {id} is no longer parked; not cancelling"
-            )));
+}
+
+async fn cancel_detached(
+    state: &AppState,
+    id: Uuid,
+    cancellation: swage_protocol::client::workflow::WorkflowRunCancellation,
+) -> Result<WorkflowRun, ApiError> {
+    for attempt in 0..CANCELLATION_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(CANCELLATION_RETRY_INTERVAL).await;
         }
-        #[cfg(test)]
-        workflow_pause_test_hook::pause(PAUSE_AFTER_PARKED_CANCELLATION, id).await;
-        record_cancellation_request(state.storage.as_ref(), id, &cancellation).await?;
-        // The parked cancellation claim also closed its open holds atomically.
-        let cancelled = state
+        let run = state
             .storage
             .get_workflow_run(id)
             .await
             .map_err(internal)?
             .ok_or_else(|| ApiError::not_found("workflow run", id))?;
-        let cancelled = run_wire(cancelled)?;
-        // The run is terminal now, as a running run is once its engine
-        // stops: announce it the same way.
-        let _ = state.broadcast.send(ServerEvent::WorkflowRunCompleted {
-            event: swage_protocol::client::workflow::WorkflowRunCompletedEvent {
-                run: cancelled.clone(),
-            },
-        });
-        return Ok(cancelled);
+        if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
+            return run_wire(run);
+        }
+        let expected_state = match run.state.as_str() {
+            "parked" => Some("parked"),
+            "interrupted" => Some("interrupted"),
+            _ => None,
+        };
+        match expected_state {
+            Some(expected_state) => {
+                #[cfg(test)]
+                workflow_test_hook::pause_once(id).await;
+                #[cfg(test)]
+                workflow_pause_test_hook::pause(PAUSE_BEFORE_CANCELLATION_CLAIM, id).await;
+                match cancel_without_engine(state, &run, expected_state, &cancellation, true)
+                    .await?
+                {
+                    Some(cancelled) => return Ok(cancelled),
+                    // The run was woken or resumed first. This Stop was not
+                    // accepted, and says so; the resumed run is not stopped
+                    // behind its caller's back.
+                    None => {
+                        return Err(ApiError::conflict(format!(
+                            "workflow run {id} is no longer {expected_state}; not cancelling"
+                        )));
+                    }
+                }
+            }
+            None => {
+                let active = state.active_workflow_runs.lock().await;
+                if let Some(generation) = active.get(&id) {
+                    // A generation already stopping takes no second request.
+                    if !generation.is_stopped() {
+                        let event = if generation.result_taken() {
+                            drain_stop_event(id, &cancellation)
+                        } else {
+                            cancellation_request_event(id, &cancellation)
+                        };
+                        state
+                            .storage
+                            .create_audit_event(event)
+                            .await
+                            .map_err(internal)?;
+                        generation.request_stop(cancellation, true);
+                    }
+                    drop(active);
+                    #[cfg(test)]
+                    workflow_test_hook::pause_once(id).await;
+                    return run_wire(run);
+                }
+                // Recorded as running with no generation installed: one is
+                // being launched, or the last has just parked or ended.
+                // Read the run again.
+            }
+        }
     }
-    run_wire(run)
+    Err(ApiError::conflict(format!(
+        "workflow run {id} has no active execution to cancel"
+    )))
+}
+
+/// End a run that has no engine — parked, or interrupted and not yet
+/// resumed — as cancelled, in its record. The ending, its account, its last
+/// budget reading and, where `record_request` is set, the request that ended
+/// it are written together or not at all. Returns `None` when the run had
+/// moved on from `expected_state` and nothing was written.
+pub(super) async fn cancel_without_engine(
+    state: &AppState,
+    run: &swage_storage::WorkflowRunRecord,
+    expected_state: &'static str,
+    cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
+    record_request: bool,
+) -> Result<Option<WorkflowRun>, ApiError> {
+    let outcome = WorkflowRunOutcome {
+        expected_state,
+        state: "cancelled",
+        output: None,
+        handover: None,
+        error: None,
+        cancellation: Some(cancellation.clone()),
+        events: if record_request {
+            vec![cancellation_request_event(run.id, cancellation)]
+        } else {
+            Vec::new()
+        },
+    };
+    let ended = end_without_engine(state, run, outcome).await?;
+    #[cfg(test)]
+    if ended.is_some() {
+        workflow_pause_test_hook::pause(PAUSE_AFTER_PARKED_CANCELLATION, run.id).await;
+    }
+    if let Some(ended) = &ended {
+        announce_ending(state, ended.id).await;
+    }
+    Ok(ended)
+}
+
+/// Write `outcome` as the ending of a run that has no engine, claimed on
+/// `outcome.expected_state`. Returns the ended run, or `None` when the run
+/// had moved on and nothing was written. The caller announces the ending.
+pub(super) async fn end_without_engine(
+    state: &AppState,
+    run: &swage_storage::WorkflowRunRecord,
+    outcome: WorkflowRunOutcome,
+) -> Result<Option<WorkflowRun>, ApiError> {
+    let id = run.id;
+    let completed = outcome.state == "completed";
+    let claimed = finalise_workflow_run(state, id, &budget_wire(&run.budget), outcome)
+        .await
+        .map_err(internal)?;
+    let ended = state
+        .storage
+        .get_workflow_run(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow run", id))?;
+    if !claimed {
+        // A completed run may already have swept while the stale claim was
+        // present. Repeating its owner cleanup after withdrawing the claim
+        // is idempotent; a running generation performs the cleanup itself
+        // after it records completion.
+        if ended.state == "completed" {
+            state.worktree_host.cleanup_owner(id).await;
+        }
+        return Ok(None);
+    }
+    if completed {
+        state.worktree_host.cleanup_owner(id).await;
+    }
+    run_wire(ended).map(Some)
 }
 
 #[cfg(test)]

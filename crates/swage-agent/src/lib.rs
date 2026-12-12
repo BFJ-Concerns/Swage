@@ -24,6 +24,7 @@ pub mod message;
 pub mod model_call;
 pub mod router;
 pub mod schema_contract;
+mod stopped_call;
 mod tool_questions;
 
 #[cfg(any(test, feature = "test-fixtures"))]

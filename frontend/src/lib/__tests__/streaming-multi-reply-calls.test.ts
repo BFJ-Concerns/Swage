@@ -3,6 +3,7 @@ import { createConversationStore } from "../stores/conversations";
 import { createStreamingStore } from "../stores/streaming";
 import { getConversation, listBranches } from "../api/conversations";
 import type { ServerEvent } from "../types";
+import { callsOf } from "../message-parts";
 
 vi.mock("../api/conversations", () => ({ getConversation: vi.fn(), listBranches: vi.fn() }));
 vi.mock("../api/turns", () => ({ fetchTurnContext: vi.fn() }));
@@ -21,7 +22,7 @@ const reply = (id: string, position: number, content: string, callId: string): S
   message: {
     id, position, thread_id: "thread-1", turn_id: "turn-1", role: "assistant", origin: "assistant",
     content, timestamp: "2026-12-10T05:00:01Z", turn_state: "completed",
-    tool_calls: [call(callId)], step_failure_notices: [],
+    parts: [{ type: "tool_call", call: call(callId) }, { type: "text", text: content }], step_failure_notices: [],
   } as never,
 });
 
@@ -55,7 +56,7 @@ it.each(["records first", "records last"] as const)(
     if (order === "records last") recorded.forEach(send);
 
     const messages = conversations.activeConversation?.messages ?? [];
-    expect(messages.map((message) => [message.content, message.tool_calls?.map((c) => c.call_id)])).toEqual([
+    expect(messages.map((message) => [message.content, callsOf(message.parts ?? []).map((c) => c.call_id)])).toEqual([
       ["first reply", ["first"]],
       ["second reply", ["second"]],
     ]);

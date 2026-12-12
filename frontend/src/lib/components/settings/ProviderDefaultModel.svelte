@@ -1,3 +1,8 @@
+<!--
+  The model a new session uses unless its agent or the person chooses another.
+  One menu of every offered model, grouped by provider, so the choice stays
+  one control however many models there are.
+-->
 <script lang="ts">
   import { settingsLabels } from "../../protocol/settings-labels";
   interface Props {
@@ -28,25 +33,53 @@
       return [id, `${models[id].model_id} · ${provider}`];
     }));
   });
+
+  /** The offered models under the provider each belongs to, so a long list reads in parts. */
+  const groups = $derived.by(() => {
+    const byProvider = new Map<string, string[]>();
+    for (const id of modelIds) {
+      const providerId = models[id].provider_id;
+      byProvider.set(providerId, [...(byProvider.get(providerId) ?? []), id]);
+    }
+    return [...byProvider.entries()].map(([providerId, ids]) => ({ providerId, name: providerName(providerId), ids }));
+  });
 </script>
 
-<div class="field">
-  <div class="key">
-    {settingsLabels["default_model"]}
-    <small>The model selects the provider. There is no separate provider default.</small>
-    {#if automatic && defaultModel}<small class="automatic-default">Chosen by Swage from the models offered, and chosen again if that model stops being offered. Pick a model to make it your choice.</small>{/if}
+<section class="settings-group" aria-label={settingsLabels["default_model"]}>
+  <div class="setting">
+    <div class="setting-text">
+      <label for="default-model">{settingsLabels["default_model"]}</label>
+      <small>What a new session uses unless its agent, or you in the composer, choose another.</small>
+    </div>
+    <div class="setting-control">
+      {#if modelIds.length > 0}
+        <select
+          id="default-model"
+          class="input default-model"
+          value={defaultModel}
+          onchange={(event) => { if (event.currentTarget.value) onselect(event.currentTarget.value); }}
+        >
+          {#if !defaultModel || !modelIds.includes(defaultModel)}<option value="" disabled>Choose a model</option>{/if}
+          {#each groups as group (group.providerId)}
+            <optgroup label={group.name}>
+              {#each group.ids as id (id)}
+                <option value={id} title={labels[id]}>{models[id].listed?.name && models[id].listed?.name !== models[id].model_id ? `${models[id].listed?.name} (${models[id].model_id})` : models[id].model_id}</option>
+              {/each}
+            </optgroup>
+          {/each}
+        </select>
+        {#if automatic && defaultModel}
+          <p class="setting-note automatic-default">Swage picked this from the models on offer, and picks again if it stops being offered. Choose a model to make the choice yours.</p>
+        {/if}
+      {:else}
+        <p class="settings-empty">No models yet. Add a provider below and its models appear here.</p>
+      {/if}
+    </div>
   </div>
-  <div class="val">
-    {#each modelIds as id (id)}
-      <button type="button" class="opt opt-with-x" class:active={defaultModel === id} onclick={() => onselect(id)}>
-        {labels[id]}
-      </button>
-    {:else}
-      <p class="empty">No models configured. Add a provider, then add a model under it.</p>
-    {/each}
-  </div>
-</div>
+</section>
 
 <style>
-  .opt { font-family: var(--font-mono); text-transform: none; }
+  .default-model {
+    max-width: 28rem;
+  }
 </style>

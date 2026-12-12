@@ -9,7 +9,7 @@ import type { TurnStateView } from "./TurnStateView";
  * A frame the gateway sends on a follow stream. Every frame is about the
  * one submission the stream was opened with.
  */
-export type TurnFollowEvent = { "type": "accepted",
+export type TurnFollowEvent = { "type": "ready", turn_id: string, } | { "type": "accepted",
 /**
  * Names the submission for the whole of its life: the ID to poll,
  * and the ID of the turn it runs as.
@@ -23,7 +23,7 @@ thread_id: string,
  * `pending` where its turn opened at once; `queued` where it is
  * held behind a running turn or earlier messages.
  */
-state: TurnStateView, } | { "type": "not_accepted", error: ApiErrorBody, } | { "type": "started" } | { "type": "token", content: string, } | { "type": "approval_required", approval: ApprovalSummary, } | { "type": "approval_settled", approval_id: string,
+state: TurnStateView, } | { "type": "not_accepted", error: ApiErrorBody, } | { "type": "started" } | { "type": "requeued" } | { "type": "incomplete", reason: string, } | { "type": "record_lost", message: string, } | { "type": "token", content: string, } | { "type": "approval_required", approval: ApprovalSummary, } | { "type": "approval_settled", approval_id: string,
 /**
  * The person's verdict. Absent where nobody answered: the
  * question's timer ran out, or its turn was stopped.

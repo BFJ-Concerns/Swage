@@ -86,6 +86,24 @@ pub fn mask_text(text: &mut String, values: &[impl AsRef<str>]) -> bool {
     replaced
 }
 
+/// Why a record's text was redacted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordMask {
+    Unchanged,
+    Secret,
+    DecodeLimit,
+}
+
+impl RecordMask {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Secret, _) | (_, Self::Secret) => Self::Secret,
+            (Self::DecodeLimit, _) | (_, Self::DecodeLimit) => Self::DecodeLimit,
+            _ => Self::Unchanged,
+        }
+    }
+}
+
 /// Mask every value in `text`, reading it as the record it is.
 ///
 /// A JSON object or array stays a JSON document: its decoded strings and
@@ -94,27 +112,58 @@ pub fn mask_text(text: &mut String, values: &[impl AsRef<str>]) -> bool {
 /// its own syntax becomes the marker string whole. It is written out again
 /// only when something was replaced, so no record is left holding the value
 /// and none is left unparsable. Any other text is masked as text, in the
-/// value's plain form and in the escaped form it takes when JSON is quoted
-/// inside it.
+/// value's plain form, JSON, URL percent encoding and form encoding.
 pub fn mask_record_text(text: &mut String, values: &[String]) -> bool {
+    mask_record_text_with_reason(text, values) != RecordMask::Unchanged
+}
+
+/// Mask record text, distinguishing a match from a fail-closed decode limit.
+pub fn mask_record_text_with_reason(text: &mut String, values: &[String]) -> RecordMask {
     if values.is_empty() {
-        return false;
+        return RecordMask::Unchanged;
     }
+    let documents = registered_documents(values);
     let trimmed = text.trim_start();
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(mut document) = serde_json::from_str::<serde_json::Value>(text)
     {
-        let documents = registered_documents(values);
         let changed = mask_document(&mut document, values, &documents);
         if holds_any_form(&document.to_string(), values) {
             *text = serde_json::Value::String(REDACTED_SECRET.to_owned()).to_string();
-            return true;
+            return RecordMask::Secret;
         }
-        if changed {
+        if changed != RecordMask::Unchanged {
             *text = document.to_string();
         }
         return changed;
     }
+    let encoded = encoded_secret(text, values, &documents);
+    if encoded == RecordMask::Secret {
+        *text = REDACTED_SECRET.to_owned();
+        return RecordMask::Secret;
+    }
+    if encoded == RecordMask::DecodeLimit {
+        let found = holds_any_form(text, values) || embedded_document(text, &documents).is_some();
+        *text = REDACTED_SECRET.to_owned();
+        return if found {
+            RecordMask::Secret
+        } else {
+            RecordMask::DecodeLimit
+        };
+    }
+    let mut offset = 0;
+    while let Some(span) = embedded_document(&text[offset..], &documents) {
+        text.replace_range(offset + span.start..offset + span.end, REDACTED_SECRET);
+        offset += span.start + REDACTED_SECRET.len();
+    }
+    if mask_plain_text(text, values) || offset != 0 {
+        RecordMask::Secret
+    } else {
+        RecordMask::Unchanged
+    }
+}
+
+fn mask_plain_text(text: &mut String, values: &[String]) -> bool {
     let mut changed = false;
     for value in values {
         let encoded = serde_json::to_string(value).expect("secret text serialises");
@@ -127,12 +176,574 @@ pub fn mask_record_text(text: &mut String, values: &[String]) -> bool {
     changed
 }
 
+/// Try every JSON object or array start, including one inside another
+/// format such as the query in an address. The parser supplies the value's
+/// end and handles whitespace, key order and JSON escapes.
+fn embedded_document(text: &str, secrets: &[serde_json::Value]) -> Option<std::ops::Range<usize>> {
+    document_spans(text, secrets).next()
+}
+
+fn document_spans<'a>(text: &'a str, secrets: &'a [serde_json::Value]) -> DocumentSpans<'a> {
+    let may_embed_in_string = secrets.iter().any(is_quoteless_document);
+    DocumentSpans {
+        text,
+        secrets,
+        may_embed_in_string,
+        cursor: 0,
+    }
+}
+
+struct DocumentSpans<'a> {
+    text: &'a str,
+    secrets: &'a [serde_json::Value],
+    may_embed_in_string: bool,
+    cursor: usize,
+}
+
+impl Iterator for DocumentSpans<'_> {
+    type Item = std::ops::Range<usize>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.secrets.is_empty() {
+            return None;
+        }
+        while self.cursor < self.text.len() {
+            let Some(rel) = self.text[self.cursor..].find(['{', '[']) else {
+                self.cursor = self.text.len();
+                return None;
+            };
+            let start = self.cursor + rel;
+            let mut values = serde_json::Deserializer::from_str(&self.text[start..])
+                .into_iter::<ParsedDocument>();
+            if let Some(Ok(parsed)) = values.next() {
+                let end = start + values.byte_offset();
+                let has_nested = has_nested_document_match(
+                    &parsed.value,
+                    &parsed.overwritten,
+                    self.secrets,
+                    self.may_embed_in_string,
+                );
+                if self.secrets.contains(&parsed.value) {
+                    self.cursor = if has_nested { start + 1 } else { end };
+                    return Some(start..end);
+                }
+                // None of the inner objects/arrays (including overwritten
+                // duplicate-key members) matched any registered JSON secret, so
+                // skip the entire parsed value instead of reparsing every
+                // nested `{` or `[` inside it.
+                if !has_nested {
+                    self.cursor = end;
+                    continue;
+                }
+            }
+            self.cursor = start + 1;
+        }
+        None
+    }
+}
+
+/// A parsed JSON document together with any object-member values overwritten by
+/// duplicate keys so `DocumentSpans` never skips a secret hidden in a discarded
+/// member.
+struct ParsedDocument {
+    value: serde_json::Value,
+    overwritten: Vec<serde_json::Value>,
+}
+
+impl ParsedDocument {
+    fn leaf(value: serde_json::Value) -> Self {
+        Self {
+            value,
+            overwritten: Vec::new(),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ParsedDocument {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ParsedDocumentVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ParsedDocumentVisitor {
+            type Value = ParsedDocument;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Number(
+                    value.into(),
+                )))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Number(
+                    value.into(),
+                )))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                let number = serde_json::Number::from_f64(value)
+                    .map_or(serde_json::Value::Null, serde_json::Value::Number);
+                Ok(ParsedDocument::leaf(number))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::String(
+                    value.to_owned(),
+                )))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::String(value)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Null))
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                serde::Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                let mut overwritten = Vec::new();
+                while let Some(item) = seq.next_element::<ParsedDocument>()? {
+                    overwritten.extend(item.overwritten);
+                    items.push(item.value);
+                }
+                Ok(ParsedDocument {
+                    value: serde_json::Value::Array(items),
+                    overwritten,
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = serde_json::Map::new();
+                let mut overwritten = Vec::new();
+                while let Some((key, item)) = map.next_entry::<String, ParsedDocument>()? {
+                    overwritten.extend(item.overwritten);
+                    if let Some(previous) = entries.insert(key, item.value) {
+                        overwritten.push(previous);
+                    }
+                }
+                Ok(ParsedDocument {
+                    value: serde_json::Value::Object(entries),
+                    overwritten,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(ParsedDocumentVisitor)
+    }
+}
+
+/// Whether `value` serialises without any `"` character (e.g. `[1, 2, 3]`),
+/// meaning it could appear unescaped inside a JSON string literal.
+fn is_quoteless_document(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().all(is_quoteless_document),
+        serde_json::Value::Object(map) => map.is_empty(),
+        serde_json::Value::String(_) => false,
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+    }
+}
+
+/// Whether any proper descendant of `value` or any overwritten duplicate-key
+/// member equals one of `secrets` (or, when a quoteless document secret is
+/// registered, whether a string or object-key descendant contains `{` or `[`
+/// and could hold one raw).
+fn has_nested_document_match(
+    value: &serde_json::Value,
+    overwritten: &[serde_json::Value],
+    secrets: &[serde_json::Value],
+    may_embed_in_string: bool,
+) -> bool {
+    fn has_child_match(
+        node: &serde_json::Value,
+        secrets: &[serde_json::Value],
+        may_embed_in_string: bool,
+    ) -> bool {
+        match node {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .any(|item| visit(item, secrets, may_embed_in_string)),
+            serde_json::Value::Object(map) => map.iter().any(|(key, item)| {
+                (may_embed_in_string && key.contains(['{', '[']))
+                    || visit(item, secrets, may_embed_in_string)
+            }),
+            _ => false,
+        }
+    }
+
+    fn visit(
+        node: &serde_json::Value,
+        secrets: &[serde_json::Value],
+        may_embed_in_string: bool,
+    ) -> bool {
+        if (node.is_object() || node.is_array()) && secrets.contains(node) {
+            return true;
+        }
+        match node {
+            serde_json::Value::String(text) if may_embed_in_string => text.contains(['{', '[']),
+            _ => has_child_match(node, secrets, may_embed_in_string),
+        }
+    }
+
+    has_child_match(value, secrets, may_embed_in_string)
+        || overwritten
+            .iter()
+            .any(|item| visit(item, secrets, may_embed_in_string))
+}
+
+/// One decoding pass, with the byte offsets that the pass changed. A
+/// match elsewhere in the decoded text has the same spelling as before.
+fn decode_layer(text: &str, form: bool) -> Option<(String, Vec<usize>)> {
+    use percent_encoding::percent_decode;
+
+    let mut bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut changed = Vec::new();
+    while let Some((&byte, rest)) = bytes.split_first() {
+        match byte {
+            b'+' if form => {
+                changed.push(decoded.len());
+                decoded.push(b' ');
+                bytes = rest;
+            }
+            b'%' if rest
+                .get(..2)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit)) =>
+            {
+                changed.push(decoded.len());
+                decoded.extend(percent_decode(&bytes[..3]));
+                bytes = &rest[2..];
+            }
+            _ => {
+                decoded.push(byte);
+                bytes = rest;
+            }
+        }
+    }
+    if changed.is_empty() {
+        return None;
+    }
+    match String::from_utf8(decoded) {
+        Ok(text) => Some((text, changed)),
+        Err(error) => {
+            // A decoded byte can be invalid UTF-8. Keep scanning after it,
+            // and keep match offsets aligned with the replacement character.
+            let mut text = String::new();
+            let mut offsets = Vec::new();
+            let mut consumed = 0;
+            let mut changed = changed.into_iter().peekable();
+            for chunk in error.as_bytes().utf8_chunks() {
+                let valid_end = consumed + chunk.valid().len();
+                while let Some(index) = changed.next_if(|index| *index < valid_end) {
+                    offsets.push(text.len() + index - consumed);
+                }
+                text.push_str(chunk.valid());
+                consumed = valid_end + chunk.invalid().len();
+                if !chunk.invalid().is_empty() {
+                    while changed.next_if(|index| *index < consumed).is_some() {}
+                    offsets.push(text.len());
+                    text.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            Some((text, offsets))
+        }
+    }
+}
+
+fn touches_change(changed: &[usize], span: std::ops::Range<usize>) -> bool {
+    changed
+        .get(changed.partition_point(|index| *index < span.start))
+        .is_some_and(|index| *index < span.end)
+}
+
+enum JsonStringScan {
+    Closed {
+        end: usize,
+        has_backslash: bool,
+        first_changed_escaped_quote: Option<usize>,
+    },
+    Aborted(usize),
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    let mut value = 0u16;
+    for &byte in bytes.get(..4)? {
+        let digit = match byte {
+            b'0'..=b'9' => (byte - b'0') as u16,
+            b'a'..=b'f' => (byte - b'a' + 10) as u16,
+            b'A'..=b'F' => (byte - b'A' + 10) as u16,
+            _ => return None,
+        };
+        value = (value << 4) | digit;
+    }
+    Some(value)
+}
+
+/// Scan a candidate JSON string starting at `bytes[start] == b'"'` in a single
+/// linear pass. Any internal escaped quote (`\"`) inside a valid string parses
+/// to a strict suffix of the outer string, so skipping straight to the closing
+/// quote avoids O(quotes * length) reparsing while still recording the first
+/// decoded-into-existence `\"` delimiter in case it activates later escapes.
+fn scan_json_string(bytes: &[u8], start: usize, changed: &[usize]) -> JsonStringScan {
+    let mut i = start + 1;
+    let mut has_backslash = false;
+    let mut first_changed_escaped_quote = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                return JsonStringScan::Closed {
+                    end: i,
+                    has_backslash,
+                    first_changed_escaped_quote,
+                };
+            }
+            b'\\' => {
+                has_backslash = true;
+                let Some(&escaped) = bytes.get(i + 1) else {
+                    return JsonStringScan::Aborted(bytes.len());
+                };
+                match escaped {
+                    b'"' => {
+                        if first_changed_escaped_quote.is_none()
+                            && touches_change(changed, i + 1..i + 2)
+                        {
+                            first_changed_escaped_quote = Some(i + 1);
+                        }
+                        i += 2;
+                    }
+                    b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        i += 2;
+                    }
+                    b'u' => {
+                        let Some(code) = bytes.get(i + 2..i + 6).and_then(parse_hex4) else {
+                            return JsonStringScan::Aborted(i + 1);
+                        };
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            let valid_pair = bytes.get(i + 6..i + 8) == Some(b"\\u")
+                                && bytes
+                                    .get(i + 8..i + 12)
+                                    .and_then(parse_hex4)
+                                    .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
+                            if valid_pair {
+                                i += 12;
+                            } else {
+                                return JsonStringScan::Aborted(i + 6);
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return JsonStringScan::Aborted(i + 6);
+                        } else {
+                            i += 6;
+                        }
+                    }
+                    _ => return JsonStringScan::Aborted(i + 1),
+                }
+            }
+            0x00..=0x1F => return JsonStringScan::Aborted(i + 1),
+            _ => i += 1,
+        }
+    }
+    JsonStringScan::Aborted(bytes.len())
+}
+
+fn check_json_string_span(
+    text: &str,
+    start: usize,
+    end: usize,
+    changed: &[usize],
+    forms: &[String],
+    documents: &[serde_json::Value],
+    delimiter_changed: bool,
+) -> bool {
+    let Ok(decoded) = serde_json::from_str::<String>(&text[start..=end]) else {
+        return false;
+    };
+    let decoded_changes =
+        json_string_changes(text, start + 1, &decoded, changed, delimiter_changed);
+    // This also covers a JSON document serialised inside a string.
+    // Each unquoting step shortens the input.
+    !decoded_changes.is_empty()
+        && decoded_layer_matches(&decoded, &decoded_changes, forms, documents)
+}
+
+fn decoded_layer_matches(
+    text: &str,
+    changed: &[usize],
+    forms: &[String],
+    documents: &[serde_json::Value],
+) -> bool {
+    if matches_at_changed_bytes(text, changed, forms, documents) {
+        return true;
+    }
+    if !text.contains('\\') {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let Some(rel) = text[cursor..].find('"') else {
+            break;
+        };
+        let start = cursor + rel;
+        match scan_json_string(bytes, start, changed) {
+            JsonStringScan::Closed {
+                end,
+                has_backslash,
+                first_changed_escaped_quote,
+            } => {
+                if has_backslash && touches_change(changed, start..end + 1) {
+                    let delimiter_changed = touches_change(changed, start..start + 1)
+                        || touches_change(changed, end..end + 1);
+                    if check_json_string_span(
+                        text,
+                        start,
+                        end,
+                        changed,
+                        forms,
+                        documents,
+                        delimiter_changed,
+                    ) {
+                        return true;
+                    }
+                    if !delimiter_changed
+                        && let Some(esc_start) = first_changed_escaped_quote
+                        && text[esc_start + 1..end].contains('\\')
+                        && check_json_string_span(
+                            text, esc_start, end, changed, forms, documents, true,
+                        )
+                    {
+                        return true;
+                    }
+                }
+                cursor = end;
+            }
+            JsonStringScan::Aborted(next_cursor) => {
+                cursor = next_cursor;
+            }
+        }
+    }
+    false
+}
+
+fn matches_at_changed_bytes(
+    text: &str,
+    changed: &[usize],
+    forms: &[String],
+    documents: &[serde_json::Value],
+) -> bool {
+    if changed.is_empty() {
+        return false;
+    }
+    forms.iter().filter(|form| !form.is_empty()).any(|form| {
+        let mut remaining = text;
+        let mut offset = 0;
+        while let Some(start) = remaining.find(form.as_str()) {
+            let found = offset + start;
+            if touches_change(changed, found..found + form.len()) {
+                return true;
+            }
+            let advance = start + form.chars().next().expect("nonempty form").len_utf8();
+            offset += advance;
+            remaining = &remaining[advance..];
+        }
+        false
+    }) || document_spans(text, documents).any(|span| touches_change(changed, span))
+}
+
+/// Map the URL decoder's offsets through a JSON string that serde has
+/// already validated, including escapes that form a UTF-16 surrogate pair.
+fn json_string_changes(
+    text: &str,
+    mut source: usize,
+    decoded: &str,
+    changed: &[usize],
+    delimiter_changed: bool,
+) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut offsets = Vec::new();
+    for (index, character) in decoded.char_indices() {
+        let width = match bytes[source] {
+            b'\\' if bytes[source + 1] == b'u' => 6 * character.len_utf16(),
+            b'\\' => 2,
+            _ => character.len_utf8(),
+        };
+        // A new quote delimiter can make an existing escape meaningful.
+        // Plain characters still need evidence within their own span.
+        if (delimiter_changed && bytes[source] == b'\\')
+            || touches_change(changed, source..source + width)
+        {
+            offsets.push(index);
+        }
+        source += width;
+    }
+    offsets
+}
+
+fn encoded_secret(text: &str, values: &[String], documents: &[serde_json::Value]) -> RecordMask {
+    use std::borrow::Cow;
+
+    if !text.contains(['%', '+']) {
+        return RecordMask::Unchanged;
+    }
+    let forms = stream_forms(values);
+    let mut layer = Cow::Borrowed(text);
+    for depth in 0..=8 {
+        // A plus uncovered by the last percent pass can still be a form
+        // separator. Check form spelling before advancing the percent layer.
+        if layer.contains('+')
+            && let Some((form, changed)) = decode_layer(&layer, true)
+            && decoded_layer_matches(&form, &changed, &forms, documents)
+        {
+            return RecordMask::Secret;
+        }
+        if !layer.contains('%') {
+            return RecordMask::Unchanged;
+        }
+        let Some((decoded, changed)) = decode_layer(&layer, false) else {
+            return RecordMask::Unchanged;
+        };
+        if decoded_layer_matches(&decoded, &changed, &forms, documents) {
+            return RecordMask::Secret;
+        }
+        if depth == 8 {
+            return RecordMask::DecodeLimit;
+        }
+        layer = Cow::Owned(decoded);
+    }
+    unreachable!("the final decoding pass returns");
+}
+
 /// Mask every value in the strings of a JSON document, keys included. A
 /// string that is itself a serialised document is masked as one, and a part
 /// of the document equal to a registered value that is itself a JSON object
 /// or array becomes the marker.
 pub fn mask_json_strings(value: &mut serde_json::Value, values: &[String]) -> bool {
-    mask_document(value, values, &registered_documents(values))
+    mask_document(value, values, &registered_documents(values)) != RecordMask::Unchanged
 }
 
 /// The registered values that are JSON objects or arrays, decoded, so a
@@ -221,7 +832,7 @@ fn mask_answer_part(
     keys: &HashSet<String>,
 ) -> bool {
     if documents.contains(value) {
-        return mask_document(value, values, documents);
+        return mask_document(value, values, documents) != RecordMask::Unchanged;
     }
     let mut replaced = false;
     match value {
@@ -240,7 +851,7 @@ fn mask_answer_part(
                 replaced |= mask_answer_part(item, values, documents, keys);
             }
         }
-        other => replaced = mask_document(other, values, documents),
+        other => replaced = mask_document(other, values, documents) != RecordMask::Unchanged,
     }
     replaced
 }
@@ -270,35 +881,45 @@ fn without_keys(value: &serde_json::Value, keys: &HashSet<String>) -> serde_json
 /// Whether `text` holds any value, plain or escaped, outside the markers
 /// already in it.
 fn holds_any_form(text: &str, values: &[String]) -> bool {
-    let text = text.replace(REDACTED_SECRET, "");
-    values.iter().any(|value| {
-        let encoded = serde_json::to_string(value).expect("secret text serialises");
-        text.contains(value.as_str()) || text.contains(&encoded[1..encoded.len() - 1])
-    })
+    values
+        .iter()
+        .filter(|value| !value.is_empty())
+        .any(|value| {
+            let encoded = serde_json::to_string(value).expect("secret text serialises");
+            [value.as_str(), &encoded[1..encoded.len() - 1]]
+                .into_iter()
+                .any(|form| {
+                    if form.contains(REDACTED_SECRET) {
+                        text.contains(form)
+                    } else {
+                        text.split(REDACTED_SECRET).any(|part| part.contains(form))
+                    }
+                })
+        })
 }
 
 fn mask_document(
     value: &mut serde_json::Value,
     values: &[String],
     documents: &[serde_json::Value],
-) -> bool {
+) -> RecordMask {
     if (value.is_object() || value.is_array()) && documents.contains(value) {
         *value = serde_json::Value::String(REDACTED_SECRET.to_owned());
-        return true;
+        return RecordMask::Secret;
     }
-    let mut replaced = false;
+    let mut replaced = RecordMask::Unchanged;
     match value {
-        serde_json::Value::String(text) => return mask_record_text(text, values),
+        serde_json::Value::String(text) => return mask_record_text_with_reason(text, values),
         serde_json::Value::Array(items) => {
             for item in items {
-                replaced |= mask_document(item, values, documents);
+                replaced = replaced.merge(mask_document(item, values, documents));
             }
         }
         serde_json::Value::Object(map) => {
             let entries = std::mem::take(map);
             for (mut key, mut item) in entries {
-                replaced |= mask_record_text(&mut key, values);
-                replaced |= mask_document(&mut item, values, documents);
+                replaced = replaced.merge(mask_record_text_with_reason(&mut key, values));
+                replaced = replaced.merge(mask_document(&mut item, values, documents));
                 map.insert(key, item);
             }
         }
@@ -306,7 +927,7 @@ fn mask_document(
             let digits = number.to_string();
             if values.iter().any(|value| digits.contains(value.as_str())) {
                 *value = serde_json::Value::String(REDACTED_SECRET.to_owned());
-                return true;
+                return RecordMask::Secret;
             }
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) => {}
@@ -472,6 +1093,156 @@ mod tests {
     }
 
     #[test]
+    fn plain_and_json_escaped_matches_keep_surrounding_text_with_other_encodings() {
+        for (value, input, expected) in [
+            (
+                "fixture-token",
+                "Line 1: x = a + b\nLine 2: token = fixture-token\nLine 3: done",
+                "Line 1: x = a + b\nLine 2: token = [REDACTED_SECRET]\nLine 3: done",
+            ),
+            (
+                "fixture-token",
+                "Progress 100%25 complete; token fixture-token; UTF-8 %FF; done",
+                "Progress 100%25 complete; token [REDACTED_SECRET]; UTF-8 %FF; done",
+            ),
+            (
+                "fixture/é",
+                "Progress %2525 + fixture/é done",
+                "Progress %2525 + [REDACTED_SECRET] done",
+            ),
+            (
+                r#"fixture-"quoted""#,
+                r#"Progress %25 + fixture-\"quoted\" done"#,
+                "Progress %25 + [REDACTED_SECRET] done",
+            ),
+            (
+                r#"{"key":"fixture"}"#,
+                r#"Progress 100%25 + {"key": "fixture"} done"#,
+                "Progress 100%25 + [REDACTED_SECRET] done",
+            ),
+        ] {
+            let values = &[value.to_owned()];
+            let mut text = input.to_owned();
+            assert_eq!(
+                mask_record_text_with_reason(&mut text, values),
+                RecordMask::Secret
+            );
+            assert_eq!(text, expected);
+
+            let mut record = serde_json::json!({"value": input, "other": "kept"});
+            assert!(mask_json_strings(&mut record, values));
+            assert_eq!(
+                record,
+                serde_json::json!({"value": expected, "other": "kept"})
+            );
+        }
+    }
+
+    #[test]
+    fn a_decoded_match_is_detected_alongside_an_already_visible_match() {
+        for (secret, text) in [
+            ("a/b", "a/b + %FF and a%252fb"),
+            ("pass word", "pass word and pass%2Bword"),
+            ("aba", "ab%61ba and aba"),
+            ("é", "é plus %FF and %C3%A9"),
+            (
+                r#"{"key":"fixture"}"#,
+                r#"{"key": "fixture"} and %7B%22key%22%3A%22fixture%22%7D"#,
+            ),
+        ] {
+            let mut text = text.to_owned();
+            assert!(mask_record_text(&mut text, &[secret.to_owned()]));
+            assert_eq!(text, REDACTED_SECRET);
+        }
+    }
+
+    #[test]
+    fn records_mask_reformatted_json_inside_text_and_after_decoding() {
+        let values = vec![r#"{"user":"fixture","pass":"password"}"#.to_owned()];
+        for (input, expected) in [
+            (
+                r#"https://example.test/?key={ "pass": "password", "user": "fixture" }"#,
+                "https://example.test/?key=[REDACTED_SECRET]",
+            ),
+            (
+                "note: %7B%20%22pass%22%3A%22password%22%2C%22user%22%3A%22fixture%22%7D",
+                REDACTED_SECRET,
+            ),
+        ] {
+            let mut text = input.to_owned();
+            assert_eq!(
+                mask_record_text_with_reason(&mut text, &values),
+                RecordMask::Secret
+            );
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn mixed_literal_and_encoded_secrets_are_removed_from_a_json_record() {
+        let values = vec!["literal-canary".to_owned(), "last secret/value".to_owned()];
+        let mut encoded = "last%2Bsecret%2Fvalue".to_owned();
+        for _ in 0..7 {
+            encoded = encoded.replace('%', "%25");
+        }
+        let mut record = serde_json::json!({
+            "label": format!("literal-canary alongside {encoded}"),
+            "other": "https://example.test/?q=a+b",
+        });
+        assert!(mask_json_strings(&mut record, &values));
+        assert_eq!(record["label"], REDACTED_SECRET);
+        assert_eq!(record["other"], "https://example.test/?q=a+b");
+    }
+
+    #[test]
+    fn decoded_json_escapes_are_masked_in_values_keys_and_embedded_text() {
+        for (secret, input) in [
+            ("password", "%7B%22k%22%3A%22%5Cu0070assword%22%7D"),
+            ("password", r#"url=/path?q={"k":"%255Cu0070assword"}"#),
+            ("password", r#"url=/path?q={"%5Cu0070assword":"kept"}"#),
+            ("a/b", r#"field=[ "a%5C/b" ]"#),
+            ("key😀", r#"field=["key%5CuD83D%5CuDE00"]"#),
+            ("password", r#"password and {"k":"%5Cu0070assword"}"#),
+            ("password", r#"query=%22\u0070assword%22"#),
+            ("password", r#"outer="{\"k\":\"%5C%5Cu0070assword\"}""#),
+        ] {
+            let values = [secret.to_owned()];
+            let mut text = input.to_owned();
+            assert_eq!(
+                mask_record_text_with_reason(&mut text, &values),
+                RecordMask::Secret
+            );
+            assert_eq!(text, REDACTED_SECRET, "{input}");
+            let mut record = serde_json::json!({"output": input, "elapsed": 3});
+            assert!(mask_json_strings(&mut record, &values));
+            assert_eq!(
+                record,
+                serde_json::json!({"output": REDACTED_SECRET, "elapsed": 3})
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_decoding_inside_a_json_string_keeps_plain_redaction_local() {
+        let mut text = r#"note={"k":"password %25 and \n"} then done"#.to_owned();
+        assert!(mask_record_text(&mut text, &["password".into()]));
+        assert_eq!(
+            text,
+            r#"note={"k":"[REDACTED_SECRET] %25 and \n"} then done"#
+        );
+    }
+
+    #[test]
+    fn excessive_encoding_is_withheld_without_claiming_a_secret_matched() {
+        let mut text = format!("unrelated%{}20", "25".repeat(12));
+        assert_eq!(
+            mask_record_text_with_reason(&mut text, &["fixture-secret".to_owned()]),
+            RecordMask::DecodeLimit
+        );
+        assert_eq!(text, REDACTED_SECRET);
+    }
+
+    #[test]
     fn a_value_split_across_stream_pieces_is_masked_whole() {
         let values = vec!["verifier-canary-7F29".to_string()];
         let mut stream = StreamMasking::default();
@@ -560,6 +1331,113 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({ "[REDACTED_SECRET]": ["a [REDACTED_SECRET] b"] })
+        );
+    }
+
+    #[test]
+    fn decoded_escaped_quote_inside_outer_json_string_still_masks_activated_escape() {
+        let values = vec!["password".to_string()];
+        let mut text = r#""abc\%22\u0070assword""#.to_string();
+        assert_eq!(
+            mask_record_text_with_reason(&mut text, &values),
+            RecordMask::Secret
+        );
+        assert_eq!(text, REDACTED_SECRET);
+    }
+
+    #[test]
+    fn large_escaped_json_tool_result_with_encodings_scans_linearly() {
+        // Mirrors a large `[tool_result ... content="{...}"]` history line with
+        // thousands of escaped quotes alongside `%` and `+` characters.
+        let mut inner = String::with_capacity(200_000);
+        inner.push_str(r#"{"note":"testing"#);
+        for i in 0..3_000 {
+            if i % 50 == 0 {
+                inner.push_str(r#"","k":"a+b %20 val"#);
+            } else {
+                inner.push_str(r#"","k":"some text val"#);
+            }
+        }
+        inner.push_str(r#""}"#);
+        let escaped = serde_json::to_string(&inner).unwrap();
+        let mut text = format!("[tool_result tool_use_id=c1 content={escaped}]");
+        let secrets = vec!["sk-live-never-present-token-9999".to_string()];
+
+        let started = std::time::Instant::now();
+        assert!(!mask_record_text(&mut text, &secrets));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "linear scan should finish promptly even in debug builds (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn embedded_document_scan_skips_non_matching_nested_objects_and_still_catches_nested_secrets() {
+        let secret_obj = r#"{"token":"nested-secret"}"#.to_string();
+        let secret_arr = "[1,2,3]".to_string();
+        let values = vec![secret_obj.clone(), secret_arr];
+
+        let mut large_clean = String::from("prefix ");
+        large_clean.push('[');
+        for i in 0..500 {
+            if i > 0 {
+                large_clean.push(',');
+            }
+            large_clean.push_str(r#"{"a":{"b":1}}"#);
+        }
+        large_clean.push(']');
+        let started = std::time::Instant::now();
+        assert!(!mask_record_text(&mut large_clean, &values));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "nested non-matching JSON should skip cleanly (took {:?})",
+            started.elapsed()
+        );
+
+        let mut nested = r#"outer {"wrap": {"token": "nested-secret"}, "ok": true}"#.to_string();
+        assert!(mask_record_text(&mut nested, &values));
+        assert_eq!(nested, r#"outer {"wrap": [REDACTED_SECRET], "ok": true}"#);
+
+        let mut in_string = r#"outer {"s": "val [1, 2, 3] end"}"#.to_string();
+        assert!(mask_record_text(&mut in_string, &values));
+        assert_eq!(in_string, r#"outer {"s": "val [REDACTED_SECRET] end"}"#);
+
+        let mut in_key = r#"prefix {"[1, 2, 3]":true}"#.to_string();
+        assert!(mask_record_text(&mut in_key, &values));
+        assert_eq!(in_key, r#"prefix {"[REDACTED_SECRET]":true}"#);
+
+        let mut in_nested_key = r#"prefix {"outer": {"[1, 2, 3]": true}}"#.to_string();
+        assert!(mask_record_text(&mut in_nested_key, &values));
+        assert_eq!(
+            in_nested_key,
+            r#"prefix {"outer": {"[REDACTED_SECRET]": true}}"#
+        );
+
+        let mut dup_key_arr = r#"prefix {"x":[1, 2, 3],"x":false}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_arr, &values));
+        assert_eq!(dup_key_arr, r#"prefix {"x":[REDACTED_SECRET],"x":false}"#);
+
+        let mut dup_key_obj =
+            r#"prefix {"outer":{"x":{"token": "nested-secret"},"x":false}}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_obj, &values));
+        assert_eq!(
+            dup_key_obj,
+            r#"prefix {"outer":{"x":[REDACTED_SECRET],"x":false}}"#
+        );
+
+        let mut dup_key_str = r#"prefix {"x":"val [1, 2, 3]","x":false}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_str, &values));
+        assert_eq!(
+            dup_key_str,
+            r#"prefix {"x":"val [REDACTED_SECRET]","x":false}"#
+        );
+
+        let mut dup_key_nested_key = r#"prefix {"x":{"[1, 2, 3]":true},"x":false}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_nested_key, &values));
+        assert_eq!(
+            dup_key_nested_key,
+            r#"prefix {"x":{"[REDACTED_SECRET]":true},"x":false}"#
         );
     }
 }

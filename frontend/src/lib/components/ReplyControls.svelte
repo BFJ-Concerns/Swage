@@ -86,7 +86,7 @@
         {#each controls as available (key(available))}
           <button
             type="button"
-            class="reply-control"
+            class="text-btn reply-control"
             disabled={running !== null}
             aria-expanded={available.control.text_label ? opened?.binding === available.binding : undefined}
             onclick={() => press(available)}
@@ -105,13 +105,13 @@
       >
         <label>
           <span>{opened.control.text_label}</span>
-          <textarea rows="2" bind:value={text}></textarea>
+          <textarea class="input" rows="2" bind:value={text}></textarea>
         </label>
         <div class="buttons">
-          <button type="submit" class="reply-control" disabled={running !== null}>{opened.control.label}</button>
+          <button type="submit" class="text-btn reply-control" disabled={running !== null}>{opened.control.label}</button>
           <button
             type="button"
-            class="reply-control"
+            class="text-btn reply-control"
             disabled={running !== null}
             onclick={() => { opened = null; text = ""; outcome = null; }}
           >Cancel</button>
@@ -125,23 +125,40 @@
 {/if}
 
 <style>
-  .reply-controls { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; align-self: flex-start; max-width: 100%; }
-  .buttons { display: flex; flex-wrap: wrap; gap: 10px; }
-  .reply-control {
-    border: none;
-    background: none;
-    padding: 0;
-    font-size: 0.75rem;
-    color: var(--ink-soft);
-    cursor: pointer;
-    text-decoration: underline dotted;
+  .reply-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+    justify-items: start;
   }
-  .reply-control:hover { color: var(--ink); }
-  .reply-control:disabled { opacity: .5; cursor: default; }
-  .reply-control-form { display: flex; flex-direction: column; gap: 6px; }
-  .reply-control-form label { display: flex; flex-direction: column; gap: 4px; font-size: 0.75rem; color: var(--ink-soft); }
-  .reply-control-form textarea { font: inherit; font-size: 0.85rem; padding: 6px 8px; border: 1px solid var(--rule-soft); background: var(--paper); color: var(--ink); min-width: min(28rem, 100%); }
-  .reply-control-form .reply-control { align-self: flex-start; }
-  .outcome { margin: 0; font-size: 0.75rem; color: var(--ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
-  .outcome.failed { color: var(--accent); }
+
+  .buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem 1rem;
+  }
+
+  .reply-control-form {
+    display: grid;
+    gap: 0.5rem;
+    width: min(100%, 30rem);
+  }
+
+  .reply-control-form label {
+    display: grid;
+    gap: 0.3rem;
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+  }
+
+  .outcome {
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .outcome.failed {
+    color: var(--error);
+  }
 </style>

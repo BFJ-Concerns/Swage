@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import SettingsPage from "../components/SettingsPage.svelte";
@@ -11,6 +12,10 @@ vi.mock("../api/settings", () => ({
 
 const code = "ab12cd34-5678-90ab-cdef-1234567890ab";
 const expiry = "2030-07-10T12:34:56Z";
+const topic = {
+  id: "8a8533d5-7a3a-4f99-925e-a8274c0ff306", name: "Witness links",
+  description: "", slug: "witness-links", created_at: "2030-07-09T10:00:00Z",
+};
 const link = {
   integration: "telegram", account: "assistant-bot", conversation: "chat-42",
   topic_id: "topic-42", agent_id: "assistant", session_id: "session-42",
@@ -42,30 +47,59 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function openChannels() {
-  component = mount(SettingsPage, { target: document.body, props: { tab: "channels" } });
+function openChannels(topicId: string | null = null) {
+  component = mount(SettingsPage, {
+    target: document.body,
+    props: { tab: "channels", topicId, topics: [topic] },
+  });
 }
 
-function refresh() {
-  const button = Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "Refresh");
-  flushSync(() => button?.click());
+function clickButton(name: string) {
+  const button = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === name);
+  expect(button, `Expected a "${name}" button`).toBeDefined();
+  expect(button).toBeEnabled();
+  flushSync(() => button!.click());
+}
+
+function integrationSelect() {
+  const label = Array.from(document.querySelectorAll("label")).find((label) => label.textContent?.trim() === "Integration");
+  return label?.control instanceof HTMLSelectElement ? label.control : null;
+}
+
+function selectOption(select: HTMLSelectElement, value: string) {
+  flushSync(() => {
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+function linkDestination() {
+  return document.querySelector('[aria-label="Link destination"]')?.textContent?.trim();
 }
 
 describe("Channels settings", () => {
   it("reads statuses, links and Telegram commands with local expiry", async () => {
     const fetchSpy = mockLists();
     openChannels();
+    flushSync();
+    expect(document.querySelector('[aria-label="Channel inventory"] [role="status"]')?.textContent).toBe("Loading channels…");
     await vi.waitFor(() => expect(document.querySelector("code")?.textContent).toBe(`/link ${code}`));
-    expect(document.querySelector('[aria-label="Channel statuses"]')?.textContent).toContain("connected");
-    expect(document.querySelector('[aria-label="Channel statuses"]')?.textContent).toContain("Deliveries7");
+    const statuses = document.querySelector('[aria-label="Channel statuses"]');
+    expect(statuses?.querySelector("article h3")?.textContent).toBe("Telegram");
+    expect(Array.from(statuses?.querySelectorAll("dt") ?? [], (label) => [
+      label.textContent, label.nextElementSibling?.textContent,
+    ])).toEqual([
+      ["Status", "connected"], ["Routes", "1"], ["Deliveries", "7"], ["Last delivery", "None"],
+    ]);
     const links = document.querySelector('[aria-label="Channel links"]');
-    for (const value of ["assistant-bot", "chat-42", "topic-42", "assistant", "session-42"]) {
-      expect(links?.textContent).toContain(value);
-    }
+    expect(links?.querySelector("article h3")?.textContent).toBe("Telegram · chat-42");
+    expect(Array.from(links?.querySelectorAll("dd") ?? [], (field) => field.textContent)).toEqual([
+      "assistant-bot", "topic-42", "assistant", "session-42", new Date(link.linked_at).toLocaleString(),
+    ]);
     expect(document.querySelector("time")?.getAttribute("datetime")).toBe(expiry);
     expect(document.querySelector("time")?.textContent).toBe(new Date(expiry).toLocaleString());
     expect(document.body.textContent).not.toContain("Non-functional");
-    expect(document.querySelector("select")).not.toBeNull();
+    expect(integrationSelect()).toHaveAccessibleName("Integration");
     expect(fetchSpy.mock.calls).toEqual([
       ["/api/channels", { method: "GET" }],
       ["/api/onboarding/channels", { method: "GET" }],
@@ -84,7 +118,7 @@ describe("Channels settings", () => {
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(6));
     await vi.waitFor(() => expect(document.querySelector("code")?.textContent).toBe(`/link ${code}`));
     listedCodes = [];
-    refresh();
+    clickButton("Refresh");
     await vi.waitFor(() => expect(document.body.textContent).toContain("No unredeemed link codes."));
     expect(document.querySelector("code")).toBeNull();
     expect(document.body.textContent).not.toContain(code);
@@ -96,10 +130,10 @@ describe("Channels settings", () => {
     openChannels();
     await vi.waitFor(() => expect(document.querySelector("code")?.textContent).toBe(`/link ${code}`));
     fetchSpy.mockRejectedValueOnce(new Error("channel service unavailable"));
-    refresh();
-    await vi.waitFor(() => expect(document.querySelector('[aria-label="Channel inventory"] [role="alert"]')?.textContent).toBe("channel service unavailable"));
+    clickButton("Refresh");
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Channel inventory"] [role="alert"] span')?.textContent).toBe("channel service unavailable"));
     expect(document.querySelector("code")).toBeNull();
-    refresh();
+    clickButton("Try again");
     await vi.waitFor(() => expect(document.querySelector("code")?.textContent).toBe(`/link ${code}`));
     expect(document.querySelector('[aria-label="Channel inventory"] [role="alert"]')).toBeNull();
   });
@@ -108,41 +142,59 @@ describe("Channels settings", () => {
 
 describe("Channel linking controls", () => {
   it.each([
-    ["the selected topic", "8a8533d5-7a3a-4f99-925e-a8274c0ff306", "Witness links"],
+    ["the selected topic", topic.id, topic.name],
     ["General", null, "General"],
   ] as const)("issues in %s and identifies that scope before submission", async (_scope, topicId, scopeName) => {
     const fetchSpy = mockLists();
-    component = mount(SettingsPage, {
-      target: document.body,
-      props: {
-        tab: "channels", topicId,
-        topics: [{ id: "8a8533d5-7a3a-4f99-925e-a8274c0ff306", name: "Witness links", description: "", slug: "witness-links", created_at: "2030-07-09T10:00:00Z" }],
-      },
-    });
-    await vi.waitFor(() => expect(document.querySelector("select")).not.toBeNull());
-    const scopeBeforeIssue = document.querySelector('[aria-label="Link destination"]')?.textContent ?? "";
-    const issue = Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "Issue link code")!;
+    openChannels(topicId);
+    await vi.waitFor(() => expect(linkDestination()).toBe(
+      `A link code ties a chat on a messaging service to Swage. New codes link chats to ${scopeName}.`,
+    ));
     fetchSpy.mockImplementationOnce(async () => Response.json({ integration: "telegram", link_code: "scoped-code", expires_at: expiry }));
-    flushSync(() => issue.click());
+    clickButton("Issue link code");
     await vi.waitFor(() => expect(fetchSpy.mock.calls.some(([, options]) => options?.method === "POST")).toBe(true));
     const [, options] = fetchSpy.mock.calls.find(([, options]) => options?.method === "POST")!;
     expect(JSON.parse(options!.body as string)).toEqual({
       integration: "telegram", ...(topicId ? { topic_id: topicId } : {}),
     });
-    expect(scopeBeforeIssue).toContain(scopeName);
     await vi.waitFor(() => expect(document.body.textContent).toContain("/link scoped-code"));
+  });
+
+  it("changes the destination and issues in the topic chosen in settings", async () => {
+    const fetchSpy = mockLists(() => [], () => [{ ...link, topic_id: topic.id }]);
+    openChannels();
+    await vi.waitFor(() => expect(linkDestination()).toContain("New codes link chats to General."));
+
+    const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Whose settings are shown"]');
+    expect(scope).toHaveAccessibleName("Whose settings are shown");
+    expect(scope?.selectedOptions[0]?.textContent).toBe("Sessions without a topic");
+    const topicOption = Array.from(scope!.options).find((option) => option.textContent === "The topic Witness links");
+    expect(topicOption?.value).toBe(topic.id);
+    selectOption(scope!, topicOption!.value);
+    expect(linkDestination()).toContain("New codes link chats to Witness links.");
+    const linkedChat = document.querySelector('[aria-label="Channel links"] article');
+    const topicLabel = Array.from(linkedChat?.querySelectorAll("dt") ?? []).find((label) => label.textContent === "Topic");
+    expect(topicLabel?.nextElementSibling?.textContent).toBe("Witness links");
+
+    fetchSpy.mockImplementationOnce(async () => Response.json({ integration: "telegram", link_code: "chosen-topic-code", expires_at: expiry }));
+    clickButton("Issue link code");
+    await vi.waitFor(() => expect(document.querySelector("code")?.textContent).toBe("/link chosen-topic-code"));
+    expect(fetchSpy).toHaveBeenLastCalledWith("/api/onboarding/channels/link-codes", expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ integration: "telegram", topic_id: topic.id }),
+    }));
   });
 
   it("issues a code for the chosen integration through the gateway", async () => {
     const fetchSpy = mockLists();
     openChannels();
-    await vi.waitFor(() => expect(document.querySelector("select")).not.toBeNull());
-    const selector = document.querySelector("select")!;
-    flushSync(() => { selector.value = "dev_thread"; selector.dispatchEvent(new Event("change", { bubbles: true })); });
-    const button = Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "Issue link code");
-    expect(button, "Settings must offer code issuance").toBeDefined();
+    await vi.waitFor(() => expect(integrationSelect()).toHaveAccessibleName("Integration"));
+    const selector = integrationSelect()!;
+    const threadOption = Array.from(selector.options).find((option) => option.textContent === "Development threads");
+    expect(threadOption?.value).toBe("dev_thread");
+    selectOption(selector, threadOption!.value);
     fetchSpy.mockImplementationOnce(async () => Response.json({ integration: "dev_thread", link_code: "new-thread-code", expires_at: expiry }));
-    flushSync(() => button!.click());
+    clickButton("Issue link code");
     await vi.waitFor(() => expect(fetchSpy.mock.calls.some(([url, options]) =>
       url === "/api/onboarding/channels/link-codes" && options?.method === "POST" &&
       JSON.parse(options.body as string).integration === "dev_thread"
@@ -159,6 +211,9 @@ describe("Channel linking controls", () => {
     openChannels();
     await vi.waitFor(() => expect(document.querySelectorAll('[aria-label="Unredeemed link codes"] article')).toHaveLength(3));
     const articles = Array.from(document.querySelectorAll('[aria-label="Unredeemed link codes"] article'));
+    expect(articles.map((article) => article.querySelector("h3")?.textContent)).toEqual([
+      "Telegram", "Development direct messages", "Development threads",
+    ]);
     expect(articles[0].querySelector("code")?.textContent).toBe("/link telegram-code");
     expect(articles[0].textContent).toContain("Telegram bot");
     expect(articles[1].textContent).toContain("development direct-message integration");
@@ -178,7 +233,7 @@ describe("Channel linking controls", () => {
     openChannels();
     await vi.waitFor(() => expect(document.querySelectorAll('[aria-label="Channel links"] article')).toHaveLength(2));
     links = [{ ...links[1], agent_id: "updated-second" }, { ...links[0], agent_id: "updated-first" }];
-    refresh();
+    clickButton("Refresh");
     await vi.waitFor(() => {
       const rows = document.querySelectorAll('[aria-label="Channel links"] article');
       expect(rows).toHaveLength(2);

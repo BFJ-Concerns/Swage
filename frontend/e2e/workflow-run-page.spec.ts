@@ -38,7 +38,7 @@ test("shows a newly opened decision while another worker is still running", asyn
   await expect(worker).toBeVisible();
   await expect(page.getByText("running", { exact: true })).toBeVisible();
 
-  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("button", { name: "Cancel the run", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Ending", exact: true })).toBeVisible();
   await expect(awaited).toHaveCount(0);
 });

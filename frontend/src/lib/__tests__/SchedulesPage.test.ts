@@ -1,0 +1,844 @@
+// @vitest-environment jsdom
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { buttonContaining, findButtonContaining } from "./fixtures/buttons";
+import { mount, unmount, type ComponentProps } from "svelte";
+
+import SchedulesPage from "../components/SchedulesPage.svelte";
+import * as workflowApi from "../api/workflows";
+import * as operatorApi from "../api/operator";
+import * as agentDefinitionsApi from "../api/agent-definitions";
+import * as sessionsApi from "../api/sessions";
+import type { RecentSession } from "../protocol/RecentSession";
+import type { Schedule } from "../protocol/Schedule";
+import type { ScheduleRun } from "../protocol/ScheduleRun";
+import type { ServerEvent } from "../types";
+import { UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
+import { momentWords } from "../schedule-words";
+import { makeSchedule } from "./fixtures/schedules";
+import { makeAgentDefinition } from "./fixtures/agent-definitions";
+
+// The gateway's signals, handed to whatever the mounted page registered.
+const gatewaySignals: ((event: ServerEvent) => void)[] = [];
+
+vi.mock("../api/work-surface", () => ({
+  openSharedWorkSurfaceChannel: () => ({
+    onSignal: (handler: (event: ServerEvent) => void) => gatewaySignals.push(handler),
+    onReconnect: () => {},
+    close: () => { gatewaySignals.length = 0; },
+  }),
+}));
+
+vi.mock("../api/workflows", () => ({
+  createSchedule: vi.fn(),
+}));
+
+vi.mock("../api/operator", () => ({
+  listSchedules: vi.fn(),
+  triggerSchedule: vi.fn(),
+  pauseSchedule: vi.fn(),
+  resumeSchedule: vi.fn(),
+  fetchScheduleRuns: vi.fn(),
+  updateSchedule: vi.fn(),
+  deleteSchedule: vi.fn(),
+}));
+
+vi.mock("../api/agent-definitions", () => ({
+  listEffectiveAgentDefinitions: vi.fn(),
+}));
+
+vi.mock("../api/sessions", () => ({
+  listRecentSessions: vi.fn(),
+}));
+
+type MountedComponent = ReturnType<typeof mount>;
+
+// jsdom lays nothing out, so it has no scrollIntoView; opening the form calls it.
+const scrollIntoView = vi.fn();
+beforeAll(() => {
+  Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+});
+afterAll(() => {
+  Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+});
+
+async function flushUi(): Promise<void> {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+function setFieldValue(field: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  field.value = value;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+/** The form field whose label starts with the given words. */
+function fieldLabelled(words: string): HTMLInputElement | HTMLTextAreaElement {
+  const label = [...document.querySelectorAll("label")].find((candidate) =>
+    candidate.textContent?.trim().startsWith(words),
+  );
+  const control = label?.control;
+  if (!(control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement)) {
+    throw new Error(`No field labelled: ${words}`);
+  }
+  return control;
+}
+
+/** The switch named by the element its aria-labelledby points at. */
+function switchNamed(words: string): HTMLElement {
+  const control = [...document.querySelectorAll<HTMLElement>('[role="switch"]')].find((candidate) => {
+    const labelId = candidate.getAttribute("aria-labelledby");
+    return labelId && document.getElementById(labelId)?.textContent?.trim().startsWith(words);
+  });
+  if (!control) throw new Error(`No switch named: ${words}`);
+  return control;
+}
+
+/** Each schedule in the page's list of schedules. */
+function scheduleItems(): HTMLLIElement[] {
+  return [...document.querySelectorAll<HTMLLIElement>('ul[aria-label="Schedules"] > li')];
+}
+
+function scheduleItem(instruction: string): HTMLLIElement {
+  const item = scheduleItems().find((candidate) => candidate.textContent?.includes(instruction));
+  if (!item) throw new Error(`No schedule listed for: ${instruction}`);
+  return item;
+}
+
+/** The value a schedule states for one of its facts ("When", "Where", "Made by", ...). */
+function fact(item: Element, term: string): string | undefined {
+  const entry = [...item.querySelectorAll("dl dt")].find((dt) => dt.textContent?.trim() === term);
+  return entry?.nextElementSibling?.textContent?.trim();
+}
+
+/** The status shown beside a schedule's instruction. */
+function statusOf(item: Element): string | undefined {
+  return item.querySelector(".schedule-top .badge")?.textContent?.trim();
+}
+
+function buttonIn(item: Element, name: string): HTMLButtonElement | undefined {
+  return [...item.querySelectorAll("button")].find((button) => button.textContent?.trim() === name);
+}
+
+const SCHEDULE: Schedule = makeSchedule({ gate: { model: "cheap", criteria: null } });
+
+const RUN: ScheduleRun = {
+  id: "run-1",
+  schedule_id: "schedule-1",
+  trigger: "manual",
+  state: "completed",
+  skip_reason: null,
+  scheduled_for: null,
+  session_id: "session-1",
+  turn_id: "turn-1",
+  gate: null,
+  output_text: "did the thing",
+  error_message: null,
+  created_at: "2026-01-01T00:30:00Z",
+  started_at: "2026-01-01T00:30:00Z",
+  completed_at: "2026-01-01T00:30:05Z",
+};
+
+const EMPTY_RUN: ScheduleRun = {
+  ...RUN,
+  id: "run-empty",
+  state: "completed_empty",
+  output_text: "",
+};
+
+describe("SchedulesPage", () => {
+  let component: MountedComponent | undefined;
+
+  beforeEach(() => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [RUN] });
+    vi.mocked(operatorApi.triggerSchedule).mockResolvedValue({
+      run: { ...RUN, id: "run-2" },
+    });
+    vi.mocked(operatorApi.pauseSchedule).mockResolvedValue(undefined);
+    vi.mocked(operatorApi.resumeSchedule).mockResolvedValue(undefined);
+    vi.mocked(operatorApi.updateSchedule).mockResolvedValue(undefined);
+    vi.mocked(operatorApi.deleteSchedule).mockResolvedValue(undefined);
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
+      makeAgentDefinition("gateway", "built_in"),
+    ]);
+  });
+
+  afterEach(() => {
+    if (component) {
+      unmount(component);
+      component = undefined;
+    }
+    while (document.body.firstChild) {
+      document.body.removeChild(document.body.firstChild);
+    }
+    vi.clearAllMocks();
+  });
+
+  function render(props: Partial<ComponentProps<typeof SchedulesPage>> = {}): void {
+    component = mount(SchedulesPage, {
+      target: document.body,
+      props: { topicId: "topic-1", ...props },
+    });
+  }
+
+  it.each([false, true])("hides a paused schedule's next run while retaining an active schedule's (gated: %s)", async (gated) => {
+    const nextRun = "2026-01-01T01:00:00Z";
+    const paused = makeSchedule({
+      id: "paused-schedule",
+      message: "Paused reminder",
+      status: "paused",
+      spec: { kind: "interval", every: "every 1 minutes" },
+      gate: gated ? { model: "cheap", criteria: null } : null,
+      next_run_at: nextRun,
+    });
+    const active = {
+      ...paused,
+      id: "active-schedule",
+      message: "Active reminder",
+      status: "active" as const,
+    };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [paused, active] });
+    render();
+    await flushUi();
+
+    const pausedItem = scheduleItem("Paused reminder");
+    const activeItem = scheduleItem("Active reminder");
+    expect(fact(activeItem, "Next run")).toBe(momentWords(nextRun));
+    expect(fact(pausedItem, "Next run")).toBeUndefined();
+    expect(pausedItem.textContent).not.toContain(momentWords(nextRun));
+  });
+
+  it("lists schedules with their status and run history", async () => {
+    render();
+    await flushUi();
+
+    expect(operatorApi.listSchedules).toHaveBeenCalled();
+    const item = scheduleItem("Review the queue.");
+    expect(statusOf(item)).toBe("Active");
+    expect(fact(item, "When")).toBe("Every hour");
+
+    const showRuns = buttonIn(item, "Show its runs")!;
+    expect(showRuns.getAttribute("aria-expanded")).toBe("false");
+    showRuns.click();
+    await flushUi();
+
+    expect(operatorApi.fetchScheduleRuns).toHaveBeenCalledWith("schedule-1");
+    expect(showRuns.getAttribute("aria-expanded")).toBe("true");
+    const runs = item.querySelector('ol[aria-label="Runs of “Review the queue.”, newest first"]');
+    expect(runs?.textContent).toContain("did the thing");
+    expect(runs?.textContent).toContain("Started by hand");
+    expect(runs?.querySelector("a")?.getAttribute("href")).toBe("/conversations/session-1");
+
+    buttonIn(item, "Hide its runs")!.click();
+    await flushUi();
+    expect(item.querySelector("ol")).toBeNull();
+  });
+
+  it("reads the schedules again when the gateway says work began elsewhere", async () => {
+    render();
+    await flushUi();
+    expect(statusOf(scheduleItem("Review the queue."))).toBe("Active");
+
+    // The schedule fired on the gateway's clock and was paused by its own run.
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, status: "paused" }] });
+    for (const signal of gatewaySignals) signal({ type: "session_updated", session_id: "session-1" });
+    await vi.waitFor(() => expect(statusOf(scheduleItem("Review the queue."))).toBe("Paused"));
+    expect(operatorApi.listSchedules).toHaveBeenCalledTimes(2);
+
+    // A signal about something a schedule cannot have started reads nothing.
+    for (const signal of gatewaySignals) signal({ type: "surface_updated", session_id: "session-1", surface_id: "surface-1" } as ServerEvent);
+    await flushUi();
+    expect(operatorApi.listSchedules).toHaveBeenCalledTimes(2);
+  });
+
+  it("attributes each schedule to its creator", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [
+        SCHEDULE,
+        {
+          ...SCHEDULE,
+          id: "schedule-2",
+          message: "Agent sweep.",
+          creator: { kind: "agent", agent_id: "researcher" },
+        },
+      ],
+    });
+    render();
+    await flushUi();
+
+    expect(fact(scheduleItem("Review the queue."), "Made by")).toBe("you");
+    expect(fact(scheduleItem("Agent sweep."), "Made by")).toBe("the agent researcher");
+  });
+
+  it("names agents by their display names where their definitions are known", async () => {
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
+      makeAgentDefinition("gateway", "built_in", { display_name: "Assistant" }),
+      makeAgentDefinition("researcher", "global", { display_name: "Researcher" }),
+    ]);
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [
+        {
+          ...SCHEDULE,
+          session: { policy: "fresh", agent_id: "gateway" },
+          creator: { kind: "agent", agent_id: "researcher" },
+        },
+      ],
+    });
+    render();
+    await flushUi();
+
+    const item = scheduleItem("Review the queue.");
+    expect(fact(item, "Where")).toBe("A new session each time, in no topic, as Assistant");
+    expect(fact(item, "Made by")).toBe("the agent Researcher");
+  });
+
+  it("shows the complete fresh-session target from another selected topic", async () => {
+    // Agent `gateway` creates a schedule that runs as a different agent.
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [
+        {
+          ...SCHEDULE,
+          session: { policy: "fresh", topic_id: "target-topic", agent_id: "researcher" },
+          creator: { kind: "agent", agent_id: "gateway" },
+        },
+      ],
+    });
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([]);
+    render({
+      topicId: "viewing-topic",
+      topics: [
+        {
+          id: "target-topic",
+          name: "Research",
+          slug: "research",
+          description: "",
+         
+          created_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+    });
+    await flushUi();
+
+    // The execution target and creator are both explicit, even though this
+    // schedule is being viewed from a different topic.
+    const item = scheduleItem("Review the queue.");
+    expect(fact(item, "Where")).toBe("A new session each time, in Research, as researcher");
+    expect(fact(item, "Made by")).toBe("the agent gateway");
+  });
+
+  it("says a fresh-session target's topic no longer exists when it is not among the topics", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [
+        {
+          ...SCHEDULE,
+          session: { policy: "fresh", topic_id: "unknown-topic", agent_id: "gateway" },
+        },
+      ],
+    });
+    render({ topicId: "viewing-topic", topics: [] });
+    await flushUi();
+
+    expect(fact(scheduleItem("Review the queue."), "Where")).toBe(
+      "A new session each time, in a topic that no longer exists, as gateway",
+    );
+  });
+
+  it("links to the specific continuation-session target", async () => {
+    const onNavigate = vi.fn();
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [
+        {
+          ...SCHEDULE,
+          session: { policy: "continuation", session_id: "session-target" },
+        },
+      ],
+    });
+    render({ topicId: "viewing-topic", onNavigate });
+    await flushUi();
+
+    const item = scheduleItem("Review the queue.");
+    const link = [...item.querySelectorAll("a")].find((anchor) => anchor.textContent?.trim() === "Continues a session");
+    expect(link?.getAttribute("href")).toBe("/conversations/session-target");
+    link!.click();
+    expect(onNavigate).toHaveBeenCalledWith("/conversations/session-target");
+  });
+
+  it("shows empty successful runs as a visible non-outcome", async () => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [EMPTY_RUN] });
+    render();
+    await flushUi();
+
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+
+    const runs = item.querySelector("ol");
+    expect(runs?.textContent).toContain("Finished, nothing said");
+    expect(runs?.textContent).toContain("The agent finished without writing a reply.");
+  });
+
+  it("says when a schedule has not run yet", async () => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [] });
+    render();
+    await flushUi();
+
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+
+    expect(item.querySelector("ol")?.textContent?.trim()).toBe("It has not run yet.");
+  });
+
+  it("says when nothing is scheduled", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [] });
+    render();
+    await flushUi();
+
+    expect(scheduleItems()).toHaveLength(0);
+    expect(document.body.textContent).toContain("Nothing is scheduled");
+  });
+
+  it("shows why the schedules could not be read", async () => {
+    vi.mocked(operatorApi.listSchedules).mockRejectedValue(new Error("gateway unreachable"));
+    render();
+    await flushUi();
+
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("gateway unreachable");
+    expect(document.body.textContent).not.toContain("Nothing is scheduled");
+  });
+
+  it("runs a schedule now through the trigger endpoint", async () => {
+    render();
+    await flushUi();
+
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Run now")!.click();
+    await flushUi();
+
+    expect(operatorApi.triggerSchedule).toHaveBeenCalledWith("schedule-1");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("Run started: finished.");
+    expect(buttonIn(item, "Hide its runs")).toBeDefined();
+  });
+
+  it("pauses an active schedule and resumes a paused one", async () => {
+    const paused = makeSchedule({ id: "paused-schedule", message: "Paused reminder", status: "paused" });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE, paused] });
+    render();
+    await flushUi();
+
+    const active = scheduleItem("Review the queue.");
+    expect(buttonIn(active, "Resume")).toBeUndefined();
+    buttonIn(active, "Pause")!.click();
+    await flushUi();
+    expect(operatorApi.pauseSchedule).toHaveBeenCalledWith("schedule-1");
+
+    const pausedItem = scheduleItem("Paused reminder");
+    expect(statusOf(pausedItem)).toBe("Paused");
+    expect(buttonIn(pausedItem, "Pause")).toBeUndefined();
+    buttonIn(pausedItem, "Resume")!.click();
+    await flushUi();
+    expect(operatorApi.resumeSchedule).toHaveBeenCalledWith("paused-schedule");
+    expect(operatorApi.listSchedules).toHaveBeenCalledTimes(3);
+  });
+
+  it("deletes a schedule only once the deletion is confirmed", async () => {
+    render();
+    await flushUi();
+
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Delete")!.click();
+    await flushUi();
+    expect(operatorApi.deleteSchedule).not.toHaveBeenCalled();
+    const confirm = item.querySelector('[role="group"][aria-label="Delete this schedule"]');
+    expect(confirm?.textContent).toContain("Delete it and the record of its runs?");
+
+    buttonIn(confirm!, "Keep")!.click();
+    await flushUi();
+    expect(item.querySelector('[aria-label="Delete this schedule"]')).toBeNull();
+    expect(operatorApi.deleteSchedule).not.toHaveBeenCalled();
+
+    buttonIn(item, "Delete")!.click();
+    await flushUi();
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [] });
+    buttonIn(item.querySelector('[aria-label="Delete this schedule"]')!, "Delete")!.click();
+    await flushUi();
+
+    expect(operatorApi.deleteSchedule).toHaveBeenCalledWith("schedule-1");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("Schedule deleted.");
+    expect(scheduleItems()).toHaveLength(0);
+  });
+
+  it("shows why an action on a schedule did not go through", async () => {
+    vi.mocked(operatorApi.pauseSchedule).mockRejectedValue(new Error("schedule is locked"));
+    render();
+    await flushUi();
+
+    buttonIn(scheduleItem("Review the queue."), "Pause")!.click();
+    await flushUi();
+
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("schedule is locked");
+  });
+
+  it("creates a fresh schedule without a topic from the general scope", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [] });
+    vi.mocked(workflowApi.createSchedule).mockResolvedValue(SCHEDULE);
+    render({ topicId: null });
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    expect(document.activeElement).toBe(fieldLabelled("Instruction"));
+    expect(scrollIntoView).toHaveBeenCalled();
+    setFieldValue(fieldLabelled("Instruction"), "Check the queue.");
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+
+    expect(agentDefinitionsApi.listEffectiveAgentDefinitions).toHaveBeenLastCalledWith(null);
+    const request = vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0];
+    expect(request?.message).toBe("Check the queue.");
+    expect(request?.spec).toEqual({ kind: "interval", every: "every 1 hour" });
+    expect(request?.session).toEqual({ policy: "fresh", agent_id: "gateway" });
+    expect(request?.gate).toBeNull();
+    expect(document.querySelector('[role="status"]')?.textContent).toContain(
+      `Schedule made. It first runs ${momentWords(SCHEDULE.next_run_at!)}.`,
+    );
+    expect(document.querySelector("form")).toBeNull();
+  });
+
+  it("starts a new schedule's sessions in the page's topic", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [] });
+    vi.mocked(workflowApi.createSchedule).mockResolvedValue(SCHEDULE);
+    render({
+      topicId: "topic-1",
+      topics: [
+        { id: "topic-1", name: "Work", slug: "work", description: "", created_at: "2026-01-01T00:00:00Z" },
+      ],
+    });
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Check the queue.");
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+
+    expect(agentDefinitionsApi.listEffectiveAgentDefinitions).toHaveBeenCalledWith("topic-1");
+    const request = vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0];
+    expect(request?.session).toEqual({ policy: "fresh", topic_id: "topic-1", agent_id: "gateway" });
+  });
+
+  it("blocks a schedule with no instruction before submitting", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [] });
+    render();
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+
+    expect(workflowApi.createSchedule).not.toHaveBeenCalled();
+    expect(document.querySelector("form [role='alert']")?.textContent).toContain(
+      "Write what the agent is asked to do.",
+    );
+  });
+
+  it("sends the files a gate should look at, one per line, relative to the workspace", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [] });
+    vi.mocked(workflowApi.createSchedule).mockResolvedValue(SCHEDULE);
+    render();
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Work the inbox.");
+    const gateToggle = switchNamed("Check first");
+    expect(gateToggle.getAttribute("aria-checked")).toBe("false");
+    gateToggle.click();
+    await flushUi();
+    expect(gateToggle.getAttribute("aria-checked")).toBe("true");
+    setFieldValue(fieldLabelled("Model"), "cheap");
+    setFieldValue(fieldLabelled("Files it reads before deciding"), "inbox/todo.txt\n\n  notes.md  \n");
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+
+    const request = vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0];
+    expect(request?.gate).toEqual({
+      model: "cheap",
+      criteria: null,
+      observations: [
+        { kind: "file", path: "inbox/todo.txt" },
+        { kind: "file", path: "notes.md" },
+      ],
+    });
+  });
+
+  it("shows a gate's declaration flags on its schedule, so unobserved criteria are visible before the first fire", async () => {
+    const message =
+      "This gate declares no files to observe, so its criteria are decided against the schedule's own record alone.";
+    const flagged = makeSchedule({
+      id: "flagged",
+      message: "Work the inbox.",
+      gate: { model: "cheap", criteria: "run only when inbox/todo.txt is non-empty" },
+      gate_warnings: [{ kind: "unobserved_criteria", message }],
+    });
+    const seeing = makeSchedule({
+      id: "seeing",
+      message: "Watch the inbox.",
+      gate: {
+        model: "cheap",
+        criteria: "run only when inbox/todo.txt is non-empty",
+        observations: [{ kind: "file", path: "inbox/todo.txt" }],
+      },
+    });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [flagged, seeing] });
+    render();
+    await flushUi();
+
+    const flaggedItem = scheduleItem("Work the inbox.");
+    const seeingItem = scheduleItem("Watch the inbox.");
+    expect(flaggedItem.querySelector('[role="note"]')?.textContent?.trim()).toBe(message);
+    expect(seeingItem.querySelector('[role="note"]')).toBeNull();
+    expect(fact(flaggedItem, "Check")).toBe("Checked first by cheap");
+    expect(fact(seeingItem, "Check")).toBe("Checked first by cheap, which reads 1 file");
+  });
+
+  it("blocks a ticked gate with a blank model before submitting", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [] });
+    render();
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Do a thing.");
+    switchNamed("Check first").click();
+    await flushUi();
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+
+    expect(workflowApi.createSchedule).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Name the model that makes the check, or switch the check off.");
+  });
+
+  it("changes a schedule from a form filled with what it does now", async () => {
+    render();
+    await flushUi();
+
+    buttonIn(scheduleItem("Review the queue."), "Change")!.click();
+    await flushUi();
+
+    expect(document.querySelector("form h2")?.textContent).toBe("Change this schedule");
+    expect(fieldLabelled("Instruction").value).toBe("Review the queue.");
+    expect(fieldLabelled("Every").value).toBe("1");
+    const gateToggle = switchNamed("Check first");
+    expect(gateToggle.getAttribute("aria-checked")).toBe("true");
+    expect(fieldLabelled("Model").value).toBe("cheap");
+    // Where it runs is fixed once a schedule is made.
+    expect(document.querySelector("form")?.textContent).toContain(
+      "A new session each time, in a topic that no longer exists, as gateway",
+    );
+    expect(findButtonContaining("Continue a session")).toBeUndefined();
+
+    setFieldValue(fieldLabelled("Instruction"), "Review the whole queue.");
+    gateToggle.click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+
+    expect(workflowApi.createSchedule).not.toHaveBeenCalled();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith("schedule-1", {
+      message: "Review the whole queue.",
+      spec: { kind: "interval", every: "every 1 hour" },
+      gate: { action: "clear" },
+    });
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("Schedule changed.");
+    expect(document.querySelector("form")).toBeNull();
+  });
+
+  it("offers automated sessions, named by what started them, as sessions to continue", async () => {
+    const session = (changes: Partial<RecentSession>): RecentSession => ({
+      id: "conversation",
+      topic_name: "General",
+      agent_id: "gateway",
+      origin: { kind: "direct" },
+      created_at: "2026-09-15T08:00:00Z",
+      last_activity: "2026-09-15T08:00:00Z",
+      opening_message: "Plan the release",
+      has_interrupted_turn: false,
+      has_running_turn: false,
+      awaiting_approval: false,
+      ...changes,
+    });
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      {
+        source: { kind: "conversation", session: session({}) },
+        last_activity: "2026-09-15T08:00:00Z",
+        automated: [session({ id: "delegated", origin: { kind: "delegation", parent_session_id: "conversation" }, opening_message: "Check the changelog" })],
+      },
+      {
+        source: { kind: "schedule", id: "schedule-1", message: "Review the queue." },
+        last_activity: "2026-09-15T07:00:00Z",
+        automated: [session({ id: "scheduled", origin: { kind: "schedule_run", schedule_id: "schedule-1" }, opening_message: null, message_preview: null })],
+      },
+    ]);
+    render();
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    buttonContaining("Continue a session").click();
+    await flushUi();
+
+    const choices = [...document.querySelectorAll<HTMLOptionElement>('select[aria-label="Session to continue"] option')];
+    expect(choices.map((choice) => [choice.value, choice.textContent])).toEqual([
+      ["", "Choose a session"],
+      ["conversation", "Plan the release · General"],
+      ["delegated", "Delegated · Check the changelog · General"],
+      ["scheduled", "Scheduled run · General"],
+    ]);
+  });
+
+  it("closes the form without saving when cancelled", async () => {
+    render();
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    expect(document.querySelector("form")).not.toBeNull();
+    expect(findButtonContaining("New schedule")).toBeUndefined();
+    buttonContaining("Cancel").click();
+    await flushUi();
+
+    expect(document.querySelector("form")).toBeNull();
+    expect(workflowApi.createSchedule).not.toHaveBeenCalled();
+  });
+});
+
+describe("passed one-shot cards", () => {
+  let component: MountedComponent | undefined;
+  const schedule = makeSchedule({
+    status: "completed",
+    spec: { kind: "one_shot", at: "2026-01-01T00:00:00Z" },
+    next_run_at: null,
+  });
+  const older: ScheduleRun = {
+    id: "older", schedule_id: schedule.id, trigger: "tick", state: "completed",
+    created_at: "2026-01-01T00:00:00Z",
+  };
+  const latest: ScheduleRun = {
+    ...older, id: "latest", state: "failed", created_at: "2026-01-01T00:01:00Z",
+    error_message: "405 Method Not Allowed",
+  };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [older, latest] });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [schedule] });
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([]);
+  });
+  afterEach(() => {
+    if (component) unmount(component);
+    component = undefined;
+    document.body.replaceChildren();
+  });
+  function mountPage(): void {
+    component = mount(SchedulesPage, { target: document.body, props: { topicId: null } });
+  }
+  async function renderCard(): Promise<Element> {
+    mountPage();
+    await flushUi();
+    return scheduleItems()[0]!;
+  }
+  const status = () => statusOf(scheduleItems()[0]!);
+  it.each([
+    ["failed", "Failed"],
+    ["running", "Running"],
+    ["completed_empty", "Finished, nothing said"],
+  ] as const)("shows the newest %s run on the unopened card", async (state, words) => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [older, { ...latest, state }] });
+    const card = await renderCard();
+    expect(statusOf(card)).toBe(words);
+    expect(card.querySelector("ol")).toBeNull();
+  });
+  it("runs the passed one-shot again through the manual trigger", async () => {
+    vi.mocked(operatorApi.triggerSchedule).mockResolvedValue({ run: { ...latest, state: "completed" } });
+    const card = await renderCard();
+    const runAgain = buttonIn(card, "Run again");
+    expect(runAgain).toBeDefined();
+    expect(buttonIn(card, "Resume")).toBeUndefined();
+    runAgain!.click();
+    await flushUi();
+    expect(operatorApi.triggerSchedule).toHaveBeenCalledWith(schedule.id);
+    expect(operatorApi.resumeSchedule).not.toHaveBeenCalled();
+  });
+  it("keeps the lifecycle badge when a passed one-shot has no runs", async () => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [] });
+    const card = await renderCard();
+    expect(statusOf(card)).toBe("Finished");
+  });
+  it("offers only Run again for an active passed one-shot", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...schedule, status: "active" }] });
+    const card = await renderCard();
+    const actions = [...card.querySelectorAll("button")]
+      .map(button => button.textContent?.trim())
+      .filter(label => !["Change", "Show its runs", "Hide its runs", "Delete"].includes(label ?? ""));
+    expect(actions).toEqual(["Run again"]);
+  });
+  it("re-reads a running card's history until the run settles", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValueOnce({ runs: [older, { ...latest, state: "running" }] });
+      mountPage();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status()).toBe("Running");
+      await vi.advanceTimersByTimeAsync(UNSETTLED_RUN_REFRESH_MS);
+      expect(status()).toBe("Failed");
+      const reads = vi.mocked(operatorApi.fetchScheduleRuns).mock.calls.length;
+      await vi.advanceTimersByTimeAsync(UNSETTLED_RUN_REFRESH_MS * 3);
+      expect(vi.mocked(operatorApi.fetchScheduleRuns).mock.calls.length).toBe(reads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("shows a manual rerun as running while its trigger is in flight", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: () => void;
+      vi.mocked(operatorApi.triggerSchedule).mockReturnValue(new Promise((resolve) => {
+        finish = () => resolve({ run: { ...latest, id: "rerun", state: "completed" } });
+      }));
+      mountPage();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status()).toBe("Failed");
+      buttonIn(scheduleItems()[0]!, "Run again")!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      const rerun: ScheduleRun = { ...latest, id: "rerun", state: "running", created_at: "2026-01-01T00:02:00Z" };
+      vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [older, latest, rerun] });
+      await vi.advanceTimersByTimeAsync(UNSETTLED_RUN_REFRESH_MS);
+      expect(status()).toBe("Running");
+      vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [older, latest, { ...rerun, state: "completed" }] });
+      finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status()).toBe("Finished");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("retries a failed re-read of a running card", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(operatorApi.fetchScheduleRuns)
+        .mockResolvedValueOnce({ runs: [older, { ...latest, state: "running" }] })
+        .mockRejectedValueOnce(new Error("gateway unreachable"));
+      mountPage();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(UNSETTLED_RUN_REFRESH_MS);
+      expect(document.body.textContent).toContain("gateway unreachable");
+      expect(status()).toBe("Running");
+      await vi.advanceTimersByTimeAsync(UNSETTLED_RUN_REFRESH_MS);
+      expect(status()).toBe("Failed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

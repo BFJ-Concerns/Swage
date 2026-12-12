@@ -1,4 +1,19 @@
 //! The settings snapshot queued with each isolate invocation.
+//!
+//! A section that varies by model keeps shared values and, for a catalogue
+//! key someone saved values under, that key's own. Which of them a handler
+//! is given is decided by what the call is for, and [`SettingsModel`] is
+//! the one place that is said:
+//!
+//! | The call | The model its settings are for |
+//! |---|---|
+//! | a tool, a slot, a hook, a reply control | the model the session it serves is on |
+//! | a provider adapter's `request` and `reply` | the catalogue key selected for the round |
+//! | a provider adapter's `models` | none: no model is selected while an endpoint is being listed |
+//! | a provider wrapper's handlers | none: a wrapper stands around every provider's calls |
+//!
+//! With no model selected a handler is given every section's shared values
+//! and never one model's.
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -42,6 +57,19 @@ impl SavedPluginSettings {
                 .chain(override_values),
         )
     }
+}
+
+/// The model a call's settings are for, in the sections that vary by
+/// model.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SettingsModel<'a> {
+    /// The model the session the call serves is on, as its host answers
+    /// `swage.model()`.
+    OfSession,
+    /// The model selected for the call, by its catalogue key.
+    Selected(&'a str),
+    /// No model is selected: each section's shared values.
+    Unselected,
 }
 
 pub(super) struct InvocationSettings {

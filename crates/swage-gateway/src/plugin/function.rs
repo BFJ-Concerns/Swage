@@ -316,6 +316,8 @@ impl PluginService {
 }
 
 /// A hook's location names the point and the function it implements there.
+pub(super) const WRAPPER_LOCATION: &str = "provider_wrappers.";
+
 fn hook_variant(location: &str) -> Option<(&str, &str)> {
     location.strip_prefix("hooks.")?.split_once('.')
 }
@@ -489,6 +491,12 @@ pub(super) fn validate_functions(
                     .hooks
                     .iter()
                     .any(|hook| hook.point == point)
+        } else if let Some(wrapper) = location.strip_prefix(WRAPPER_LOCATION) {
+            manifest
+                .provides
+                .provider_wrappers
+                .iter()
+                .any(|declared| declared.name == wrapper)
         } else {
             functions
                 .iter()

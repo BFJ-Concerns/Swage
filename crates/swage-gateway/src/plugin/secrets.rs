@@ -204,6 +204,9 @@ impl InvocationEffect for SecretRead {
 pub(super) struct SecretOnlyHost {
     pub(super) storage: Arc<dyn Storage>,
     pub(super) lifetime: InvocationLifetime,
+    /// A wrapper's call retains the exact values it received for masking its
+    /// output, even when the registered inventory is refreshed during it.
+    pub(super) delivered_values: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 #[async_trait]
@@ -220,7 +223,16 @@ impl PluginHost for SecretOnlyHost {
     }
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
-        read_secret(&self.storage, &self.lifetime, name).await
+        let value = read_secret(&self.storage, &self.lifetime, name).await?;
+        if let Some(delivered) = &self.delivered_values {
+            let mut delivered = delivered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !delivered.contains(&value) {
+                delivered.push(value.clone());
+            }
+        }
+        Ok(value)
     }
 
     fn log(&self, message: &str) {

@@ -3,6 +3,7 @@
 pub mod branch_copy;
 mod context_report;
 pub use context_report::mask_context_report;
+pub(crate) use context_report::mask_context_report_changed;
 mod message_attachments;
 pub use message_attachments::mask_message_attachments;
 

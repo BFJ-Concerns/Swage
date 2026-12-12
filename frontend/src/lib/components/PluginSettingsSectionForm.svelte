@@ -153,14 +153,14 @@
 >
   <h3 class:catalogue-key={catalogueKey !== undefined}>{heading}</h3>
   {#if loading}
-    <p class="meta">Loading…</p>
+    <p class="meta" aria-live="polite">Reading the settings…</p>
   {:else if revision !== null}
     {#if catalogueKey !== undefined}
-      <p class="meta">{overridden ? "Overrides default" : "Uses default"}</p>
+      <p class="meta">{overridden ? "Set for this one" : "Follows the default"}</p>
     {/if}
     {#each fields as [name, field] (name)}
       {#if typeof field.default === "boolean"}
-        <label class="opt">
+        <label class="check">
           <input
             type="checkbox"
             checked={values[name] === true}
@@ -172,6 +172,7 @@
         <label class="field">
           <span class="key">{field.label}</span>
           <input
+            class="input"
             type="number"
             step="1"
             value={typeof values[name] === "number" ? String(values[name]) : ""}
@@ -186,6 +187,7 @@
         <label class="field">
           <span class="key">{field.label}</span>
           <input
+            class="input"
             type="text"
             value={typeof values[name] === "string" ? values[name] : ""}
             autocomplete="off"
@@ -199,38 +201,68 @@
       <p class="meta warn">{invalidIntegers.map(([, field]) => field.label).join(", ")} must be a whole number.</p>
     {/if}
     <div class="actions">
-      <button type="submit" class="btn" disabled={saving || invalidIntegers.length > 0}>
-        {saving ? "Saving…" : catalogueKey === undefined ? "Save" : "Save override"}
+      <button type="submit" class="btn small primary" disabled={saving || invalidIntegers.length > 0}>
+        {saving ? "Saving…" : catalogueKey === undefined ? "Save" : "Save for this one"}
       </button>
       {#if overridden}
-        <button type="button" class="btn secondary" disabled={saving} onclick={() => void save(true)}>
-          Use default
+        <button type="button" class="btn small" disabled={saving} onclick={() => void save(true)}>
+          Follow the default
         </button>
       {/if}
       {#if saved}<span class="meta" role="status">Saved for revision {revision}</span>{/if}
     </div>
   {/if}
   {#if loadError}
-    <p class="error" role="alert">{loadError}</p>
+    <p class="notice error" role="alert"><span>{loadError}</span></p>
   {/if}
   {#if error}
-    <p class="error" role="alert">{error}</p>
+    <p class="notice error" role="alert"><span>{error}</span></p>
   {/if}
 </form>
 
 <style>
-  .settings-section { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--ink); }
-  h3 { margin: 0; font-family: var(--font-mono); font-size: 11px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase; }
-  .catalogue-key { text-transform: none; }
-  .field { display: flex; flex-direction: column; gap: 6px; }
-  .field input { font: inherit; padding: 8px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); }
-  .key, .meta { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
-  .meta { margin: 0; }
-  .meta.warn { color: var(--accent); }
-  .opt { display: flex; gap: 8px; align-items: center; font-size: 13px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-  .btn { font-family: var(--font-mono); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; padding: 9px 14px; border: 2px solid var(--ink); background: var(--ink); color: var(--paper); cursor: pointer; align-self: flex-start; }
-  .btn.secondary { background: var(--paper); color: var(--ink); }
-  .btn:disabled { opacity: .5; cursor: default; }
-  .error { margin: 0; padding: 12px; border: 2px solid var(--accent); background: var(--ink); color: var(--paper); }
+  .settings-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: var(--space-3) 0;
+    border-bottom: var(--rule);
+  }
+
+  h3 {
+    font-size: var(--font-body-sm);
+    font-weight: 600;
+  }
+
+  .catalogue-key {
+    font-family: var(--font-mono);
+    font-weight: 500;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .field .input {
+    max-width: 30rem;
+  }
+
+  .key,
+  .meta {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .meta.warn {
+    color: var(--error);
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    align-items: center;
+  }
 </style>

@@ -153,14 +153,18 @@ impl InForce {
             .and_then(|preset| settings.generation_presets.get(preset))
             .and_then(|preset| preset.max_tokens);
         let documented = swage_provider::documented_output_limit(&protocol, &entry.model_id);
-        let resolved = crate::turn::model_output_limit(preset_limit, Some(&entry), adapter_limit);
+        let resolved = crate::turn::model_output_limit(
+            preset_limit,
+            Some(&entry),
+            adapter_limit.or(documented),
+        );
         let output_limit = resolved.map(|limit| limit.tokens);
         let output_limit_source = resolved.map(|limit| match limit.source {
             swage_core::OutputLimitSource::Caller | swage_core::OutputLimitSource::Catalogue => {
                 OutputLimitSource::Model
             }
             swage_core::OutputLimitSource::Listing => OutputLimitSource::Listing,
-            swage_core::OutputLimitSource::Adapter if adapter_limit != documented => {
+            swage_core::OutputLimitSource::Adapter if Some(limit.tokens) != documented => {
                 OutputLimitSource::Provider
             }
             swage_core::OutputLimitSource::Adapter => OutputLimitSource::ProtocolDefault,
@@ -264,6 +268,7 @@ impl super::Tool for ModelProviderTool {
         )?;
         match request {
             Request::List => {
+                let _config_update = state.config_updates.lock().await;
                 let settings = load_settings(state)
                     .await
                     .map_err(|error| super::configuration_call_error(NAME, error))?;
@@ -430,10 +435,14 @@ impl super::Tool for ModelProviderTool {
                         if make_default {
                             // Making a model the default is the owner's
                             // choice, the model Swage chose included.
+                            if document.default_model == model && document.default_model_automatic {
+                                summary.push(format!("Made {model} the owner's default model"));
+                            } else if document.default_model != model {
+                                summary.push(format!("Default model set to {model}"));
+                            }
                             document.default_model.clone_from(&model);
                             document.default_model_automatic = false;
                             document.default_provider.clone_from(&provider);
-                            summary.push(format!("Default model set to {model}"));
                             actions.push("set_default_model");
                         }
                         let action = match actions.as_slice() {
@@ -451,12 +460,10 @@ impl super::Tool for ModelProviderTool {
                         ApiError::internal(format!("model '{model}' is missing after its update")),
                     )
                 })?;
-                let in_force = InForce::of(
-                    &settings,
-                    entry,
-                    crate::startup::adapter_output_limit(state, &model),
-                )
-                .map_err(|error| super::configuration_call_error(NAME, error))?;
+                // This save has just rebuilt the adapter. Report that
+                // generation, even if another request has since changed it.
+                let in_force = InForce::of(&settings, entry, None)
+                    .map_err(|error| super::configuration_call_error(NAME, error))?;
                 let mut result = json!({
                     "provider": provider,
                     "model": model,
@@ -738,6 +745,10 @@ mod tests {
         // default is changed.
         let changes = provider_changes(&state).await;
         assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(
+            changes[0].summary,
+            "Made local:fast the owner's default model"
+        );
         assert_eq!(
             changes[0].metadata["prior_state"]["default_model_automatic"],
             true
@@ -1293,7 +1304,8 @@ mod tests {
             "default_model": "local:plain",
             "models": {
                 "local:plain": {"provider_id": "local", "model_id": "plain-wire", "aliases": []},
-                "claude:opus": {"provider_id": "claude", "model_id": "claude-opus-4-5", "aliases": []}
+                "claude:opus": {"provider_id": "claude", "model_id": "claude-opus-4-5", "aliases": []},
+                "claude:withheld": {"provider_id": "claude", "model_id": "claude-haiku-4-5", "aliases": [], "offered": false}
             },
             "generation_presets": {},
         }))
@@ -1308,6 +1320,20 @@ mod tests {
         let opus = &listing["providers"]["claude"]["models"]["claude:opus"];
         assert_eq!(opus["output_limit"], 64_000, "{opus}");
         assert_eq!(opus["output_limit_source"], "protocol_default");
+        let withheld = &listing["providers"]["claude"]["models"]["claude:withheld"];
+        assert_eq!(withheld["offered"], false);
+        assert_eq!(withheld["output_limit"], 64_000);
+        assert_eq!(withheld["output_limit_source"], "protocol_default");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listing_waits_for_the_configuration_it_reports() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let guard = state.config_updates.lock().await;
+        let mut listing = Box::pin(ModelProviderTool.execute(json!({"action": "list"}), &context));
+        assert!(futures::poll!(&mut listing).is_pending());
+        drop(guard);
+        assert!(listing.await.is_ok());
     }
 
     /// The running provider, which has learned an output limit its
@@ -1364,6 +1390,12 @@ mod tests {
         let other = &listing["providers"]["other"]["models"]["other:fast"];
         assert_eq!(other["output_limit"], Value::Null, "{other}");
         assert_eq!(other["output_limit_source"], Value::Null);
+
+        let updated = ModelProviderTool.execute(json!({
+            "action": "update", "provider": "local", "model": "local:fast", "supports_tools": false
+        }), &context).await.unwrap();
+        assert_eq!(updated["output_limit"], Value::Null);
+        assert_eq!(updated["output_limit_source"], Value::Null);
     }
 
     /// A model whose generation preset sets a limit is listed with that

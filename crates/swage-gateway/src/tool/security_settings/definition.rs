@@ -7,16 +7,25 @@ pub(super) const DESCRIPTION: &str = "Read or change the security checks of this
      and, for the installation, what is asked of a client on another machine. Each scope \
      holds only the settings it was given: a topic that sets nothing follows the \
      installation, and the installation follows the shipped defaults. `read` returns, for \
-     one scope, the checks in force there, the scope's own settings, each check standing \
-     below its shipped default with the scope that relaxed it, and the tool names an \
-     approval list accepts. `save` changes the settings it is given for one scope: a \
-     setting left out keeps its value, and a setting given as null is cleared, so that the \
-     scope beneath decides it again.\n\n\
+     one scope: as `effective`, every setting as it stands there once the scopes beneath \
+     have decided what the scope leaves unset; as `overrides`, the scope's own settings; \
+     as `relaxed`, each check standing below its shipped default with the scope that \
+     relaxed it; and as `available_tools`, the tool names an approval list accepts. `save` \
+     changes the settings it is given for one scope: a setting left out keeps its value, \
+     and a setting given as null is cleared, so that the scope beneath decides it \
+     again.\n\n\
+     `effective` describes the scope and no one session: the checks its sessions run \
+     under, and as `permission_preset` the preset a new session starts under. A session \
+     whose preset has since been switched asks and is confined as its own preset says, \
+     which `session_permission_preset` reads for the session you are in.\n\n\
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation. \
-     To change how much the session you are in asks, use `session_permission_preset`. \
-     Which tools an agent may call is not a check and is not set here: grants are narrowed \
-     per agent with `agent_definition`.\n\n\
+     To see every topic's checks in one call, use `topic`, whose `list` gives each topic \
+     this tool's reading of it wherever a `read` here would not wait for the person's \
+     approval; where it would, `list` leaves the checks out and a `read` here asks for \
+     them. To change how much the session you are in asks, use \
+     `session_permission_preset`. Which tools an agent may call is not a check and is not \
+     set here: grants are narrowed per agent with `agent_definition`.\n\n\
      A `save` is made as given, with no confirmation from the person. It applies to turns \
      that start after it in every session of the scope, this one included, and stays until \
      it is saved again. It is recorded once in the audit trail against the calling session, \

@@ -214,12 +214,7 @@ impl WorkspaceAttachmentService {
         &self,
         workspace: WorkspaceAttachment,
     ) -> Result<WorkspaceAttachment, GatewayError> {
-        let check_path = if workspace.canonical_path.is_empty() {
-            &workspace.path
-        } else {
-            &workspace.canonical_path
-        };
-        let is_missing = !Path::new(check_path).exists();
+        let is_missing = workspace_is_missing(&workspace);
         if workspace.is_missing == is_missing {
             return Ok(workspace);
         }
@@ -276,9 +271,38 @@ fn workspace_to_response(workspace: WorkspaceAttachment) -> WorkspaceAttachmentR
         path: workspace.path,
         canonical_path: workspace.canonical_path,
         is_missing: workspace.is_missing,
+        path_error: None,
         is_default: workspace.is_default,
         permissions: workspace.permissions,
         is_trusted: workspace.is_trusted,
         created_at: workspace.created_at,
     }
+}
+
+fn workspace_path(workspace: &WorkspaceAttachment) -> &Path {
+    Path::new(if workspace.canonical_path.is_empty() {
+        &workspace.path
+    } else {
+        &workspace.canonical_path
+    })
+}
+
+fn workspace_is_missing(workspace: &WorkspaceAttachment) -> bool {
+    !workspace_path(workspace).exists()
+}
+
+/// Observe attachment availability without updating the stored missing flag.
+pub(super) fn current_workspace_response(
+    workspace: WorkspaceAttachment,
+) -> WorkspaceAttachmentResponse {
+    let availability = workspace_path(&workspace).try_exists();
+    let mut response = workspace_to_response(workspace);
+    match availability {
+        Ok(exists) => response.is_missing = !exists,
+        Err(error) => {
+            response.is_missing = true;
+            response.path_error = Some(error.to_string());
+        }
+    }
+    response
 }

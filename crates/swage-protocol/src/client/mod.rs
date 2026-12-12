@@ -58,6 +58,7 @@ pub struct ClientSurface {
     api_error: error::ApiErrorBody,
     client_event: websocket::ClientEvent,
     server_event: websocket::ServerEvent,
+    conversation_socket_query: websocket::ConversationSocketQuery,
     voice_capabilities: voice::VoiceCapabilitiesResponse,
     transcribe_audio: voice::TranscribeAudioRequest,
     transcribe_audio_response: voice::TranscribeAudioResponse,

@@ -321,20 +321,24 @@ impl TurnQueueStore for SqliteStorage {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         mut input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError> {
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
         self.mask(&mut input.content);
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             // Consume the recovery mark in the same transaction as the queue
             // write, so a second startup cannot enqueue this parent again.
             let interrupted = tx.execute(
-                "UPDATE turns SET state = 'interrupted', completed_at = COALESCE(completed_at, ?2), resume_delegation = 0
+                "UPDATE turns SET state = 'interrupted', completed_at = COALESCE(completed_at, ?2),
+                 failure_message = COALESCE(failure_message, ?5), resume_delegation = 0
                  WHERE id = ?1 AND (state = 'delegating' OR resume_delegation) AND parent_turn_id IS NULL
                    AND thread_id = ?3
                    AND EXISTS (SELECT 1 FROM threads WHERE id = ?3 AND session_id = ?4)",
                 params![parent_turn_id.to_string(), Utc::now().to_rfc3339(),
-                    input.thread_id.to_string(), input.session_id.to_string()],
+                    input.thread_id.to_string(), input.session_id.to_string(), reason],
             )?;
             if interrupted != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -1118,6 +1122,7 @@ mod tests {
                 storage
                     .enqueue_delegation_continuation(
                         parent.id,
+                        "gateway restarted",
                         NewQueuedTurnInput {
                             channel_message_ids: vec![rows[0].id, invalid],
                             ..continuation.clone()
@@ -1153,6 +1158,7 @@ mod tests {
             storage
                 .enqueue_delegation_continuation(
                     parent.id,
+                    "gateway restarted",
                     NewQueuedTurnInput {
                         schedule_run_id: Some(Uuid::new_v4()),
                         ..continuation.clone()
@@ -1184,7 +1190,7 @@ mod tests {
         );
 
         let held = storage
-            .enqueue_delegation_continuation(parent.id, continuation.clone())
+            .enqueue_delegation_continuation(parent.id, "gateway restarted", continuation.clone())
             .await
             .unwrap();
         assert_eq!(held.channel_message_ids, vec![rows[0].id, rows[1].id]);
@@ -1201,7 +1207,11 @@ mod tests {
         );
         assert!(
             storage
-                .enqueue_delegation_continuation(parent.id, continuation.clone())
+                .enqueue_delegation_continuation(
+                    parent.id,
+                    "gateway restarted",
+                    continuation.clone()
+                )
                 .await
                 .is_err()
         );
@@ -1237,7 +1247,11 @@ mod tests {
             .unwrap();
         assert!(
             storage
-                .enqueue_delegation_continuation(another_parent.id, continuation)
+                .enqueue_delegation_continuation(
+                    another_parent.id,
+                    "gateway restarted",
+                    continuation
+                )
                 .await
                 .is_err()
         );
@@ -2050,7 +2064,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_queued_message_leaves_its_neighbours_with_their_turn() {
         use crate::model::{MessageHistory, QueuedMessageRefusal};
-        use crate::store::{MessageStore, SessionStore, TurnStore};
+        use crate::store::{AuditStore, MessageStore, SessionStore, TurnStore};
 
         let (storage, session, thread) = session_and_thread().await;
         let image = serde_json::json!({ "kind": "image_url", "url": "ftp://example.test/a.png" });
@@ -2082,10 +2096,20 @@ mod tests {
             .await
             .unwrap()
             .expect("a queued row awaiting admission is refused");
+        let audit = storage.list_audit_events_by_session(session).await.unwrap();
         for (turn_id, reason) in [(kept, "refused"), (vetoed, "vetoed")] {
             let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
             assert_eq!(turn.state, TurnState::Failed);
             assert_eq!(turn.failure_message.as_deref(), Some(reason));
+            assert!(
+                audit.iter().any(|event| {
+                    event.entity_kind == "turn"
+                        && event.entity_id == turn_id.to_string()
+                        && event.metadata["to_state"] == "failed"
+                        && event.metadata["reason"] == reason
+                }),
+                "{audit:?}"
+            );
         }
 
         let rows = storage.list_messages_by_thread(thread).await.unwrap();

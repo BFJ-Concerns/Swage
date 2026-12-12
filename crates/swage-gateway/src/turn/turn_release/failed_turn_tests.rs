@@ -254,7 +254,10 @@ async fn provider_failure_keeps_partial_response_with_its_tool_calls() {
     .unwrap();
     let reply = read_failed_reply(&state, session_id, &mut rx).await;
     assert_eq!(reply.content, "Starting. Partial reply");
-    assert_eq!(reply.tool_calls[0].call_id, "effect-before-failure");
+    assert_eq!(
+        reply.tool_calls().next().unwrap().call_id,
+        "effect-before-failure"
+    );
     let failure = reply.failure_message.unwrap();
     assert!(failure.contains("partial-response-model"));
     assert!(failure.contains("provider disconnected"));
@@ -306,7 +309,10 @@ async fn after_response_block_keeps_only_the_streamed_reply_and_tool_calls() {
             reply.content,
             format!("I will use echo.{}", retry_text.unwrap_or_default())
         );
-        assert_eq!(reply.tool_calls[0].call_id, "echo-before-block");
+        assert_eq!(
+            reply.tool_calls().next().unwrap().call_id,
+            "echo-before-block"
+        );
         assert!(
             reply
                 .failure_message
@@ -888,8 +894,9 @@ async fn settlement_schema_exhaustion_keeps_streamed_reply_and_reason_in_history
         reply.content,
         "I will use echo. bad one bad two bad three bad four"
     );
-    assert_eq!(reply.tool_calls.len(), 1);
-    assert_eq!(reply.tool_calls[0].call_id, "echo-before-schema-failure");
+    let calls: Vec<_> = reply.tool_calls().collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].call_id, "echo-before-schema-failure");
     let reason = reply
         .failure_message
         .expect("schema exhaustion must persist its reason");
@@ -1177,9 +1184,15 @@ async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
         );
         let reply = read_failed_reply(&state, session_id, &mut rx).await;
         assert!(reply.content.starts_with("Trying the tool (0). "));
-        assert!(reply.failure_message.unwrap().contains("unavailable_tool"));
-        assert_eq!(reply.tool_calls.len(), limit);
-        for (n, call) in reply.tool_calls.iter().enumerate() {
+        assert!(
+            reply
+                .failure_message
+                .as_deref()
+                .unwrap()
+                .contains("unavailable_tool")
+        );
+        assert_eq!(reply.tool_calls().count(), limit);
+        for (n, call) in reply.tool_calls().enumerate() {
             assert_eq!(call.call_id, format!("failure-{n}"));
             assert_eq!(call.status.as_deref(), Some("error"));
         }

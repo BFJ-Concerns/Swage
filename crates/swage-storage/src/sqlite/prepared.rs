@@ -50,7 +50,7 @@ enum Owed {
     /// The store is this build's already.
     Nothing,
     /// A carried release made the store: what was built takes its place.
-    Switch(carry::Built<'static>),
+    Switch(Box<carry::Built<'static>>),
 }
 
 /// A store that is this build's for good, not yet open.
@@ -98,7 +98,7 @@ impl PreparedStore {
             Standing::Current => Owed::Nothing,
             Standing::ReleaseSchema(release) => {
                 before_rebuilding(carried[release].version);
-                Owed::Switch(carry::Built::forward(path, carried, release, data_root)?)
+                Owed::Switch(Box::new(carry::Built::forward(path, carried, release, data_root)?))
             }
         };
         Ok(Self {

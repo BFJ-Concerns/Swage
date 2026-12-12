@@ -7,6 +7,9 @@
   happened, fetched rather than streamed, so what renders is always what was
   durably recorded. While the turn is still running its record keeps
   growing, so the inspector fetches it again until the turn ends.
+
+  It opens as a panel over the right of the page, on solid ground, whichever
+  page asked for it. Escape closes it.
 -->
 <script lang="ts">
   import type { StepFiller } from "../protocol/StepFiller";
@@ -18,6 +21,7 @@
     fetchTurnContext,
     type TurnContextReport,
   } from "../api/turns";
+  import Icon from "./Icon.svelte";
 
   interface Props {
     turnId: string;
@@ -26,6 +30,20 @@
   }
 
   let { turnId, onClose }: Props = $props();
+
+  let panel: HTMLElement | undefined = $state();
+
+  // Keyboard focus follows the panel as it opens, so Escape and the reading
+  // keys act on it at once.
+  $effect(() => {
+    panel?.focus();
+  });
+
+  function onKeydown(event: KeyboardEvent): void {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();
+    onClose();
+  }
 
   // How long a running turn's record is left before it is fetched again.
   const RUNNING_REFRESH_MS = 2000;
@@ -93,6 +111,17 @@
 
   function list(value: unknown): unknown[] {
     return Array.isArray(value) ? value : [];
+  }
+
+  // A divergence names its kind and says what differs, as a pair or as a
+  // record. Anything else is shown as it was recorded.
+  function divergence(value: unknown): { kind: string; text: string } | null {
+    if (Array.isArray(value) && value.length === 2 && value.every((part) => typeof part === "string")) {
+      return { kind: value[0], text: value[1] };
+    }
+    const record = object(value);
+    return typeof record.kind === "string" && typeof record.text === "string"
+      ? { kind: record.kind, text: record.text } : null;
   }
 
   // Exclude assignment metadata from the snapshot, while preserving the
@@ -179,16 +208,16 @@
   );
 </script>
 
-<aside class="context-inspector" aria-label="Turn context">
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<aside class="context-inspector" aria-label="Turn context" tabindex="-1" bind:this={panel} onkeydown={onKeydown}>
   <header>
     <h2>Context for this turn</h2>
-    <button type="button" class="close" onclick={onClose} aria-label="Close">
-      ×
-    </button>
+    <button type="button" class="icon-btn" onclick={onClose} aria-label="Close"><Icon name="close" /></button>
   </header>
 
+  <div class="body">
   {#if loadState === "loading"}
-    <p class="status">Loading the recorded context report…</p>
+    <p class="status">Reading what this turn was given…</p>
   {:else if loadState === "absent"}
     <p class="status">
       No context report was recorded for this turn. Reports exist for turns
@@ -203,6 +232,36 @@
       {report.elements.length} per-element estimates below are non-additive and
       do not sum to the request total.
     </p>
+
+    <table class="elements">
+      <thead>
+        <tr>
+          <th scope="col">Element</th>
+          <th scope="col">From</th>
+          <th scope="col" class="numeric">Estimated tokens</th>
+        </tr>
+      </thead>
+      <tbody>
+        {#each report.elements as element (element.name)}
+          <tr>
+            <td>{element.name}</td>
+            <td>
+              {element.source}
+              {#if element.preview}
+                <span class="preview">{element.preview}</span>
+              {/if}
+              {#if element.full_text !== null && element.full_text !== undefined}
+                <details>
+                  <summary>Full text · {element.name}</summary>
+                  <pre>{element.full_text}</pre>
+                </details>
+              {/if}
+            </td>
+            <td class="numeric">{element.token_count}</td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
 
     {#if model || effort || attempts.length > 0 || report.budget != null || report.budget_remaining != null}
       <section aria-label="Effective request">
@@ -242,9 +301,18 @@
             <p>{label} unavailable · round {request.round}</p>
           {/if}
           {#if list(object(request.request).divergences).length > 0}
-            <section aria-label="Request divergences">
+            <section class="divergences" aria-label="Request divergences">
               <h4>Request divergences · round {request.round}</h4>
-              <pre>{JSON.stringify(blind(object(request.request).divergences), null, 2)}</pre>
+              <ul>
+                {#each list(blind(object(request.request).divergences)) as recorded}
+                  {@const named = divergence(recorded)}
+                  {#if named}
+                    <li><code>{named.kind}</code> {named.text}</li>
+                  {:else}
+                    <li><pre>{JSON.stringify(recorded, null, 2)}</pre></li>
+                  {/if}
+                {/each}
+              </ul>
             </section>
           {/if}
         {/each}
@@ -285,36 +353,6 @@
       {/if}
       {#if toolRoot}<p>Workspace root: {toolRoot}</p>{/if}
     </section>
-
-    <table class="elements">
-      <thead>
-        <tr>
-          <th scope="col">Element</th>
-          <th scope="col">From</th>
-          <th scope="col" class="numeric">Estimated tokens</th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each report.elements as element (element.name)}
-          <tr>
-            <td>{element.name}</td>
-            <td>
-              {element.source}
-              {#if element.preview}
-                <span class="preview">{element.preview}</span>
-              {/if}
-              {#if element.full_text !== null && element.full_text !== undefined}
-                <details>
-                  <summary>Full text · {element.name}</summary>
-                  <pre>{element.full_text}</pre>
-                </details>
-              {/if}
-            </td>
-            <td class="numeric">{element.token_count}</td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
 
     {#if turnGraph}
       <section class="turn-graph">
@@ -444,41 +482,60 @@
       </section>
     {/if}
   {/if}
+  </div>
 </aside>
 
 <style>
-  pre {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    font-size: 0.8rem;
+  /* A panel over the right of the page. It is fixed to the viewport, so it
+     reads the same from a conversation and from the record. */
+  .context-inspector {
+    position: fixed;
+    inset: 0 0 0 auto;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    width: min(46rem, 100vw);
+    background: var(--surface);
+    border-left: var(--border);
+    box-shadow: var(--shadow-float);
+    font-size: var(--font-body-sm);
+    line-height: 1.55;
   }
 
-  summary { cursor: pointer; }
-
-  .context-inspector {
-    padding: 1rem;
-    border-left: var(--border);
-    overflow-y: auto;
-    font-size: 0.875rem;
+  .context-inspector:focus-visible {
+    outline: none;
   }
 
   header {
     display: flex;
-    justify-content: space-between;
+    flex: none;
     align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4) var(--space-3) var(--space-5);
+    border-bottom: var(--rule);
   }
 
   h2 {
-    font-size: 1rem;
-    margin: 0;
+    font-size: var(--font-body-lg);
+    font-weight: 600;
   }
 
-  .close {
-    border: none;
-    background: none;
-    font-size: 1.25rem;
-    cursor: pointer;
-    line-height: 1;
+  .body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: var(--space-4) var(--space-5) var(--space-7);
+    scrollbar-gutter: stable;
+  }
+
+  .summary {
+    max-width: var(--measure);
+    color: var(--ink-soft);
+  }
+
+  .summary strong {
+    color: var(--ink);
   }
 
   .status {
@@ -489,38 +546,126 @@
     color: var(--error);
   }
 
+  section {
+    margin-top: var(--space-5);
+    padding-top: var(--space-4);
+    border-top: var(--rule);
+  }
+
+  /* A section inside a section is part of it, not a new one. */
+  section section {
+    margin-top: var(--space-2);
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  h3 {
+    margin-bottom: var(--space-2);
+    font-size: var(--font-body-md);
+    font-weight: 600;
+  }
+
+  h4 {
+    margin: var(--space-3) 0 var(--space-1);
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+    font-weight: 600;
+  }
+
+  section p,
+  li > div {
+    overflow-wrap: anywhere;
+  }
+
+  ul,
+  ol {
+    display: grid;
+    gap: var(--space-2);
+    padding-left: 1.2em;
+  }
+
+  .divergences ul {
+    padding-left: 0;
+    list-style: none;
+  }
+
+  .divergences li {
+    color: var(--ink-soft);
+  }
+
+  code {
+    margin-right: 0.35em;
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+  }
+
+  details {
+    margin: var(--space-2) 0;
+  }
+
+  summary {
+    width: fit-content;
+    color: var(--ink-soft);
+    cursor: pointer;
+  }
+
+  summary:hover,
+  details[open] > summary {
+    color: var(--ink);
+  }
+
+  pre {
+    max-height: 26rem;
+    margin-top: var(--space-2);
+    padding: var(--space-3);
+    overflow: auto;
+    background: var(--ground);
+    border: var(--rule);
+    font-family: var(--font-mono);
+    font-size: var(--font-label-md);
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   table.elements {
     width: 100%;
+    margin-top: var(--space-4);
     border-collapse: collapse;
-    margin-block: 0.5rem;
+    border-top: var(--rule);
+  }
+
+  th {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+    font-weight: 500;
   }
 
   th,
   td {
-    text-align: left;
-    padding: 0.25rem 0.5rem;
+    padding: var(--space-2) var(--space-3) var(--space-2) 0;
     border-bottom: var(--rule);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  th:last-child,
+  td:last-child {
+    padding-right: 0;
   }
 
   .numeric {
     text-align: right;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
-  .reason {
-    display: block;
-    color: var(--ink-soft);
-    font-size: 0.8em;
-  }
-
+  .reason,
   .preview {
     display: block;
     color: var(--ink-soft);
-    font-size: 0.8em;
-  }
-
-  h3 {
-    font-size: 0.875rem;
-    margin-block: 0.75rem 0.25rem;
+    font-size: var(--font-label-md);
+    overflow-wrap: anywhere;
   }
 </style>

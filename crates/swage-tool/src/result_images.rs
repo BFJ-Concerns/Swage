@@ -178,26 +178,12 @@ pub fn recorded_result_images(result: &Value) -> Vec<ToolResultImage> {
 }
 
 /// Give `image` its bytes from the copy the host saved among the tool output
-/// under `tool_output_root`, where its path, every link in it resolved,
-/// still lies there and holds an image a result may carry. A path naming
-/// anything else is not a saved copy and is not read. Answers whether it
-/// could.
+/// under `tool_output_root`. On Unix the session directory, tool-output
+/// tree and image are opened through held directory descriptors without
+/// following links at those entries. Returns whether the copy holds an
+/// image that can be carried.
 pub fn load_saved_result_image(image: &mut ToolResultImage, tool_output_root: &Path) -> bool {
-    let (Ok(path), Ok(root)) = (
-        Path::new(&image.path).canonicalize(),
-        tool_output_root.canonicalize(),
-    ) else {
-        return false;
-    };
-    if !path.starts_with(&root) {
-        return false;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    // A copy replaced by a named pipe is refused without waiting on a writer.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let Ok(file) = options.open(&path) else {
+    let Ok(file) = open_saved_copy(Path::new(&image.path), tool_output_root) else {
         return false;
     };
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
@@ -218,6 +204,129 @@ pub fn load_saved_result_image(image: &mut ToolResultImage, tool_output_root: &P
     (image.width, image.height) = checked.kind.dimensions.unzip();
     image.data = Some(BASE64.encode(checked.bytes));
     true
+}
+
+/// Resolve the spelling of the path, then open it beneath held directory
+/// descriptors. Neither the session directory nor the output tree may be
+/// replaced by a link between validation and the read.
+#[cfg(unix)]
+fn open_saved_copy(path: &Path, root: &Path) -> std::io::Result<std::fs::File> {
+    fn outside() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "image is outside the tool output",
+        )
+    }
+
+    let absolute = std::path::absolute(root)?;
+    let alternate;
+    let relative = match path.strip_prefix(&absolute) {
+        Ok(relative) => relative,
+        Err(_) => {
+            alternate = path.canonicalize()?;
+            alternate
+                .strip_prefix(absolute.canonicalize()?)
+                .map_err(|_| outside())?
+        }
+    };
+    let production_root = Path::new(crate::context::TOOL_OUTPUT_ROOT);
+    let (base_path, output_path) = if absolute.ends_with(production_root) {
+        (
+            absolute
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(outside)?,
+            production_root,
+        )
+    } else {
+        (
+            absolute.parent().ok_or_else(outside)?,
+            Path::new(absolute.file_name().ok_or_else(outside)?),
+        )
+    };
+    open_image_beneath(base_path, &output_path.join(relative))
+}
+
+/// Open an image relative to a directory, rejecting links in the relative
+/// path. Workspace callers pass the canonical path relative to the filesystem
+/// root so a replacement after the permission check cannot redirect the read.
+#[cfg(unix)]
+pub fn open_image_beneath(base: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use std::path::Component;
+
+    fn open_at(
+        parent: &std::fs::File,
+        name: &std::ffi::OsStr,
+        flags: i32,
+    ) -> std::io::Result<std::fs::File> {
+        let name = CString::new(name.as_bytes())?;
+        // SAFETY: the name is NUL-terminated and parent is held open.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: this successful open returned an owned descriptor.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    // Traversal requires search permission. A directory need not be
+    // listable for its files to be readable.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let directory = libc::O_DIRECTORY | libc::O_PATH;
+    #[cfg(target_vendor = "apple")]
+    let directory = libc::O_DIRECTORY | libc::O_SEARCH;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let directory = libc::O_DIRECTORY;
+
+    let mut components = relative.components().peekable();
+    let mut current = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(directory | libc::O_NOFOLLOW)
+        .open(base)?;
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "image path must be relative to its root",
+            ));
+        };
+        let flags = if components.peek().is_some() {
+            directory
+        } else {
+            libc::O_NONBLOCK
+        };
+        current = open_at(&current, name, flags)?;
+    }
+    Ok(current)
+}
+
+#[cfg(not(unix))]
+fn open_saved_copy(path: &Path, root: &Path) -> std::io::Result<std::fs::File> {
+    let denied = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "image is outside the tool output",
+        )
+    };
+    let root_metadata = root.symlink_metadata()?;
+    let parent = root.parent().ok_or_else(denied)?;
+    if !root_metadata.is_dir() || !parent.symlink_metadata()?.is_dir() {
+        return Err(denied());
+    }
+    let path = path.canonicalize()?;
+    if !path.starts_with(root.canonicalize()?) {
+        return Err(denied());
+    }
+    std::fs::File::open(path)
 }
 
 fn result_image_entries(result: &mut Value) -> impl Iterator<Item = &mut Map<String, Value>> {
@@ -419,6 +528,33 @@ mod tests {
                 &root
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_refuses_a_replaced_output_root_or_session_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = dir.path().join("external");
+        let session = dir.path().join("session");
+        let relative = crate::context::TOOL_OUTPUT_ROOT;
+        let external_output = external.join(relative);
+        std::fs::create_dir_all(&external_output).unwrap();
+        std::fs::write(external_output.join("image.png"), png(1, 1)).unwrap();
+        std::os::unix::fs::symlink(&external, &session).unwrap();
+        let output = session.join(relative);
+        let mut image = saved(&output.join("image.png"));
+        assert!(!load_saved_result_image(&mut image, &output));
+
+        std::fs::remove_file(&session).unwrap();
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&external_output, &output).unwrap();
+        assert!(!load_saved_result_image(&mut image, &output));
+
+        std::fs::remove_file(&output).unwrap();
+        let intermediate = output.parent().unwrap();
+        std::fs::remove_dir(intermediate).unwrap();
+        std::os::unix::fs::symlink(external_output.parent().unwrap(), intermediate).unwrap();
+        assert!(!load_saved_result_image(&mut image, &output));
     }
 
     /// A named pipe in place of a copy is refused without waiting for a

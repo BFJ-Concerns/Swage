@@ -38,14 +38,11 @@ pub(crate) enum SavedBy {
     /// Those the tool returned, as the call returns; each is saved as
     /// `image-<n>.<ext>`.
     Call,
-    /// Those a step after the call added to its result, once the step has
-    /// run; each is saved as `step-image-<n>.<ext>`. An entry that already
-    /// names a copy among this call's tool output, or says why it has none,
-    /// is left as it is.
-    StepAfterCall,
-    /// Inline data from one step. Each step gets its own file names so
-    /// the copy named in its audit record survives later edits.
-    InlineStep(uuid::Uuid),
+    /// Images introduced by a call hook. Each step has its own file names so
+    /// later steps can replace an image without disturbing its audit record.
+    Hook(Option<uuid::Uuid>),
+    /// Inline images a model-call step introduces into a tool result.
+    ModelStep,
 }
 
 /// Save each image in `result` among the call's tool output, and name it
@@ -62,26 +59,33 @@ pub(crate) async fn save_result_images(
         .absolute
         .parent()
         .map(|directory| std::path::absolute(directory).unwrap_or(directory.to_owned()));
-    let settled = |entry: &serde_json::Map<String, Value>| {
-        if matches!(by, SavedBy::InlineStep(_)) {
-            return !entry.contains_key("data");
+    let settled = |entry: &serde_json::Map<String, Value>| match by {
+        SavedBy::Call => false,
+        SavedBy::ModelStep => !entry.contains_key("data"),
+        SavedBy::Hook(_) => {
+            !entry.contains_key("data")
+                && (entry.contains_key("not_attached")
+                    || (entry.contains_key("media_type")
+                        && entry
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .zip(call_output.as_deref())
+                            .is_some_and(|(path, output)| {
+                                std::path::Path::new(path).strip_prefix(output).is_ok_and(
+                                    |relative| {
+                                        relative.components().all(|component| {
+                                            matches!(component, std::path::Component::Normal(_))
+                                        })
+                                    },
+                                )
+                            })))
         }
-        by == SavedBy::StepAfterCall
-            && (entry.contains_key("not_attached")
-                || (!entry.contains_key("data")
-                    && entry.contains_key("media_type")
-                    && entry
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .zip(call_output.as_deref())
-                        .is_some_and(|(path, output)| {
-                            std::path::Path::new(path).starts_with(output)
-                        })))
     };
     let stem = match by {
         SavedBy::Call => "image".to_owned(),
-        SavedBy::StepAfterCall => "step-image".to_owned(),
-        SavedBy::InlineStep(id) => format!("step-image-{id}"),
+        SavedBy::Hook(None) => "step-image".to_owned(),
+        SavedBy::Hook(Some(id)) => format!("step-image-{id}"),
+        SavedBy::ModelStep => "model-step-image".to_owned(),
     };
     for (index, source) in result_image_sources_except(result, settled) {
         let bytes = match source {
@@ -115,11 +119,7 @@ async fn read_named_image(ctx: &dyn ToolContext, path: &str) -> Result<Vec<u8>, 
 }
 
 fn read_regular_file(path: PathBuf) -> Result<Vec<u8>, String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(&path).map_err(|error| match error.kind() {
+    let file = open_resolved_image(&path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "no file is there to read".to_owned(),
         _ => format!("it could not be opened: {error}"),
     })?;
@@ -135,6 +135,18 @@ fn read_regular_file(path: PathBuf) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|error| format!("it could not be read: {error}"))?;
     Ok(bytes)
+}
+
+#[cfg(unix)]
+fn open_resolved_image(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let root = std::path::Path::new("/");
+    let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
+    swage_tool::result_images::open_image_beneath(root, relative)
+}
+
+#[cfg(not(unix))]
+fn open_resolved_image(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 /// Save `image` among the call's tool output, answering the absolute path
@@ -252,6 +264,43 @@ mod tests {
                 .as_str()
                 .is_some_and(|path| path.ends_with("image-1.png"))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_checked_image_cannot_be_redirected_by_a_replaced_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let screenshots = workspace.join("screenshots");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&screenshots).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(screenshots.join("shot.png"), png()).unwrap();
+        std::fs::write(outside.join("shot.png"), png()).unwrap();
+        let ctx = context(&workspace);
+        let resolved = resolve_context_path(&ctx, "screenshots/shot.png").unwrap();
+
+        std::fs::rename(&screenshots, workspace.join("previous")).unwrap();
+        std::os::unix::fs::symlink(outside, screenshots).unwrap();
+
+        assert!(read_regular_file(resolved.path).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_traversable_directory_need_not_be_listable_to_read_an_image() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let screenshots = dir.path().join("screenshots");
+        std::fs::create_dir(&screenshots).unwrap();
+        std::fs::write(screenshots.join("shot.png"), png()).unwrap();
+        std::fs::set_permissions(&screenshots, std::fs::Permissions::from_mode(0o100)).unwrap();
+
+        let result = read_named_image(&context(dir.path()), "screenshots/shot.png").await;
+        // Restore directory listing so the test directory can be cleaned up.
+        std::fs::set_permissions(&screenshots, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap(), png());
     }
 
     /// A named pipe in place of a named image is refused without waiting
