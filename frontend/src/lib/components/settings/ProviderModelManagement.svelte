@@ -2,7 +2,8 @@
   A provider's models. Every model its listing names is offered without being
   added; each row switches one off or on, makes it the default, and opens the
   few things that can be set on it. Those settings stay closed until asked
-  for: most models never need them.
+  for: most models never need them. The line above the rows switches them
+  together: all the provider has, or all a search found.
 -->
 <script lang="ts">
   import Icon from "../Icon.svelte";
@@ -60,6 +61,28 @@
   let showAll = $state(false);
   const shownModels = $derived(showAll ? matchingModels : matchingModels.slice(0, FIRST_ROWS));
   const offeredCount = $derived(models.filter(([, model]) => model.offered !== false).length);
+
+  // What the two buttons above the rows switch together: every model the
+  // search found, or with no search every model the provider has. That
+  // includes the rows not drawn, so the line gives the count it acts on.
+  const matchingOfferedCount = $derived(matchingModels.filter(([, model]) => model.offered !== false).length);
+  const switchedTogether = $derived(needle
+    ? `${matchingModels.length} ${matchingModels.length === 1 ? "model" : "models"} found`
+    : `All ${matchingModels.length} models`);
+
+  function switchTogetherLabel(verb: "Switch on" | "Switch off"): string {
+    const count = matchingModels.length;
+    return needle
+      ? `${verb} the ${count === 1 ? "one" : count} of ${providerName}'s models the search found`
+      : `${verb} all ${count} of ${providerName}'s models`;
+  }
+
+  /** Switch each of those models that is not already so; a model already there is left as it was. */
+  function switchTogether(on: boolean): void {
+    for (const [, model] of matchingModels) {
+      if ((model.offered !== false) !== on) model.offered = on;
+    }
+  }
 
   // The one model whose settings are open.
   let openModel = $state<string | null>(null);
@@ -172,6 +195,14 @@
   {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
   {#if listingNote}<p class="listing-note" role="status">{listingNote}</p>
   {:else if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
+
+  {#if models.length > 1 && matchingModels.length > 0}
+    <div class="switch-together">
+      <span>{switchedTogether}</span>
+      <button type="button" class="btn small" aria-label={switchTogetherLabel("Switch on")} disabled={matchingOfferedCount === matchingModels.length} onclick={() => switchTogether(true)}>Switch on</button>
+      <button type="button" class="btn small" aria-label={switchTogetherLabel("Switch off")} disabled={matchingOfferedCount === 0} onclick={() => switchTogether(false)}>Switch off</button>
+    </div>
+  {/if}
 
   <ul class="model-list">
     {#each shownModels as [modelKey, model] (modelKey)}
@@ -315,6 +346,20 @@
     max-width: var(--measure);
     color: var(--ink-mute);
     font-size: var(--font-label-md);
+  }
+
+  .switch-together {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
+    margin-top: var(--space-3);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .switch-together span {
+    margin-right: var(--space-1);
   }
 
   .model-list {

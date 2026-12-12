@@ -744,6 +744,14 @@ brings it back as it was. Switching the default model off makes another
 offered model the default; with none offered, the install has no default
 until a model is offered again.
 
+**Switch on** and **Switch off** above a provider's models switch them
+together: all the provider has, or, with a search typed, the ones the
+search found, including rows the page has not drawn yet. The line beside
+the two buttons gives the number they act on. Each model switched this way
+is switched exactly as its own row would switch it, so a provider listing
+hundreds of models can be cut down to a few by switching all off, searching
+for the ones wanted and switching those on.
+
 A model the listing alone supplies is not written to `config.toml` until
 you set something on it, make it the default, or name it as a diagnosis
 model under `[context]`; switching it off, giving it an alias or choosing
