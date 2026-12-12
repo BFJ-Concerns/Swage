@@ -230,19 +230,23 @@ fn held_worker_replay_accepts_the_same_model_aliases_as_opening() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_worker_carries_its_first_turn_into_its_second_and_records_its_life() {
     let source = r#"
-        const worker = await session({agent: "worker", label: "reviewer"});
+        const worker = await session({agent: "default", label: "reviewer"});
         await send(worker, "restate the brief");
         const reading = await staleness(worker);
         const second = await send(worker, "now do the work");
         await close(worker);
         return {second, reading};
     "#;
-    let (storage, run, provider, _home) = run_held_worker_script(
+    let (storage, run, provider, _home) = run_held_worker_script_with_config(
         source,
         vec![
             scripted_text_output("restated: gather the sources"),
             scripted_text_output("the work is done"),
         ],
+        swage_config::ResolvedConfig {
+            default_agent: Some("worker".into()),
+            ..Default::default()
+        },
     )
     .await;
     assert_eq!(run.state, "completed", "run error: {:?}", run.error_message);
@@ -304,6 +308,11 @@ async fn a_held_worker_carries_its_first_turn_into_its_second_and_records_its_li
                 && entry.request.get("action").and_then(Value::as_str) == Some("open")
         })
         .expect("open entry");
+    assert_eq!(opened.request["open"]["agent"], "default");
+    assert_eq!(
+        opened.result.as_ref().unwrap()["creation"]["agent"],
+        "worker"
+    );
     let worker_id = opened.result.as_ref().unwrap()["worker_id"]
         .as_str()
         .expect("worker id");

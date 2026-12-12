@@ -905,7 +905,10 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
-        swage_config::ResolvedConfig::default(),
+        swage_config::ResolvedConfig {
+            default_agent: Some("worker".into()),
+            ..Default::default()
+        },
         crate::tool::ToolDispatcher::allow_all(vec![
             Arc::new(NamedTool::new("shell")) as Arc<dyn crate::tool::Tool>
         ]),
@@ -941,7 +944,7 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
     tx.send(HostCommand::DispatchAgent {
         request: AgentCallRequest {
             cwd: Some(worker_directory.path().to_string_lossy().into_owned()),
-            agent: Some("worker".into()),
+            agent: Some("default".into()),
             skills: Some(vec!["workflow-specialist".into()]),
             ..swage_workflow::fixtures::agent_call_request("restate the brief".into())
         },
@@ -970,6 +973,7 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
         .await
         .expect("session query")
         .expect("worker session");
+    assert_eq!(worker_session.agent_id, "worker");
     assert_eq!(worker_session.dispatch_bounds.agent_ids, ["lead"]);
     assert_eq!(
         worker_session
@@ -992,7 +996,7 @@ async fn a_continued_call_lands_on_the_same_worker_session_with_history() {
     let (second_reply, second_receive) = oneshot::channel();
     tx.send(HostCommand::DispatchAgent {
         request: AgentCallRequest {
-            agent: Some("worker".into()),
+            agent: Some("default".into()),
             session: Some(token.clone()),
             ..swage_workflow::fixtures::agent_call_request("now do the work".into())
         },

@@ -436,6 +436,7 @@ async fn run_ephemeral_agent_call_with_admission(
         .unwrap_or_default();
     let inherited_model = run_models.inherited;
     let AgentCallAdmission {
+        agent_id,
         config: call_config,
         primary_model,
         refusal,
@@ -537,14 +538,19 @@ async fn run_ephemeral_agent_call_with_admission(
                         session_ref.session_id
                     )
                 })?;
-            if let Some(agent) = request.agent.as_deref()
-                && agent != session.agent_id
+            if let Some(requested) = request.agent.as_deref()
+                && requested != session.agent_id
             {
-                return Err(format!(
-                    "AgentCallError: continued session belongs to agent {:?}, not {agent:?}",
-                    session.agent_id
-                )
-                .into());
+                let selected = admitted_call_agent(state, topic_id, Some(requested))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if selected != session.agent_id {
+                    return Err(format!(
+                        "AgentCallError: continued session belongs to agent {:?}, not {requested:?}",
+                        session.agent_id
+                    )
+                    .into());
+                }
             }
             if let Some(model) = request.model.as_deref()
                 && session.selected_model_id.as_deref() != Some(model)
@@ -623,10 +629,6 @@ async fn run_ephemeral_agent_call_with_admission(
             (session.id, thread.id, Some(persisted_skills))
         }
         None => {
-            let agent_id = request
-                .agent
-                .clone()
-                .unwrap_or_else(|| BARE_WORKFLOW_AGENT_ID.to_string());
             let mut metadata = serde_json::json!({});
             // The journal entry id survives an interrupted call's re-run
             // (replay reuses the started entry), so the worker's idempotent
@@ -1072,6 +1074,7 @@ impl From<String> for AgentCallRouteError {
 
 /// The catalogue selection and allowance for one dispatch attempt.
 pub(super) struct AgentCallAdmission {
+    agent_id: String,
     config: Box<swage_config::ResolvedConfig>,
     pub(super) primary_model: Option<String>,
     refusal: Option<GatewayError>,
@@ -1104,7 +1107,7 @@ pub(super) async fn resolve_agent_admission(
     request: &AgentCallRequest,
     pinned_model: Option<&str>,
 ) -> Result<AgentCallAdmission, AgentCallRouteError> {
-    let (mut config, selected_model) =
+    let (agent_id, mut config, selected_model) =
         resolve_agent_call_config(state, topic_id, catalogue_scope, request).await?;
     let selected_model = selected_model
         .as_deref()
@@ -1173,6 +1176,7 @@ pub(super) async fn resolve_agent_admission(
             .map(|route| route.provider_id.to_owned());
     let continuation_selected_model = request.session.is_some() && selected_model.is_some();
     Ok(AgentCallAdmission {
+        agent_id,
         config: Box::new(config),
         primary_model,
         refusal,
@@ -1202,7 +1206,7 @@ async fn resolve_agent_call_config(
     topic_id: Uuid,
     catalogue_scope: Option<&swage_storage::WorkflowCatalogueScope>,
     request: &AgentCallRequest,
-) -> Result<(swage_config::ResolvedConfig, Option<String>), AgentCallRouteError> {
+) -> Result<(String, swage_config::ResolvedConfig, Option<String>), AgentCallRouteError> {
     let (agent_id, selected_model, task_id, unmatched_refusal) = match request.session.as_ref() {
         Some(session_ref) => {
             let session = state
@@ -1222,12 +1226,19 @@ async fn resolve_agent_call_config(
                 unmatched_refusal,
             )
         }
-        None => (
-            admitted_call_agent(state, topic_id, request.agent.as_deref()).await?,
-            None,
-            request.task.clone(),
-            None,
-        ),
+        None => {
+            let agent_id = match (request.worker, request.agent.as_deref()) {
+                // A held worker's opening pinned its agent, just as it pinned its model.
+                (Some(_), Some(id)) => {
+                    crate::service::admit_named_agent(state.storage.as_ref(), id, topic_id)
+                        .await?
+                        .definition
+                        .id
+                }
+                (_, agent) => admitted_call_agent(state, topic_id, agent).await?,
+            };
+            (agent_id, None, request.task.clone(), None)
+        }
     };
     let topic = state
         .topic_store
@@ -1264,7 +1275,7 @@ async fn resolve_agent_call_config(
             "AgentCallError: {refusal}"
         )));
     }
-    Ok((config, selected_model))
+    Ok((agent_id, config, selected_model))
 }
 
 /// Check whether the resolved model can serve the call's minimum effort.
