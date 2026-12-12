@@ -698,7 +698,9 @@ without being added (key `<provider>/<model>`), less any the listing says
 cannot answer chat; **Read listing** reads it
 again now, and a model the listing does not name can be entered by its
 upstream ID beside **Add model**. Each row's **Offered** switch withholds a
-model everywhere a model is chosen while keeping what is set on it. Use
+model everywhere a model is chosen while keeping what is set on it;
+**Switch on** and **Switch off** above the rows do the same to all the
+provider's models, or to the ones a typed search found. Use
 **Use** on a row (or the **Default model** selector) to choose the default;
 wait for autosave confirmation. Discovery reads the saved credential;
 an endpoint that lists without one does not prove a credential works.

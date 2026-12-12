@@ -162,6 +162,13 @@ function offerSwitch(key: string): HTMLButtonElement | null {
   return document.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="Offer ${key}"]`);
 }
 
+// One of the two buttons that switch a provider's models together, by its full name.
+function switchTogether(name: string): HTMLButtonElement {
+  const button = document.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`);
+  if (!button) throw new Error(`Button not found: ${name}\n${document.body.textContent ?? ""}`);
+  return button;
+}
+
 // What the page says of whether its changes are saved.
 function saveState(): string | undefined {
   return document.querySelector('.save-dock [role="status"]')?.textContent?.trim();
@@ -662,6 +669,76 @@ describe("SettingsPage", () => {
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
     expect(sent.models["proxy:MixedCase-Model"].offered).toBe(false);
     expect(sent.default_model_automatic).toBe(true);
+  });
+
+  // A provider whose listing names more models than the page draws at first.
+  function providerListing(count: number): SettingsResponse {
+    const settings = configuredProvider("stored");
+    for (let index = 0; index < count; index += 1) {
+      const name = `listed-${String(index).padStart(2, "0")}`;
+      settings.models[`proxy/${name}`] = {
+        provider_id: "proxy", model_id: name, aliases: [], context_window: null, generation_preset: null, from_listing: true,
+      };
+    }
+    return settings;
+  }
+
+  it("switches all of a provider's models off and on together, the rows not drawn included", async () => {
+    const settings = providerListing(35);
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(offerSwitch("proxy/listed-34")).toBeNull();
+    const on = switchTogether("Switch on all 36 of Homelab proxy's models");
+    const off = switchTogether("Switch off all 36 of Homelab proxy's models");
+    expect(off.parentElement?.textContent).toContain("All 36 models");
+    expect(on.disabled).toBe(true);
+
+    off.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(Object.values(sent.models).map((model) => model.offered)).toEqual(Array(36).fill(false));
+    expect(sent.default_model_automatic).toBe(true);
+    expect(document.body.textContent).toContain("0 of 36 offered");
+    expect(off.disabled).toBe(true);
+
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    on.click();
+    await waitForSaveCall();
+    const restored = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(Object.values(restored.models).map((model) => model.offered)).toEqual(Array(36).fill(true));
+  });
+
+  it("switches together only the models a search found, and leaves one already there as it was", async () => {
+    const settings = providerListing(35);
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    type(document.querySelector<HTMLInputElement>('input[aria-label="Search Homelab proxy\'s models"]')!, "listed-3");
+    await flushUi();
+    const off = switchTogether("Switch off the 5 of Homelab proxy's models the search found");
+    expect(off.parentElement?.textContent).toContain("5 models found");
+
+    off.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    const switchedOff = Object.keys(sent.models).filter((key) => sent.models[key].offered === false);
+    expect(switchedOff).toEqual(["proxy/listed-30", "proxy/listed-31", "proxy/listed-32", "proxy/listed-33", "proxy/listed-34"]);
+    expect(sent.models["proxy/listed-00"].offered).toBeUndefined();
+    expect(sent.default_model_automatic).toBeFalsy();
+
+    type(document.querySelector<HTMLInputElement>('input[aria-label="Search Homelab proxy\'s models"]')!, "no such model");
+    await flushUi();
+    expect(document.body.textContent).toContain("No model matches the search.");
+    expect(document.body.textContent).not.toContain("models found");
+  });
+
+  it("offers nothing to switch together where a provider has one model", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(offerSwitch("proxy:MixedCase-Model")).not.toBeNull();
+    expect([...document.querySelectorAll("button")].map((button) => button.textContent?.trim())).not.toContain("Switch off");
   });
 
   it("adds no second row for a model switched off under its listing's key", async () => {

@@ -6,6 +6,10 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- **Switch on** and **Switch off** above a provider's models in Settings
+  switch its models together: all of them, or with a search typed, the ones
+  the search found. A provider listing hundreds of models can be cut down
+  to the few wanted without switching each row.
 - **Settings → Accessibility**, kept in the browser: movement on, off or
   following the system's reduced-motion setting; the background pattern on
   or off; more contrast; underlined links; and text size and spacing. With
