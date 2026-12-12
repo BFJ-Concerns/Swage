@@ -54,7 +54,7 @@ vi.mock("../api/settings", () => ({
 }));
 
 vi.mock("../api/agent-definitions", () => ({
-  listEffectiveAgentDefinitions: vi.fn(),
+  agentCatalogue: vi.fn(),
 }));
 
 vi.mock("../api/skills", () => ({
@@ -234,7 +234,7 @@ describe("SettingsPage", () => {
       provider_id: "openai",
       models: [{ id: "gpt-4.1-mini", name: "gpt-4.1-mini" }],
     });
-    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([]);
+    vi.mocked(agentDefinitionsApi.agentCatalogue).mockResolvedValue({ definitions: [], default_agent: null });
     vi.mocked(skillsApi.listSkills).mockResolvedValue([]);
     vi.mocked(workflowApi.listRecoveryExports).mockResolvedValue({ exports: [] });
     vi.mocked(workflowApi.exportRecoveryBundle).mockResolvedValue({});
@@ -2293,7 +2293,7 @@ describe("SettingsPage", () => {
     });
     await flushUi();
 
-    expect(agentDefinitionsApi.listEffectiveAgentDefinitions).toHaveBeenCalledWith("selected-topic");
+    expect(agentDefinitionsApi.agentCatalogue).toHaveBeenCalledWith("selected-topic");
     const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Whose settings are shown"]')!;
     expect(scope.selectedOptions[0].textContent).toBe("The topic Selected topic");
   });
