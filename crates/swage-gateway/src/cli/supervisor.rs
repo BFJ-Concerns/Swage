@@ -38,7 +38,16 @@ impl ServiceManager for Systemd {
         service: &GatewayService,
         args: &[&str],
     ) -> std::io::Result<std::process::Output> {
-        tokio::time::timeout(MANAGER_QUERY_TIMEOUT, service.command().args(args).output()).await?
+        let mut command = service.command();
+        command.args(args);
+        if args.first() == Some(&"restart") {
+            // The manager applies the unit's stop and start timeouts. A slow
+            // stop gets its full allowance before the new gateway's health
+            // deadline begins.
+            command.output().await
+        } else {
+            tokio::time::timeout(MANAGER_QUERY_TIMEOUT, command.output()).await?
+        }
     }
 }
 
@@ -98,7 +107,7 @@ impl GatewayService {
         super::restart::refuse_unknown_store(root)?;
         let began_after = chrono::Utc::now();
         let output = manager
-            .output(self, &["restart", "--no-block", "--", &self.unit])
+            .output(self, &["restart", "--", &self.unit])
             .await
             .map_err(|error| refused(error.to_string()))?;
         if !output.status.success() {
