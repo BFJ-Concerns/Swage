@@ -23,6 +23,7 @@
   import type { WorkSurfaceChannel } from "../api/work-surface";
   import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
+  import { originLabel } from "../session-origin-label";
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
   import {
@@ -267,7 +268,11 @@
     if (!formOpen || policy !== "continuation" || sessions.length > 0) return;
     listRecentSessions(null)
       .then((entries) => {
-        sessions = entries.flatMap((entry) => (entry.source.kind === "conversation" ? [entry.source.session] : []));
+        // Every session the list can open, automated ones under the thing they hang beneath.
+        sessions = entries.flatMap((entry) => [
+          ...(entry.source.kind === "conversation" ? [entry.source.session] : []),
+          ...entry.automated,
+        ]);
         sessionsError = null;
       })
       .catch((err: unknown) => {
@@ -276,8 +281,10 @@
   });
 
   function sessionName(session: RecentSession): string {
+    const direct = session.origin.kind === "direct";
     const words = session.opening_message ?? session.message_preview;
-    return `${words ? messagePreview(words) : "New session"} · ${session.topic_name}`;
+    const said = words ? messagePreview(words) : direct ? "New session" : null;
+    return [direct ? null : originLabel(session), said, session.topic_name].filter(Boolean).join(" · ");
   }
 
   // A datetime-local input reads and gives local time with no zone.

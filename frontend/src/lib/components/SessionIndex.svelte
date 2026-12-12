@@ -21,6 +21,7 @@
   import { watchSessionList } from "../gateway-signal-updates";
   import type { WorkSurfaceChannel } from "../api/work-surface";
   import { messagePreview } from "../message-preview";
+  import { originLabel } from "../session-origin-label";
   import { relativeTime } from "../utils/relative-time";
   import type { RecentSession } from "../protocol/RecentSession";
   import type { RecentSessionsEntry } from "../protocol/RecentSessionsEntry";
@@ -183,21 +184,6 @@
         return conciseLabel(entry.source.message);
       case "workflow_run":
         return entry.source.label ?? "Workflow run";
-    }
-  }
-
-  function originLabel(session: RecentSession): string {
-    switch (session.origin.kind) {
-      case "schedule_run":
-        return "Scheduled run";
-      case "workflow_worker":
-        return "Workflow worker";
-      case "delegation":
-        return "Delegated";
-      case "memory_curation":
-        return "Memory curation";
-      case "direct":
-        return "Conversation";
     }
   }
 

@@ -7,6 +7,8 @@ import SchedulesPage from "../components/SchedulesPage.svelte";
 import * as workflowApi from "../api/workflows";
 import * as operatorApi from "../api/operator";
 import * as agentDefinitionsApi from "../api/agent-definitions";
+import * as sessionsApi from "../api/sessions";
+import type { RecentSession } from "../protocol/RecentSession";
 import type { Schedule } from "../protocol/Schedule";
 import type { ScheduleRun } from "../protocol/ScheduleRun";
 import type { ServerEvent } from "../types";
@@ -652,6 +654,49 @@ describe("SchedulesPage", () => {
     });
     expect(document.querySelector('[role="status"]')?.textContent).toContain("Schedule changed.");
     expect(document.querySelector("form")).toBeNull();
+  });
+
+  it("offers automated sessions, named by what started them, as sessions to continue", async () => {
+    const session = (changes: Partial<RecentSession>): RecentSession => ({
+      id: "conversation",
+      topic_name: "General",
+      agent_id: "gateway",
+      origin: { kind: "direct" },
+      created_at: "2026-09-15T08:00:00Z",
+      last_activity: "2026-09-15T08:00:00Z",
+      opening_message: "Plan the release",
+      has_interrupted_turn: false,
+      has_running_turn: false,
+      awaiting_approval: false,
+      ...changes,
+    });
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      {
+        source: { kind: "conversation", session: session({}) },
+        last_activity: "2026-09-15T08:00:00Z",
+        automated: [session({ id: "delegated", origin: { kind: "delegation", parent_session_id: "conversation" }, opening_message: "Check the changelog" })],
+      },
+      {
+        source: { kind: "schedule", id: "schedule-1", message: "Review the queue." },
+        last_activity: "2026-09-15T07:00:00Z",
+        automated: [session({ id: "scheduled", origin: { kind: "schedule_run", schedule_id: "schedule-1" }, opening_message: null, message_preview: null })],
+      },
+    ]);
+    render();
+    await flushUi();
+
+    buttonContaining("New schedule").click();
+    await flushUi();
+    buttonContaining("Continue a session").click();
+    await flushUi();
+
+    const choices = [...document.querySelectorAll<HTMLOptionElement>('select[aria-label="Session to continue"] option')];
+    expect(choices.map((choice) => [choice.value, choice.textContent])).toEqual([
+      ["", "Choose a session"],
+      ["conversation", "Plan the release · General"],
+      ["delegated", "Delegated · Check the changelog · General"],
+      ["scheduled", "Scheduled run · General"],
+    ]);
   });
 
   it("closes the form without saving when cancelled", async () => {
