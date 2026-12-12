@@ -40,7 +40,7 @@
   } from "./lib/stores/streaming";
   import { createTopicStore } from "./lib/stores/topics";
   import { watchOpenConversation } from "./lib/open-conversation-updates";
-  import { watchSessionList } from "./lib/session-list-updates";
+  import { watchSessionList } from "./lib/gateway-signal-updates";
   import { conversationPath, conversationThreadPath, createRouter } from "./lib/router";
   import type { Route } from "./lib/router";
   import { getDesktopRuntime } from "./lib/runtime";

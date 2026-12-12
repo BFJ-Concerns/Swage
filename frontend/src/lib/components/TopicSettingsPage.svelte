@@ -11,7 +11,7 @@
   import { topicSettingsLabels as labels } from "../protocol/settings-labels";
   import { sessionOutcomeLabel } from "../session-outcome";
   import { untrack } from "svelte";
-  import { watchSessionList } from "../session-list-updates";
+  import { watchSessionList } from "../gateway-signal-updates";
   import WorkspaceAccessOptions from "./WorkspaceAccessOptions.svelte";
   import {
     attachTopicWorkspace,

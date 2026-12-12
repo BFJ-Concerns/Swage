@@ -9,10 +9,22 @@ import * as operatorApi from "../api/operator";
 import * as agentDefinitionsApi from "../api/agent-definitions";
 import type { Schedule } from "../protocol/Schedule";
 import type { ScheduleRun } from "../protocol/ScheduleRun";
+import type { ServerEvent } from "../types";
 import { UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
 import { momentWords } from "../schedule-words";
 import { makeSchedule } from "./fixtures/schedules";
 import { makeAgentDefinition } from "./fixtures/agent-definitions";
+
+// The gateway's signals, handed to whatever the mounted page registered.
+const gatewaySignals: ((event: ServerEvent) => void)[] = [];
+
+vi.mock("../api/work-surface", () => ({
+  openSharedWorkSurfaceChannel: () => ({
+    onSignal: (handler: (event: ServerEvent) => void) => gatewaySignals.push(handler),
+    onReconnect: () => {},
+    close: () => { gatewaySignals.length = 0; },
+  }),
+}));
 
 vi.mock("../api/workflows", () => ({
   createSchedule: vi.fn(),
@@ -219,6 +231,23 @@ describe("SchedulesPage", () => {
     buttonIn(item, "Hide its runs")!.click();
     await flushUi();
     expect(item.querySelector("ol")).toBeNull();
+  });
+
+  it("reads the schedules again when the gateway says work began elsewhere", async () => {
+    render();
+    await flushUi();
+    expect(statusOf(scheduleItem("Review the queue."))).toBe("Active");
+
+    // The schedule fired on the gateway's clock and was paused by its own run.
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, status: "paused" }] });
+    for (const signal of gatewaySignals) signal({ type: "session_updated", session_id: "session-1" });
+    await vi.waitFor(() => expect(statusOf(scheduleItem("Review the queue."))).toBe("Paused"));
+    expect(operatorApi.listSchedules).toHaveBeenCalledTimes(2);
+
+    // A signal about something a schedule cannot have started reads nothing.
+    for (const signal of gatewaySignals) signal({ type: "surface_updated", session_id: "session-1", surface_id: "surface-1" } as ServerEvent);
+    await flushUi();
+    expect(operatorApi.listSchedules).toHaveBeenCalledTimes(2);
   });
 
   it("attributes each schedule to its creator", async () => {

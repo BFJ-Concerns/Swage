@@ -18,7 +18,7 @@
   import Icon from "./Icon.svelte";
   import { listRecentSessions } from "../api/sessions";
   import { sessionOutcomeLabel } from "../session-outcome";
-  import { watchSessionList } from "../session-list-updates";
+  import { watchSessionList } from "../gateway-signal-updates";
   import type { WorkSurfaceChannel } from "../api/work-surface";
   import { messagePreview } from "../message-preview";
   import { relativeTime } from "../utils/relative-time";

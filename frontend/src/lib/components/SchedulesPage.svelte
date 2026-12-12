@@ -20,6 +20,8 @@
   } from "../api/operator";
   import { listEffectiveAgentDefinitions } from "../api/agent-definitions";
   import { listRecentSessions } from "../api/sessions";
+  import type { WorkSurfaceChannel } from "../api/work-surface";
+  import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
@@ -44,16 +46,17 @@
   import type { ScheduleRun } from "../protocol/ScheduleRun";
   import type { ScheduleSpec } from "../protocol/ScheduleSpec";
   import type { SessionPolicy } from "../protocol/SessionPolicy";
-  import type { Topic } from "../types";
+  import type { ServerEvent, Topic } from "../types";
 
   interface Props {
     /** The topic a new schedule's sessions start in unless another is chosen; null for none. */
     topicId: string | null;
     topics?: Topic[];
     onNavigate?: (path: string) => void;
+    channelFactory?: () => WorkSurfaceChannel;
   }
 
-  let { topicId, topics = [], onNavigate }: Props = $props();
+  let { topicId, topics = [], onNavigate, channelFactory }: Props = $props();
 
   // ---- The schedules and their runs -----------------------------------------
 
@@ -95,8 +98,13 @@
     }
   }
 
+  // A schedule fires on the gateway's clock, not from this page, so the
+  // list is read again when the gateway says a session or a run began or ended.
+  const SCHEDULE_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["session_updated", "workflow_run_updated", "lagged"]);
+
   onMount(() => {
     void loadSchedules();
+    return watchGatewaySignals(SCHEDULE_SIGNALS, loadSchedules, channelFactory);
   });
 
   function latestRun(schedule: Schedule): ScheduleRun | undefined {
