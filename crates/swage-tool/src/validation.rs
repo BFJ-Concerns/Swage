@@ -5,6 +5,9 @@
 //! adapters may project schemas down to a stricter portable subset, so local
 //! execution must remain the authoritative validator for richer JSON Schema.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use jsonschema::error::ValidationErrorKind;
 use serde_json::Value;
 use swage_core::ToolError;
@@ -24,30 +27,58 @@ pub fn validate_tool_schema(
     schema: &Value,
     params: &Value,
 ) -> Result<(), ToolError> {
-    validate_action_tool_schema(tool_name, schema, params, None)
+    ValidatorCache::default().validate(tool_name, schema, params, None)
 }
 
-pub(crate) fn validate_action_tool_schema(
-    tool_name: &str,
-    schema: &Value,
-    params: &Value,
-    declared_action: Option<&str>,
-) -> Result<(), ToolError> {
-    validate_object(tool_name, schema, params, "")?;
-    let validator = swage_core::json_schema_validator(schema).map_err(|error| {
-        invalid(
-            tool_name,
-            format!("tool parameter schema is invalid: {error}"),
-        )
-    })?;
+/// One compiled schema per invoked tool, scoped to the dispatcher. A tool
+/// may vary its parameters, so a name alone cannot identify the validator.
+#[derive(Default)]
+pub(crate) struct ValidatorCache {
+    entries: Mutex<HashMap<String, (Value, Arc<jsonschema::Validator>)>>,
+}
 
-    validator.validate(params).map_err(|error| {
-        // Built-ins that ask about the whole tool can still have action branches.
-        let action_argument = declared_action.unwrap_or("action");
-        let error = action_branch_error(schema, &error, action_argument).unwrap_or(&error);
-        let detail = missing_alternatives(error).unwrap_or_else(|| error.to_string());
-        invalid(tool_name, format!("schema validation failed: {detail}"))
-    })
+impl ValidatorCache {
+    fn validator(
+        &self,
+        tool_name: &str,
+        schema: &Value,
+    ) -> Result<Arc<jsonschema::Validator>, ToolError> {
+        if let Some((cached, validator)) =
+            self.entries.lock().expect("validator cache").get(tool_name)
+            && cached == schema
+        {
+            return Ok(Arc::clone(validator));
+        }
+        let validator = Arc::new(swage_core::json_schema_validator(schema).map_err(|error| {
+            invalid(
+                tool_name,
+                format!("tool parameter schema is invalid: {error}"),
+            )
+        })?);
+        self.entries
+            .lock()
+            .expect("validator cache")
+            .insert(tool_name.into(), (schema.clone(), Arc::clone(&validator)));
+        Ok(validator)
+    }
+
+    pub(crate) fn validate(
+        &self,
+        tool_name: &str,
+        schema: &Value,
+        params: &Value,
+        declared_action: Option<&str>,
+    ) -> Result<(), ToolError> {
+        validate_object(tool_name, schema, params, "")?;
+        let validator = self.validator(tool_name, schema)?;
+        validator.validate(params).map_err(|error| {
+            // Built-ins that ask about the whole tool can still have action branches.
+            let action_argument = declared_action.unwrap_or("action");
+            let error = action_branch_error(schema, &error, action_argument).unwrap_or(&error);
+            let detail = missing_alternatives(error).unwrap_or_else(|| error.to_string());
+            invalid(tool_name, format!("schema validation failed: {detail}"))
+        })
+    }
 }
 
 /// Keep the full validator authoritative and use its branch diagnostics
@@ -233,6 +264,33 @@ mod tests {
     use serde_json::json;
 
     const TOOL: &str = "test_tool";
+
+    #[test]
+    fn unchanged_schema_reuses_the_validator_and_a_changed_constraint_is_enforced() {
+        let cache = ValidatorCache::default();
+        let schema = json!({"type":"integer","minimum":1});
+        let first = cache.validator(TOOL, &schema).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.validator(TOOL, &schema).unwrap()
+        ));
+        cache.validate(TOOL, &schema, &json!(1), None).unwrap();
+        assert!(
+            cache
+                .validate(
+                    TOOL,
+                    &json!({"type":"integer","minimum":2}),
+                    &json!(1),
+                    None
+                )
+                .is_err()
+        );
+        assert!(
+            cache
+                .validate(TOOL, &json!({"type":"unknown"}), &json!(1), None)
+                .is_err()
+        );
+    }
 
     // -------------------------------------------------------------------------
     // Helpers

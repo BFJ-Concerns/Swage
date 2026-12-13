@@ -2198,13 +2198,28 @@ turn's grants and installed capabilities.
 
 | Tool | Use |
 |---|---|
-| `file_read` | Read a file by `path`. |
+| `file_read` | Read `path` from `start_line` (one-based) for up to `line_count` lines. Use `offset_bytes` instead of `start_line` for continuations. |
 | `file_write` | Write `content` at `path`. |
 | `file_edit` | Apply `changes` containing a `path` and an `edits` list to each file. |
-| `file_list` | List directory entries by `path`. |
-| `file_search` | Search files by `pattern`. |
+| `file_list` | List one directory or supply `glob` for recursive file discovery. |
+| `file_search` | Search for a literal `pattern`. Optional `glob` filters files, `case_sensitive` matches case and `files_only` returns each matching path once. |
 | `shell` | Run `command` under the turn’s execution policy. |
 | `python_execute` | Run `code` under the turn’s execution policy. |
+
+A filename glob matches at any depth. A glob with a slash matches relative
+to `path` and `**` crosses directories. Recursive listing and content search
+share directory exclusions. Both default to the working directory.
+
+File listing, search and Python default to 300 seconds, web search and URL
+fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.
+Pass `timeout_secs` (1–3,600) to override one of these calls.
+`max_output_bytes` can reduce a page of file, web, documentation,
+reference material or stored tool output below the configured `[tools]`
+limit (default 100,000 bytes). Follow `follow_up` for the next
+page, which can repeat a search or fetch. Python’s follow-up reads the saved
+printout. The Python `swage` module accepts the same options as keyword
+arguments on `read_file`, `list_files`, `search_files`, `fetch_url` and
+`web_search`, plus `append` on `write_file`.
 
 ### Browser
 
@@ -2323,7 +2338,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 | Tool | Use |
 |---|---|
 | `url_fetch` | Fetch content from a URL. |
-| `web_search` | Search through the configured web search provider. |
+| `web_search` | Search through the configured provider. `page` counts from 1 and `max_results` defaults to ten per page. |
 
 ### Documentation
 

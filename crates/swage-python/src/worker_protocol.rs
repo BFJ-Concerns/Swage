@@ -47,7 +47,6 @@ pub enum WorkerToHostMessage {
         exception_type: Option<String>,
         traceback: Option<String>,
         timed_out: bool,
-        result: Option<serde_json::Value>,
     },
     Error {
         message: String,

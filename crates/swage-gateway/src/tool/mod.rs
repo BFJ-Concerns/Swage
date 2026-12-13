@@ -6,8 +6,10 @@
 
 pub mod agent_definition;
 pub mod browser;
+mod call_limits;
 pub mod docs_read;
 mod exact_text_replacement;
+mod file_discovery;
 pub mod file_edit;
 pub mod file_list;
 pub mod file_read;
@@ -20,6 +22,7 @@ pub mod memory;
 pub mod model_list;
 pub mod model_provider;
 pub mod nested_tool_runtime;
+mod output_window;
 pub mod plugin_package;
 pub mod plugin_settings;
 pub mod python_execute;

@@ -5,16 +5,22 @@
 //! truncated if the total output exceeds the configured size limit. Binary
 //! files are recognised from their leading bytes and never read in full.
 
-use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
+use super::call_limits;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
+use super::{
+    file_discovery::{
+        GLOB_DESCRIPTION, SearchControl, file_glob, matches_glob, run_search, walk_files,
+    },
+    output_window::{OutputWindow, optional_offset_bytes},
+};
 use crate::tool::Tool;
 use crate::tool::workspace::{
     closed_places, location_approval_error, read_text_sample, resolve_context_path,
@@ -27,18 +33,6 @@ use crate::tool::workspace::{
 pub struct FileSearchTool {
     pub max_output_bytes: usize,
 }
-
-/// Directories to skip during the tree walk — they are either generated output
-/// or version control internals that rarely contain useful search targets.
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    ".svn",
-    "__pycache__",
-    ".venv",
-    "venv",
-];
 
 #[async_trait]
 impl Tool for FileSearchTool {
@@ -57,29 +51,36 @@ impl Tool for FileSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Find the lines that contain a piece of text, in one text file or in every text file \
-         under a directory and the directories below it. The text is matched as written, ignoring case: it is \
-         a plain substring, not a pattern language. Each match comes back as a line of \
-         `output` giving the file's path, the line number and the line. Directories whose \
-         names begin with a dot are passed over, as are dependency and build directories \
-         such as `node_modules` and `target`, and binary files. Finding nothing is a result \
-         that says so, not a failure. Matches beyond the installation's output limit are cut \
-         and the result marked `truncated`, with `next_offset_bytes` to carry on from. A \
-         search that overruns its time limit fails, and a narrower `path` shortens it. \
-         Searching changes nothing."
+        "Find a literal substring in one text file or a directory tree. Return matching \
+         lines with paths and line numbers, or one path per matching file with `files_only`. \
+         Use `glob` to filter names and `file_list` to find files by name alone. \
+         Skip binary files, hidden directories and build and dependency directories such as \
+         `target` and `node_modules`. A cut result gives a `follow_up` call. Narrow `path` \
+         or `glob` if a search times out."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
+                "max_output_bytes": call_limits::page_schema(),
+                "timeout_secs": call_limits::timeout_schema(Some(call_limits::DISCOVERY_TIMEOUT)),
                 "justification": {
                     "type": "string",
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
                 },
+                "glob": {"type":"string", "description": GLOB_DESCRIPTION},
+                "case_sensitive": {
+                    "type":"boolean",
+                    "description":"Match the exact case of the text. Defaults to ignoring case."
+                },
+                "files_only": {
+                    "type":"boolean",
+                    "description":"Return each matching path once. Omit or set false for matching lines."
+                },
                 "pattern": {
                     "type": "string",
-                    "description": "The text to find, matched wherever it occurs within a line, in either case."
+                    "description": "The text to find, matched wherever it occurs within a line."
                 },
                 "path": {
                     "type": "string",
@@ -88,15 +89,23 @@ impl Tool for FileSearchTool {
                 "offset_bytes": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Where to carry on a cut result: its `next_offset_bytes`, given with the same `pattern` and `path`."
+                    "description": "Where to carry on a cut result: its `next_offset_bytes`, with all search options unchanged."
                 }
             },
-            "required": ["pattern"]
+            "required": ["pattern"], "additionalProperties": false
         })
     }
 
     fn requires_device_execution(&self) -> bool {
         true
+    }
+
+    fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
+        call_limits::page_size(params, self.name(), self.max_output_bytes)?;
+        call_limits::timeout(params, self.name(), call_limits::DISCOVERY_TIMEOUT)?;
+        file_glob(params, self.name())?;
+        optional_offset_bytes(params, self.name())?;
+        Ok(())
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -107,198 +116,70 @@ impl Tool for FileSearchTool {
                     name: self.name().to_owned(),
                     message: "Missing required argument: pattern".to_owned(),
                 })?;
-        let pattern = pattern_arg.to_lowercase();
+        let case_sensitive = params["case_sensitive"].as_bool().unwrap_or(false);
+        let files_only = params["files_only"].as_bool().unwrap_or(false);
+        let pattern = if case_sensitive {
+            pattern_arg.to_owned()
+        } else {
+            pattern_arg.to_lowercase()
+        };
         let offset_bytes = optional_offset_bytes(&params, self.name())?;
 
         // Optional subdirectory — default to workspace root.
         let path_arg = params["path"].as_str().unwrap_or(".");
-        let resolved = match params["path"].as_str() {
-            Some(sub) => resolve_context_path(ctx, sub).map_err(|_| {
-                location_approval_error(self.name(), ctx, sub, LocationAccess::Read, true)
-            })?,
-            None => resolve_context_path(ctx, ".").map_err(|_| {
-                location_approval_error(self.name(), ctx, ".", LocationAccess::Read, true)
-            })?,
-        };
+        let glob = file_glob(&params, self.name())?;
+        let resolved = resolve_context_path(ctx, path_arg).map_err(|_| {
+            location_approval_error(self.name(), ctx, path_arg, LocationAccess::Read, true)
+        })?;
 
-        let cap = self.max_output_bytes;
+        let cap = call_limits::page_size(&params, self.name(), self.max_output_bytes)?;
         if cap == 0 {
             return Err(ToolError::InvalidParameters {
                 name: self.name().into(),
                 message: "max_output_bytes must be positive".into(),
             });
         }
-        let search_pattern = pattern.clone();
+        let empty = format!("No matches found for pattern: {pattern_arg}");
+        let query = SearchQuery {
+            pattern,
+            case_sensitive,
+            files_only,
+            glob,
+            working_directory: ctx.working_directory().to_owned(),
+        };
         let closed = closed_places(ctx, &resolved.root);
-        let window = run_search(std::time::Duration::from_secs(30), move |control| {
-            let mut window = SearchWindow::new(offset_bytes, cap);
+        let timeout = call_limits::timeout(&params, self.name(), call_limits::DISCOVERY_TIMEOUT)?;
+        let window = run_search(timeout, move |control| {
+            let mut window = OutputWindow::new(offset_bytes, cap);
             search_tree(
                 &resolved.path,
                 &resolved.root,
                 &closed,
-                &search_pattern,
+                &query,
                 &mut window,
                 &control,
             )?;
             Ok(window)
         })
         .await
-        .map_err(|message| ToolError::ExecutionFailed {
-            name: self.name().into(),
-            message,
-        })?;
-        if !window.boundary || offset_bytes > window.total_bytes {
-            return Err(ToolError::InvalidParameters {
+        .map_err(|message| {
+            ToolError::ExecutionFailed {
                 name: self.name().into(),
-                message: "offset_bytes must be a valid UTF-8 byte boundary within the result"
-                    .into(),
+                message,
             }
-            .after_execution());
-        }
-        if window.matches == 0 {
-            return Ok(json!({"output": format!("No matches found for pattern: {pattern}")}));
-        }
-        let mut arguments = serde_json::Map::new();
-        arguments.insert("pattern".to_string(), json!(pattern_arg));
-        if params["path"].as_str().is_some() {
-            arguments.insert("path".to_string(), json!(path_arg));
-        }
-        let next = offset_bytes + window.output.len();
-        let mut result = json!({"output": window.output});
-        if offset_bytes > 0 || next < window.total_bytes {
-            result["offset_bytes"] = json!(offset_bytes);
-            result["total_bytes"] = json!(window.total_bytes);
-        }
-        if next < window.total_bytes {
-            arguments.insert("offset_bytes".into(), json!(next));
-            result["truncated"] = json!(true);
-            result["next_offset_bytes"] = json!(next);
-            result["follow_up"] = json!({"tool": "file_search", "arguments": arguments});
-        }
-        Ok(result)
+            .after_execution()
+        })?;
+        window.result(self.name(), params, empty)
     }
 }
 
-fn optional_offset_bytes(params: &Value, tool_name: &str) -> Result<usize, ToolError> {
-    match params.get("offset_bytes") {
-        Some(Value::Number(number)) => {
-            let offset = number
-                .as_u64()
-                .ok_or_else(|| ToolError::InvalidParameters {
-                    name: tool_name.to_owned(),
-                    message: "offset_bytes must be a non-negative integer".to_owned(),
-                })?;
-            usize::try_from(offset).map_err(|_| ToolError::InvalidParameters {
-                name: tool_name.to_owned(),
-                message: "offset_bytes is too large for this platform".to_owned(),
-            })
-        }
-        Some(Value::Null) | None => Ok(0),
-        Some(_) => Err(ToolError::InvalidParameters {
-            name: tool_name.to_owned(),
-            message: "offset_bytes must be a non-negative integer".to_owned(),
-        }),
-    }
-}
-
-/// A bounded slice of the result stream, with counts independent of retention.
-#[derive(Clone)]
-struct SearchWindow {
-    output: String,
-    total_bytes: usize,
-    matches: usize,
-    offset: usize,
-    limit: usize,
-    boundary: bool,
-}
-
-impl SearchWindow {
-    fn new(offset: usize, limit: usize) -> Self {
-        Self {
-            output: String::new(),
-            total_bytes: 0,
-            matches: 0,
-            offset,
-            limit,
-            boundary: offset == 0,
-        }
-    }
-
-    /// A line retains only its own slice; earlier results never need copying.
-    fn commit_line(&mut self, line: &Self) {
-        self.output.push_str(&line.output);
-        self.total_bytes = line.total_bytes;
-        self.boundary = line.boundary;
-        self.matches += 1;
-    }
-
-    fn push(&mut self, text: &str) {
-        if self.total_bytes >= self.offset.saturating_add(self.limit) {
-            if self.total_bytes == self.offset {
-                self.boundary = true;
-            }
-            self.total_bytes += text.len();
-            return;
-        }
-        for ch in text.chars() {
-            if self.total_bytes == self.offset {
-                self.boundary = true;
-            }
-            let end = self.total_bytes + ch.len_utf8();
-            // A page beginning at a wide character includes it whole even
-            // when that character alone exceeds the byte budget.
-            if self.total_bytes == self.offset
-                || (self.total_bytes > self.offset && end <= self.offset.saturating_add(self.limit))
-            {
-                self.output.push(ch);
-            }
-            self.total_bytes = end;
-        }
-        if self.total_bytes == self.offset {
-            self.boundary = true;
-        }
-    }
-}
-
-#[derive(Clone)]
-struct SearchControl {
-    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    deadline: std::time::Instant,
-}
-
-impl SearchControl {
-    fn check(&self) -> Result<(), String> {
-        if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            Err("File search cancelled".into())
-        } else if std::time::Instant::now() >= self.deadline {
-            Err("File search deadline exceeded".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
-struct CancelSearch(SearchControl);
-impl Drop for CancelSearch {
-    fn drop(&mut self) {
-        self.0
-            .cancelled
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-async fn run_search<F>(timeout: std::time::Duration, operation: F) -> Result<SearchWindow, String>
-where
-    F: FnOnce(SearchControl) -> Result<SearchWindow, String> + Send + 'static,
-{
-    let control = SearchControl {
-        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        deadline: std::time::Instant::now() + timeout,
-    };
-    let _cancel = CancelSearch(control.clone());
-    tokio::task::spawn_blocking(move || operation(control))
-        .await
-        .map_err(|error| error.to_string())?
+#[derive(Default)]
+struct SearchQuery {
+    pattern: String,
+    case_sensitive: bool,
+    files_only: bool,
+    glob: Option<glob::Pattern>,
+    working_directory: PathBuf,
 }
 
 /// Search the tree under `root`, staying within `workspace_root` and out of
@@ -307,14 +188,16 @@ fn search_tree(
     root: &Path,
     workspace_root: &Path,
     closed: &[PathBuf],
-    pattern: &str,
-    window: &mut SearchWindow,
+    query: &SearchQuery,
+    window: &mut OutputWindow,
     control: &SearchControl,
 ) -> Result<(), String> {
     control.check()?;
     let path_error = |error: io::Error| format!("Cannot search {}: {error}", root.display());
     let canonical = root.canonicalize().map_err(path_error)?;
-    if !canonical.starts_with(workspace_root) {
+    if !canonical.starts_with(workspace_root)
+        || closed.iter().any(|place| canonical.starts_with(place))
+    {
         return Err(format!(
             "Search path is outside the workspace: {}",
             root.display()
@@ -322,7 +205,14 @@ fn search_tree(
     }
     let metadata = canonical.metadata().map_err(path_error)?;
     if metadata.is_file() {
-        return match search_file(root, &canonical, workspace_root, pattern, window, control)? {
+        if query
+            .glob
+            .as_ref()
+            .is_some_and(|g| !matches_glob(g, Path::new(root.file_name().unwrap_or_default())))
+        {
+            return Ok(());
+        }
+        return match search_file(root, &canonical, query, window, control)? {
             FileSearchOutcome::Searched => Ok(()),
             FileSearchOutcome::NotText => Err(format!("Not a UTF-8 text file: {}", root.display())),
             FileSearchOutcome::Unreadable(error) => Err(path_error(error)),
@@ -334,19 +224,16 @@ fn search_tree(
             root.display()
         ));
     }
-    // The walk passes over a directory it cannot read; the one the search
-    // was asked for is a failure, so "no matches" never stands for "not
-    // searched".
-    std::fs::read_dir(&canonical).map_err(path_error)?;
-    let mut visited = std::collections::HashSet::new();
-    search_dir(
+    walk_files(
         root,
         workspace_root,
         closed,
-        pattern,
-        window,
+        query.glob.as_ref(),
         control,
-        &mut visited,
+        |path, canonical| {
+            search_file(path, canonical, query, window, control)?;
+            Ok(())
+        },
     )
 }
 
@@ -359,93 +246,28 @@ enum FileSearchOutcome {
 fn search_file(
     path: &Path,
     canonical: &Path,
-    workspace_root: &Path,
-    pattern: &str,
-    window: &mut SearchWindow,
+    query: &SearchQuery,
+    window: &mut OutputWindow,
     control: &SearchControl,
 ) -> Result<FileSearchOutcome, String> {
-    let file = match File::open(canonical) {
+    let file = match super::workspace::open_for_read(canonical) {
         Ok(file) => file,
         Err(error) => return Ok(FileSearchOutcome::Unreadable(error)),
     };
     let rel = path
-        .strip_prefix(workspace_root)
+        .strip_prefix(&query.working_directory)
         .unwrap_or(path)
         .to_string_lossy();
-    search_into(file, &rel, pattern, window, control)
-}
-
-fn search_dir(
-    dir: &Path,
-    workspace_root: &Path,
-    closed: &[PathBuf],
-    pattern: &str,
-    window: &mut SearchWindow,
-    control: &SearchControl,
-    visited: &mut std::collections::HashSet<PathBuf>,
-) -> Result<(), String> {
-    control.check()?;
-    let Ok(canonical) = dir.canonicalize() else {
-        return Ok(());
-    };
-    if !canonical.starts_with(workspace_root)
-        || closed.iter().any(|place| canonical.starts_with(place))
-        || !visited.insert(canonical)
-    {
-        return Ok(());
-    }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(()),
-    };
-    let mut paths = Vec::new();
-    for entry in entries {
-        control.check()?;
-        if let Ok(entry) = entry {
-            paths.push(entry.path());
-        }
-    }
-    paths.sort();
-    for path in paths {
-        control.check()?;
-        let Ok(canonical) = path.canonicalize() else {
-            continue;
-        };
-        if !canonical.starts_with(workspace_root)
-            || closed.iter().any(|place| canonical.starts_with(place))
-        {
-            continue;
-        }
-        let Ok(metadata) = canonical.metadata() else {
-            continue;
-        };
-        if metadata.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !name.starts_with('.') && !SKIP_DIRS.contains(&name) {
-                search_dir(
-                    &path,
-                    workspace_root,
-                    closed,
-                    pattern,
-                    window,
-                    control,
-                    visited,
-                )?;
-            }
-        } else if metadata.is_file() {
-            let _ = search_file(&path, &canonical, workspace_root, pattern, window, control)?;
-        }
-    }
-    Ok(())
+    search_stream(file, &rel, query, window, control)
 }
 
 /// Streams UTF-8 and matching lines with bounded retention, committing a file's
 /// results only after all its bytes have proved readable as text.
-fn search_into(
+fn search_stream(
     mut source: impl Read,
     rel: &str,
-    pattern: &str,
-    window: &mut SearchWindow,
+    query: &SearchQuery,
+    window: &mut OutputWindow,
     control: &SearchControl,
 ) -> Result<FileSearchOutcome, String> {
     control.check()?;
@@ -455,11 +277,14 @@ fn search_into(
         Err(error) => return Ok(FileSearchOutcome::Unreadable(error)),
     };
     let mut source = Cursor::new(sample).chain(source);
-    let mut file_window = window.clone();
-    let mut line_window = SearchWindow::new(window.offset, window.limit);
+    let mut file_window = OutputWindow::new(window.offset, window.limit);
+    file_window.total_bytes = window.total_bytes;
+    file_window.matches = window.matches;
+    file_window.boundary = window.boundary;
+    let mut line_window = OutputWindow::new(window.offset, window.limit);
     let mut line_number = 1;
     let mut line_started = false;
-    let mut matcher = LineMatcher::new(pattern);
+    let mut matcher = None;
     let mut pending_cr = false;
     let mut pending = Vec::with_capacity(8196);
     let mut chunk = [0u8; 8192];
@@ -476,7 +301,34 @@ fn search_into(
             Err(_) => return Ok(FileSearchOutcome::NotText),
         };
         let text = std::str::from_utf8(&pending[..valid]).expect("validated prefix");
-        for ch in text.chars() {
+        for piece in text.split_inclusive('\n') {
+            // Keep validating the rest of a matching file before returning its name.
+            if query.files_only && file_window.matches > window.matches {
+                break;
+            }
+            let complete = piece.ends_with('\n');
+            let line = piece.strip_suffix('\n').unwrap_or(piece);
+            let body = line.strip_suffix('\r').unwrap_or(line);
+            if !line_started && complete {
+                // Most lines need neither streaming match state nor a provisional result.
+                let hit = if query.case_sensitive {
+                    body.contains(&query.pattern)
+                } else {
+                    body.to_lowercase().contains(&query.pattern)
+                };
+                if hit {
+                    if query.files_only {
+                        file_window.entry(rel);
+                    } else {
+                        file_window.entry(&format!("{rel}:{line_number}: "));
+                        file_window.push(body);
+                    }
+                }
+                line_number += 1;
+                continue;
+            }
+            let matcher = matcher
+                .get_or_insert_with(|| LineMatcher::new(&query.pattern, query.case_sensitive));
             if !line_started {
                 line_window.output.clear();
                 line_window.total_bytes = file_window.total_bytes;
@@ -487,22 +339,26 @@ fn search_into(
                 line_window.push(&format!("{rel}:{line_number}: "));
                 line_started = true;
             }
-            if ch == '\n' {
+            if pending_cr && piece != "\n" {
+                line_window.push("\r");
+                matcher.push('\r');
+            }
+            pending_cr = !complete && line.ends_with('\r');
+            line_window.push(body);
+            for ch in body.chars() {
+                matcher.push(ch);
+            }
+            if complete {
                 if matcher.matched() {
-                    file_window.commit_line(&line_window);
+                    if query.files_only {
+                        file_window.entry(rel);
+                    } else {
+                        file_window.commit_line(&line_window);
+                    }
                 }
                 line_number += 1;
                 line_started = false;
                 matcher.reset();
-                pending_cr = false;
-            } else {
-                if pending_cr {
-                    push_search_character('\r', &mut line_window, &mut matcher);
-                }
-                pending_cr = ch == '\r';
-                if !pending_cr {
-                    push_search_character(ch, &mut line_window, &mut matcher);
-                }
             }
         }
         pending.drain(..valid);
@@ -510,19 +366,44 @@ fn search_into(
             break;
         }
     }
-    if pending_cr {
-        push_search_character('\r', &mut line_window, &mut matcher);
+    if line_started && let Some(matcher) = &mut matcher {
+        if pending_cr {
+            line_window.push("\r");
+            matcher.push('\r');
+        }
+        if matcher.matched() {
+            if query.files_only {
+                file_window.entry(rel);
+            } else {
+                file_window.commit_line(&line_window);
+            }
+        }
     }
-    if line_started && matcher.matched() {
-        file_window.commit_line(&line_window);
-    }
-    *window = file_window;
+    window.output.push_str(&file_window.output);
+    window.matches = file_window.matches;
+    window.total_bytes = file_window.total_bytes;
+    window.boundary = file_window.boundary;
     Ok(FileSearchOutcome::Searched)
 }
 
-fn push_search_character(ch: char, window: &mut SearchWindow, matcher: &mut LineMatcher) {
-    window.push(ch.encode_utf8(&mut [0; 4]));
-    matcher.push(ch);
+#[cfg(test)]
+fn search_into(
+    source: impl Read,
+    rel: &str,
+    pattern: &str,
+    window: &mut OutputWindow,
+    control: &SearchControl,
+) -> Result<FileSearchOutcome, String> {
+    search_stream(
+        source,
+        rel,
+        &SearchQuery {
+            pattern: pattern.into(),
+            ..Default::default()
+        },
+        window,
+        control,
+    )
 }
 
 #[derive(Clone)]
@@ -553,6 +434,7 @@ impl MatchState {
 /// many case-ignorable characters: advance both possible match states until a
 /// cased character, a boundary or line end selects the correct one.
 struct LineMatcher {
+    case_sensitive: bool,
     needle: Vec<char>,
     prefix: Vec<usize>,
     current: MatchState,
@@ -561,7 +443,7 @@ struct LineMatcher {
 }
 
 impl LineMatcher {
-    fn new(pattern: &str) -> Self {
+    fn new(pattern: &str, case_sensitive: bool) -> Self {
         let needle: Vec<char> = pattern.chars().collect();
         let mut prefix = vec![0; needle.len()];
         for i in 1..needle.len() {
@@ -575,6 +457,7 @@ impl LineMatcher {
             prefix[i] = j;
         }
         Self {
+            case_sensitive,
             current: MatchState {
                 position: 0,
                 matched: needle.is_empty(),
@@ -601,6 +484,10 @@ impl LineMatcher {
 
     fn push(&mut self, ch: char) {
         if self.current.matched && self.final_sigma.as_ref().is_none_or(|state| state.matched) {
+            return;
+        }
+        if self.case_sensitive {
+            self.current.push(ch, &self.needle, &self.prefix);
             return;
         }
         let (ignorable, cased) = case_context(ch);
@@ -661,7 +548,7 @@ fn case_context(ch: char) -> (bool, bool) {
 
 #[cfg(test)]
 fn search_text(source: impl Read, rel: &str, pattern: &str) -> Option<Vec<String>> {
-    let mut window = SearchWindow::new(0, usize::MAX);
+    let mut window = OutputWindow::new(0, usize::MAX);
     let control = SearchControl {
         cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -1092,7 +979,7 @@ mod regression_tests {
         const LINES: usize = 2_000;
         let first_line = "needle ".repeat(14_286);
         let text = format!("{first_line}\n{}needle tail\n", "x\n".repeat(LINES));
-        let mut window = SearchWindow::new(0, LIMIT);
+        let mut window = OutputWindow::new(0, LIMIT);
         let control = SearchControl {
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(86_400),
@@ -1118,7 +1005,7 @@ mod regression_tests {
     #[test]
     fn regression_search_retains_window_counts_and_rejects_invalid_files() {
         let text = "needle\n".repeat(10_000);
-        let mut window = SearchWindow::new(100, 37);
+        let mut window = OutputWindow::new(100, 37);
         search_into(text.as_bytes(), "notes", "needle", &mut window, &control()).unwrap();
         let expected = (1..=10_000)
             .map(|n| format!("notes:{n}: needle"))
@@ -1155,7 +1042,7 @@ mod regression_tests {
                 Ok(buffer.len())
             }
         }
-        let mut binary = SearchWindow::new(0, 37);
+        let mut binary = OutputWindow::new(0, 37);
         search_into(
             SampleOnly { consumed: 0 },
             "binary",
@@ -1168,7 +1055,7 @@ mod regression_tests {
     }
     #[test]
     fn regression_search_preserves_crlf_unicode_and_byte_offsets() {
-        let mut window = SearchWindow::new(0, 100);
+        let mut window = OutputWindow::new(0, 100);
         search_into(
             "CAFÉ needle\r\nother needle\n".as_bytes(),
             "notes",
@@ -1185,8 +1072,18 @@ mod regression_tests {
         std::fs::write(dir.path().join("notes"), "needle").unwrap();
         let path = dir.path().to_path_buf();
         let result = run_search(std::time::Duration::ZERO, move |control| {
-            let mut window = SearchWindow::new(0, 100);
-            search_tree(&path, &path, &[], "needle", &mut window, &control)?;
+            let mut window = OutputWindow::new(0, 100);
+            search_tree(
+                &path,
+                &path,
+                &[],
+                &SearchQuery {
+                    pattern: "needle".into(),
+                    ..Default::default()
+                },
+                &mut window,
+                &control,
+            )?;
             Ok(window)
         })
         .await;
@@ -1228,7 +1125,7 @@ mod regression_tests {
         let execution = tokio::spawn(run_search(
             std::time::Duration::from_secs(2),
             move |control| {
-                let mut window = SearchWindow::new(0, 32);
+                let mut window = OutputWindow::new(0, 32);
                 let outcome = search_into(reader, "notes", "needle", &mut window, &control);
                 let _ = settled.send(outcome);
                 Ok(window)
@@ -1337,7 +1234,7 @@ mod regression_tests {
                 .map(|(i, line)| format!("notes:{}: {line}", i + 1))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let mut window = SearchWindow::new(0, 19);
+            let mut window = OutputWindow::new(0, 19);
             search_into(text.as_bytes(), "notes", pattern, &mut window, &control()).unwrap();
             assert_eq!(
                 window.matches, 1,

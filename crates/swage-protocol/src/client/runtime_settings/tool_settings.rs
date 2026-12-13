@@ -76,7 +76,7 @@ crate::settings_section! {
         enabled: bool = true,
         /// Seconds one execution may run.
         #[ts(type = "number")]
-        timeout_secs: u64 = 30,
+        timeout_secs: u64 = 300,
         /// Seconds a worker may take to start.
         #[ts(type = "number")]
         startup_timeout_secs: u64 = 10,

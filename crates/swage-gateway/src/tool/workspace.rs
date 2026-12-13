@@ -718,13 +718,33 @@ pub enum FileContent {
     Binary { len: Option<u64> },
 }
 
+/// File tools operate on finite files. Opening a FIFO normally would wait
+/// for a peer before the caller could even inspect the descriptor.
+pub(super) fn open_for_read(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    regular_file(options.open(path)?)
+}
+
+fn regular_file(file: std::fs::File) -> io::Result<std::fs::File> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
 /// Reads a file for a file tool. Text is read whole; a binary file is never
 /// read past its classification sample, so a multi-gigabyte model or archive
 /// costs a few kilobytes rather than its size in memory.
 pub async fn read_file_content(path: &Path) -> io::Result<FileContent> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut file = std::fs::File::open(&path)?;
+        let mut file = open_for_read(&path)?;
         match read_text_sample(&mut file)? {
             Some(mut bytes) => {
                 file.read_to_end(&mut bytes)?;
@@ -821,69 +841,6 @@ pub fn truncated_output_value(content: &str, max_bytes: usize) -> Value {
     } else {
         json!({ "output": output })
     }
-}
-
-/// Builds JSON output for a textual result that can be continued by calling a
-/// follow-up tool with a byte offset.
-///
-/// Small first-surface results keep the historical `{ "output": ... }` shape.
-/// Offset or truncated results include the offset, total byte count, and a
-/// ready-to-use follow-up invocation when more content remains.
-pub fn continuable_output_value(
-    content: &str,
-    max_bytes: usize,
-    offset_bytes: usize,
-    follow_up_tool: &str,
-    mut follow_up_arguments: serde_json::Map<String, Value>,
-) -> Result<Value, String> {
-    if max_bytes == 0 {
-        return Err("max_output_bytes must be positive".to_owned());
-    }
-    if offset_bytes > content.len() || !content.is_char_boundary(offset_bytes) {
-        return Err(
-            "offset_bytes must be a valid UTF-8 byte boundary within the result".to_owned(),
-        );
-    }
-
-    let remaining = &content[offset_bytes..];
-    let mut value = truncated_output_value(remaining, max_bytes);
-    let output_len = value
-        .get("output")
-        .and_then(Value::as_str)
-        .map(str::len)
-        .unwrap_or(0);
-    if output_len == 0 && !remaining.is_empty() {
-        return Err(
-            "the installation's output limit is too small to return the next character".to_owned(),
-        );
-    }
-    let next_offset = offset_bytes + output_len;
-
-    if offset_bytes > 0 || next_offset < content.len() {
-        let object = value
-            .as_object_mut()
-            .expect("truncated_output_value always returns an object");
-        object.insert("offset_bytes".to_string(), json!(offset_bytes));
-        object.insert("total_bytes".to_string(), json!(content.len()));
-    }
-
-    if next_offset < content.len() {
-        follow_up_arguments.insert("offset_bytes".to_string(), json!(next_offset));
-        let object = value
-            .as_object_mut()
-            .expect("truncated_output_value always returns an object");
-        object.insert("truncated".to_string(), json!(true));
-        object.insert("next_offset_bytes".to_string(), json!(next_offset));
-        object.insert(
-            "follow_up".to_string(),
-            json!({
-                "tool": follow_up_tool,
-                "arguments": follow_up_arguments,
-            }),
-        );
-    }
-
-    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,12 +1047,14 @@ pub(crate) fn open_beneath_for_write(
         dir = at(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
     }
     let flags = libc::O_WRONLY
+        | libc::O_NONBLOCK
+        | libc::O_NOCTTY
         | match opening {
             WriteOpening::Existing => 0,
             WriteOpening::Create => libc::O_CREAT,
             WriteOpening::CreateAppending => libc::O_CREAT | libc::O_APPEND,
         };
-    at(&dir, &file_name, flags)
+    regular_file(at(&dir, &file_name, flags)?)
 }
 
 #[cfg(not(unix))]
@@ -1871,13 +1830,6 @@ mod tests {
         let content = "hello";
         let (_, _, total) = truncate_output(content, 2);
         assert_eq!(total, 5);
-    }
-
-    #[test]
-    fn continuable_output_rejects_zero_limit() {
-        let result = continuable_output_value("abcdef", 0, 0, "file_read", serde_json::Map::new());
-
-        assert_eq!(result.unwrap_err(), "max_output_bytes must be positive");
     }
 
     #[test]

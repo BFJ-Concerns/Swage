@@ -13,7 +13,7 @@ use swage_tool::tool::ToolDisplayHints;
 
 use crate::shipped_docs;
 use crate::tool::Tool;
-use crate::tool::workspace::continuable_output_value;
+use crate::tool::output_window::text_page;
 
 pub const DOCS_READ_TOOL: &str = "docs_read";
 
@@ -47,6 +47,7 @@ impl Tool for DocsReadTool {
         json!({
             "type": "object",
             "properties": {
+                "max_output_bytes": super::call_limits::page_schema(),
                 "name": {
                     "type": "string",
                     "description": "The document to read, by the name the listing gives it. Omit to get the listing."
@@ -77,11 +78,6 @@ impl Tool for DocsReadTool {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let offset_bytes = params
-            .get("offset_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-
         let Some(name) = name else {
             return Ok(json!({
                 "documents": shipped_docs::list().documents,
@@ -100,22 +96,16 @@ impl Tool for DocsReadTool {
             })?;
         let summary = shipped_docs::summary(document);
 
-        let mut arguments = serde_json::Map::new();
-        arguments.insert("name".to_owned(), json!(name));
-        let mut value = continuable_output_value(
+        let mut value = text_page(
             document.contents,
             self.max_output_bytes,
-            offset_bytes,
             self.name(),
-            arguments,
-        )
-        .map_err(|message| ToolError::InvalidParameters {
-            name: self.name().to_owned(),
-            message,
-        })?;
+            &params,
+            json!({"name": name}),
+        )?;
         let object = value
             .as_object_mut()
-            .expect("continuable_output_value always returns an object");
+            .expect("text_page always returns an object");
         object.insert("name".to_owned(), json!(summary.name));
         object.insert("title".to_owned(), json!(summary.title));
         Ok(value)
@@ -174,7 +164,10 @@ mod tests {
             max_output_bytes: 512,
         };
         let first = tool
-            .execute(json!({ "name": "workflow-engine" }), &context())
+            .execute(
+                json!({ "name": "workflow-engine", "max_output_bytes": 128 }),
+                &context(),
+            )
             .await
             .expect("first page");
         assert_eq!(first["truncated"], true);
@@ -183,7 +176,8 @@ mod tests {
         let next = first["follow_up"]["arguments"]["offset_bytes"]
             .as_u64()
             .expect("next offset");
-        assert!(next > 0);
+        assert!(next > 0 && next <= 128);
+        assert_eq!(first["follow_up"]["arguments"]["max_output_bytes"], 128);
 
         let second = tool
             .execute(

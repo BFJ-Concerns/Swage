@@ -16,7 +16,8 @@ _CALL_COUNTER = 0
 
 
 def _send(connection, payload):
-    connection.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    connection.sendall(line.encode("utf-8", errors="backslashreplace"))
 
 
 def _recv(reader):
@@ -75,30 +76,37 @@ def _make_python_execute_module(connection, reader, request_id):
         return _dispatch_tool(connection, reader, request_id, "shell", arguments)
 
     module.shell = shell
-    module.read_file = lambda path: _dispatch_tool(
-        connection, reader, request_id, "file_read", {"path": path}
+
+    def call(tool, **arguments):
+        return _dispatch_tool(
+            connection, reader, request_id, tool,
+            {key: value for key, value in arguments.items() if value is not None},
+        )
+
+    module.read_file = lambda path, *, start_line=None, line_count=None, offset_bytes=None, max_output_bytes=None: call(
+        "file_read", path=path, start_line=start_line, line_count=line_count, offset_bytes=offset_bytes,
+        max_output_bytes=max_output_bytes
     )
-    module.write_file = lambda path, content: _dispatch_tool(
-        connection, reader, request_id, "file_write", {"path": path, "content": content}
+    module.write_file = lambda path, content, *, append=None: call(
+        "file_write", path=path, content=content, append=append
     )
-    module.edit_files = lambda changes: _dispatch_tool(
-        connection, reader, request_id, "file_edit", {"changes": changes}
+    module.edit_files = lambda changes: call("file_edit", changes=changes)
+    module.list_files = lambda path=".", *, glob=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None: call(
+        "file_list", path=path, glob=glob, offset_bytes=offset_bytes,
+        max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
     )
-    module.list_files = lambda path: _dispatch_tool(
-        connection, reader, request_id, "file_list", {"path": path}
+    module.search_files = lambda pattern, path=".", *, glob=None, case_sensitive=None, files_only=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None: call(
+        "file_search", pattern=pattern, path=path, glob=glob,
+        case_sensitive=case_sensitive, files_only=files_only, offset_bytes=offset_bytes,
+        max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
     )
-    module.search_files = lambda pattern, path="": _dispatch_tool(
-        connection,
-        reader,
-        request_id,
-        "file_search",
-        {"pattern": pattern, "path": path},
+    module.web_search = lambda query, *, max_results=None, page=None, max_output_bytes=None, timeout_secs=None, offset_bytes=None: call(
+        "web_search", query=query, max_results=max_results, page=page,
+        max_output_bytes=max_output_bytes, timeout_secs=timeout_secs, offset_bytes=offset_bytes
     )
-    module.web_search = lambda query: _dispatch_tool(
-        connection, reader, request_id, "web_search", {"query": query}
-    )
-    module.fetch_url = lambda url: _dispatch_tool(
-        connection, reader, request_id, "url_fetch", {"url": url}
+    module.fetch_url = lambda url, *, offset_bytes=None, max_output_bytes=None, timeout_secs=None: call(
+        "url_fetch", url=url, offset_bytes=offset_bytes,
+        max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
     )
     return module
 
@@ -136,9 +144,9 @@ def _execute_python(request_id, connection, reader, payload):
         # imports and file access behave like the host-side invocation.
         os.chdir(payload["working_directory"])
         exec(compile(payload["code"], "<python_execute>", "exec"), globals_dict, globals_dict)
-        return stdout.getvalue(), None, None, {"output": stdout.getvalue()}
+        return stdout.getvalue(), None, None
     except BaseException as error:
-        return stdout.getvalue(), error.__class__.__name__, traceback.format_exc(), None
+        return stdout.getvalue(), error.__class__.__name__, traceback.format_exc()
     finally:
         os.chdir(previous_working_directory)
         sys.stdout = previous_stdout
@@ -167,7 +175,7 @@ def main():
 
     if payload["kind"] != "python_execute":
         raise RuntimeError(f"unknown execute payload kind: {payload['kind']}")
-    stdout, exception_type, traceback_text, result = _execute_python(
+    stdout, exception_type, traceback_text = _execute_python(
         request_id, connection, reader, payload
     )
 
@@ -180,7 +188,6 @@ def main():
             "exception_type": exception_type,
             "traceback": traceback_text,
             "timed_out": False,
-            "result": result,
         },
     )
 

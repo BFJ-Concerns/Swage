@@ -65,7 +65,6 @@ pub struct PythonExecutionResult {
     pub stdout: String,
     pub exception_type: Option<String>,
     pub traceback: Option<String>,
-    pub result: Option<Value>,
 }
 
 #[async_trait]
@@ -268,28 +267,32 @@ impl PythonWorkerRuntime {
         logical_working_directory: &Path,
         tool_host: &dyn NestedToolHost,
     ) -> Result<PythonExecutionResult, PythonWorkerError> {
+        self.execute_python_with_timeout(
+            worker,
+            code,
+            logical_working_directory,
+            tool_host,
+            Duration::from_secs(self.config.timeout_secs),
+        )
+        .await
+    }
+
+    pub async fn execute_python_with_timeout(
+        &self,
+        worker: &mut ReadyWorker,
+        code: &str,
+        logical_working_directory: &Path,
+        tool_host: &dyn NestedToolHost,
+        timeout: Duration,
+    ) -> Result<PythonExecutionResult, PythonWorkerError> {
         let execution_working_directory =
             worker.execution_working_directory(logical_working_directory);
         let payload = ExecutePayload::PythonExecute {
             code: code.to_string(),
             working_directory: execution_working_directory.display().to_string(),
         };
-        self.run_payload(worker, payload, Some(tool_host)).await
-    }
-
-    async fn run_payload(
-        &self,
-        worker: &mut ReadyWorker,
-        payload: ExecutePayload,
-        tool_host: Option<&dyn NestedToolHost>,
-    ) -> Result<PythonExecutionResult, PythonWorkerError> {
-        self.run_payload_with_timeout(
-            worker,
-            payload,
-            Duration::from_secs(self.config.timeout_secs),
-            tool_host,
-        )
-        .await
+        self.run_payload_with_timeout(worker, payload, timeout, Some(tool_host))
+            .await
     }
 
     // `timeout` is the program's own running time. A nested tool call the
@@ -365,7 +368,6 @@ impl PythonWorkerRuntime {
                         exception_type,
                         traceback,
                         timed_out,
-                        result,
                     } => {
                         if incoming_request_id != request_id {
                             return Err(PythonWorkerError::Protocol(
@@ -381,7 +383,6 @@ impl PythonWorkerRuntime {
                                 exception_type
                             },
                             traceback,
-                            result,
                         });
                     }
                     WorkerToHostMessage::Error { message } => {
@@ -878,6 +879,41 @@ mod tests {
             worker_python_startup_args(&runtime),
             ["-B", "-S", "-u", "-"]
         );
+    }
+
+    #[tokio::test]
+    async fn python_forwards_selected_tool_options_and_omits_defaults() {
+        struct Echo;
+        #[async_trait]
+        impl NestedToolHost for Echo {
+            async fn dispatch_tool(
+                &self,
+                tool: &str,
+                args: Value,
+            ) -> Result<Value, WorkerToolError> {
+                Ok(serde_json::json!([tool, args]))
+            }
+        }
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let directory = TempDir::new().unwrap();
+        let code = r#"
+assert swage.read_file("a") == ["file_read", {"path":"a"}]
+assert swage.read_file("a", start_line=3,line_count=2)[1] == {"path":"a","start_line":3,"line_count":2}
+assert swage.write_file("a","b",append=True)[1]["append"]
+assert swage.list_files(glob="*.rs",offset_bytes=10)[1] == {"path":".","glob":"*.rs","offset_bytes":10}
+assert swage.search_files("X",files_only=True,case_sensitive=False)[1] == {"path":".","pattern":"X","files_only":True,"case_sensitive":False}
+assert swage.web_search("x",page=2,max_results=1)[1]["page"] == 2
+assert swage.fetch_url("https://example.org",offset_bytes=5)[1]["offset_bytes"] == 5
+"#;
+        let execution = runtime
+            .execute_python(&mut worker, code, directory.path(), &Echo)
+            .await
+            .unwrap();
+        assert_eq!(execution.traceback, None);
+        if worker.child.is_running() {
+            worker.force_kill().await;
+        }
     }
 
     #[tokio::test]

@@ -3,6 +3,8 @@
 //! Validates the requested path against the workspace root before reading,
 //! rejects binary files, and truncates output that exceeds the configured limit.
 
+use super::call_limits;
+use super::output_window::optional_offset_bytes;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
@@ -38,10 +40,11 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a text file and return its contents as `output`. A file longer than the \
+        "Read a text file as `output`. Use `start_line` and `line_count` for a passage around a \
+         `file_search` hit. A result longer than the \
          installation's output limit comes back cut at that limit and marked `truncated`, \
          with the file's size in `total_bytes` and the place to carry on from in \
-         `next_offset_bytes`; pass that as `offset_bytes` to read the next part. A file that \
+         `next_offset_bytes`; use `follow_up` to continue the same selection. A file that \
          does not exist fails saying so, and a binary file is refused, not shown. Reading \
          changes nothing."
     }
@@ -50,9 +53,18 @@ impl Tool for FileReadTool {
         json!({
             "type": "object",
             "properties": {
+                "max_output_bytes": call_limits::page_schema(),
                 "path": {
                     "type": "string",
                     "description": "The file to read: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach."
+                },
+                "start_line": {
+                    "type":"integer", "minimum":1,
+                    "description":"First line to read, counting from 1. Omit to start at the beginning. Use either this or offset_bytes."
+                },
+                "line_count": {
+                    "type":"integer", "minimum":1,
+                    "description":"Maximum number of lines to read from the starting point, including a partial first line. Omit to read to the end."
                 },
                 "offset_bytes": {
                     "type": "integer",
@@ -64,7 +76,7 @@ impl Tool for FileReadTool {
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
                 }
             },
-            "required": ["path"]
+            "required": ["path"], "additionalProperties": false
         })
     }
 
@@ -73,8 +85,8 @@ impl Tool for FileReadTool {
     }
 
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
-        optional_offset_bytes(params, self.name())?;
-        Ok(())
+        call_limits::page_size(params, self.name(), self.max_output_bytes)?;
+        ReadSelection::parse(params).map(|_| ())
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -85,15 +97,16 @@ impl Tool for FileReadTool {
                 message: "Missing required argument: path".to_owned(),
             })?
             .to_string();
-        let offset_bytes = optional_offset_bytes(&params, self.name())?;
+        let selection = ReadSelection::parse(&params)?;
 
         let resolved = resolve_context_path(ctx, &path_str).map_err(|_| {
             location_approval_error(self.name(), ctx, &path_str, LocationAccess::Read, false)
         })?;
 
-        let max_bytes = self.max_output_bytes;
+        let max_bytes = call_limits::page_size(&params, self.name(), self.max_output_bytes)?;
+        let requested_size = params.get("max_output_bytes").cloned();
         tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(&resolved.path).map_err(|error| {
+            let file = super::workspace::open_for_read(&resolved.path).map_err(|error| {
                 ToolError::ExecutionFailed {
                     name: "file_read".into(),
                     message: match error.kind() {
@@ -118,7 +131,13 @@ impl Tool for FileReadTool {
                 .len();
             // Window validation follows file inspection, so a bad offset
             // discovered here was rejected after the tool ran.
-            read_window(file, len, &path_str, offset_bytes, max_bytes)
+            let mut result = read_window(file, len, &path_str, selection, max_bytes)?;
+            if let Some(size) = requested_size
+                && let Some(follow) = result.get_mut("follow_up")
+            {
+                follow["arguments"]["max_output_bytes"] = size;
+            }
+            Ok(result)
         })
         .await
         .map_err(|error| ToolError::ExecutionFailed {
@@ -128,25 +147,40 @@ impl Tool for FileReadTool {
     }
 }
 
-fn optional_offset_bytes(params: &Value, tool_name: &str) -> Result<usize, ToolError> {
-    match params.get("offset_bytes") {
-        Some(Value::Number(number)) => {
-            let offset = number
-                .as_u64()
-                .ok_or_else(|| ToolError::InvalidParameters {
-                    name: tool_name.to_owned(),
-                    message: "offset_bytes must be a non-negative integer".to_owned(),
-                })?;
-            usize::try_from(offset).map_err(|_| ToolError::InvalidParameters {
-                name: tool_name.to_owned(),
-                message: "offset_bytes is too large for this platform".to_owned(),
-            })
+#[derive(Default)]
+struct ReadSelection {
+    offset: usize,
+    start_line: Option<usize>,
+    line_count: Option<usize>,
+}
+
+impl ReadSelection {
+    fn parse(params: &Value) -> Result<Self, ToolError> {
+        let invalid = |message: String| ToolError::InvalidParameters {
+            name: "file_read".into(),
+            message,
+        };
+        let positive = |name: &str| {
+            params
+                .get(name)
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| invalid(format!("{name} must be a positive integer")))
+                })
+                .transpose()
+        };
+        let start_line = positive("start_line")?;
+        if start_line.is_some() && params.get("offset_bytes").is_some() {
+            return Err(invalid("Choose either start_line or offset_bytes".into()));
         }
-        Some(Value::Null) | None => Ok(0),
-        Some(_) => Err(ToolError::InvalidParameters {
-            name: tool_name.to_owned(),
-            message: "offset_bytes must be a non-negative integer".to_owned(),
-        }),
+        Ok(Self {
+            offset: optional_offset_bytes(params, "file_read")?,
+            start_line,
+            line_count: positive("line_count")?,
+        })
     }
 }
 
@@ -154,7 +188,7 @@ fn read_window(
     mut source: impl std::io::Read + std::io::Seek,
     total_bytes: u64,
     path: &str,
-    offset: usize,
+    selection: ReadSelection,
     max_bytes: usize,
 ) -> Result<Value, ToolError> {
     use std::io::{Read, SeekFrom};
@@ -190,6 +224,34 @@ fn read_window(
     } else {
         Some(total_bytes)
     };
+    let mut offset = selection.offset;
+    if let Some(line) = selection.start_line {
+        use std::io::{BufRead, BufReader};
+        source
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| failure(e.to_string()))?;
+        let mut reader = BufReader::new(&mut source);
+        for _ in 1..line {
+            let skipped = reader
+                .skip_until(b'\n')
+                .map_err(|e| failure(e.to_string()))?;
+            if skipped == 0 {
+                break;
+            }
+            offset += skipped;
+        }
+        if reader
+            .fill_buf()
+            .map_err(|e| failure(e.to_string()))?
+            .is_empty()
+        {
+            return Err(ToolError::InvalidParameters {
+                name: "file_read".into(),
+                message: format!("start_line {line} is beyond the end of {path}"),
+            }
+            .after_execution());
+        }
+    }
     if known_total.is_some_and(|total| offset as u64 > total) {
         return Err(invalid());
     }
@@ -197,8 +259,8 @@ fn read_window(
         .seek(SeekFrom::Start(offset as u64))
         .map_err(|e| failure(e.to_string()))?;
     let mut bytes = Vec::with_capacity(max_bytes.min(8192));
-    // Read through the last character that can start inside the window.
-    let window_bytes = max_bytes.max(1).saturating_add(3);
+    // Include one byte of lookahead even when a single wide character exceeds the budget.
+    let window_bytes = max_bytes.saturating_add(3).max(5);
     source
         .take(window_bytes as u64)
         .read_to_end(&mut bytes)
@@ -207,6 +269,7 @@ fn read_window(
     // Keep page offsets in source bytes even when decoding malformed text.
     let mut output = String::new();
     let mut consumed = 0;
+    let mut remaining_lines = selection.line_count;
     'window: for chunk in bytes.utf8_chunks() {
         let invalid = (!chunk.invalid().is_empty()).then_some(('\u{fffd}', chunk.invalid().len()));
         for (ch, source_width) in chunk
@@ -221,10 +284,18 @@ fn read_window(
             }
             output.push(ch);
             consumed += source_width;
+            if ch == '\n'
+                && let Some(lines) = &mut remaining_lines
+            {
+                *lines -= 1;
+                if *lines == 0 {
+                    break 'window;
+                }
+            }
         }
     }
     let next = offset + consumed;
-    let has_more = known_total.map_or(bytes.len() > consumed, |total| (next as u64) < total);
+    let has_more = remaining_lines != Some(0) && bytes.len() > consumed;
     let mut result = json!({"output": output});
     if offset > 0 || has_more {
         result["offset_bytes"] = json!(offset);
@@ -233,8 +304,11 @@ fn read_window(
     if has_more {
         result["truncated"] = json!(true);
         result["next_offset_bytes"] = json!(next);
-        result["follow_up"] =
-            json!({"tool": "file_read", "arguments": {"path": path, "offset_bytes": next}});
+        let mut arguments = json!({"path": path, "offset_bytes": next});
+        if let Some(lines) = remaining_lines {
+            arguments["line_count"] = json!(lines);
+        }
+        result["follow_up"] = json!({"tool": "file_read", "arguments": arguments});
     }
     Ok(result)
 }
@@ -267,6 +341,30 @@ mod tests {
         let mut ctx = MockToolContext::new("agent-test", "sess-test");
         ctx.working_directory = dir.path().to_path_buf();
         ctx
+    }
+
+    #[tokio::test]
+    async fn line_selection_validates_before_io_and_reports_missing_lines_after_reading() {
+        let dir = TempDir::new().unwrap();
+        let tool = tool_with_limit(&dir, 1);
+        for args in [
+            json!({"start_line":0}),
+            json!({"line_count":0}),
+            json!({"start_line":1,"offset_bytes":0}),
+        ] {
+            assert!(tool.validate_call(&args).is_err());
+        }
+        std::fs::write(dir.path().join("notes"), "😀a\n").unwrap();
+        let first = tool
+            .execute(json!({"path":"notes","start_line":1}), &ctx(&dir))
+            .await
+            .unwrap();
+        assert_eq!(first["next_offset_bytes"], 4);
+        let err = tool
+            .execute(json!({"path":"notes","start_line":2}), &ctx(&dir))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("beyond the end"));
     }
 
     #[tokio::test]
@@ -496,7 +594,17 @@ mod regression_tests {
             consumed: 0,
             allowance: 8192 + 20,
         };
-        let result = read_window(source, 1_000_000, "notes", 900_000, 16).unwrap();
+        let result = read_window(
+            source,
+            1_000_000,
+            "notes",
+            ReadSelection {
+                offset: 900_000,
+                ..Default::default()
+            },
+            16,
+        )
+        .unwrap();
         assert_eq!(result["output"], "x".repeat(16));
         assert_eq!(result["next_offset_bytes"], 900_016);
         assert_eq!(result["total_bytes"], 1_000_000);
@@ -508,7 +616,8 @@ mod regression_tests {
             consumed: 0,
             allowance: 8192,
         };
-        let error = read_window(source, 20_000, "binary", 0, 16).unwrap_err();
+        let error =
+            read_window(source, 20_000, "binary", ReadSelection::default(), 16).unwrap_err();
         assert!(error.to_string().contains("20000 bytes"), "{error}");
     }
     #[tokio::test(flavor = "multi_thread")]

@@ -10,36 +10,44 @@ use std::time::Duration;
 use swage_core::ToolError;
 
 /// Bound an agent's override independently of the operator's default.
-pub const MAX_SHELL_TIMEOUT_SECS: u64 = 3600;
+pub const MAX_TOOL_TIMEOUT_SECS: u64 = 3600;
+pub const MAX_SHELL_TIMEOUT_SECS: u64 = MAX_TOOL_TIMEOUT_SECS;
+pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The command and the sandbox waiting for its reply must agree on the deadline.
 pub fn shell_timeout(params: &Value, default: Duration) -> Result<Duration, ToolError> {
+    tool_timeout(params, "shell", default)
+}
+
+/// Shared by the executor and its caller so a longer operation can still reply.
+pub fn tool_timeout(params: &Value, name: &str, default: Duration) -> Result<Duration, ToolError> {
     let Some(value) = params.get("timeout_secs") else {
         return Ok(default);
     };
     value
         .as_u64()
-        .filter(|seconds| (1..=MAX_SHELL_TIMEOUT_SECS).contains(seconds))
+        .filter(|seconds| (1..=MAX_TOOL_TIMEOUT_SECS).contains(seconds))
         .map(Duration::from_secs)
         .ok_or_else(|| ToolError::InvalidParameters {
-            name: "shell".into(),
+            name: name.into(),
             message: format!(
-                "timeout_secs must be a whole number from 1 to {MAX_SHELL_TIMEOUT_SECS}"
+                "timeout_secs must be a whole number from 1 to {MAX_TOOL_TIMEOUT_SECS}"
             ),
         })
 }
 
-/// Leave room for group cleanup and the reply only on the exchange that
-/// runs the command. Startup and unrelated calls keep their own deadlines.
+/// Leave room for cleanup and the reply on exchanges with their own time
+/// budget. Startup and unrelated calls keep their own deadlines.
 pub(crate) fn reply_timeout(config: &SandboxConfig, name: &str, params: &Value) -> Duration {
-    if name != "shell" {
-        return config.tool_call_timeout;
-    }
-    let seconds = config.tool_runtime.as_ref().map_or_else(
-        || swage_protocol::client::settings::ToolConfig::default().shell_timeout_secs,
-        |settings| settings.shell_timeout_secs,
-    );
-    match shell_timeout(params, Duration::from_secs(seconds)) {
+    let default = match name {
+        "file_search" | "file_list" => DISCOVERY_TIMEOUT,
+        "shell" => Duration::from_secs(config.tool_runtime.as_ref().map_or_else(
+            || swage_protocol::client::settings::ToolConfig::default().shell_timeout_secs,
+            |settings| settings.shell_timeout_secs,
+        )),
+        _ => return config.tool_call_timeout,
+    };
+    match tool_timeout(params, name, default) {
         Ok(limit) => config
             .tool_call_timeout
             .max(limit.saturating_add(config.shutdown_grace_period)),
@@ -97,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_shell_exchange_waits_for_its_effective_deadline_and_cleanup() {
+    fn timed_exchanges_wait_for_their_effective_deadline_and_cleanup() {
         let mut config = SandboxConfig::builder()
             .working_directory("/work")
             .build()
@@ -108,6 +116,16 @@ mod tests {
             reply_timeout(&config, "shell", &omitted),
             Duration::from_secs(305)
         );
+        for name in ["file_list", "file_search"] {
+            assert_eq!(
+                reply_timeout(&config, name, &omitted),
+                Duration::from_secs(305)
+            );
+            assert_eq!(
+                reply_timeout(&config, name, &params),
+                Duration::from_secs(605)
+            );
+        }
         config.tool_runtime = Some(swage_protocol::client::settings::ToolConfig {
             shell_timeout_secs: 75,
             ..Default::default()

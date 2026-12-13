@@ -7,6 +7,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use super::call_limits;
+use super::output_window::{OutputWindow, optional_offset_bytes};
 use async_trait::async_trait;
 use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
 use serde_json::{Value, json};
@@ -17,8 +19,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::tool::Tool;
 use crate::tool::workspace::{
-    continuable_output_value, create_pending_tool_output_artifact, tool_output_artifact_path,
-    truncated_output_value,
+    create_pending_tool_output_artifact, tool_output_artifact_path, truncated_output_value,
 };
 
 // ---------------------------------------------------------------------------
@@ -38,7 +39,7 @@ const RAW_TEXT_ARTIFACT_FILENAME: &str = "raw-body.txt";
 impl Default for UrlFetchTool {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(30),
+            timeout: call_limits::WEB_TIMEOUT,
             max_output_bytes: 100_000,
         }
     }
@@ -81,6 +82,8 @@ impl Tool for UrlFetchTool {
         json!({
             "type": "object",
             "properties": {
+                "max_output_bytes": call_limits::page_schema(),
+                "timeout_secs": call_limits::timeout_schema(Some(self.timeout)),
                 "url": {
                     "type": "string",
                     "description": "The address to fetch, complete with its `http://` or `https://` scheme."
@@ -100,6 +103,8 @@ impl Tool for UrlFetchTool {
     }
 
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
+        call_limits::page_size(params, self.name(), self.max_output_bytes)?;
+        call_limits::timeout(params, self.name(), self.timeout)?;
         optional_offset_bytes(params, self.name())?;
         if let Some(url) = params["url"].as_str() {
             parse_fetch_url(url, self.name())?;
@@ -133,9 +138,22 @@ impl Tool for UrlFetchTool {
                 message: format!("Failed to build HTTP client: {e}"),
             })?;
 
-        self.fetch_and_retain(client, parsed_url, url, offset_bytes, ctx)
+        let call = Self {
+            timeout: call_limits::timeout(&params, self.name(), self.timeout)?,
+            max_output_bytes: call_limits::page_size(&params, self.name(), self.max_output_bytes)?,
+        };
+        let mut value = call
+            .fetch_and_retain(client, parsed_url, url, offset_bytes, ctx)
             .await
-            .map_err(ToolError::after_execution)
+            .map_err(ToolError::after_execution)?;
+        if let Some(follow) = value.get_mut("follow_up") {
+            for key in ["timeout_secs", "max_output_bytes"] {
+                if let Some(setting) = params.get(key) {
+                    follow["arguments"][key] = setting.clone();
+                }
+            }
+        }
+        Ok(value)
     }
 }
 
@@ -229,17 +247,7 @@ impl UrlFetchTool {
             });
         }
 
-        // Offsets and limits count decoded UTF-8 bytes. Capture one extra
-        // character for text so the output helper can distinguish an empty
-        // page from a budget too small to fit its next character.
-        let capture_limit = if is_html {
-            self.max_output_bytes
-        } else {
-            offset_bytes
-                .saturating_add(self.max_output_bytes)
-                .saturating_add(4)
-        };
-        let mut body = CapturedBody::new(&content_type, capture_limit);
+        let mut body = CapturedBody::new(&content_type, offset_bytes, self.max_output_bytes);
         // Every body is retained as fetched, whatever its size: the file is
         // what a later knowledge_record captures, so the knowledge base holds
         // the bytes the platform fetched and never the model's retelling.
@@ -285,25 +293,14 @@ impl UrlFetchTool {
         };
         let mut value = if is_html {
             fetch_html_output_value(
-                &html_to_text(body.text.as_bytes()),
+                &html_to_text(body.window.output.as_bytes()),
                 self.max_output_bytes,
-                body.total_bytes,
-                body.text.len(),
+                body.window.total_bytes,
+                body.window.output.len(),
                 &retained,
             )
         } else {
-            fetch_text_output_value(
-                &body.text,
-                &url,
-                self.max_output_bytes,
-                offset_bytes,
-                body.total_bytes,
-                &retained,
-            )
-            .map_err(|message| ToolError::InvalidParameters {
-                name: self.name().to_owned(),
-                message,
-            })?
+            fetch_text_output_value(body.window, &url, &retained)?
         };
         value["final_url"] = json!(final_url);
         pending.commit();
@@ -429,28 +426,6 @@ fn describe_retained_body(value: &mut Value, retained: &RetainedBody<'_>) {
     }
 }
 
-fn optional_offset_bytes(params: &Value, tool_name: &str) -> Result<usize, ToolError> {
-    match params.get("offset_bytes") {
-        Some(Value::Number(number)) => {
-            let offset = number
-                .as_u64()
-                .ok_or_else(|| ToolError::InvalidParameters {
-                    name: tool_name.to_owned(),
-                    message: "offset_bytes must be a non-negative integer".to_owned(),
-                })?;
-            usize::try_from(offset).map_err(|_| ToolError::InvalidParameters {
-                name: tool_name.to_owned(),
-                message: "offset_bytes is too large for this platform".to_owned(),
-            })
-        }
-        Some(Value::Null) | None => Ok(0),
-        Some(_) => Err(ToolError::InvalidParameters {
-            name: tool_name.to_owned(),
-            message: "offset_bytes must be a non-negative integer".to_owned(),
-        }),
-    }
-}
-
 fn fetch_html_output_value(
     text: &str,
     max_output_bytes: usize,
@@ -524,19 +499,17 @@ fn html_meta_encoding(prefix: &[u8]) -> Option<&'static Encoding> {
     None
 }
 
-/// Decode the response incrementally, retaining a bounded UTF-8 prefix
+/// Decode the response incrementally, retaining just the requested UTF-8 window
 /// and counting the bytes a caller can address across continuations.
 struct CapturedBody {
     decoder: Option<Decoder>,
     prefix: Vec<u8>,
     buffer: String,
-    text: String,
-    limit: usize,
-    total_bytes: usize,
+    window: OutputWindow,
 }
 
 impl CapturedBody {
-    fn new(content_type: &str, limit: usize) -> Self {
+    fn new(content_type: &str, offset: usize, limit: usize) -> Self {
         let decoder = content_type_encoding(content_type)
             .or_else(|| (text_content_type(content_type) != Some(true)).then_some(UTF_8))
             .map(Encoding::new_decoder);
@@ -544,9 +517,7 @@ impl CapturedBody {
             decoder,
             prefix: Vec::new(),
             buffer: String::with_capacity(8192),
-            text: String::new(),
-            limit,
-            total_bytes: 0,
+            window: OutputWindow::new(offset, limit),
         }
     }
 
@@ -579,15 +550,7 @@ impl CapturedBody {
         loop {
             self.buffer.clear();
             let (result, read, _) = decoder.decode_to_string(bytes, &mut self.buffer, last);
-            // Once a character crosses the limit, any later text is outside
-            // the prefix too, even if a subsequent character is shorter.
-            if self.total_bytes < self.limit {
-                let end = self
-                    .buffer
-                    .floor_char_boundary(self.limit - self.total_bytes);
-                self.text.push_str(&self.buffer[..end]);
-            }
-            self.total_bytes += self.buffer.len();
+            self.window.push(&self.buffer);
             if result == CoderResult::InputEmpty {
                 break;
             }
@@ -598,51 +561,18 @@ impl CapturedBody {
 
 /// Decode the original bytes retained by a fetch for later extraction.
 pub(super) fn decode_retained_body(content_type: &str, bytes: &[u8]) -> String {
-    let mut body = CapturedBody::new(content_type, usize::MAX);
+    let mut body = CapturedBody::new(content_type, 0, usize::MAX);
     body.decode(bytes, true);
-    body.text
+    body.window.output
 }
 
 fn fetch_text_output_value(
-    text: &str,
+    window: OutputWindow,
     url: &str,
-    max_output_bytes: usize,
-    offset_bytes: usize,
-    total_body_bytes: usize,
     retained: &RetainedBody<'_>,
-) -> Result<Value, String> {
-    let mut arguments = serde_json::Map::new();
-    arguments.insert("url".to_string(), json!(url));
-    let mut value =
-        continuable_output_value(text, max_output_bytes, offset_bytes, "url_fetch", arguments)?;
+) -> Result<Value, ToolError> {
+    let mut value = window.result("url_fetch", json!({"url":url}), String::new())?;
     describe_retained_body(&mut value, retained);
-
-    let output_len = value
-        .get("output")
-        .and_then(Value::as_str)
-        .map(str::len)
-        .unwrap_or(0);
-    let next_offset = offset_bytes + output_len;
-    if total_body_bytes > next_offset {
-        let object = value
-            .as_object_mut()
-            .expect("continuable_output_value always returns an object");
-        object.insert("truncated".to_string(), json!(true));
-        object.insert("offset_bytes".to_string(), json!(offset_bytes));
-        object.insert("total_bytes".to_string(), json!(total_body_bytes));
-        object.insert("next_offset_bytes".to_string(), json!(next_offset));
-        object.insert(
-            "follow_up".to_string(),
-            json!({
-                "tool": "url_fetch",
-                "arguments": {
-                    "url": url,
-                    "offset_bytes": next_offset,
-                },
-            }),
-        );
-    }
-
     Ok(value)
 }
 
@@ -1056,6 +986,30 @@ mod tests {
         assert_eq!(value["total_bytes"], json!(200));
     }
 
+    fn page(text: &str, offset: usize, limit: usize) -> OutputWindow {
+        let mut window = OutputWindow::new(offset, limit);
+        window.push(text);
+        window
+    }
+
+    #[test]
+    fn late_page_skips_the_decoded_prefix_and_rejects_a_split_offset() {
+        let mut body = CapturedBody::new("text/plain", 100_000, 1);
+        body.decode(&vec![b'a'; 100_000], false);
+        assert!(body.window.output.is_empty());
+        body.decode("😀z".as_bytes(), true);
+        assert_eq!(body.window.output, "😀");
+        assert_eq!(body.window.total_bytes, 100_005);
+        assert!(
+            fetch_text_output_value(
+                page("😀", 2, 4),
+                "https://example.com",
+                &retained("file", "text/plain")
+            )
+            .is_err()
+        );
+    }
+
     fn retained(path: &'static str, media_type: &'static str) -> RetainedBody<'static> {
         RetainedBody {
             artifact_path: path,
@@ -1113,11 +1067,8 @@ mod tests {
         );
 
         let text = fetch_text_output_value(
-            "abc",
+            page("abc", 0, 100),
             "https://example.com/data.txt",
-            100,
-            0,
-            3,
             &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
         )
         .expect("small text output");
@@ -1132,17 +1083,13 @@ mod tests {
         );
     }
 
-    /// Fetch `body` from `offset` as the tool does: capture up to the
-    /// offset plus the output limit, then decode and cut the capture.
+    /// Decode the full response while retaining just this page.
     fn fetch_body_from(body: &str, max_output_bytes: usize, offset: usize) -> Value {
-        let mut captured = CapturedBody::new("text/plain", offset + max_output_bytes + 4);
+        let mut captured = CapturedBody::new("text/plain", offset, max_output_bytes);
         captured.decode(body.as_bytes(), true);
         fetch_text_output_value(
-            &captured.text,
+            captured.window,
             "https://example.com",
-            max_output_bytes,
-            offset,
-            captured.total_bytes,
             &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
         )
         .expect("continuable text output")
@@ -1155,17 +1102,14 @@ mod tests {
             let mut read = String::new();
             loop {
                 let mut body =
-                    CapturedBody::new(&format!("text/plain; Charset=\"{charset}\""), offset + 7);
+                    CapturedBody::new(&format!("text/plain; Charset=\"{charset}\""), offset, 3);
                 for chunk in [b"caf\xe9 ".as_slice(), b"d\xe9j\xe0 \x80"] {
                     body.decode(chunk, false);
                 }
                 body.decode(&[], true);
                 let value = fetch_text_output_value(
-                    &body.text,
+                    body.window,
                     "https://example.com",
-                    3,
-                    offset,
-                    body.total_bytes,
                     &retained("raw-body.txt", "text/plain"),
                 )
                 .unwrap();
@@ -1182,12 +1126,14 @@ mod tests {
     }
 
     fn read_html(content_type: &str, chunks: &[&[u8]]) -> String {
-        let mut body = CapturedBody::new(content_type, 4096);
+        let mut body = CapturedBody::new(content_type, 0, 4096);
         for chunk in chunks {
             body.decode(chunk, false);
         }
         body.decode(&[], true);
-        html_to_text(body.text.as_bytes()).trim().to_owned()
+        html_to_text(body.window.output.as_bytes())
+            .trim()
+            .to_owned()
     }
 
     #[test]
@@ -1249,9 +1195,9 @@ mod tests {
             read_html("text/html", &["<!-- <meta charset=windows-1252> --><script>\"<meta charset=windows-1252>\"</script><meta content='text/html; charset=windows-1252'><p>café</p>".as_bytes()]),
             "café"
         );
-        let mut text = CapturedBody::new("text/plain", 4096);
+        let mut text = CapturedBody::new("text/plain", 0, 4096);
         text.decode(b"<meta charset=windows-1252>caf\xe9", true);
-        assert_eq!(text.text, "<meta charset=windows-1252>caf�");
+        assert_eq!(text.window.output, "<meta charset=windows-1252>caf�");
     }
 
     /// A text body whose capture limit falls inside a character is read to
@@ -1259,7 +1205,7 @@ mod tests {
     #[test]
     fn continuations_through_multibyte_text_return_every_character_whole() {
         let body = "a😀b€c😀ü😀 end";
-        for max_output_bytes in 4..=9 {
+        for max_output_bytes in 1..=9 {
             let mut offset = 0;
             let mut read = String::new();
             loop {
@@ -1280,24 +1226,21 @@ mod tests {
     fn utf8_decoding_keeps_a_character_split_across_chunks() {
         let emoji = "😀".as_bytes();
         for split in 1..emoji.len() {
-            let mut body = CapturedBody::new("text/plain", 5);
+            let mut body = CapturedBody::new("text/plain", 0, 5);
             body.decode(b"a", false);
             body.decode(&emoji[..split], false);
             body.decode(&emoji[split..], false);
             body.decode(b"b", true);
-            assert_eq!(body.text, "a😀");
-            assert_eq!(body.total_bytes, 6);
+            assert_eq!(body.window.output, "a😀");
+            assert_eq!(body.window.total_bytes, 6);
         }
     }
 
     #[test]
     fn text_fetch_output_returns_follow_up_offset() {
         let value = fetch_text_output_value(
-            "abcdefghij",
+            page("abcdefghij", 0, 4),
             "https://example.com/data.txt",
-            4,
-            0,
-            10,
             &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
         )
         .expect("continuable text output");
@@ -1318,11 +1261,8 @@ mod tests {
     #[test]
     fn offset_text_fetch_output_continues_from_prior_truncation() {
         let value = fetch_text_output_value(
-            "abcdefghij",
+            page("abcdefghij", 4, 4),
             "https://example.com/data.txt",
-            4,
-            4,
-            10,
             &retained(".swage/tool-output/turn/call/raw-body.txt", "text/plain"),
         )
         .expect("continuable text output");
@@ -1337,11 +1277,8 @@ mod tests {
     #[test]
     fn small_text_fetch_output_keeps_simple_shape() {
         let value = fetch_text_output_value(
-            "abc",
+            page("abc", 0, 100),
             "https://example.com/data.txt",
-            100,
-            0,
-            3,
             &RetainedBody {
                 artifact_path: ".swage/tool-output/adhoc/call/raw-body.txt",
                 media_type: "text/plain",

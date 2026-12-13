@@ -44,6 +44,8 @@ pub(crate) enum PythonBoundary {
 
 #[derive(Clone)]
 pub struct PythonExecution {
+    pub(crate) timeout: std::time::Duration,
+    pub(crate) max_output_bytes: usize,
     pub(crate) boundary: PythonBoundary,
     pub egress: Option<swage_sandbox::EgressSetup>,
     /// Nested calls covered by the model turn's Python approval use this

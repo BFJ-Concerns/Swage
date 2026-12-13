@@ -1699,6 +1699,19 @@ to that device.
 **Filesystem and shell** — `file_read`, `file_write`, `file_edit`, `file_list`,
 `file_search`, `shell`, and `python_execute`.
 
+To find a file by name, use `file_list` with a `glob`. To find text, use
+`file_search` with a literal `pattern`. Add `files_only` for one path per
+matching file, or `case_sensitive` to match capitalisation. Both searches
+accept a filename glob such as `*.rs` at any depth. A glob containing a
+slash, such as `src/**/*.rs`, matches paths relative to the directory being
+searched. Recursive searches skip hidden directories and common generated
+directories such as `target` and `node_modules`. Without a glob, `file_list`
+shows just the immediate directory, including hidden entries and links.
+
+Use `file_read` with `start_line` (counting from 1) and `line_count` to read
+a passage around a search hit. The returned text keeps the file’s line
+endings so it can be used directly in an edit.
+
 `python_execute` runs each program in a fresh interpreter with Python's standard
 built-ins and standard-library imports. It starts in the session's working
 directory under the turn's own sandbox, as `shell` runs: the same files
@@ -1792,7 +1805,9 @@ by asking the curator (see [Settings memory view](#settings-memory-view)).
 scope. The child also runs under that agent's configuration files, where
 it has any.
 
-**External** — `url_fetch` and `web_search`.
+**External** — `url_fetch` and `web_search`. Set `page` to ask the search
+service for a later page. `max_results` limits the number shown from that
+page and defaults to ten.
 
 **Documentation** — `docs_read` lists or reads the gateway's hosted
 documentation (see [Hosted documentation](#hosted-documentation)).
@@ -1809,6 +1824,24 @@ Open a failed call to see how the command ended and what it printed.
 At the deadline Swage stops the command’s process group and keeps the
 output captured so far. Check for changes on disk before repeating the
 command. Stopping a command does not undo work it already did.
+
+### Time and output limits
+
+File listing, file search and Python default to five minutes. A configured
+`[tools.python_execute]` value of `timeout_secs` sets the Python default.
+Time spent waiting on a nested tool does not count against the program.
+Web search and URL fetch default to two minutes. Each of these five tools
+accepts `timeout_secs` from 1 to 3,600 for a single call.
+
+The default `[tools]` value of `max_output_bytes` is 100,000. For a smaller
+page, pass `max_output_bytes` to a file read, listing, file search, web search,
+URL fetch or a read of a document, reference material or stored tool result.
+The setting limits the text, excluding metadata. One complete
+UTF-8 character always fits on a text page. Use the returned `follow_up`
+to continue. File searches run again and web pages are requested again,
+so results may shift if the source changes. For HTML, use the saved raw
+body. Python saves a long printout and returns a file read for the rest.
+That read needs the usual `file_read` grant.
 
 ### Workspace tool output
 

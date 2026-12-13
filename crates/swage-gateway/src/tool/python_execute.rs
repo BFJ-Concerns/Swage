@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use super::call_limits;
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -69,7 +70,9 @@ impl Tool for PythonExecuteTool {
          defined in one call exists in the next, and only what the program prints comes \
          back. The standard library can be imported and third-party packages cannot. An \
          exception fails the call with its traceback, and so does running past the \
-         installation's time limit. The program starts in the session's working directory \
+         call's time limit. Use `timeout_secs` for a longer run. If printed output is \
+         cut, `follow_up` reads the rest from the saved output without rerunning the program. \
+         The program starts in the session's working directory \
          and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
          can change files under the working directory and little outside it, and it reaches \
          the network only as far as the operator lets sandboxed commands reach it. The \
@@ -77,9 +80,11 @@ impl Tool for PythonExecuteTool {
          program. Each of its functions makes one call to the tool it is named for and returns \
          that tool's result object, the same fields a direct call gives: \
          `swage.read_file(path)`, `swage.write_file(path, content)`, \
-         `swage.edit_files(changes)`, `swage.list_files(path)`, \
-         `swage.search_files(pattern, path)`, `swage.shell(command, timeout_secs=None)`, \
-         `swage.fetch_url(url)` and `swage.web_search(query)`. A tool call that fails raises \
+         `swage.edit_files(changes)`, `swage.list_files(path=\".\")`, \
+         `swage.search_files(pattern, path=\".\")`, `swage.shell(command, timeout_secs=None)`, \
+         `swage.fetch_url(url)` and `swage.web_search(query)`. Optional keyword arguments match the \
+         direct tools, including `glob`, `files_only`, `case_sensitive`, `start_line`, `line_count`, \
+         `offset_bytes`, `append`, `page` and `max_results` where applicable. A tool call that fails raises \
          `swage.ToolError`. Where one tool call is all that is wanted, calling the tool \
          directly is simpler."
     }
@@ -88,6 +93,7 @@ impl Tool for PythonExecuteTool {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "timeout_secs": call_limits::timeout_schema(None),
                 "code": {
                     "type": "string",
                     "description": "The program's source. It prints whatever should come back."
@@ -99,6 +105,11 @@ impl Tool for PythonExecuteTool {
 
     fn requires_device_execution(&self) -> bool {
         true
+    }
+
+    fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
+        call_limits::timeout(params, self.name(), std::time::Duration::ZERO)?;
+        Ok(())
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -189,6 +200,7 @@ impl Tool for PythonExecuteTool {
             PythonBoundary::Sandboxed(sandbox) => (turn_policy(sandbox).await?, false),
             PythonBoundary::Governed(sandbox) => (turn_policy(sandbox).await?, true),
         };
+        let timeout = call_limits::timeout(&params, self.name(), execution.timeout)?;
         let boundary = match (&policy, governed) {
             (None, _) => WorkerBoundary::Host,
             (Some(policy), false) => WorkerBoundary::Sandboxed(policy.sandbox().clone()),
@@ -205,11 +217,12 @@ impl Tool for PythonExecuteTool {
 
         let result = engine
             .runtime
-            .execute_python(
+            .execute_python_with_timeout(
                 lease.worker_mut(),
                 &code,
                 ctx.working_directory(),
                 nested_host.as_ref(),
+                timeout,
             )
             .await;
         lease.mark_spent().await;
@@ -227,6 +240,68 @@ impl Tool for PythonExecuteTool {
             .after_execution());
         }
 
-        Ok(serde_json::json!({ "output": result.stdout }))
+        Ok(printed_output(ctx, result.stdout, execution.max_output_bytes).await)
+    }
+}
+
+/// A program may change state. Continue from the saved printout, never by
+/// running the program again.
+async fn printed_output(ctx: &dyn ToolContext, stdout: String, limit: usize) -> Value {
+    use super::workspace::{create_pending_tool_output_artifact, tool_output_artifact_path};
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+    if stdout.len() <= limit {
+        return json!({"output":stdout});
+    }
+    let path = tool_output_artifact_path(ctx, "python-stdout.txt");
+    let end = stdout
+        .floor_char_boundary(limit)
+        .max(stdout.ceil_char_boundary(1));
+    let mut result =
+        json!({"output":&stdout[..end],"truncated":end<stdout.len(),"total_bytes":stdout.len()});
+    if end == stdout.len() {
+        return result;
+    }
+    let saved = async {
+        let (mut file, pending) = create_pending_tool_output_artifact(ctx, &path.absolute).await?;
+        file.write_all(stdout.as_bytes()).await?;
+        file.flush().await?;
+        pending.commit();
+        Ok::<_, std::io::Error>(())
+    }
+    .await;
+    match saved {
+        Ok(()) => {
+            result["stdout_artifact_path"] = json!(path.reported);
+            result["follow_up"] =
+                json!({"tool":"file_read","arguments":{"path":path.reported,"offset_bytes":end}});
+        }
+        Err(error) => {
+            result["stdout_artifact_error"] = json!(format!(
+                "The program completed but the full output could not be saved: {error}"
+            ))
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn printed_output_continues_without_rerunning_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        let page = printed_output(&ctx, "é😀end".into(), 3).await;
+        assert_eq!(page["output"], "é");
+        assert_eq!(page["follow_up"]["tool"], "file_read");
+        let tail = super::super::file_read::FileReadTool {
+            max_output_bytes: 100,
+        }
+        .execute(page["follow_up"]["arguments"].clone(), &ctx)
+        .await
+        .unwrap();
+        assert_eq!(tail["output"], "😀end");
     }
 }

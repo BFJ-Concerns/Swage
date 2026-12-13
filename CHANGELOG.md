@@ -12,12 +12,23 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Agents can find files by name across a directory tree, restrict a text
+  search to matching filenames, match case, ask for paths only and read a
+  range of lines. Web search can request later pages.
+
 - Open **Settings → Topics → General** or click **General** above a chat to
   attach folders, edit the name and description, choose a starting agent,
   set default surfaces and tags, view sessions or adjust security for the
   default topic.
 
 ### Changed
+
+- File listing, file search and Python default to five minutes. Web search
+  and URL fetch default to two minutes. Agents can choose a time limit for
+  each call. Explicit Python time settings still apply.
+- File and web tools support smaller pages within the topic’s output limit.
+  Long directory listings and web searches include a continuation. Python
+  saves long printouts for reading without repeating the program.
 
 - Shell commands default to five minutes. An explicit `[tools]` setting
   of `shell_timeout_secs` still sets the default. Agents can now set
