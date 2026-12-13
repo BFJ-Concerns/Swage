@@ -1220,8 +1220,10 @@ wherever the history holds a user message to open on. Each cut gets there
 its own way, and each says below what it does where it cannot:
 
 - **Succession**, splitting summary from kept history, moves the split
-  forward to the next user message, or back to the nearest earlier one
-  where there is none after it. With neither, the turn has no successor.
+  forward to the next message a person wrote, or back to the nearest
+  earlier one where there is none after it. Delivered material in the
+  user's place, such as a delegated agent's result, and platform notices
+  do not count. With neither, the turn has no successor.
 - **A context `budget`** too small for the whole history drops whole old
   rounds, oldest first, until what is left fits and opens on a user
   message, or until no droppable round is left. System messages and the

@@ -944,7 +944,18 @@ A provider entry has two credential fields, checked in order:
    redaction based on active secret values. Pattern-based safety filtering
    of tool results still applies.
 
-When both are set, `api_key_secret_ref` wins.
+When both are set, `api_key_secret_ref` wins. A provider whose key cannot
+be read — a secret revoked or missing, a file or variable absent — refuses
+every request with that reason and sends nothing.
+
+A running provider holds the key it was built with. Rotating, revoking or
+restoring a secret through Swage builds the providers that send it again
+before the change is confirmed, and a turn already under way uses the new
+key from its next model call; a call already sent finishes with the key it
+was sent with. A change Swage does not see, such as a secret's file edited
+in place, reaches the running providers at the hourly listing read (see
+[When the listing is read again](#when-the-listing-is-read-again)), the
+next settings save, or a restart, whichever comes first.
 
 A credential travels in plaintext when the provider's `base_url` is
 `http://` and names an address other than this machine's loopback: anyone
@@ -995,7 +1006,8 @@ Three backends determine where a secret's value lives:
 - **Environment** — the secret names an environment variable, read at
   resolution time.
 - **File** — the secret names a file on the gateway host, re-read on every
-  access so externally refreshed tokens stay current. A JSON pointer
+  access, so a provider built again after the file changes reads the new
+  value (see above for when that happens). A JSON pointer
   (RFC 6901) can optionally select a single field from a JSON file rather
   than using the whole file's content.
 
