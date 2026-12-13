@@ -2645,8 +2645,9 @@ with none, or with no topic ID, the install's answer applies.
 answer (an unknown ID is refused) and with none sets the install's. A
 session in the general scope carries the general scope's stored topic ID
 (`TopicStore::general_scope`), so an answer set under that ID governs it
-and the install's answer governs it otherwise. The topic list never shows
-that ID, and a general-scope session carries no `topic_id` on the wire.
+and the install's answer governs it otherwise. `GET /api/topics` gives
+that ID as `general.id` (`TopicListResponse.general`), apart from
+`topics`; a general-scope session carries no `topic_id` on the wire.
 
 A script plugin loads in a V8 isolate during installation. A process plugin
 initialises a broker and starts its process on each session's first call. A
@@ -2827,9 +2828,10 @@ entry. Handlers get the `plugin-provider-call` schema's
 `ProviderCallRequest` and `ProviderCallReply` (head, body parts, then
 `end`, or `unfinished` for a call that ended any other way, under one
 `call_id`; `unfinished` goes only to readers still open, from
-`WrappedCallState`'s drop through `tell_unfinished`, and not to one that
-stopped the reply, whose program has ended, or once the gateway is
-shutting down) and answer `continue`, `rewrite` or `veto`; bytes are
+`WrappedCallState`'s drop through `tell_unfinished`: a reader that vetoed
+at the head or a body part is still open and is handed it, one that
+vetoed at `end` is not, and nor is one whose program has ended, or any
+once the gateway is shutting down) and answer `continue`, `rewrite` or `veto`; bytes are
 `{ text }` or `{ base64 }`; `provider` is the configured id; a repeated
 header's values are joined with `, `. The URL carries the endpoint origin
 alone. Credential headers and sensitive values are withheld. Other
