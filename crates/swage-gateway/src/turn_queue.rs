@@ -81,13 +81,18 @@ pub async fn queue_input(
     found_holding: Option<Uuid>,
 ) -> Result<QueuedMessageView, GatewayError> {
     let requested_model = input.model_choice.clone();
+    let options = input.retry_of.map(|id| swage_storage::QueuedTurnOptions {
+        retry_of: Some(id),
+        output_schema: None,
+        compaction_focus: None,
+    });
     queue_input_with_options(
         state,
         session_id,
         thread_id,
         input,
         requested_model,
-        None,
+        options,
         QueueAttendance::Attended,
         found_holding,
     )
@@ -397,9 +402,13 @@ async fn drain_claimed(
     let request = drained.inputs.first();
     let requested_model = request.and_then(|input| input.requested_model.clone());
     let turn_options = request.and_then(|input| input.turn_options.clone());
-    let (output_schema, compaction_focus) = match turn_options {
-        Some(options) => (options.output_schema, options.compaction_focus),
-        None => (None, None),
+    let (output_schema, compaction_focus, retry_of) = match turn_options {
+        Some(options) => (
+            options.output_schema,
+            options.compaction_focus,
+            options.retry_of,
+        ),
+        None => (None, None, None),
     };
 
     let mut owner = claim.start(turn_id, tokio_util::sync::CancellationToken::new());
@@ -434,6 +443,7 @@ async fn drain_claimed(
         // rebuilt from, and the turn admits each row's against its provider.
         let input = TurnInput {
             client_id: None,
+            retry_of,
             instructions: None,
             text: turn.user_input.clone().unwrap_or_default(),
             attachments: Vec::new(),

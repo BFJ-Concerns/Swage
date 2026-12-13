@@ -253,6 +253,7 @@ pub(crate) async fn dispatch_client_message(
 
         ClientEvent::SendMessage {
             client_id,
+            retry_of,
             content,
             attachments,
             thread_id,
@@ -293,6 +294,7 @@ pub(crate) async fn dispatch_client_message(
                 thread_id,
                 turn::TurnInput::with_attachments(content, attachments)
                     .with_client_id(client_id)
+                    .with_retry_of(retry_of)
                     .with_model_choice(model_choice),
                 tx.clone(),
             )

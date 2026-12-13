@@ -222,6 +222,11 @@ import type { ServerEvent as WireServerEvent } from "./protocol/ServerEvent";
 export type { SchemaValidationError } from "./protocol/SchemaValidationError";
 
 export type ClientEvent = WireClientEvent;
+
+/** A fresh message, or the same text submitted for another attempt. */
+export type TurnPrompt = string | Required<Pick<
+  Extract<ClientEvent, { type: "send_message" }>, "content" | "retry_of"
+>>;
 export type KnownServerEvent = Exclude<WireServerEvent, { type: "unknown" }>;
 export type KnownServerEventType = KnownServerEvent["type"];
 

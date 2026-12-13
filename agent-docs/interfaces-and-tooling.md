@@ -1647,6 +1647,13 @@ on `tool_preparation_ended` or when the turn ends. A provider can abandon
 a call before execution. Only `tool_start` means the call is running and
 supplies its complete arguments. A matching `tool_end` settles it.
 
+To retry a failed turn on the same thread, send a `send_message` frame
+with `retry_of` set to that turn's ID. Supply the original submitted text
+and attachments in order. Join the texts of a queued batch with two
+newlines. The gateway checks the thread, failed state and submission
+before linking attempts. A mismatch or an absent ID makes an ordinary
+send, even when the text repeats. A queued retry runs in its own turn.
+
 Wait for `attached` before submitting over HTTP.
 
 Keep reading the socket and send `POST /api/turns` with
@@ -1841,7 +1848,10 @@ step failed. `step_failure_notices` carries reasons
 that were shown while taking the site's normal fallback. The last
 assistant reply carries them, or the last turn message if there is no
 assistant reply. The web UI renders both fields as text and offers
-**Retry** on a failed turn.
+**Try again** on a failed turn. Once a retry reaches model history, it
+replaces earlier unanswered attempts at the same request there. All
+attempts stay in the transcript. An attempt with a partial reply or a tool
+round keeps its input in model history too.
 
 Failed shell commands and workflow runs show as failed on their tool rows,
 both during the turn and after reload.

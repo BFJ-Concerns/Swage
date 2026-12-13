@@ -9,7 +9,12 @@ export type ClientEvent = { "type": "send_message",
 /**
  * Correlates a queued acknowledgement with this client's send.
  */
-client_id?: string | null, content: string,
+client_id?: string | null,
+/**
+ * The failed turn whose request the person is sending again.
+ * A matching unanswered attempt stays in the transcript only.
+ */
+retry_of?: string | null, content: string,
 /**
  * Content parts submitted beside the text, in order; absent means
  * text only. The same contract as `SubmitTurnRequest.attachments`.

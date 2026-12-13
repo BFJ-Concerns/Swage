@@ -269,7 +269,7 @@ describe("provider failure notice", () => {
     expect(notice.querySelector("pre")?.textContent).toBe(raw);
     expect(notice.querySelector("a")?.getAttribute("href")).toBe("/settings/providers");
     notice.querySelector<HTMLButtonElement>("button")!.click();
-    expect(streaming.startTurn).toHaveBeenCalledWith("Hello");
+    expect(streaming.startTurn).toHaveBeenCalledWith({ content: "Hello", retry_of: "failed-turn" });
     // The diagnostic keeps its case and wraps wherever it must.
     applyComponentStyles();
     expect(getComputedStyle(notice.querySelector("p")!).textTransform).toBe("none");
@@ -421,7 +421,7 @@ describe("turn context inspector trigger", () => {
     const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Try again");
     expect(retry).toBeDefined();
     retry!.click();
-    expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith(request.content);
+    expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith({ content: request.content, retry_of: "empty-turn" });
   });
 
   it("shows the refusal account and retries the person's request from recorded messages", async () => {
@@ -949,7 +949,7 @@ describe("turns that ended without a reply, as loaded", () => {
     );
     expect(retry).toBeDefined();
     retry!.click();
-    expect(startTurn).toHaveBeenCalledWith("Hello?");
+    expect(startTurn).toHaveBeenCalledWith({ content: "Hello?", retry_of: "turn-1" });
   });
 
   it("keeps the explanation and Retry for a failed turn under its partial reply", () => {
@@ -982,7 +982,7 @@ describe("turns that ended without a reply, as loaded", () => {
     );
     expect(retries).toHaveLength(1);
     retries[0].click();
-    expect(startTurn).toHaveBeenCalledWith("Explain it");
+    expect(startTurn).toHaveBeenCalledWith({ content: "Explain it", retry_of: "turn-1" });
   });
 
   it("shows a stopped request settled live, before it has a turn id, as interrupted", () => {

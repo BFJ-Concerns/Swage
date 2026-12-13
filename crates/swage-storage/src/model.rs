@@ -1280,9 +1280,13 @@ pub struct NewAuditEvent {
     pub metadata: serde_json::Value,
 }
 
-/// An inbound rewrite and the inputs as submitted.
+/// How a turn was admitted, including retries and inbound rewrites.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InboundAudit {
+    /// The original failed request this submission retries. Branches retain
+    /// the execution id even when a copy has a different local turn id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<Uuid>,
     /// Final canonical input after `BeforeInbound` hook processing.
     pub canonical_input: String,
     /// Ordered hook names that returned `ContinueModified`.
@@ -1352,9 +1356,7 @@ pub struct Turn {
     pub state: TurnState,
     /// The raw user input that started this turn, if captured.
     pub user_input: Option<String>,
-    /// Audit metadata for canonical inbound rewriting.
-    ///
-    /// Stored only when one or more hooks modified the inbound content.
+    /// Recorded when an inbound hook rewrites the input or a person retries it.
     pub inbound_audit: Option<InboundAudit>,
     /// The model's final text response, once the turn completes.
     pub assistant_response: Option<String>,
@@ -2763,6 +2765,9 @@ pub struct NewMessage {
 /// Request settings that belong to one turn and cannot be shared by a batch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnOptions {
+    /// A retry must reach admission as its own request, even if it had to wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<Uuid>,
     pub output_schema: Option<serde_json::Value>,
     pub compaction_focus: Option<String>,
 }

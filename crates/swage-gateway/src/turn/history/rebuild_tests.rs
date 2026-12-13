@@ -387,27 +387,13 @@ async fn an_interrupted_turns_tool_round_is_settled_at_recovery_and_replayed() {
     );
 }
 
-#[tokio::test]
-async fn assistantless_delegated_round_follows_the_delegated_task() {
-    let storage = MockStorage::new();
-    let thread_id = Uuid::new_v4();
-    let turn_id = Uuid::new_v4();
-    for content in ["Inherited Background Context", "Delegated Task"] {
-        storage
-            .append_message(AppendMessage {
-                turn_id: Some(turn_id),
-                agent_id: "child".into(),
-                ..swage_storage::fixtures::append_message(thread_id, Role::User, content)
-            })
-            .await
-            .unwrap();
-    }
+async fn record_echo_round(storage: &MockStorage, turn_id: Uuid, agent: &str) {
     storage
         .create_tool_call(NewToolCall {
             execution: None,
             turn_id,
-            agent_id: "child".into(),
-            call_id: "child-call".into(),
+            agent_id: agent.into(),
+            call_id: "echo-call".into(),
             tool: "echo".into(),
             arguments: "{}".into(),
             result: Some("done".into()),
@@ -423,6 +409,24 @@ async fn assistantless_delegated_round_follows_the_delegated_task() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn assistantless_delegated_round_follows_the_delegated_task() {
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
+    for content in ["Inherited Background Context", "Delegated Task"] {
+        storage
+            .append_message(AppendMessage {
+                turn_id: Some(turn_id),
+                agent_id: "child".into(),
+                ..swage_storage::fixtures::append_message(thread_id, Role::User, content)
+            })
+            .await
+            .unwrap();
+    }
+    record_echo_round(&storage, turn_id, "child").await;
     let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
         .await
         .unwrap();
@@ -711,6 +715,199 @@ async fn row(
 
 fn time_of(turn: &swage_storage::model::Turn) -> Vec<String> {
     vec![swage_context::turn_time::turn_time_text(turn.created_at)]
+}
+
+async fn record_retry(storage: &MockStorage, id: Uuid, original: Uuid, content: &str) {
+    use swage_storage::store::TurnStore;
+    storage
+        .update_inbound_audit(
+            id,
+            &swage_storage::InboundAudit {
+                retry_of: Some(original),
+                canonical_input: content.into(),
+                modified_by_hooks: vec![],
+                submitted_inputs: vec![None],
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn retry_replaces_only_its_own_unanswered_attempts_in_history() {
+    use swage_storage::{MessageOrigin, TurnState};
+    let storage = MockStorage::new();
+    let thread = Uuid::new_v4();
+    let prompt = "read the file";
+    let independent = turn_in_state(&storage, thread, TurnState::Failed).await;
+    let first = turn_in_state(&storage, thread, TurnState::Failed).await;
+    let first = began_at(
+        &storage,
+        &first,
+        independent.created_at + chrono::Duration::minutes(1),
+    )
+    .await;
+    for id in [independent.id, first.id] {
+        user_row(&storage, thread, id, MessageOrigin::User, prompt).await;
+    }
+    user_row(
+        &storage,
+        thread,
+        first.id,
+        MessageOrigin::Platform,
+        "delivery",
+    )
+    .await;
+
+    let second = turn_in_state(&storage, thread, TurnState::Failed).await;
+    let second = began_at(
+        &storage,
+        &second,
+        first.created_at + chrono::Duration::minutes(1),
+    )
+    .await;
+    record_retry(&storage, second.id, first.id, prompt).await;
+    // A retry stopped before admission cannot displace a recorded message.
+    let before = rebuild_thread_history_messages(&storage, thread)
+        .await
+        .unwrap();
+    assert_eq!(before.iter().filter(|m| m.is_from_person()).count(), 2);
+    user_row(&storage, thread, second.id, MessageOrigin::User, prompt).await;
+    let source = crate::turn::retry_source(&storage, thread, second.id, prompt, &[])
+        .await
+        .unwrap();
+    assert_eq!(source, Some(first.id));
+
+    let latest = turn_in(&storage, thread).await;
+    let latest = began_at(
+        &storage,
+        &latest,
+        second.created_at + chrono::Duration::minutes(1),
+    )
+    .await;
+    record_retry(&storage, latest.id, source.unwrap(), prompt).await;
+    user_row(&storage, thread, latest.id, MessageOrigin::User, prompt).await;
+    let next = turn_in(&storage, thread).await;
+    let next = began_at(
+        &storage,
+        &next,
+        latest.created_at + chrono::Duration::minutes(1),
+    )
+    .await;
+    user_row(&storage, thread, next.id, MessageOrigin::User, "next").await;
+    let rebuilt = rebuild_thread_history_messages(&storage, thread)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
+    assert_eq!(times_in(&rebuilt[0]), time_of(&independent));
+    assert!(rebuilt[1].text_content().contains("delivery"));
+    assert_eq!(times_in(&rebuilt[2]), time_of(&latest));
+    assert_eq!(times_in(&rebuilt[3]), time_of(&next));
+    assert_eq!(
+        storage.list_messages_by_thread(thread).await.unwrap().len(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn retry_keeps_the_request_behind_a_partial_reply_or_tool_round() {
+    use swage_storage::{MessageOrigin, TurnState};
+    for answered in [true, false] {
+        let storage = MockStorage::new();
+        let thread = Uuid::new_v4();
+        let first = turn_in_state(&storage, thread, TurnState::Failed).await;
+        user_row(&storage, thread, first.id, MessageOrigin::User, "ask").await;
+        if answered {
+            row(
+                &storage,
+                thread,
+                first.id,
+                Role::Assistant,
+                MessageOrigin::Assistant,
+                false,
+                "partial",
+            )
+            .await;
+        } else {
+            record_echo_round(&storage, first.id, "gateway").await;
+        }
+        let retry = turn_in_state(&storage, thread, TurnState::Processing).await;
+        record_retry(&storage, retry.id, first.id, "ask").await;
+        user_row(&storage, thread, retry.id, MessageOrigin::User, "ask").await;
+        let rebuilt = rebuild_thread_history_messages(&storage, thread)
+            .await
+            .unwrap();
+        assert_eq!(rebuilt.iter().filter(|m| m.is_from_person()).count(), 2);
+        assert_eq!(times_in(&rebuilt[0]), time_of(&first));
+        if answered {
+            assert_eq!(rebuilt[1].text_content(), "partial");
+        } else {
+            assert!(rebuilt[1].tool_replay().is_some());
+        }
+        assert_eq!(times_in(rebuilt.last().unwrap()), time_of(&retry));
+    }
+}
+
+#[tokio::test]
+async fn retry_matches_the_failed_threads_original_batch_and_attachments() {
+    use crate::turn::{MessageAttachment, retry_source};
+    use swage_storage::{MessageOrigin, TurnState, store::TurnStore};
+    let storage = MockStorage::new();
+    let thread = Uuid::new_v4();
+    let first = turn_in_state(&storage, thread, TurnState::Failed).await;
+    let images = [MessageAttachment::ImageUrl {
+        url: "https://example.test/a.png".into(),
+    }];
+    storage
+        .append_message(AppendMessage {
+            turn_id: Some(first.id),
+            attachments: crate::turn::attachment_records(&images),
+            ..swage_storage::fixtures::append_message(thread, Role::User, "rewritten")
+        })
+        .await
+        .unwrap();
+    user_row(&storage, thread, first.id, MessageOrigin::User, "second").await;
+    storage
+        .update_inbound_audit(
+            first.id,
+            &swage_storage::InboundAudit {
+                retry_of: None,
+                canonical_input: "rewritten\n\nsecond".into(),
+                modified_by_hooks: vec!["rewrite".into()],
+                submitted_inputs: vec![Some("original".into()), None],
+            },
+        )
+        .await
+        .unwrap();
+    let prompt = "original\n\nsecond";
+    for (target, text, attachments, expected) in [
+        (thread, prompt, &images[..], Some(first.id)),
+        (Uuid::new_v4(), prompt, &images[..], None),
+        (thread, "rewritten\n\nsecond", &images[..], None),
+        (thread, prompt, &[], None),
+    ] {
+        assert_eq!(
+            retry_source(&storage, target, first.id, text, attachments)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let complete = turn_in(&storage, thread).await;
+    user_row(
+        &storage,
+        thread,
+        complete.id,
+        MessageOrigin::User,
+        "answered",
+    )
+    .await;
+    assert_eq!(
+        retry_source(&storage, thread, complete.id, "answered", &[])
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 /// A brief the platform composed as a turn's input, as the memory curator

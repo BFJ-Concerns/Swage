@@ -766,6 +766,14 @@
             "content": {
               "type": "string"
             },
+            "retry_of": {
+              "description": "The failed turn whose request the person is sending again.\nA matching unanswered attempt stays in the transcript only.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "selected_model_id": {
               "type": [
                 "string",

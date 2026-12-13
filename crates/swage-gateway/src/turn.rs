@@ -606,6 +606,7 @@ async fn coordinate_turn(
         attachments,
         origin,
         client_id,
+        retry_of,
         instructions,
         reply_request,
         step_failure_plan,
@@ -1247,7 +1248,23 @@ async fn coordinate_turn(
             return Err(refusal);
         }
     };
-    if !before_inbound.modified_by_hooks.is_empty() {
+    let retry_of = if let Some(attempt) = retry_of {
+        let queued = awaiting_admission
+            .first()
+            .map(|message| message_attachments(&message.attachments))
+            .transpose()?;
+        retry_source(
+            state.storage.as_ref(),
+            thread_id,
+            attempt,
+            &content,
+            queued.as_deref().unwrap_or(&attachments),
+        )
+        .await?
+    } else {
+        None
+    };
+    if retry_of.is_some() || !before_inbound.modified_by_hooks.is_empty() {
         if awaiting_admission.is_empty() && origin == swage_storage::MessageOrigin::User {
             submitted_inputs
                 .push((content != before_inbound.canonical_content).then(|| content.clone()));
@@ -1257,6 +1274,7 @@ async fn coordinate_turn(
             state.storage.update_inbound_audit(
                 prepared_turn_id,
                 &InboundAudit {
+                    retry_of,
                     canonical_input: before_inbound.canonical_content.clone(),
                     modified_by_hooks: before_inbound.modified_by_hooks.clone(),
                     submitted_inputs,

@@ -213,6 +213,7 @@ pub(crate) async fn accept_submission(
         Ok(None) | Err(swage_core::StorageError::ConstraintViolation(_)) => {
             let turn_options = (req.output_schema.is_some() || req.compaction_focus.is_some())
                 .then_some(swage_storage::QueuedTurnOptions {
+                    retry_of: None,
                     output_schema: req.output_schema,
                     compaction_focus: req.compaction_focus,
                 });

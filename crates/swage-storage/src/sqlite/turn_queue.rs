@@ -1375,11 +1375,18 @@ mod tests {
 
         let (storage, session, thread) = session_and_thread().await;
         let options = QueuedTurnOptions {
+            retry_of: None,
             output_schema: Some(serde_json::json!({ "type": "object" })),
             compaction_focus: Some("Keep decision dates".into()),
         };
+        let retry = QueuedTurnOptions {
+            retry_of: Some(Uuid::new_v4()),
+            output_schema: None,
+            compaction_focus: None,
+        };
         for (text, turn_options) in [
             ("plain", None),
+            ("retry", Some(retry.clone())),
             ("first configured", Some(options.clone())),
             ("second configured", Some(options.clone())),
             ("plain again", None),
@@ -1394,6 +1401,7 @@ mod tests {
         }
         for (text, expected) in [
             ("plain", None),
+            ("retry", Some(&retry)),
             ("first configured", Some(&options)),
             ("second configured", Some(&options)),
             ("plain again", None),

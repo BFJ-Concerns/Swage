@@ -29,6 +29,8 @@ use super::{
 pub struct TurnInput {
     /// Correlates this send with its client's optimistic row.
     pub client_id: Option<Uuid>,
+    /// Local turn id named by a person's explicit retry.
+    pub(crate) retry_of: Option<Uuid>,
     /// The instructions the session's agent works under for this turn, in
     /// place of the ones its definition holds; the rest of the definition
     /// — its tools, its model — stands. Set only by a plugin's turn that
@@ -62,22 +64,13 @@ impl Default for TurnInput {
 
 impl TurnInput {
     pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            client_id: None,
-            instructions: None,
-            text: text.into(),
-            attachments: Vec::new(),
-            origin: MessageOrigin::User,
-            reply_request: None,
-            step_failure_plan: None,
-            held_turn_end: None,
-            model_choice: None,
-        }
+        Self::with_attachments(text, Vec::new())
     }
 
     pub fn with_attachments(text: impl Into<String>, attachments: Vec<MessageAttachment>) -> Self {
         Self {
             client_id: None,
+            retry_of: None,
             instructions: None,
             text: text.into(),
             attachments,
@@ -87,6 +80,11 @@ impl TurnInput {
             held_turn_end: None,
             model_choice: None,
         }
+    }
+
+    pub(crate) fn with_retry_of(mut self, retry_of: Option<Uuid>) -> Self {
+        self.retry_of = retry_of;
+        self
     }
 
     pub fn with_client_id(mut self, client_id: Option<Uuid>) -> Self {
@@ -401,6 +399,82 @@ pub(crate) async fn admit_attachments(
         return Err(refusal.into());
     }
     Ok(())
+}
+
+/// Reconstruct the person's submission before inbound rewrites, anchored
+/// at its first message. Queued rows form one request in their stored order.
+pub(crate) async fn submitted_request(
+    storage: &dyn swage_storage::Storage,
+    turn: &swage_storage::Turn,
+) -> Result<Option<(Uuid, TurnInput)>, GatewayError> {
+    let mut messages = storage.list_messages_by_thread(turn.thread_id).await?;
+    messages.retain(|message| {
+        message.turn_id == Some(turn.id)
+            && message.role == swage_core::Role::User
+            && message.origin == MessageOrigin::User
+            && !message.delivered
+            && message.history == swage_storage::MessageHistory::Replay
+    });
+    messages.sort_by_key(|message| message.position);
+    let Some(first) = messages.first() else {
+        return Ok(None);
+    };
+    let anchor = first.id;
+    let mut submitted = turn
+        .inbound_audit
+        .as_ref()
+        .into_iter()
+        .flat_map(|audit| &audit.submitted_inputs);
+    let mut texts = Vec::new();
+    let mut attachments = Vec::new();
+    for message in messages {
+        texts.push(
+            submitted
+                .next()
+                .cloned()
+                .flatten()
+                .unwrap_or(message.content),
+        );
+        attachments.extend(message_attachments(&message.attachments)?);
+    }
+    Ok(Some((
+        anchor,
+        TurnInput::with_attachments(texts.join("\n\n"), attachments),
+    )))
+}
+
+/// A retry can displace only the same request on the same thread. A change
+/// of text or attachments is a new request even if a client sent a stale id.
+pub(super) async fn retry_source(
+    storage: &dyn swage_storage::Storage,
+    thread_id: Uuid,
+    attempt: Uuid,
+    text: &str,
+    attachments: &[MessageAttachment],
+) -> Result<Option<Uuid>, GatewayError> {
+    let Some(turn) = storage.get_turn(attempt).await? else {
+        return Ok(None);
+    };
+    if turn.thread_id != thread_id || turn.state != swage_storage::TurnState::Failed {
+        return Ok(None);
+    }
+    let Some((_, input)) = submitted_request(storage, &turn).await? else {
+        return Ok(None);
+    };
+    if text != input.text || attachments != input.attachments {
+        return Ok(None);
+    }
+    Ok(Some(original_request_id(&turn)))
+}
+
+/// Every attempt at a request, including a copy on a branch, refers to
+/// the execution that first received it.
+pub(super) fn original_request_id(turn: &swage_storage::Turn) -> Uuid {
+    turn.inbound_audit
+        .as_ref()
+        .and_then(|audit| audit.retry_of)
+        .or(turn.branch_source_turn_id)
+        .unwrap_or(turn.id)
 }
 
 #[cfg(test)]

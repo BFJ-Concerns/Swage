@@ -18,7 +18,7 @@ import { stopConversationTurn } from "../api/conversations";
 import {
   appendText, callsOf, endCall, startCall, textOf, withCalls, type MessagePart, type RunEntry,
 } from "../message-parts";
-import type { ConversationDetail, MessageView, ServerEvent, ToolCallView } from "../types";
+import type { ConversationDetail, MessageView, ServerEvent, ToolCallView, TurnPrompt } from "../types";
 import type { ConversationStore } from "./conversations";
 
 // Approval state surfaced for the ApprovalCard / MessageInput swap.
@@ -150,7 +150,7 @@ export interface StreamingStore {
     reportMissingRequest?: boolean,
   ): void;
   startTurn(
-    content: string,
+    prompt: TurnPrompt,
     selectedModelId?: string | null,
     agentId?: string | null,
     effort?: Effort | null,
@@ -268,7 +268,7 @@ export interface StreamingStoreOptions {
     watchToolArguments?(conversationId: string, active: boolean): void;
     sendMessage(
       conversationId: string,
-      content: string,
+      prompt: TurnPrompt,
       selectedModelId?: string | null,
       attachments?: MessageAttachment[],
       threadId?: string | null,
@@ -1196,7 +1196,7 @@ export function createStreamingStore(
     ensureConversation: async () => currentConversationId(),
 
     startTurn(
-      content: string,
+      prompt: TurnPrompt,
       selectedModelId?: string | null,
       _agentId?: string | null,
       _effort?: Effort | null,
@@ -1205,6 +1205,7 @@ export function createStreamingStore(
       const conversationId = currentConversationId();
       const stream = streamStateFor(conversationId);
       const clientId = randomUuid();
+      const content = typeof prompt === "string" ? prompt : prompt.content;
       if (stream.isStreamingState.current || hasProcessingRequest(conversationId)) {
         // A turn is running: the message is sent and the gateway holds it
         // for the next turn, announcing it as queued. Until it does, or runs
@@ -1219,7 +1220,7 @@ export function createStreamingStore(
             thread_id: threadId,
             timestamp: new Date().toISOString(),
           }]);
-          options?.connectionStore?.sendMessage(conversationId, content, selectedModelId, attachments, threadId, clientId);
+          options?.connectionStore?.sendMessage(conversationId, prompt, selectedModelId, attachments, threadId, clientId);
         }
         return;
       }
@@ -1251,7 +1252,7 @@ export function createStreamingStore(
       options?.conversationStore?.appendOptimisticUserMessage(message);
 
       if (conversationId) {
-        options?.connectionStore?.sendMessage(conversationId, content, selectedModelId, attachments, threadId, clientId);
+        options?.connectionStore?.sendMessage(conversationId, prompt, selectedModelId, attachments, threadId, clientId);
       }
     },
 
@@ -1387,7 +1388,7 @@ export function withConversationAutoCreate(
     clearUnconfirmedSend: (clientId) => base.clearUnconfirmedSend?.(clientId) ?? false,
 
     startTurn(
-      content: string,
+      prompt: TurnPrompt,
       selectedModelId?: string | null,
       agentId?: string | null,
       effort?: Effort | null,
@@ -1396,7 +1397,7 @@ export function withConversationAutoCreate(
       // With no conversation in scope, resolves with the session created for
       // the message, or null when none could be.
       if (options.activeConversationId() !== null) {
-        base.startTurn(content, selectedModelId, undefined, undefined, attachments);
+        base.startTurn(prompt, selectedModelId, undefined, undefined, attachments);
         return;
       }
       if (get(isCreatingStore)) return Promise.resolve(null);
@@ -1405,11 +1406,12 @@ export function withConversationAutoCreate(
         const creation = await createConversation(selectedModelId, agentId, effort);
         if (creation.status === "created") {
           if (options.activeConversationId() !== creation.id) return null;
-          base.startTurn(content, selectedModelId, undefined, undefined, attachments);
+          base.startTurn(prompt, selectedModelId, undefined, undefined, attachments);
           return creation.id;
         }
         if (creation.status === "superseded" || options.activeConversationId() !== null) return null;
         const imageCount = attachments?.length ?? 0;
+        const content = typeof prompt === "string" ? prompt : prompt.content;
         const unsent = [content, imageCount ? `${imageCount} image${imageCount === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
         base.handleServerEvent({
           type: "error",
