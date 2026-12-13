@@ -29,30 +29,55 @@ function finishTextResponse(response, outputTokens, stopReason = "end_turn") {
   response.end();
 }
 
+async function released(response, name) {
+  const gate = join(dirname(process.env.SWAGE_E2E_PROVIDER_REQUESTS), name);
+  const deadline = performance.now() + 25_000;
+  while (!response.destroyed) {
+    try {
+      await access(gate);
+      return true;
+    } catch (error) {
+      if (error.code !== "ENOENT" || performance.now() >= deadline) {
+        response.destroy();
+        console.error("Could not open provider fixture gate", name, error);
+        return false;
+      }
+      await delay(20);
+    }
+  }
+  return false;
+}
+
+// Keep a block open until the browser has drawn the first fragment.
+async function reasoningResponse(response, gateId) {
+  if (!await released(response, `preparing-${gateId}`)) return;
+  event(response, "message_start", { type: "message_start", message: { usage: { input_tokens: 4, output_tokens: 0 } } });
+  const block = (type, index, fields = {}) => event(response, type, { type, index, ...fields });
+  block("content_block_start", 0, { content_block: { type: "thinking", thinking: "" } });
+  block("content_block_delta", 0, { delta: { type: "thinking_delta", thinking: "Compare the entries" } });
+  if (!await released(response, `thinking-${gateId}`)) return;
+  block("content_block_delta", 0, { delta: { type: "thinking_delta", thinking: " in order." } });
+  block("content_block_delta", 0, { delta: { type: "signature_delta", signature: "opaque-signature" } });
+  block("content_block_stop", 0);
+  block("content_block_start", 1, { content_block: { type: "text", text: "" } });
+  block("content_block_delta", 1, { delta: { type: "text_delta", text: "One result" } });
+  if (!await released(response, `answer-${gateId}`)) return;
+  block("content_block_delta", 1, { delta: { type: "text_delta", text: " matches." } });
+  block("content_block_stop", 1);
+  event(response, "message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } });
+  event(response, "message_stop", { type: "message_stop" });
+  response.end();
+}
+
 async function reconnectResponse(response, gateId) {
-  const gate = join(dirname(process.env.SWAGE_E2E_PROVIDER_REQUESTS), `reconnect-${gateId}`);
   const delta = (text) => event(response, "content_block_delta", {
     type: "content_block_delta", index: 0, delta: { type: "text_delta", text },
   });
   startTextResponse(response);
   delta("First half before disconnect. ");
-  const deadline = performance.now() + 25_000;
-  while (!response.destroyed) {
-    try {
-      await access(gate);
-    } catch (error) {
-      if (error.code !== "ENOENT" || performance.now() >= deadline) {
-        response.destroy();
-        console.error("Could not open the reconnect fixture gate", error);
-        return;
-      }
-      await delay(20);
-      continue;
-    }
-    delta("Second half after reconnect.");
-    finishTextResponse(response, 2);
-    return;
-  }
+  if (!await released(response, `reconnect-${gateId}`)) return;
+  delta("Second half after reconnect.");
+  finishTextResponse(response, 2);
 }
 
 function hasSuccessfulApprovalResult(messages) {
@@ -64,7 +89,7 @@ function hasSuccessfulApprovalResult(messages) {
       && block.content.includes("approval-ok")));
 }
 
-function toolResponse(response, id, name, input, text) {
+async function toolResponse(response, id, name, input, text, gate) {
   event(response, "message_start", { type: "message_start", message: { usage: { input_tokens: 4, output_tokens: 0 } } });
   const index = text ? 1 : 0;
   if (text) {
@@ -73,7 +98,21 @@ function toolResponse(response, id, name, input, text) {
     event(response, "content_block_stop", { type: "content_block_stop", index: 0 });
   }
   event(response, "content_block_start", { type: "content_block_start", index, content_block: { type: "tool_use", id, name, input: {} } });
-  event(response, "content_block_delta", { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } });
+  const json = JSON.stringify(input);
+  const fragment = (partial_json) => event(response, "content_block_delta", {
+    type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json },
+  });
+  if (gate) {
+    fragment(json.slice(0, 4));
+    if (!await released(response, `more-${gate}`)) return;
+    fragment(json.slice(4, 8));
+    if (!await released(response, `folded-${gate}`)) return;
+    fragment(json.slice(8, -1));
+    if (!await released(response, gate)) return;
+    fragment(json.slice(-1));
+  } else {
+    fragment(json);
+  }
   event(response, "content_block_stop", { type: "content_block_stop", index });
   event(response, "message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } });
   event(response, "message_stop", { type: "message_stop" });
@@ -113,22 +152,8 @@ async function narratedRounds(response, messages, pause, gateId) {
     if (gateId && process.env.SWAGE_E2E_PROVIDER_REQUESTS) {
       const dir = dirname(process.env.SWAGE_E2E_PROVIDER_REQUESTS);
       const ready = join(dir, `narrate-${gateId}-ready`);
-      const gate = join(dir, `narrate-${gateId}`);
       await appendFile(ready, "ready\n");
-      const deadline = performance.now() + 25_000;
-      while (!response.destroyed) {
-        try {
-          await access(gate);
-          break;
-        } catch (error) {
-          if (error.code !== "ENOENT" || performance.now() >= deadline) {
-            response.destroy();
-            console.error("Could not open the narrate fixture gate", error);
-            return;
-          }
-          await delay(25);
-        }
-      }
+      if (!await released(response, `narrate-${gateId}`)) return;
     }
     await textResponse(response, ["Third passage, ", "after both calls."], pause);
   } else if (hasToolResult(messages, "narrated-first")) {
@@ -217,7 +242,12 @@ async function handle(request, response) {
   const askedText = JSON.stringify(body.messages[asked]?.content ?? "");
   const narrated = /narrate (\d+)ms between calls(?: gate ([a-z0-9-]+))?/.exec(askedText);
   const long = /write (\d+) sections(?: (\d+)ms apart)?/.exec(askedText);
-  if (narrated) {
+  const thinking = /stream reasoning ([a-z0-9-]+)( after a tool)?/.exec(askedText);
+  if (thinking?.[2] && !hasToolResult(body.messages.slice(asked + 1), "list-for-reasoning")) {
+    await toolResponse(response, "list-for-reasoning", "file_list", { path: "." }, undefined, `arguments-${thinking[1]}`);
+  } else if (thinking) {
+    await reasoningResponse(response, thinking[1]);
+  } else if (narrated) {
     await narratedRounds(response, body.messages.slice(asked + 1), Number(narrated[1]), narrated[2]);
   } else if (long) {
     await textResponse(response, sections(Number(long[1])), Number(long[2] ?? "1"));
@@ -235,19 +265,19 @@ async function handle(request, response) {
   } else if (lastText === "refuse this turn") {
     await textResponse(response, ["Recorded refusal from the provider."], 30, "refusal");
   } else if (lastText === "wait for an incomplete child") {
-    toolResponse(response, "wait-child", "delegate", { target_agent: "gateway", task: "child reaches output limit" });
+    await toolResponse(response, "wait-child", "delegate", { target_agent: "gateway", task: "child reaches output limit" });
   } else if (lastText?.includes("child reaches output limit")) {
     await textResponse(response, ["Child response cut short."], 30, "max_tokens");
   } else if (definitionResult) {
     await textResponse(response, ["Definition tool returned to the provider."]);
   } else if (lastText === "Create a preferred agent") {
-    toolResponse(response, "create-e2e-agent", "agent_definition", {
+    await toolResponse(response, "create-e2e-agent", "agent_definition", {
       action: "create", id: "preferred-agent", display_name: "Preferred agent",
       description: "A fixture for model selection", instructions: "Answer plainly.",
       model_id: "preferred-model",
     });
   } else if (lastText === "Set an unknown preferred model") {
-    toolResponse(response, "refuse-e2e-agent", "agent_definition", {
+    await toolResponse(response, "refuse-e2e-agent", "agent_definition", {
       action: "update", id: "preferred-agent", model_id: "unknown-model",
     });
   } else if (hasSuccessfulApprovalResult(body.messages)) {
@@ -256,7 +286,7 @@ async function handle(request, response) {
     await textResponse(response, ["Approval did not execute the tool."]);
   } else if (serialised.includes("approve a tool") || lastText === "partial then approval" || lastText === "approve a rewritten tool") {
     const command = lastText === "approve a rewritten tool" ? "printf rewrite-original" : "printf approval-ok";
-    toolResponse(
+    await toolResponse(
       response, "e2e-tool-call", "shell", { command },
       lastText === "partial then approval" ? "Partial response before approval." : undefined,
     );

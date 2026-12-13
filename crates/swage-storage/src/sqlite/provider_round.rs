@@ -163,12 +163,18 @@ impl ProviderRoundStore for SqliteStorage {
         round: i64,
         mut text: String,
         mut emitted_text: Option<String>,
+        mut passages: Vec<crate::model::ReasoningPassage>,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), StorageError> {
         self.mask(&mut text);
         if let Some(emitted) = &mut emitted_text {
             self.mask(emitted);
         }
+        for passage in &mut passages {
+            self.mask(&mut passage.text);
+        }
+        let passages = serde_json::to_string(&passages)
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         let rows = reasoning
             .iter()
             .map(serde_json::to_string)
@@ -188,16 +194,17 @@ impl ProviderRoundStore for SqliteStorage {
                 )?;
             }
             tx.execute(
-                "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, emitted_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, emitted_text, reasoning_passages)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (turn_id, round) DO UPDATE SET text = excluded.text,
-                     recorded_at = excluded.recorded_at, emitted_text = excluded.emitted_text",
+                     recorded_at = excluded.recorded_at, emitted_text = excluded.emitted_text,
+                     reasoning_passages = excluded.reasoning_passages",
                 params![
                     turn_id.to_string(),
                     round,
                     text,
                     chrono::Utc::now().to_rfc3339(),
-                    emitted_text
+                    emitted_text, passages
                 ],
             )?;
             tx.commit()
@@ -237,7 +244,7 @@ impl ProviderRoundStore for SqliteStorage {
     ) -> Result<Vec<ProviderRoundText>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT round, text, emitted_text FROM provider_round_text
+                "SELECT round, text, emitted_text, reasoning_passages FROM provider_round_text
                  WHERE turn_id=?1 ORDER BY round ASC",
             )?;
             let rows = stmt.query_map(params![turn_id.to_string()], |row| {
@@ -245,6 +252,18 @@ impl ProviderRoundStore for SqliteStorage {
                     round: row.get(0)?,
                     text: row.get(1)?,
                     emitted_text: row.get(2)?,
+                    reasoning: row
+                        .get::<_, Option<String>>(3)?
+                        .map(|json| {
+                            serde_json::from_str(&json).map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    3,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })
+                        })
+                        .transpose()?,
                 })
             })?;
             rows.collect()

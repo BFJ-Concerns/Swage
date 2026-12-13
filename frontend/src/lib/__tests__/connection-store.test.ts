@@ -80,6 +80,26 @@ describe("initial state", () => {
 });
 
 describe("connectTo", () => {
+  it("follows arguments only while open and restores that choice on reconnect", () => {
+    const mock = createMockWsClient();
+    const store = createConnectionStore({ wsClientFactory: () => mock });
+    store.connectTo("conv");
+    mock.triggerStatus("connected");
+    expect(mock.sentEvents()).toEqual([]);
+    store.watchToolArguments!("conv", true);
+    store.watchToolArguments!("conv", true);
+    mock.triggerStatus("reconnecting");
+    mock.triggerStatus("connected");
+    store.watchToolArguments!("conv", false);
+    mock.triggerStatus("reconnecting");
+    mock.triggerStatus("connected");
+    expect(mock.sentEvents().map((text) => JSON.parse(text))).toEqual([
+      { type: "subscribe", channels: ["tool_arguments"] },
+      { type: "subscribe", channels: ["tool_arguments"] },
+      { type: "unsubscribe", channels: ["tool_arguments"] },
+    ]);
+  });
+
   it("delegates to the WebSocket client with the conversation ID", () => {
     const mock = createMockWsClient();
     const store = createConnectionStore({ wsClientFactory: () => mock });

@@ -41,7 +41,7 @@ running_turn_id?: string | null, } | { "type": "turn_replay_started", turn_id: s
 /**
  * Recognised channels from this request, in the order requested.
  */
-channels: Array<string>, } | { "type": "token", content: string, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
+channels: Array<string>, } | { "type": "token", content: string, } | { "type": "reasoning", content: string, } | { "type": "context_compaction", active: boolean, } | { "type": "tool_preparing", index: number, tool: string, } | { "type": "tool_arguments", index: number, content: string, replace: boolean, } | { "type": "tool_preparation_ended" } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
 /**
  * call_id of the enclosing tool if this is a sub-tool invocation.
  *

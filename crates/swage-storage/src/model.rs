@@ -3254,6 +3254,14 @@ pub struct ProviderRoundReasoning {
     pub reasoning: swage_core::NativeReasoning,
 }
 
+/// A readable passage from the model, positioned within the text emitted
+/// since the last recorded round. Replay data stays in the native record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningPassage {
+    pub after_bytes: usize,
+    pub text: String,
+}
+
 /// The text a provider round that kept reasoning or called tools settled its
 /// reply on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3265,6 +3273,8 @@ pub struct ProviderRoundText {
     /// turn's end; `None` when carried from a release that did not record
     /// delivery order.
     pub emitted_text: Option<String>,
+    /// None when the provider's native record is the only source.
+    pub reasoning: Option<Vec<ReasoningPassage>>,
 }
 
 /// A run's outcome and the journal changes that must become visible with it.

@@ -399,6 +399,8 @@ impl ApiUsage {
 /// `content_block_start` event — announces a new content block (text or tool_use).
 #[derive(Deserialize)]
 struct ContentBlockStartPayload {
+    #[serde(default)]
+    index: u32,
     content_block: ContentBlockInfo,
 }
 
@@ -886,6 +888,7 @@ struct ToolUseAccumulator {
 }
 
 struct PendingToolUse {
+    index: u32,
     call_id: String,
     name: String,
     input: Option<serde_json::Value>,
@@ -900,8 +903,7 @@ impl ToolUseAccumulator {
         }
     }
 
-    /// Process an SSE event. Returns `Some(ToolUse)` when a tool_use block
-    /// completes, `None` otherwise.
+    /// Announce the name at the start and the complete call at the end.
     fn process_event(&mut self, event: &SseEvent) -> Option<StreamChunk> {
         match event.event_type.as_deref() {
             Some("content_block_start") => {
@@ -925,10 +927,16 @@ impl ToolUseAccumulator {
                         });
                     };
                     self.pending = Some(PendingToolUse {
+                        index: payload.index,
                         call_id,
-                        name,
+                        name: name.clone(),
                         input: payload.content_block.input,
                         json: String::new(),
+                    });
+                    return Some(StreamChunk::ToolPreparing {
+                        index: payload.index,
+                        name: Some(name),
+                        arguments: String::new(),
                     });
                 }
                 None
@@ -950,6 +958,11 @@ impl ToolUseAccumulator {
                         && let Some(fragment) = payload.delta.partial_json
                     {
                         pending.json.push_str(&fragment);
+                        return Some(StreamChunk::ToolPreparing {
+                            index: pending.index,
+                            name: None,
+                            arguments: fragment,
+                        });
                     }
                 }
                 None
@@ -1125,12 +1138,15 @@ impl AnthropicProvider {
                         });
                     }
                 };
-                if payload.delta.block_type == "text_delta" {
-                    Some(StreamChunk::Delta {
+                match payload.delta.block_type.as_str() {
+                    "text_delta" => Some(StreamChunk::Delta {
                         content: payload.delta.text.unwrap_or_default(),
-                    })
-                } else {
-                    None
+                    }),
+                    "thinking_delta" => Some(StreamChunk::Reasoning {
+                        content: payload.delta.thinking.filter(|text| !text.is_empty())?,
+                        details: None,
+                    }),
+                    _ => None,
                 }
             }
             Some("error") => {
@@ -2436,7 +2452,11 @@ mod tests {
             }),
             "the usage the stream reported goes out as it arrives"
         );
-        let StreamChunk::ProviderResponseWitness(witness) = &chunks[1] else {
+        assert!(matches!(
+            &chunks[1],
+            StreamChunk::Reasoning { content, details: None } if content == "partial"
+        ));
+        let StreamChunk::ProviderResponseWitness(witness) = &chunks[2] else {
             panic!("the response witness precedes the failure: {chunks:?}");
         };
         assert_eq!(witness.http_status, 200);
@@ -2455,10 +2475,10 @@ mod tests {
             }]
         );
         assert!(matches!(
-            &chunks[2],
+            &chunks[3],
             StreamChunk::Error { message } if message.contains("connection lost")
         ));
-        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.len(), 4);
     }
 
     #[tokio::test]
@@ -3642,19 +3662,40 @@ mod tests {
             "content_block_start",
             r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01abc","name":"bash"}}"#,
         );
-        assert!(acc.process_event(&start).is_none());
+        assert_eq!(
+            acc.process_event(&start),
+            Some(StreamChunk::ToolPreparing {
+                index: 1,
+                name: Some("bash".into()),
+                arguments: String::new(),
+            })
+        );
 
         let delta1 = event(
             "content_block_delta",
             r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"com"}}"#,
         );
-        assert!(acc.process_event(&delta1).is_none());
+        assert!(matches!(
+            acc.process_event(&delta1),
+            Some(StreamChunk::ToolPreparing {
+                index: 1,
+                name: None,
+                ..
+            })
+        ));
 
         let delta2 = event(
             "content_block_delta",
             r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"mand\":\"ls\"}"}}"#,
         );
-        assert!(acc.process_event(&delta2).is_none());
+        assert!(matches!(
+            acc.process_event(&delta2),
+            Some(StreamChunk::ToolPreparing {
+                index: 1,
+                name: None,
+                ..
+            })
+        ));
 
         let stop = event(
             "content_block_stop",

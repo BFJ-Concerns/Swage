@@ -326,7 +326,9 @@ describe("ConversationChannel pending approval", () => {
     component = mountChannel(conversationStore, streamingStore);
 
     flushSync(() => streamingStore.startTurn("Write the file in the sandbox"));
-    expect(document.querySelector('article[aria-label="Assistant message"] .cursor')).not.toBeNull();
+    expect(document.querySelector('article[aria-label="Assistant message"] .preparation')?.textContent)
+      .toContain("Preparing reply");
+    expect(document.querySelector(".message.streaming .assistant-content")).toBeNull();
     flushSync(() => blockTurnOnApproval(streamingStore));
 
     const conversationId = conversationStore.activeConversation!.id;

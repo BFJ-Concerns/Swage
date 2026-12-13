@@ -197,7 +197,7 @@ pub(crate) async fn dispatch_client_message_on_view(
 ) {
     match serde_json::from_str::<ClientEvent>(text) {
         Ok(ClientEvent::Subscribe { channels }) => {
-            let _ = view_tx.send(crate::state::ViewFrame::Subscribe(channels));
+            state.subscribe_view(session_id, &view_tx, channels).await;
             return;
         }
         Ok(ClientEvent::Unsubscribe { channels }) => {

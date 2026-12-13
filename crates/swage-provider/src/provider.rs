@@ -22,7 +22,7 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         StreamChunk::Reasoning { .. } | StreamChunk::ToolUse { .. } => true,
         // Held back and never shown: an attempt that fails holding it is
         // tried again, and the wrapper lets the text go.
-        StreamChunk::HeldReplyText { .. } => false,
+        StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => false,
         // Kept for sending back, never shown, so it commits nothing.
         StreamChunk::NativeReasoning(_)
         | StreamChunk::Usage(_)
@@ -90,6 +90,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         // again, and its whitespace must not lead the next attempt's reply.
         StreamChunk::Delta { content } => !content.trim().is_empty(),
         StreamChunk::Reasoning { .. }
+        | StreamChunk::ToolPreparing { .. }
         | StreamChunk::ToolUse { .. }
         | StreamChunk::ProviderRetryStarted { .. }
         | StreamChunk::ProviderRetrySettled { .. }

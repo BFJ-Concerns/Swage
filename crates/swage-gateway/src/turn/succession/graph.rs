@@ -193,6 +193,9 @@ pub(in crate::turn) async fn apply_succession(
         succeed_over_threshold(site, elements, output, assembler),
     ))
     .await?;
+    if !output.report.compaction_applied.is_empty() {
+        visit.compacting(false).await;
+    }
     let served = crate::turn::succession_ran(&output.report.compaction_applied)
         .then(|| summariser_name.clone());
     let summary_failed = output.report.compaction_applied.iter().any(|record| {
@@ -259,6 +262,15 @@ pub(super) struct SummaryVisit {
 }
 
 impl SummaryVisit {
+    pub(super) async fn compacting(&self, active: bool) {
+        self.state
+            .send_to_session(
+                self.session_id,
+                &swage_protocol::client::websocket::ServerEvent::ContextCompaction { active },
+            )
+            .await;
+    }
+
     pub(super) async fn run(
         &self,
         request: CompletionRequest,

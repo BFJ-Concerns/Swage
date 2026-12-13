@@ -310,6 +310,14 @@ pub enum StreamChunk {
     ProviderRedirected { message: String },
     /// A completed provider response contained no usable model output.
     ProviderAnomaly { message: String },
+    /// The provider has named a call whose arguments are still arriving.
+    /// This is provisional progress. It cannot trigger execution or commit
+    /// an attempt that might have to be retried.
+    ToolPreparing {
+        index: u32,
+        name: Option<String>,
+        arguments: String,
+    },
     /// The model is invoking a tool. The turn processor uses this to trigger
     /// execution.
     ToolUse {
@@ -363,6 +371,7 @@ impl ReportedHeldText {
             | StreamChunk::ProviderCallStopped { .. }
             | StreamChunk::ProviderRedirected { .. }
             | StreamChunk::ProviderAnomaly { .. }
+            | StreamChunk::ToolPreparing { .. }
             | StreamChunk::ToolUse { .. } => {}
         }
     }

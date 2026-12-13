@@ -1,6 +1,6 @@
 <!--
-  A run of tool calls, folded into one line that says what was run, what is
-  running, and what went wrong. Opening it shows each call. The line is the
+  Reasoning and tool calls, folded into one line that says what was run, what is
+  running, and what went wrong. Opening it shows each entry. The line is the
   whole account while folded, so a failure is named on it.
 -->
 <script module lang="ts">
@@ -14,25 +14,34 @@
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
   import { displayedTool } from "../tool-call-outcome";
   import { durationWords, summariseToolRun, timesWords, toolRunWords } from "../tool-call-summary";
-  import type { ToolCallView } from "../types";
+  import { callsOf, type RunEntry } from "../message-parts";
+  import ReasoningPassage from "./ReasoningPassage.svelte";
 
   interface Props {
-    calls: ToolCallView[];
+    entries: RunEntry[];
+    /** The last entry is still receiving reasoning. */
+    thinking?: boolean;
     /** The calls belong to the running reply: one without a status is still running. */
     live?: boolean;
     /** The calls are drawn from the turn's own frames, ahead of the record. */
     awaitsRecord?: boolean;
   }
 
-  let { calls, live = false, awaitsRecord = false }: Props = $props();
+  let { entries, thinking = false, live = false, awaitsRecord = false }: Props = $props();
+
+  const calls = $derived(callsOf(entries));
+  const hasReasoning = $derived(entries.length > calls.length);
+  const reasoningLabel = $derived(thinking ? "Thinking…" : "Reasoning");
 
   const openGroups = getContext<Map<string, boolean> | undefined>(TOOL_GROUP_OPEN_CONTEXT);
-  const key = $derived(calls[0]?.call_id ?? "");
-  let open = $state(openGroups?.get(untrack(() => calls[0]?.call_id) ?? "") ?? false);
+  const key = $derived(calls[0]?.call_id);
+  // Active reasoning opens automatically until the reader chooses otherwise.
+  let choice = $state(untrack(() => key ? openGroups?.get(key) : undefined));
+  const open = $derived(choice ?? thinking);
 
   function toggle(): void {
-    open = !open;
-    openGroups?.set(key, open);
+    choice = !open;
+    if (key) openGroups?.set(key, choice);
   }
 
   const summary = $derived(summariseToolRun(calls, live));
@@ -42,12 +51,16 @@
   const named = $derived(summary.ran.slice(0, NAMED_TOOLS));
   const unnamed = $derived(summary.ran.length - named.length);
   const problemTools = $derived([...new Set(summary.problems)]);
-  const panelId = $derived(`tool-run-${key}`);
+  const panelId = $props.id();
+  const label = $derived(calls.length === 0
+    ? reasoningLabel
+    : `Tool calls. ${toolRunWords(summary)}. ${open ? "Hide" : "Show"} the calls${hasReasoning ? " and reasoning" : ""}`);
 
   // The running call's time so far, counted here while it runs.
+  const runningId = $derived(summary.running?.call_id);
   let elapsedSeconds = $state(0);
   $effect(() => {
-    if (!summary.running) return;
+    if (runningId === undefined) return;
     elapsedSeconds = 0;
     const timer = setInterval(() => { elapsedSeconds += 1; }, 1_000);
     return () => clearInterval(timer);
@@ -60,11 +73,20 @@
     class="run-line reactive"
     aria-expanded={open}
     aria-controls={panelId}
-    aria-label={`Tool calls. ${toolRunWords(summary)}. ${open ? "Hide" : "Show"} the calls`}
+    aria-label={label}
     onclick={toggle}
   >
     <span class="station" aria-hidden="true"></span>
     <span class="run-words">
+      {#if summary.running}
+        <span class="running">
+          Running <span class="tool">{displayedTool(summary.running)}</span>
+          {#if summary.running.summary && !summary.running.admitted_as}<span class="headline">{summary.running.summary}</span>{/if}
+        </span>
+      {/if}
+      {#if hasReasoning}
+        <span class:thinking>{reasoningLabel}</span>
+      {/if}
       {#if summary.ran.length > 0}
         <span class="ran">
           Ran
@@ -73,12 +95,6 @@
           {/each}
           {#if unnamed > 0}and {unnamed} more {unnamed === 1 ? "tool" : "tools"}{/if}
           {#if summary.settled === 1 && !summary.running && calls[0].summary && !calls[0].admitted_as}<span class="headline">{calls[0].summary}</span>{/if}
-        </span>
-      {/if}
-      {#if summary.running}
-        <span class="running">
-          {summary.ran.length > 0 ? "· running" : "Running"} <span class="tool">{displayedTool(summary.running)}</span>
-          {#if summary.running.summary && !summary.running.admitted_as}<span class="headline">{summary.running.summary}</span>{/if}
         </span>
       {/if}
       {#if problemTools.length > 0}
@@ -98,8 +114,15 @@
   </button>
   {#if open}
     <div class="run-calls" id={panelId}>
-      {#each calls as toolCall, index (`${index}:${toolCall.call_id}`)}
-        <ToolCallDisplay {toolCall} isLive={live && toolCall.status == null} {awaitsRecord} stateKey={`${index}:${toolCall.call_id}`} />
+      {#each entries as entry, index (index)}
+        {#if entry.type === "reasoning"}
+          <ReasoningPassage text={entry.text} active={thinking && index === entries.length - 1} nested={calls.length > 0} />
+        {:else}
+          {@const toolCall = entry.call}
+          {#key toolCall.call_id}
+            <ToolCallDisplay {toolCall} isLive={live && toolCall.status == null} {awaitsRecord} stateKey={`${index}:${toolCall.call_id}`} />
+          {/key}
+        {/if}
       {/each}
     </div>
   {/if}
@@ -183,6 +206,10 @@
     color: var(--ink-mute);
     font-family: var(--font-mono);
     font-size: 0.92em;
+  }
+
+  .thinking {
+    color: var(--accent-text);
   }
 
   .problems {

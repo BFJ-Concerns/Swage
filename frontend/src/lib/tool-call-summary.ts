@@ -22,18 +22,23 @@ export interface ToolRunSummary {
   durationMs: number | null;
 }
 
+/** The innermost active call, including a tool invoked by another tool. */
+export function runningTool(calls: readonly ToolCallView[]): ToolCallView | null {
+  const active = calls.findLast((call) => call.status == null);
+  return active?.sub_calls?.length ? runningTool(active.sub_calls) ?? active : active ?? null;
+}
+
 export function summariseToolRun(calls: readonly ToolCallView[], live: boolean): ToolRunSummary {
   const ran = new Map<string, number>();
   const problems: string[] = [];
-  let running: ToolCallView | null = null;
+  const running = live ? runningTool(calls) : null;
   let settled = 0;
   let durationMs: number | null = null;
   for (const call of calls) {
     const tool = displayedTool(call);
     if (call.status == null) {
       // A recorded call with no status never settled; only a live one is running.
-      if (live) running = call;
-      else problems.push(tool);
+      if (!live) problems.push(tool);
       continue;
     }
     settled += 1;
@@ -61,7 +66,7 @@ export function toolRunWords(summary: ToolRunSummary): string {
   if (summary.ran.length > 0) {
     parts.push(`Ran ${summary.ran.map(({ tool, count }) => `${tool} ${timesWords(count)}`).join(", ")}`);
   }
-  if (summary.running) parts.push(`running ${displayedTool(summary.running)}`);
+  if (summary.running) parts.unshift(`Running ${displayedTool(summary.running)}`);
   if (summary.problems.length > 0) {
     parts.push(`${summary.problems.length} went wrong: ${[...new Set(summary.problems)].join(", ")}`);
   }

@@ -26,6 +26,20 @@ start without either.
 See [Sandboxing and approvals](../README.md#sandboxing-and-approvals) if
 sandbox setup fails or you need to change the default approval rules.
 
+While Swage prepares a reply, the conversation shows the elapsed time
+and says when Swage is summarising its history. If the provider sends
+readable reasoning, **Thinking…** opens as it arrives. When the answer
+starts or a tool runs, the section folds. Open the tool results and select
+a **Reasoning** entry to read it again. Where there are no calls, open
+**Reasoning** directly. Saved conversations keep these entries too.
+Some providers send only a summary or no readable reasoning at all.
+
+When the provider names a tool before it finishes writing the arguments,
+open **Preparing** to see the arguments so far and follow them as they
+arrive. Close it to stop receiving fragments. **Running** names the
+active tool and shows its elapsed time even with the results folded.
+**Ran** lists completed calls. Open the row for arguments and results.
+
 ## Find earlier sessions
 
 **Sessions**, at the top of the bar on the left, lists every session

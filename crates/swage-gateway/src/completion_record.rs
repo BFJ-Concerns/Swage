@@ -244,7 +244,7 @@ impl CompletionAccount {
         match chunk {
             StreamChunk::Delta { content } => self.content.push_str(content),
             // Followed above, and counted only if the stream is cut short.
-            StreamChunk::HeldReplyText { .. } => {}
+            StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => {}
             StreamChunk::Reasoning { content, .. } => self.reasoning.push_str(content),
             StreamChunk::Usage(usage) => {
                 *self.input_tokens.get_or_insert(0) += usage.input_tokens;
