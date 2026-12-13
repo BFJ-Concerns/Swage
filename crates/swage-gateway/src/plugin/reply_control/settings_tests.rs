@@ -387,6 +387,13 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         [provides.settings_sections.fields.markdown]
         label = "Markdown"
         default = false
+        [[provides.settings_sections]]
+        name = "writing"
+        label = "Writing"
+        [provides.settings_sections.fields.writer]
+        label = "Writer model"
+        default = ""
+        selector = "completion_model"
     "#,
     )
     .unwrap();
@@ -411,6 +418,14 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     let listing = dispatch(json!({"action":"list"})).await.unwrap().result;
     assert_eq!(listing["keys"]["model"], json!(["base", "fast-route"]));
     assert_eq!(listing["plugins"][0]["sections"][0]["varies_by"], "model");
+    assert_eq!(
+        listing["plugins"][0]["sections"][1]["selectors"]["writer"],
+        "completion_model"
+    );
+    assert_eq!(
+        listing["keys"]["completion_model"],
+        json!(["base", "fast-route"])
+    );
     assert_eq!(
         request("GET", addressed, Value::Null).await,
         (
@@ -551,6 +566,17 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     };
     // A model switched off keeps its overrides, served again once it is
     // switched back on.
+    let writing = "editor/settings/writing";
+    let writer = |key: &str| section(1, json!({"writer": key}));
+    for key in ["", "base", "fast-route"] {
+        assert_eq!(request("PUT", writing, writer(key)).await.0, StatusCode::OK);
+    }
+    for key in ["fast", "fast-route-upstream", "unknown"] {
+        assert_eq!(
+            request("PUT", writing, writer(key)).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
     let stored = fixture.storage.list_plugin_settings().await.unwrap();
     for offered in [false, true] {
         change_settings(
@@ -564,6 +590,16 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         )
         .await
         .unwrap();
+        assert_eq!(
+            request("GET", writing, Value::Null).await.1,
+            writer("fast-route")
+        );
+        if !offered {
+            assert_eq!(
+                request("PUT", writing, writer("fast-route")).await.0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
         // As the gateway prunes at start-up, over whatever the catalogue holds.
         state
             .plugins
@@ -603,7 +639,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     );
     assert_eq!(
         fixture.storage.list_plugin_settings().await.unwrap().len(),
-        3
+        4
     );
     assert!(
         fixture

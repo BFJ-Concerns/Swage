@@ -22,9 +22,15 @@
   interface Props {
     topicId: string | null;
     models?: SettingsResponse["models"];
+    providers?: SettingsResponse["providers"];
   }
 
-  let { topicId, models = {} }: Props = $props();
+  let { topicId, models = {}, providers = {} }: Props = $props();
+  const completionModels = $derived(Object.keys(models).filter((key) => {
+    const model = models[key];
+    const provider = providers[model.provider_id];
+    return model.offered !== false && provider && provider.protocol !== "codex";
+  }).sort());
   let plugins = $state<PluginSummary[]>([]);
   let selectedName = $state("");
   let loading = $state(false);
@@ -302,9 +308,9 @@
           {/if}
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
             {#if section.varies_by === "model"}
-              <ScopedPluginSettings plugin={selected.name} {section} keys={Object.keys(models).sort()} />
+              <ScopedPluginSettings plugin={selected.name} {section} {completionModels} keys={Object.keys(models).sort()} />
             {:else}
-              <PluginSettingsSectionForm plugin={selected.name} {section} />
+              <PluginSettingsSectionForm plugin={selected.name} {section} {completionModels} />
             {/if}
           {/each}
 

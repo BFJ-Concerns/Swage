@@ -6,9 +6,10 @@
     plugin: string;
     section: PluginSettingsSection;
     keys: string[];
+    completionModels: string[];
   }
 
-  let { plugin, section, keys }: Props = $props();
+  let { plugin, section, keys, completionModels }: Props = $props();
   // Counts saves of the default, so each catalogue key re-reads the values
   // the gateway now resolves for it.
   let defaultSaves = $state(0);
@@ -16,9 +17,9 @@
 
 <fieldset>
   <legend>{section.label}</legend>
-  <PluginSettingsSectionForm {plugin} {section} heading="Default" onsave={() => defaultSaves += 1} />
+  <PluginSettingsSectionForm {plugin} {section} {completionModels} heading="Default" onsave={() => defaultSaves += 1} />
   {#each keys as key (key)}
-    <PluginSettingsSectionForm {plugin} {section} catalogueKey={key} heading={key} refresh={defaultSaves} />
+    <PluginSettingsSectionForm {plugin} {section} {completionModels} catalogueKey={key} heading={key} refresh={defaultSaves} />
   {/each}
 </fieldset>
 

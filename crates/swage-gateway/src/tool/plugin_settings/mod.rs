@@ -106,6 +106,7 @@ impl super::Tool for PluginSettingsTool {
 }
 
 async fn list_sections(state: &AppState) -> Result<Value, ToolError> {
+    let mut needs_completion_models = false;
     let plugins: Vec<_> = state
         .plugins
         .list()
@@ -119,13 +120,20 @@ async fn list_sections(state: &AppState) -> Result<Value, ToolError> {
                 .settings_sections
                 .into_iter()
                 .map(|section| {
-                    let fields: BTreeMap<_, _> = section
-                        .fields
-                        .into_iter()
-                        .map(|(name, field)| (name, field.label))
-                        .collect();
+                    let mut fields = BTreeMap::new();
+                    let mut selectors = serde_json::Map::new();
+                    for (name, field) in section.fields {
+                        if let Some(selector) = field.selector {
+                            selectors.insert(name.clone(), json!(selector));
+                        }
+                        fields.insert(name, field.label);
+                    }
                     let mut entry =
                         json!({ "name": section.name, "label": section.label, "fields": fields });
+                    if !selectors.is_empty() {
+                        entry["selectors"] = Value::Object(selectors);
+                        needs_completion_models = true;
+                    }
                     if let Some(dimension) = section.varies_by {
                         entry["varies_by"] = json!(dimension);
                     }
@@ -135,9 +143,15 @@ async fn list_sections(state: &AppState) -> Result<Value, ToolError> {
             json!({ "name": plugin.name, "sections": sections })
         })
         .collect();
-    let mut models: Vec<_> = state.active_config().models.entries.into_keys().collect();
+    let config = state.active_config();
+    let mut models: Vec<_> = config.models.entries.keys().collect();
     models.sort();
-    Ok(json!({ "plugins": plugins, "keys": { "model": models } }))
+    let mut keys = json!({ "model": models });
+    if needs_completion_models {
+        models.retain(|key| settings::is_completion_model(&config, key));
+        keys["completion_model"] = json!(models);
+    }
+    Ok(json!({ "plugins": plugins, "keys": keys }))
 }
 
 fn invalid(message: String) -> ToolError {

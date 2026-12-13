@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use swage_config::ModelCatalogConfig;
+use swage_config::{ModelCatalogConfig, Protocol, ResolvedConfig};
 use swage_core::StorageError;
 use swage_protocol::client::plugin::{
-    PluginSettingValue, PluginSettingsDimension, PluginSettingsEdit, PluginSettingsSection,
-    PluginSettingsSectionValues, SavePluginSettingsSection,
+    PluginSettingSelector, PluginSettingValue, PluginSettingsDimension, PluginSettingsEdit,
+    PluginSettingsSection, PluginSettingsSectionValues, SavePluginSettingsSection,
 };
 use swage_storage::{PluginSettingsRecord, model::plugin_settings_audit_state};
 
@@ -41,10 +41,9 @@ pub async fn save(
     caller: ConfigChangeCaller<'_>,
 ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
     let _config = state.config_updates.lock().await;
-    let catalogue = key.map(|_| state.active_config().models);
     state
         .plugins
-        .save_settings_section(name, section, key.zip(catalogue.as_ref()), request, caller)
+        .save_settings_section(name, section, key, &state.active_config(), request, caller)
         .await
 }
 
@@ -112,6 +111,38 @@ fn target<'a>(
         )));
     }
     Ok(Some((dimension, key)))
+}
+
+/// A saved choice can outlive its model. Keep it readable so the owner
+/// can see what was chosen, but check new saves against the live catalogue.
+fn validate_settings(
+    section: &PluginSettingsSection,
+    values: &BTreeMap<String, PluginSettingValue>,
+    config: &ResolvedConfig,
+) -> Result<(), String> {
+    section.validate_values(values)?;
+    for (name, field) in &section.fields {
+        if let (Some(PluginSettingSelector::CompletionModel), PluginSettingValue::Text(key)) =
+            (field.selector, &values[name])
+            && !key.is_empty()
+            && !is_completion_model(config, key)
+        {
+            return Err(format!(
+                "Model '{key}' is unavailable for {}. Choose an offered completion model or the conversation model.",
+                field.label
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_completion_model(config: &ResolvedConfig, key: &str) -> bool {
+    config
+        .models
+        .entries
+        .get(key)
+        .and_then(|model| config.providers.entries.get(&model.provider_id))
+        .is_some_and(|provider| provider.protocol != Protocol::Codex)
 }
 
 fn read_values(
@@ -192,7 +223,8 @@ impl PluginService {
         &self,
         name: &str,
         section_name: &str,
-        selection: Selection<'_>,
+        key: Option<&str>,
+        config: &ResolvedConfig,
         request: SavePluginSettingsSection,
         caller: ConfigChangeCaller<'_>,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
@@ -214,7 +246,7 @@ impl PluginService {
                 )));
             }
             let declared = section(active, section_name)?;
-            let target = target(declared, selection)?;
+            let target = target(declared, key.map(|key| (key, &config.models)))?;
             let current = read_values(plugin, active, declared, target);
             let prior_origin = match current.overridden {
                 Some(true) => "override",
@@ -223,9 +255,7 @@ impl PluginService {
                 None => "defaults",
             };
             let (effective, origin) = if let Some(values) = &values {
-                declared
-                    .validate_values(values)
-                    .map_err(PluginServiceError::Refused)?;
+                validate_settings(declared, values, config).map_err(PluginServiceError::Refused)?;
                 (
                     values.clone(),
                     if target.is_some() {

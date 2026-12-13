@@ -1336,7 +1336,7 @@
           "type": "integer"
         }
       ],
-      "description": "The default determines the field's editor and the type accepted on save."
+      "description": "The default determines the type accepted on save."
     },
     "PluginTurnReply": {
       "additionalProperties": false,
