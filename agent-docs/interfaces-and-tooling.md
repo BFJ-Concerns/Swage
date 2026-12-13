@@ -2882,7 +2882,13 @@ whether or not a connection was yet open, is recorded as interrupted. A
 person's Stop withdraws the turn's provider calls before it records its
 questions (`OwnedTurn::provider_withdrawal`, handed to the agent as
 `TurnRequest::provider_withdrawal`), and a withdrawn round reads nothing
-more and waits for the turn's cancellation. The
+more and waits for the turn's cancellation. The same withdrawal reaches
+the turn's plugin steps' and hooks' `swage.complete` calls
+(`InvocationLifetime::model_effect`), recorded as interrupted and returned to
+the plugin only once the turn's cancellation is signalled, and the turn's
+context preparation: succession's readers, synthesis and summary, shadow
+summaries and runtime compaction, whose completed reader reports are kept.
+A `turn_end` hook's calls are not withdrawn. The
 inspector shows a rewritten request as it left.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with

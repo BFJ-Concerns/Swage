@@ -2528,7 +2528,10 @@ read. Nothing else read there changes the outcome: a
 body that breaks off or stays open after the final event leaves the reply
 as the provider gave it, and it is not sent again. A wrapper with no
 `reply` handler leaves the adapter to finish reading as it would with no
-wrapper. A handler that throws, is stopped at a limit or answers something
+wrapper: an OpenAI Chat Completions, OpenRouter or Google reply is read on
+after its final event for up to ten seconds, for the usage and late
+reasoning that can follow it, while an OpenAI Responses or Anthropic reply
+settles at its final event. A handler that throws, is stopped at a limit or answers something
 that is not a decision stops the call with a reason that names the wrapper
 and keeps the script's own error for the gateway's log. A wrapper placed
 as one of several variants at a location is named by that location alone,
@@ -3098,7 +3101,11 @@ a unique alias. Swage sends the entry's upstream model ID using its
 provider's endpoint and credential. An unrecognised or ambiguous name is
 refused with a reason before any request is sent. Codex App Server entries
 serve turns and cannot serve `swage.complete`. The `plugin_completion` audit
-event records the resolved `model_key` and `provider_id`.
+event records the resolved `model_key` and `provider_id`. When the person
+stops a turn, a call a step or hook serving that turn has in flight is
+withdrawn at once, so no request leaves after the Stop is accepted, and it
+is recorded as interrupted. Calls a `turn_end` hook makes after the turn
+has stopped go ahead.
 
 The reply contains `{ content, model, input_tokens, output_tokens, cost,
 finish_reason, provider_stop_reason? }`. The reply's `model` is the
