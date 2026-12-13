@@ -1699,6 +1699,13 @@ newlines. The gateway checks the thread, failed state and submission
 before linking attempts. A mismatch or an absent ID makes an ordinary
 send, even when the text repeats. A queued retry runs in its own turn.
 
+A `send_message` refused before it has a turn — for example because the
+conversation's model is switched off — neither starts a turn nor joins the
+queue, and nothing of it is recorded. The gateway answers that socket with
+`message_refused` (`client_id` as the frame carried it, `code`
+`request_failed`, `message` saying why); a running turn carries on. Give
+the message's text and attachments back to the composer.
+
 Wait for `attached` before submitting over HTTP.
 
 Keep reading the socket and send `POST /api/turns` with
