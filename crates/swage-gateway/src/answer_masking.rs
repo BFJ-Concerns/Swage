@@ -104,6 +104,9 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
                 mask_record_text(text, secrets);
                 text_part_count += 1;
             }
+            MessagePart::Reasoning { text } => {
+                mask_record_text(text, secrets);
+            }
             MessagePart::ToolCall { call } => {
                 mask_record_text(&mut call.tool, secrets);
                 mask_optional_text(&mut call.summary, secrets);
@@ -126,7 +129,7 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
         if mask_record_text(&mut joined, secrets) {
             message
                 .parts
-                .retain(|part| matches!(part, MessagePart::ToolCall { .. }));
+                .retain(|part| !matches!(part, MessagePart::Text { .. }));
             if !joined.is_empty() {
                 message.parts.push(MessagePart::Text { text: joined });
             }

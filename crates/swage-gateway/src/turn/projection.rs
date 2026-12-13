@@ -161,8 +161,60 @@ pub(super) async fn project_agent_events(
 
     // The loop runs until the agent drops its sender (channel closes) or
     // the agent task completes.
+    let mut arguments_by_call = std::collections::HashMap::new();
+    let mut preview_bytes_left = crate::state::DEFAULT_MAX_REPLAY_TOOL_BYTES;
     while let Some(event) = event_rx.recv().await {
+        // A discarded attempt must never leave a call showing as in progress.
+        if !arguments_by_call.is_empty()
+            && (matches!(
+                &event,
+                AgentEvent::ProviderRoundSettled { .. } | AgentEvent::ProviderRetryStarted { .. }
+            ) || matches!(&event, AgentEvent::ProviderAttempt { record, .. } if record.ended_at_ms.is_some()))
+        {
+            let _ = ws_tx.send(ServerEvent::ToolPreparationEnded);
+            arguments_by_call.clear();
+            preview_bytes_left = crate::state::DEFAULT_MAX_REPLAY_TOOL_BYTES;
+        }
         match event {
+            AgentEvent::ToolPreparing {
+                index,
+                name,
+                arguments,
+            } => {
+                activity_tracker.record_activity();
+                if let Some(tool) = name {
+                    let progress = ServerEvent::ToolPreparing { index, tool };
+                    if subscription.lock().await.should_deliver(&progress) {
+                        arguments_by_call
+                            .insert(index, swage_core::secret_masking::StreamMasking::default());
+                        let _ = ws_tx.send(progress);
+                    }
+                }
+                // Interleaved calls each hold their own possible secret suffix.
+                // Drop any tail at settlement. The complete, structured arguments
+                // travel with the execution event only if the tool actually runs.
+                if preview_bytes_left > 0
+                    && !arguments.is_empty()
+                    && let Some(mask) = arguments_by_call.get_mut(&index)
+                {
+                    let values = state.storage.registered_secret_values().current();
+                    let content = mask.push(&arguments, &values);
+                    let content = if content.len() > preview_bytes_left {
+                        preview_bytes_left = 0;
+                        "… [Preview truncated]".to_owned()
+                    } else {
+                        preview_bytes_left -= content.len();
+                        content
+                    };
+                    if !content.is_empty() {
+                        let _ = ws_tx.send(ServerEvent::ToolArguments {
+                            index,
+                            content,
+                            replace: false,
+                        });
+                    }
+                }
+            }
             AgentEvent::TurnStarted {
                 turn_id: started_id,
             } => {
@@ -251,6 +303,10 @@ pub(super) async fn project_agent_events(
                         ));
                     }
                 }
+            }
+            AgentEvent::Reasoning { content } => {
+                activity_tracker.record_activity();
+                let _ = ws_tx.send(ServerEvent::Reasoning { content });
             }
             AgentEvent::Token { content } => {
                 activity_tracker.record_activity();

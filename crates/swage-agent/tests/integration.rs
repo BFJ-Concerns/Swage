@@ -3778,6 +3778,162 @@ async fn stream_masker_held_suffix_and_redacted_round_record_exact_emitted_text(
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_reasoning_is_persisted_when_a_round_is_stopped() {
+    use swage_storage::ProviderRoundStore;
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(HeldOpenProvider {
+            chunks: vec![
+                StreamChunk::Reasoning {
+                    content: "First thought.".into(),
+                    details: None,
+                },
+                StreamChunk::Delta {
+                    content: "Partial ".into(),
+                },
+                StreamChunk::Reasoning {
+                    content: "Second thought.".into(),
+                    details: None,
+                },
+                StreamChunk::NativeReasoning(swage_core::NativeReasoning {
+                    format: swage_core::NativeReasoningFormat::AnthropicMessages,
+                    provider: "house".into(),
+                    model: "reasoning-model".into(),
+                    item: json!({"type": "thinking", "thinking": "Incomplete."}),
+                }),
+            ],
+        }))
+        .storage(storage.clone())
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Think", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let running =
+        tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    let turn_id = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut turn_id = None;
+        let mut reasoning_seen = 0;
+        while reasoning_seen < 2 {
+            match event_rx.recv().await.expect("the turn reports progress") {
+                AgentEvent::TurnStarted { turn_id: id } => turn_id = Some(id),
+                AgentEvent::Reasoning { .. } => reasoning_seen += 1,
+                _ => {}
+            }
+        }
+        turn_id.expect("turn started")
+    })
+    .await
+    .expect("both reasoning passages arrived");
+    cancel.cancel();
+
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("the stopped turn settles")
+        .unwrap()
+        .expect_err("Stop ends the turn");
+    assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+
+    let kept = storage
+        .list_provider_round_text(turn_id)
+        .await
+        .expect("recorded round text");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].emitted_text.as_deref(), Some("Partial "));
+    assert_eq!(
+        kept[0].reasoning.as_deref(),
+        Some(
+            [
+                swage_storage::model::ReasoningPassage {
+                    after_bytes: 0,
+                    text: "First thought.".into(),
+                },
+                swage_storage::model::ReasoningPassage {
+                    after_bytes: "Partial ".len(),
+                    text: "Second thought.".into(),
+                },
+            ]
+            .as_slice()
+        )
+    );
+    assert!(
+        storage
+            .list_provider_round_reasoning(turn_id)
+            .await
+            .expect("recorded native reasoning")
+            .is_empty(),
+        "an interrupted round omits native replay reasoning"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_reasoning_is_persisted_when_a_provider_stream_errors() {
+    use swage_storage::ProviderRoundStore;
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(StreamingProvider::new(vec![vec![
+            StreamChunk::Reasoning {
+                content: "Checking.".into(),
+                details: None,
+            },
+            StreamChunk::Delta {
+                content: "Halfway.".into(),
+            },
+            StreamChunk::Error {
+                message: "stream dropped".into(),
+            },
+        ]])))
+        .storage(storage.clone())
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Think", None);
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let error = agent
+        .process_turn_streaming(request, event_tx)
+        .await
+        .expect_err("provider error ends the turn");
+    assert!(matches!(error, AgentError::ProviderFailed(_)), "{error:?}");
+
+    let mut turn_id = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentEvent::TurnStarted { turn_id: id } = event {
+            turn_id = Some(id);
+        }
+    }
+    let turn_id = turn_id.expect("turn started");
+
+    let kept = storage
+        .list_provider_round_text(turn_id)
+        .await
+        .expect("recorded round text");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].emitted_text.as_deref(), Some("Halfway."));
+    assert_eq!(
+        kept[0].reasoning.as_deref(),
+        Some(
+            [swage_storage::model::ReasoningPassage {
+                after_bytes: 0,
+                text: "Checking.".into(),
+            }]
+            .as_slice()
+        )
+    );
+    assert!(
+        storage
+            .list_provider_round_reasoning(turn_id)
+            .await
+            .expect("recorded native reasoning")
+            .is_empty(),
+        "a failed round omits native replay reasoning"
+    );
+}
+
 /// Saves a screenshot each call among the tool output and names it in its
 /// result's `images` as the host records a saved copy: by absolute path,
 /// with its kind and size.

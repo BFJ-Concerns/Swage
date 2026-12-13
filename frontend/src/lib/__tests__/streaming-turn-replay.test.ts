@@ -28,7 +28,7 @@ function openStore() {
 
 /** The parts as a reader would list them: passages, and calls by id and status. */
 function listed(parts: readonly MessagePart[]): string[] {
-  return parts.map((part) => part.type === "text" ? part.text : `${part.call.call_id}:${part.call.status ?? "running"}`);
+  return parts.map((part) => part.type !== "tool_call" ? part.text : `${part.call.call_id}:${part.call.status ?? "running"}`);
 }
 
 const attached = (running_turn_id?: string): ServerEvent => ({
@@ -43,6 +43,54 @@ const toolEnd = (call_id: string): ServerEvent => ({
 });
 
 describe("a running turn's output", () => {
+  it("replays provisional tool progress without recording a call or leaking it into another turn", () => {
+    const { send, stream, messages } = openStore();
+    const preparing = (index: number, tool: string): ServerEvent => ({ type: "tool_preparing", index, tool });
+    const fragment = (index: number, content: string, replace = false): ServerEvent =>
+      ({ type: "tool_arguments", index, content, replace });
+    send(attached(), started("one"), preparing(0, "file_list"));
+    expect(stream().preparingTools?.[0].tool).toBe("file_list");
+    expect(stream().activeToolCalls).toEqual([]);
+    send(attached("one"), { type: "turn_replay_started", turn_id: "one" },
+      started("one"), preparing(1, "file_read"), fragment(1, '{"path":', true));
+    expect(stream().preparingTools?.[0].tool).toBe("file_list");
+    send({ type: "turn_replay_ended", turn_id: "one" });
+    expect(stream().preparingTools?.[0].tool).toBe("file_read");
+    send(preparing(2, "file_list"), fragment(1, '"a'), fragment(2, "{"),
+      fragment(1, '{"path":"abc', true), fragment(2, '"path"'), fragment(1, '"}'));
+    expect(stream().preparingTools).toEqual([
+      { index: 1, tool: "file_read", arguments: '{"path":"abc"}' },
+      { index: 2, tool: "file_list", arguments: '{"path"' },
+    ]);
+    send({ type: "tool_preparation_ended" }, fragment(1, "late"), toolStart("a"));
+    expect(stream().preparingTools).toEqual([]);
+    expect(listed(stream().parts)).toEqual(["a:running"]);
+    send(toolEnd("a"), preparing(0, "file_write"),
+      { type: "cancelled", turn_id: "one" }, started("two"));
+    expect(stream().preparingTools).toEqual([]);
+    expect(JSON.stringify(messages)).not.toContain("file_write");
+  });
+
+  it("keeps reasoning out of the answer through replay, more output and settlement", () => {
+    const { send, stream, messages } = openStore();
+    send(attached(), started("turn-1"), { type: "context_compaction", active: true });
+    expect(stream().compacting).toBe(true);
+    send({ type: "context_compaction", active: false }, { type: "reasoning", content: "Check" });
+    expect(stream().compacting).toBe(false);
+    expect(stream().parts).toEqual([{ type: "reasoning", text: "Check" }]);
+    expect(stream().streamedContent).toBe("");
+    send(attached("turn-1"), { type: "turn_replay_started", turn_id: "turn-1" },
+      started("turn-1"), { type: "reasoning", content: "Checking" },
+      { type: "turn_replay_ended", turn_id: "turn-1" },
+      { type: "reasoning", content: " again." }, token("Yes."));
+    expect(stream().streamedContent).toBe("Yes.");
+    send({ type: "turn_complete", turn_id: "turn-1" });
+    expect(messages[0]).toMatchObject({
+      content: "Yes.",
+      parts: [{ type: "reasoning", text: "Checking again." }, { type: "text", text: "Yes." }],
+    });
+  });
+
   it("is held in the order its frames arrived", () => {
     const { send, stream } = openStore();
 

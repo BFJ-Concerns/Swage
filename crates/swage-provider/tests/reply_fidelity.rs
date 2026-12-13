@@ -707,6 +707,11 @@ async fn chat_completions_preserves_the_filter_that_cuts_off_tool_arguments() {
     assert_eq!(
         chunks,
         [
+            StreamChunk::ToolPreparing {
+                index: 0,
+                name: Some("write_file".into()),
+                arguments: r#"{"path":"#.into(),
+            },
             StreamChunk::Usage(TokenUsage {
                 input_tokens: 75,
                 output_tokens: 30,

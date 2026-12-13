@@ -317,8 +317,7 @@ pub struct ToolCallView {
     pub summary: Option<String>,
 }
 
-/// One piece of a message as it is drawn: a passage of its text, or a tool
-/// call it carries.
+/// One piece of a message as it is drawn, in arrival order.
 ///
 /// A message's parts are in the order they happened, which is the order a
 /// view saw them arrive while the turn ran ([`super::websocket`]): a
@@ -343,6 +342,8 @@ pub struct ToolCallView {
 pub enum MessagePart {
     /// A passage of the message's text.
     Text { text: String },
+    /// Readable reasoning supplied by the provider. Never part of `content`.
+    Reasoning { text: String },
     /// A tool call the message carries.
     ToolCall { call: Box<ToolCallView> },
 }
@@ -464,7 +465,7 @@ impl MessageView {
     pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCallView> {
         self.parts.iter().filter_map(|part| match part {
             MessagePart::ToolCall { call } => Some(call.as_ref()),
-            MessagePart::Text { .. } => None,
+            MessagePart::Text { .. } | MessagePart::Reasoning { .. } => None,
         })
     }
 }
@@ -627,7 +628,7 @@ mod tests {
             .iter()
             .filter_map(|part| match part {
                 MessagePart::Text { text } => Some(text.as_str()),
-                MessagePart::ToolCall { .. } => None,
+                MessagePart::ToolCall { .. } | MessagePart::Reasoning { .. } => None,
             })
             .collect();
         assert_eq!(text, message.content, "the text parts are the content");

@@ -10,14 +10,16 @@
 
 import type { ServerEvent, ToolCallView } from "./types";
 
-export type MessagePart =
-  | { type: "text"; text: string }
-  | { type: "tool_call"; call: ToolCallView };
+import type { MessagePart as WirePart } from "./protocol/MessagePart";
 
-/** What a view draws for a run of parts: a passage, or consecutive calls. */
+type Passage = Exclude<WirePart, { type: "tool_call" }>;
+export type MessagePart = Passage | { type: "tool_call"; call: ToolCallView };
+
+/** Calls and reasoning share a fold, with an entry for each in arrival order. */
+export type RunEntry = Exclude<MessagePart, { type: "text" }>;
 export type DrawnPart =
-  | { type: "text"; text: string }
-  | { type: "tool_calls"; calls: ToolCallView[] };
+  | Extract<Passage, { type: "text" }>
+  | { type: "tool_calls"; entries: RunEntry[] };
 
 type ToolStart = Extract<ServerEvent, { type: "tool_start" }>;
 type ToolEnd = Extract<ServerEvent, { type: "tool_end" }>;
@@ -50,12 +52,14 @@ export function withCalls(
   return parts.map((part) => part.type === "tool_call" ? { type: "tool_call", call: change(part.call) } : part);
 }
 
-/** More of the passage being written, or the start of a passage after a call. */
-export function appendText(parts: readonly MessagePart[], text: string): MessagePart[] {
+/** Join adjacent fragments of the same kind without mixing reasoning into the answer. */
+export function appendText(
+  parts: readonly MessagePart[], text: string, type: Passage["type"] = "text",
+): MessagePart[] {
   if (!text) return [...parts];
   const last = parts.at(-1);
-  if (last?.type === "text") return [...parts.slice(0, -1), { type: "text", text: last.text + text }];
-  return [...parts, { type: "text", text }];
+  if (last?.type === type) return [...parts.slice(0, -1), { type, text: last.text + text }];
+  return [...parts, { type, text }];
 }
 
 /**
@@ -130,44 +134,45 @@ function settled(calls: ToolCallView[], end: ToolEnd): ToolCallView[] {
   return [...calls, { arguments: null, ...ending }];
 }
 
-/**
- * What to draw for the parts, top to bottom: each passage, and each run of
- * consecutive calls with the calls they made nested under them. A passage of
- * nothing but white space draws nothing, so the calls either side of it are
- * one run.
- */
+/** Only visible answer text separates runs of reasoning and tool calls. */
 export function drawingOf(parts: readonly MessagePart[]): DrawnPart[] {
   const drawn: DrawnPart[] = [];
-  let run: ToolCallView[] = [];
+  let run: RunEntry[] = [];
   const endRun = () => {
     if (run.length > 0) drawn.push(drawnRun(run));
     run = [];
   };
   for (const part of parts) {
-    if (part.type === "tool_call") {
-      run.push(part.call);
-    } else if (/\S/.test(part.text)) {
+    if (part.type !== "tool_call" && !/\S/.test(part.text)) continue;
+    if (part.type === "text") {
       endRun();
       drawn.push(part);
+    } else {
+      run.push(part);
     }
   }
   endRun();
   return drawn;
 }
 
-// The drawing of each run of calls, kept by the run's first call. A running
-// reply is drawn again at every token, and all of it but its last part is
-// then the same calls and passages as before: handing back the same drawn
-// parts lets whatever draws them leave them alone, so a token costs no more
-// however much of the reply came before it.
-const drawnRuns = new WeakMap<ToolCallView, { run: readonly ToolCallView[]; drawn: DrawnPart }>();
+// Reuse unchanged runs so each new fragment redraws only the end of a reply.
+const drawnRuns = new WeakMap<RunEntry, { run: RunEntry[]; drawn: DrawnPart }>();
 
-function drawnRun(run: readonly ToolCallView[]): DrawnPart {
+function drawnRun(run: RunEntry[]): DrawnPart {
   const kept = drawnRuns.get(run[0]);
-  if (kept && kept.run.length === run.length && kept.run.every((call, index) => call === run[index])) {
+  if (kept && kept.run.length === run.length && kept.run.every((part, index) => part === run[index])) {
     return kept.drawn;
   }
-  const drawn: DrawnPart = { type: "tool_calls", calls: nestCalls(run) };
+  // Recorded calls can list their children separately. Keep the top-level
+  // calls in place among the reasoning as we fold the children into them.
+  const calls = nestCalls(callsOf(run));
+  let index = 0;
+  const entries: RunEntry[] = [];
+  for (const entry of run) {
+    if (entry.type === "reasoning") entries.push(entry);
+    else if (!entry.call.parent_call_id) entries.push({ type: "tool_call", call: calls[index++] });
+  }
+  const drawn: DrawnPart = { type: "tool_calls", entries };
   drawnRuns.set(run[0], { run, drawn });
   return drawn;
 }

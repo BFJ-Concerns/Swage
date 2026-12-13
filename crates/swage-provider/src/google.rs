@@ -1130,6 +1130,13 @@ impl GeminiStream {
             if let Some(content) = candidate.content {
                 for part in content.parts {
                     let text = part.text.unwrap_or_default();
+                    if part.thought == Some(true) && !text.is_empty() {
+                        chunks.push(StreamChunk::Reasoning {
+                            content: text,
+                            details: None,
+                        });
+                        continue;
+                    }
                     let start = self.text_len;
                     self.text_len += text.len();
                     if part.function_call.is_none()
@@ -2440,6 +2447,23 @@ mod tests {
     }
 
     // --- Streaming event parsing ---
+
+    #[test]
+    fn thought_text_is_separate_from_the_answer() {
+        let mut stream = GeminiStream::default();
+        let chunks = stream
+            .parse_event(
+                r#"{"candidates":[{"content":{"parts":[
+            {"thought":true,"text":"Compare."},
+            {"text":"Result."}
+        ]}}]}"#,
+            )
+            .unwrap();
+        assert!(matches!(chunks.as_slice(), [
+            StreamChunk::Reasoning { content, details: None },
+            StreamChunk::Delta { content: reply },
+        ] if content == "Compare." && reply == "Result."));
+    }
 
     /// A thought signature is kept with the function call it came on, or
     /// with the text part it came on once the response's text is whole, for

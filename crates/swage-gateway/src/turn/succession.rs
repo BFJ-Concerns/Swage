@@ -436,6 +436,9 @@ pub(super) async fn succeed_over_threshold(
     if let Some(degradation) = &site.degradation
         && let Some(history) = history_of(&elements)
     {
+        if let Some(visit) = &site.graph_visit {
+            visit.compacting(true).await;
+        }
         let (outcome, diagnosis, mut calls) =
             succeed_on_degradation(&site, degradation, &history).await;
         let carried = carried_context(&elements, &output, site.variables);
@@ -551,6 +554,9 @@ pub(super) async fn succeed_over_threshold(
     // instruction either.
     let outcome = async {
         succession::split_point(&request())?;
+        if let Some(visit) = &site.graph_visit {
+            visit.compacting(true).await;
+        }
         let instructions = selected_summary_instructions(&site).await?;
         let live = if let Some(visit) = &site.graph_visit {
             succession::succeed_with(

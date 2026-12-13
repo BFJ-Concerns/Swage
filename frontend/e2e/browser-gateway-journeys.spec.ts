@@ -377,6 +377,95 @@ async function watchReply(page: Page, onDrawing?: (drawn: DrawnReply) => Promise
   }
 }
 
+test("shows reasoning and answer fragments before either finishes and keeps them separate on reload", async ({ page }) => {
+  const gate = randomUUID();
+  const release = (part: string) => writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `${part}-${gate}`), "release");
+  await send(page, `stream reasoning ${gate}`);
+  const live = page.locator(".assistant.streaming");
+  await expect(live.locator(".preparation")).toHaveText(/Preparing reply… \d+:\d{2}/);
+  await release("preparing");
+  await expect(live.getByText("Compare the entries", { exact: true })).toBeVisible();
+  await expect(live.locator(".preparation")).toHaveCount(0);
+  await page.reload();
+  await expect(live.getByText("Compare the entries", { exact: true })).toBeVisible();
+  await release("thinking");
+  await expect(live.locator(".assistant-content")).toHaveText("One result");
+  await expect(live.getByRole("button", { name: "Reasoning" })).toHaveAttribute("aria-expanded", "false");
+  await live.getByText("Reasoning", { exact: true }).click();
+  await expect(live.getByText("Compare the entries in order.")).toBeVisible();
+  await expect(live).not.toContainText("opaque-signature");
+  await release("answer");
+  await expect(live).toHaveCount(0);
+  const settled = page.getByLabel("Assistant message").last();
+  await expect(settled.locator(".assistant-content")).toHaveText("One result matches.");
+  await expect(settled.getByRole("button", { name: "Reasoning" })).toBeVisible();
+  await page.reload();
+  await expect(settled.locator(".assistant-content")).toHaveText("One result matches.");
+  await settled.getByText("Reasoning", { exact: true }).click();
+  await expect(settled.getByText("Compare the entries in order.")).toBeVisible();
+  await expect(settled).not.toContainText("opaque-signature");
+});
+
+test("shows reasoning inside the tool results in the running and saved conversation", async ({ page }) => {
+  const gate = randomUUID();
+  const release = (part: string) => writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `${part}-${gate}`), "release");
+  await send(page, `stream reasoning ${gate} after a tool`);
+  const live = page.locator(".assistant.streaming");
+  await expect(live.locator(".preparation")).toHaveText(/Preparing file_list/);
+  await expect(live.locator(".tool-run")).toHaveCount(0);
+  const received: string[] = [];
+  const requests: string[] = [];
+  page.on("websocket", (ws) => {
+    ws.on("framereceived", ({ payload }) => {
+      const frame = JSON.parse(payload.toString());
+      if (frame.type === "tool_arguments") received.push(frame.content);
+    });
+    ws.on("framesent", ({ payload }) => {
+      const frame = JSON.parse(payload.toString());
+      if (frame.channels?.includes("tool_arguments")) requests.push(frame.type);
+    });
+  });
+  await page.reload();
+  const summary = live.locator(".preparation summary");
+  const preview = live.locator(".preparation pre");
+  await expect(summary).toHaveText(/Preparing file_list/);
+  await expect(preview).toHaveCount(0);
+  expect(received).toEqual([]);
+  await summary.click();
+  await expect(preview).toHaveText('{"pa');
+  await release("more-arguments");
+  await expect(preview).toHaveText('{"path":');
+  await summary.click();
+  await expect.poll(() => requests).toEqual(["subscribe", "unsubscribe"]);
+  await release("folded-arguments");
+  // Reattach while folded. The replay must carry only the tool name.
+  await page.reload();
+  await expect(summary).toHaveText(/Preparing file_list/);
+  expect(received).toEqual(['{"pa', 'th":']);
+  await summary.click();
+  await expect(preview).toHaveText('{"path":"."');
+  expect(received.at(-1)).toBe('{"path":"."');
+  await release("arguments");
+  await expect(live.locator(".run-line")).toContainText("Ran file_list");
+  await release("preparing");
+  await expect(live.locator(".run-calls details[open]")).toContainText("Compare the entries");
+  await release("thinking");
+  await expect(live.locator(".assistant-content")).toHaveText("One result");
+  const run = page.getByLabel("Assistant message").last().locator(".tool-run");
+  await expect(run.locator(".run-line")).toHaveAttribute("aria-expanded", "false");
+  await expect(run.locator(".run-line")).toContainText("Reasoning");
+  await release("answer");
+  await expect(live).toHaveCount(0);
+  for (const reload of [false, true]) {
+    if (reload) await page.reload();
+    await run.locator(".run-line").click();
+    await expect(run.locator(".run-calls > .tool-call + details")).toHaveCount(1);
+    await run.locator("summary").filter({ hasText: "Reasoning" }).click();
+    await expect(run.getByText("Compare the entries in order.")).toBeVisible();
+    await expect(run).not.toContainText("opaque-signature");
+  }
+});
+
 test("draws a reply's text and tool calls where each arrived, and the same once settled and reloaded", async ({ page }) => {
   const gateId = randomUUID();
   const gateFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}`);

@@ -734,6 +734,38 @@ impl ResponsesProvider {
                     Err(error) => vec![Self::parse_error(error)],
                 }
             }
+            "response.output_item.added" | "response.function_call_arguments.delta" => {
+                let payload = match serde_json::from_str::<Value>(&event.data) {
+                    Ok(payload) => payload,
+                    Err(error) => return vec![Self::parse_error(error)],
+                };
+                let Some(index) = payload["output_index"]
+                    .as_u64()
+                    .and_then(|i| u32::try_from(i).ok())
+                else {
+                    return vec![];
+                };
+                let (name, arguments) = if kind == "response.output_item.added" {
+                    let item = &payload["item"];
+                    let Some(name) = item["name"]
+                        .as_str()
+                        .filter(|s| item["type"] == "function_call" && !s.is_empty())
+                    else {
+                        return vec![];
+                    };
+                    (
+                        Some(name.to_owned()),
+                        item["arguments"].as_str().unwrap_or_default(),
+                    )
+                } else {
+                    (None, payload["delta"].as_str().unwrap_or_default())
+                };
+                vec![StreamChunk::ToolPreparing {
+                    index,
+                    name,
+                    arguments: arguments.to_owned(),
+                }]
+            }
             "response.output_item.done" => match serde_json::from_str::<Value>(&event.data) {
                 Ok(payload) => {
                     let Some(item) = payload.get("item") else {

@@ -176,6 +176,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         round: i64,
         text: String,
         emitted_text: Option<String>,
+        passages: Vec<swage_storage::model::ReasoningPassage>,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), swage_core::StorageError> {
         let mut db = self.db.lock().await;
@@ -187,6 +188,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
                 round,
                 text,
                 emitted_text,
+                reasoning: Some(passages),
             },
         ));
         db.provider_round_text_recorded_at

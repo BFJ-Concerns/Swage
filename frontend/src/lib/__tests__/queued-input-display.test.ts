@@ -67,11 +67,12 @@ describe("queued input display", () => {
     expect(document.body.textContent, "Main must not show branch tokens").not.toContain("branch reply");
     await conversation.selectThread!("branch-1");
     flushSync();
-    expect(Array.from(messageRows("Assistant message"), messageHeading)).toEqual(["Assistant writing"]);
+    expect(Array.from(messageRows("Assistant message"), messageHeading)).toEqual([tokens ? "Assistant writing" : "Assistant preparing"]);
     if (!tokens) {
       expect(document.body.textContent).not.toContain("branch reply");
       flushSync(branchToken);
     }
+    expect(Array.from(messageRows("Assistant message"), messageHeading)).toEqual(["Assistant writing"]);
     expect(document.body.textContent).toContain("branch reply");
     await conversation.selectThread!(null);
     flushSync();
@@ -79,7 +80,7 @@ describe("queued input display", () => {
     expect(document.body.textContent).not.toContain("branch reply");
     flushSync(() => streaming.handleServerEvent({ type: "turn_complete", turn_id: "branch-turn" }, "conv-1"));
     flushSync(() => streaming.handleServerEvent({ type: "queue_drained", thread_id: "root-1", session_id: "conv-1", turn_id: "main-turn", queued_ids: [] }));
-    expect(Array.from(messageRows("Assistant message"), messageHeading)).toEqual(["Assistant writing"]);
+    expect(Array.from(messageRows("Assistant message"), messageHeading)).toEqual(["Assistant preparing"]);
     flushSync(() => streaming.handleServerEvent({ type: "token", content: "main reply" }, "conv-1"));
     expect(document.body.textContent).toContain("main reply");
     await conversation.selectThread!("branch-1");
@@ -114,7 +115,7 @@ describe("queued input display", () => {
       streaming.handleServerEvent({ type: "tool_start", call_id: "call-1", tool: "shell", arguments: { command: "echo ok" } }, "conv-1");
     });
     const [reply] = messageRows("Assistant message");
-    const group = reply?.querySelector<HTMLButtonElement>('button[aria-label="Tool calls. running shell. Show the calls"]');
+    const group = reply?.querySelector<HTMLButtonElement>('button[aria-label="Tool calls. Running shell. Show the calls"]');
     expect(group).toBeDefined();
     expect(group?.getAttribute("aria-expanded")).toBe("false");
     const callsId = group!.getAttribute("aria-controls")!;
@@ -122,7 +123,7 @@ describe("queued input display", () => {
 
     flushSync(() => group!.click());
     expect(group?.getAttribute("aria-expanded")).toBe("true");
-    expect(group?.getAttribute("aria-label")).toBe("Tool calls. running shell. Hide the calls");
+    expect(group?.getAttribute("aria-label")).toBe("Tool calls. Running shell. Hide the calls");
     const calls = document.getElementById(callsId)?.querySelectorAll("button");
     expect(calls).toHaveLength(1);
     expect(calls?.[0]?.textContent).toContain("shell");

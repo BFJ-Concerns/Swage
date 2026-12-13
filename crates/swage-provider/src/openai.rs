@@ -1248,13 +1248,6 @@ impl OpenAiProvider {
 
         if let Some(choice) = chunk.choices.first() {
             reasoning.observe(&choice.delta);
-            // Accumulate streaming tool calls.
-            if let Some(ref tool_calls) = choice.delta.tool_calls {
-                for tc in tool_calls {
-                    tool_acc.accumulate(tc);
-                }
-            }
-
             let refusal = choice
                 .delta
                 .refusal
@@ -1272,6 +1265,11 @@ impl OpenAiProvider {
             }
             chunks.extend(refusal);
 
+            for tc in choice.delta.tool_calls.iter().flatten() {
+                if let Some(progress) = tool_acc.accumulate(tc) {
+                    chunks.push(progress);
+                }
+            }
             if let Some(ref reason) = choice.finish_reason {
                 let finish = if *refused {
                     FinishReason::Refusal
@@ -1376,10 +1374,44 @@ impl OpenAiProvider {
         }
 
         Some(StreamChunk::Reasoning {
-            content: content.unwrap_or_default().to_string(),
+            content: content
+                .map(str::to_owned)
+                .unwrap_or_else(|| readable_details(details)),
             details: details.cloned(),
         })
     }
+}
+
+fn readable_details(details: Option<&serde_json::Value>) -> String {
+    reasoning_blocks(details)
+        .filter_map(|block| {
+            let field = match block.get("type")?.as_str()? {
+                "reasoning.text" => "text",
+                "reasoning.summary" => "summary",
+                _ => return None,
+            };
+            block.get(field)?.as_str()
+        })
+        .collect()
+}
+
+/// The readable portion of a Chat Completions replay record.
+pub(crate) fn recorded_reasoning(item: &serde_json::Value) -> String {
+    let mut text = item
+        .get("reply_opening")
+        .and_then(|v| v.as_str())
+        .and_then(|opening| crate::inline_thinking::split_reply(opening).reasoning)
+        .unwrap_or_default();
+    if let Some(plain) = ["reasoning", "reasoning_content"]
+        .into_iter()
+        .filter_map(|key| item.get(key)?.as_str())
+        .find(|s| !s.is_empty())
+    {
+        text.push_str(plain);
+    } else {
+        text.push_str(&readable_details(item.get("reasoning_details")));
+    }
+    text
 }
 
 fn carries_details(details: Option<&serde_json::Value>) -> bool {
@@ -1444,8 +1476,8 @@ impl ToolCallAccumulator {
         Self { calls: Vec::new() }
     }
 
-    /// Process a streaming tool call fragment.
-    fn accumulate(&mut self, tc: &StreamingToolCall) {
+    /// Report the name once, even if the provider repeats it on every fragment.
+    fn accumulate(&mut self, tc: &StreamingToolCall) -> Option<StreamChunk> {
         // Grow the vec if needed.
         while self.calls.len() <= tc.index {
             self.calls.push(AccumulatingToolCall {
@@ -1460,14 +1492,27 @@ impl ToolCallAccumulator {
         if let Some(ref id) = tc.id {
             entry.id = id.clone();
         }
-        if let Some(ref func) = tc.function {
-            if let Some(ref name) = func.name {
-                entry.name = name.clone();
-            }
-            if let Some(ref args) = func.arguments {
-                entry.arguments.push_str(args);
-            }
-        }
+        let func = tc.function.as_ref()?;
+        let fragment = func.arguments.as_deref().unwrap_or_default();
+        entry.arguments.push_str(fragment);
+        let name = func
+            .name
+            .as_ref()
+            .filter(|name| !name.trim().is_empty() && entry.name != **name);
+        let arguments = if let Some(name) = name {
+            entry.name.clone_from(name);
+            // A provider may name the call after the first argument bytes.
+            entry.arguments.clone()
+        } else if !entry.name.is_empty() && !fragment.is_empty() {
+            fragment.to_owned()
+        } else {
+            return None;
+        };
+        Some(StreamChunk::ToolPreparing {
+            index: u32::try_from(tc.index).ok()?,
+            name: name.cloned(),
+            arguments,
+        })
     }
 
     /// Drain all accumulated tool calls, returning them as complete ToolCalls.
@@ -3774,6 +3819,21 @@ mod tests {
     }
 
     #[test]
+    fn readable_reasoning_excludes_signatures_and_encrypted_blocks() {
+        let mut item = serde_json::json!({
+            "reply_opening": "<think>First.</think>",
+            "reasoning_details": [
+                {"type": "reasoning.text", "text": " Then.", "signature": "opaque"},
+                {"type": "reasoning.encrypted", "data": "opaque"},
+                {"type": "reasoning.summary", "summary": " Last."}
+            ]
+        });
+        assert_eq!(recorded_reasoning(&item), "First. Then. Last.");
+        item["reasoning_content"] = " Plain.".into();
+        assert_eq!(recorded_reasoning(&item), "First. Plain.");
+    }
+
+    #[test]
     fn parse_stream_event_reasoning_details_delta() {
         let event = SseEvent {
             event_type: None,
@@ -3838,15 +3898,33 @@ mod tests {
             event_type: None,
             data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"first","arguments":"{\"a\":"}},{"index":1,"id":"call-b","function":{"name":"second","arguments":"{\"b\":"}}]},"finish_reason":null}]}"#.into(),
         };
+        let progress = OpenAiProvider::parse_stream_event_chunks(
+            &calls,
+            &mut acc,
+            &mut false,
+            &mut ChatReasoning::default(),
+            &mut InlineThinking::default(),
+        );
+        assert_eq!(
+            progress,
+            [
+                StreamChunk::ToolPreparing {
+                    index: 0,
+                    name: Some("first".into()),
+                    arguments: r#"{"a":"#.into()
+                },
+                StreamChunk::ToolPreparing {
+                    index: 1,
+                    name: Some("second".into()),
+                    arguments: r#"{"b":"#.into()
+                },
+            ]
+        );
         assert!(
-            OpenAiProvider::parse_stream_event_chunks(
-                &calls,
-                &mut acc,
-                &mut false,
-                &mut ChatReasoning::default(),
-                &mut InlineThinking::default(),
+            progress.iter().all(
+                |chunk| crate::provider::may_forward_before_attempt_commits(chunk)
+                    && !crate::provider::contains_user_visible_content(chunk)
             )
-            .is_empty()
         );
 
         let completed = SseEvent {
@@ -3865,10 +3943,12 @@ mod tests {
             matches!(
                 chunks.as_slice(),
                 [
+                    StreamChunk::ToolPreparing { index: 0, name: None, arguments: a },
+                    StreamChunk::ToolPreparing { index: 1, name: None, arguments: b },
                     StreamChunk::ToolUse { call_id: first_id, name: first_name, arguments: first_args },
                     StreamChunk::ToolUse { call_id: second_id, name: second_name, arguments: second_args },
                     StreamChunk::Done { finish_reason: Some(FinishReason::ToolUse) }
-                ] if first_id == "call-a"
+                ] if a == "1}" && b == "2}" && first_id == "call-a"
                     && first_name == "first"
                 && first_args == &serde_json::json!({"a": 1})
                     && second_id == "call-b"

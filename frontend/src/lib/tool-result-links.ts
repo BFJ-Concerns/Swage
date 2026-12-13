@@ -3,7 +3,7 @@
 // tool wrote it. The conversation draws each as a card beside the calls, so a
 // surface or a run is never something to dig out of a folded result.
 
-import type { DrawnPart } from "./message-parts";
+import { callsOf, type DrawnPart } from "./message-parts";
 import { parseRoute } from "./router";
 import type { ToolCallView } from "./types";
 
@@ -88,7 +88,7 @@ export function openableByRun(drawn: DrawnPart[]): Map<number, OpenableResult[]>
   drawn.forEach((part, index) => {
     if (part.type !== "tool_calls") return;
     const before = new Map(found);
-    collect(part.calls, found);
+    collect(callsOf(part.entries), found);
     for (const [href, result] of found) {
       if (before.get(href) !== result) lastRun.set(href, index);
     }

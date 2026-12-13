@@ -3102,7 +3102,7 @@ for other token carriers. The frames and their order are the contract in
 `swage_protocol::client::websocket`.
 
 Name the optional channels in the address's query, where they are in force
-from the socket's first frame. This address asks for all three.
+from the socket's first frame. This address asks for context, tools and retries.
 
 ```text
 ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
@@ -3110,7 +3110,8 @@ ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 
 - `context` adds context assembly reports, output schema retries and
   available usage fields on `turn_complete`.
-- `tools` adds `tool_start` and `tool_end`.
+- `tools` adds `tool_preparing`, `tool_preparation_ended`, `tool_start` and `tool_end`.
+- `tool_arguments` adds partial argument text for tools being prepared.
 - `retry` adds provider retry progress.
 
 A name the gateway does not recognise is ignored. A `subscribe` frame
@@ -3132,19 +3133,33 @@ as activity in the conversation.
 
 Where a turn is running when the socket attaches, the gateway then sends
 that turn from its start: `turn_replay_started`, the turn's frames in the
-order they were sent — with runs of `token` frames coalesced into fewer and
-longer ones, and oversized tool arguments or results replaced by a short
+order they were sent — with each run of `token` or `reasoning` frames
+coalesced separately, and oversized tool arguments or results replaced by a short
 notice if the turn's retained tool payloads exceed the replay budget (the
-full values remain in the record) — then `turn_replay_ended`. Drop any
-output held for a running
-turn at the first, and read what follows the second as live. A turn's
+full values remain in the record) — then `turn_replay_ended`. Build the
+replay separately, replace the running output when the replay ends and
+read subsequent frames as live. A turn's
 frames open with `turn_started` or `queue_drained` and close with
 `turn_complete`, `turn_failed`, `turn_interrupted`, `cancelled`,
 `output_schema_failed`, or a turn-ending `error` (such as `approval_timeout`
 or a runtime failure; request-level `error` codes such as `request_failed`
-and `invalid_frame` leave any running turn carrying on). A `token`,
-`tool_start` or `tool_end` frame names no turn: it belongs to the turn
-opened last.
+and `invalid_frame` leave any running turn carrying on). The `token`,
+`reasoning`, `context_compaction`, `tool_preparing`, `tool_arguments`,
+`tool_preparation_ended`, `tool_start` and `tool_end` frames belong
+to the turn opened last. A `context_compaction` frame's `active` flag
+marks preparation of a shorter history. Draw the `content` of each
+`reasoning` frame as a separate passage from the `token` reply text,
+joining adjacent fragments of the same kind.
+
+Each `tool_preparing` frame names a proposed tool and gives its `index`
+within the provider attempt. To show arguments in an open preview, subscribe
+to `tool_arguments`. The gateway sends the text so far for each active index
+with `replace: true`. Replace the preview with that frame’s `content` and
+append subsequent fragments with `replace: false`. Unsubscribe when the
+preview closes. The text may be incomplete or truncated. Clear all previews
+on `tool_preparation_ended` or when the turn ends. A provider can abandon
+a call before execution. Only `tool_start` means the call is running and
+supplies its complete arguments. A matching `tool_end` settles it.
 
 To retry a failed turn on the same thread, send a `send_message` frame
 with `retry_of` set to that turn's ID. Supply the original submitted text
@@ -3331,9 +3346,11 @@ The partial text the model produced is retained on the assistant message.
 
 A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. A `MessageView` carries its
-text and its tool calls as `parts`, in the order they happened:
-`{"type":"text","text":…}` and `{"type":"tool_call","call":…}`, the text
-parts joined being `content`. Text the gateway kept from views while it
+reply text, readable reasoning and tool calls as `parts` in arrival order.
+Only `{"type":"text","text":…}` parts contribute to `content`.
+`{"type":"reasoning","text":…}` and `{"type":"tool_call","call":…}`
+parts sit alongside them. Where only the provider replay record gives
+the reasoning, its readable text precedes that round's answer. Text the gateway kept from views while it
 ran (hooks or an output schema may rewrite a reply until its turn ends)
 comes where views were sent it, after the calls made before then. A reply
 whose order was not recorded carries its calls and then its whole text as

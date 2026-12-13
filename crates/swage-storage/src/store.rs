@@ -2206,6 +2206,7 @@ pub trait ProviderRoundStore: Send + Sync {
         round: i64,
         text: String,
         emitted_text: Option<String>,
+        passages: Vec<crate::model::ReasoningPassage>,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), StorageError>;
     /// The reasoning the turn's rounds returned, by round and then in the
@@ -4412,6 +4413,7 @@ mod tests {
             _: i64,
             _: String,
             _: Option<String>,
+            _: Vec<crate::model::ReasoningPassage>,
             _: Vec<swage_core::NativeReasoning>,
         ) -> Result<(), StorageError> {
             unimplemented!()

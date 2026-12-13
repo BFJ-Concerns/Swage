@@ -37,11 +37,13 @@
 //! frame names no turn, and the gateway also sends `error` for a failed
 //! client request (such as `request_failed` or `invalid_frame`) while a turn
 //! carries on. All of a turn's output lies between its opening and closing
-//! frames, so a `token`, `tool_start` or `tool_end` frame names no turn: it
+//! frames, so a `token`, `reasoning`, `tool_start` or `tool_end` frame names no turn: it
 //! belongs to the turn opened last.
 //!
 //! A view draws a turn's output in the order its frames arrive. A run of
-//! `token` frames is one passage of text. A `tool_start` ends the passage
+//! `token` frames is one passage of reply text. A run of `reasoning`
+//! frames is a separate passage of provider-supplied reasoning.
+//! A `tool_start` ends the passage
 //! and begins a call, which the next `tool_end` carrying its `call_id`
 //! settles. A call that carries a `parent_call_id` was made by the call it
 //! names and is drawn with it. The reply the turn records holds the same
@@ -87,11 +89,12 @@
 //!
 //! # Channels
 //!
-//! The `context`, `tools` and `retry` channels each add frames that not
+//! The `context`, `tools`, `tool_arguments` and `retry` channels each add frames that not
 //! every view wants. The channels named in the upgrade's query are in
 //! force from `attached` on, and so they decide what the replay carries. A
 //! `subscribe` sent on the socket takes effect at its `subscribed`
-//! acknowledgement, and nothing sent before that is sent again. A view
+//! acknowledgement. The `tool_arguments` channel starts with the current
+//! partial arguments of each open proposal before further deltas. A view
 //! that draws a running turn's tool calls therefore names `tools` at the
 //! upgrade.
 //!
@@ -234,7 +237,7 @@ pub enum ClientEvent {
     },
     /// Subscribe to one or more observability channels by name.
     ///
-    /// Recognised names are `"context"`, `"tools"` and `"retry"`. The gateway
+    /// Recognised names are `"context"`, `"tools"`, `"tool_arguments"` and `"retry"`. The gateway
     /// ignores unknown names and acknowledges each request with `Subscribed`.
     /// The channels carry what is sent after that acknowledgement; a view
     /// that wants them from its first frame names them at the upgrade
@@ -310,6 +313,22 @@ pub enum ServerEvent {
     /// A piece of the running turn's reply text, in the order the model
     /// produced it. A replay may carry several pieces as one.
     Token { content: String },
+    /// A fragment of the model's readable reasoning, separate from the reply.
+    Reasoning { content: String },
+    /// Preparation of a shorter conversation history has begun or ended.
+    ContextCompaction { active: bool },
+    /// A proposed call, indexed within this provider attempt. Only
+    /// `tool_start` means execution has begun.
+    ToolPreparing { index: u32, tool: String },
+    /// Unfinished JSON for the indexed proposal. A subscription starts
+    /// with a snapshot, then sends fragments to append. Display only.
+    ToolArguments {
+        index: u32,
+        content: String,
+        replace: bool,
+    },
+    /// Discard all proposals when the attempt ends, even on retry.
+    ToolPreparationEnded,
     /// A tool call of the running turn has begun execution. The next
     /// `ToolEnd` carrying this `call_id` settles it.
     ToolStart {

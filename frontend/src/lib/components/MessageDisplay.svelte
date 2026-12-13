@@ -120,13 +120,16 @@
     type DisplayPreferences,
   } from "../display-preferences";
   import type { MessageView, TurnPrompt } from "../types";
-  import { callsOf, drawingOf, endingOnPassage, nestCalls, type DrawnPart } from "../message-parts";
+  import { callsOf, drawingOf, endingOnPassage, type DrawnPart } from "../message-parts";
   import { openableByRun, openableResults, type OpenableKind, type OpenableResult } from "../tool-result-links";
   import { stirField } from "../motion/hatching-field";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import Icon from "./Icon.svelte";
   import StreamedPassage from "./StreamedPassage.svelte";
   import { TOOL_CALL_OPEN_CONTEXT, type ToolCallOpenState } from "./ToolCallDisplay.svelte";
+  import { runningTool } from "../tool-call-summary";
+  import { displayedTool } from "../tool-call-outcome";
+  import ToolPreparation from "./ToolPreparation.svelte";
   import ToolCallGroup, { TOOL_GROUP_OPEN_CONTEXT } from "./ToolCallGroup.svelte";
   import ReplyControls from "./ReplyControls.svelte";
 
@@ -261,6 +264,7 @@
     previousQueuedInput = lastQueuedInput ?? undefined;
     void messages.length;
     void liveParts;
+    void preparingTools;
     void awaitingApproval;
 
     if (!element) return;
@@ -392,11 +396,27 @@
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
   const isGenerating = $derived(isStreaming && !awaitingApproval && !stopping);
-  // The running reply as it is drawn. While it generates it ends on a
-  // passage, where the cursor stands.
+  // The cursor follows the answer. Active reasoning has its own indicator.
+  const preparingTools = $derived(isGenerating ? stream?.preparingTools ?? [] : []);
+  const preparingTool = $derived(preparingTools.map((tool) => tool.tool).join(", "));
+  const running = $derived(isGenerating ? runningTool(callsOf(liveParts)) : null);
+  const thinking = $derived(isGenerating && !preparingTool && liveParts.at(-1)?.type === "reasoning");
   const liveDrawing = $derived.by(() => {
     const drawn = drawingOf(liveParts);
-    return isGenerating ? endingOnPassage(drawn) : drawn;
+    return isGenerating && !thinking && !running ? endingOnPassage(drawn) : drawn;
+  });
+  const preparing = $derived(isGenerating && (preparingTool || liveParts.length === 0) && !providerRetry);
+  const preparation = $derived(preparingTool ? `Preparing ${preparingTool}`
+    : stream?.compacting ? "Summarising conversation history" : "Preparing reply");
+  let waitingSeconds = $state(0);
+  const preparationLabel = $derived(preparation + "…" + (waitingSeconds > 0
+    ? ` ${Math.floor(waitingSeconds / 60)}:${String(waitingSeconds % 60).padStart(2, "0")}` : ""));
+  $effect(() => {
+    if (!preparing) return;
+    const started = Date.now();
+    waitingSeconds = 0;
+    const timer = setInterval(() => { waitingSeconds = Math.floor((Date.now() - started) / 1000); }, 1000);
+    return () => clearInterval(timer);
   });
 
   // How a reply's turn ended, where that is said on the reply.
@@ -612,6 +632,7 @@
   // token arrives, and announcing that would read the reply out a fragment at
   // a time. One line is announced instead, and it changes only where a turn
   // changes state — a handful of times a turn.
+  const activity = $derived(preparing ? "preparing" : running ? "running" : thinking ? "thinking" : "writing");
   const streamingStatus = $derived(
     stopping
       ? "Stopping the reply"
@@ -622,7 +643,7 @@
           : providerRetry
             ? `Asking the provider again: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
             : isStreaming
-              ? "Writing a reply"
+              ? preparing ? preparation : running ? `Running ${displayedTool(running)}` : thinking ? "Thinking" : "Writing a reply"
               : liveParts.some((part) => part.type === "text")
                 ? "Reply finished"
                 : "",
@@ -725,7 +746,7 @@
           {@const opened = openableByRun(drawn)}
           {#each drawn as part, index (index)}
             {#if part.type === "tool_calls"}
-              <ToolCallGroup calls={part.calls} awaitsRecord={message.id === undefined} />
+              <ToolCallGroup entries={part.entries} awaitsRecord={message.id === undefined} />
               {@render openable(opened.get(index))}
             {:else}
               <div
@@ -756,11 +777,11 @@
           {/if}
         {/if}
         {#if endedWithoutReply(message)}
-          {@const calls = nestCalls(callsOf(message.parts ?? []))}
-          {#if calls.length > 0}
+          {@const unanswered = drawingOf((message.parts ?? []).filter((part) => part.type !== "text"))}
+          {#if unanswered.length > 0 && unanswered[0].type === "tool_calls"}
             <div class="route unanswered">
-              <ToolCallGroup {calls} />
-              {@render openable(openableResults(calls))}
+              <ToolCallGroup entries={unanswered[0].entries} />
+              {@render openable(openableResults(callsOf(unanswered[0].entries)))}
             </div>
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
@@ -842,14 +863,14 @@
       <article class="message assistant streaming" class:generating={isGenerating} aria-label="Assistant message">
         <header class="margin">
           <span class="role-label">Assistant</span>
-          {#if isGenerating}<span class="margin-note live">writing</span>{/if}
+          {#if isGenerating}<span class="margin-note live">{activity}</span>{/if}
         </header>
         <div class="body route">
         {#each liveDrawing as part, index (index)}
           {#if part.type === "tool_calls"}
-            <ToolCallGroup calls={part.calls} live awaitsRecord />
+            <ToolCallGroup entries={part.entries} thinking={thinking && index === liveDrawing.length - 1} live awaitsRecord />
             {@render openable(opened.get(index))}
-          {:else}
+          {:else if part.text || !preparing}
             <div class="message-content assistant-content markdown-body prose-tables">
               {#if shouldRenderMarkdown}
                 <StreamedPassage text={part.text} render={renderMarkdown} />
@@ -857,13 +878,24 @@
                 <div class="plain-body">{part.text}</div>
               {/if}
 
-              {#if isGenerating && index === liveDrawing.length - 1}
+              {#if isGenerating && !preparing && index === liveDrawing.length - 1}
                 <!-- Where the reply is being written. Decoration only. -->
                 <span class="cursor" aria-hidden="true"></span>
               {/if}
             </div>
           {/if}
         {/each}
+        {#if preparing}
+          <div class="preparation">
+            {#if preparingTools.length}
+              {#key conversationInView}
+                <ToolPreparation label={preparationLabel} tools={preparingTools} watch={stream?.watchToolArguments} />
+              {/key}
+            {:else}
+              {preparationLabel}
+            {/if}
+          </div>
+        {/if}
         </div>
       </article>
     {/if}
@@ -1082,6 +1114,12 @@
 
   .margin-note {
     color: var(--warning);
+  }
+
+  .preparation {
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    font-variant-numeric: tabular-nums;
   }
 
   .margin-note.live {

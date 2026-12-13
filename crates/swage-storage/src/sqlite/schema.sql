@@ -1353,6 +1353,8 @@ CREATE TABLE provider_round_text (
     text TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
     emitted_text TEXT,
+    -- Readable reasoning and its byte offsets in emitted_text, in arrival order.
+    reasoning_passages TEXT,
     PRIMARY KEY (turn_id, round)
 );
 

@@ -77,7 +77,10 @@ async fn mask_event_references(
 
 fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
     match event {
-        ServerEvent::Token { content } => {
+        ServerEvent::Token { content }
+        | ServerEvent::Reasoning { content }
+        | ServerEvent::ToolPreparing { tool: content, .. }
+        | ServerEvent::ToolArguments { content, .. } => {
             mask_record_text(content, secrets);
         }
         ServerEvent::ToolStart {
@@ -197,6 +200,8 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::SessionUpdated { .. }
         | ServerEvent::AgentDefinitionsChanged
         | ServerEvent::SettingsChanged
+        | ServerEvent::ToolPreparationEnded
+        | ServerEvent::ContextCompaction { .. }
         | ServerEvent::QueueDrained { .. }
         | ServerEvent::MessagesRemoved { .. }
         | ServerEvent::TurnStarted { .. }

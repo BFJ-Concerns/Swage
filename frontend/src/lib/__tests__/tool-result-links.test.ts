@@ -104,22 +104,24 @@ describe("openableResults", () => {
 });
 
 describe("openableByRun", () => {
+  const entry = (...args: Parameters<typeof makeCall>) => ({ type: "tool_call" as const, call: makeCall(...args) });
+
   it("places each card after its last run and omits runs with no cards left", () => {
     const surface = "/conversations/c1/surfaces/notes";
     const drawn: DrawnPart[] = [
-      { type: "tool_calls", calls: [makeCall({ view_url: surface }, { summary: "Created the notes" })] },
+      { type: "tool_calls", entries: [entry({ view_url: surface }, { summary: "Created the notes" })] },
       { type: "text", text: "The notes are ready." },
       {
         type: "tool_calls",
-        calls: [
-          makeCall({ view_url: "/activity" }, { call_id: "c2" }),
-          makeCall({ view_url: surface }, { call_id: "c3" }),
+        entries: [
+          entry({ view_url: "/activity" }, { call_id: "c2" }),
+          entry({ view_url: surface }, { call_id: "c3" }),
         ],
       },
       { type: "text", text: "I added the final details." },
       {
         type: "tool_calls",
-        calls: [makeCall({ view_url: surface }, { call_id: "c4", summary: "Finished the notes" })],
+        entries: [entry({ view_url: surface }, { call_id: "c4", summary: "Finished the notes" })],
       },
     ];
 
@@ -132,9 +134,9 @@ describe("openableByRun", () => {
   it("keeps an earlier run's headline when the last run names the address without one", () => {
     const href = "/workflow-runs/run-42";
     const drawn: DrawnPart[] = [
-      { type: "tool_calls", calls: [makeCall({ view_url: href }, { summary: "Started the review" })] },
+      { type: "tool_calls", entries: [entry({ view_url: href }, { summary: "Started the review" })] },
       { type: "text", text: "I checked its status." },
-      { type: "tool_calls", calls: [makeCall({ view_url: href }, { call_id: "c2" })] },
+      { type: "tool_calls", entries: [entry({ view_url: href }, { call_id: "c2" })] },
     ];
 
     expect([...openableByRun(drawn)]).toEqual([
@@ -146,7 +148,7 @@ describe("openableByRun", () => {
     expect(openableByRun([]).size).toBe(0);
     expect(openableByRun([
       { type: "text", text: "See /activity." },
-      { type: "tool_calls", calls: [makeCall({ view_url: "//example.test/report" })] },
+      { type: "tool_calls", entries: [entry({ view_url: "//example.test/report" })] },
     ]).size).toBe(0);
   });
 });

@@ -1311,6 +1311,7 @@ mod tests {
                 1,
                 "Then.".into(),
                 Some("Then.".into()),
+                Vec::new(),
                 vec![kept("b")],
             )
             .await
@@ -1321,6 +1322,7 @@ mod tests {
                 0,
                 "Stale.".into(),
                 Some("".into()),
+                Vec::new(),
                 vec![kept("stale")],
             )
             .await
@@ -1331,6 +1333,7 @@ mod tests {
                 0,
                 "First.".into(),
                 Some("First.".into()),
+                Vec::new(),
                 vec![kept("a1"), kept("a2")],
             )
             .await
@@ -1407,6 +1410,10 @@ mod tests {
                 0,
                 "Using top-secret-token-42 now.".into(),
                 Some("Using top-secret-token-42 now.".into()),
+                vec![crate::model::ReasoningPassage {
+                    text: "Checking top-secret-token-42.".into(),
+                    after_bytes: 0,
+                }],
                 Vec::new(),
             )
             .await
@@ -1415,6 +1422,10 @@ mod tests {
         let texts = storage.list_provider_round_text(turn.id).await.unwrap();
         assert_eq!(texts.len(), 1);
         assert_eq!(texts[0].text, "Using [REDACTED_SECRET] now.");
+        assert_eq!(
+            texts[0].reasoning.as_ref().unwrap()[0].text,
+            "Checking [REDACTED_SECRET]."
+        );
         assert_eq!(
             texts[0].emitted_text.as_deref(),
             Some("Using [REDACTED_SECRET] now.")
