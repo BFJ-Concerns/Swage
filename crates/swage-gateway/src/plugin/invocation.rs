@@ -229,9 +229,13 @@ impl InvocationLifetime {
                 () = cancelled(owner_stop.as_ref()) => Err(EffectError::Interrupted),
                 () = cancelled(withdrawal.as_ref()) => Err(EffectError::Interrupted),
                 // The transport checks at handoff even if withdrawal and
-                // the wrapper's answer arrive in the same poll.
+                // the wrapper's answer arrive in the same poll. Only an
+                // owner's withdrawal reaches it. The invocation's own stop
+                // ends the effect in the arms above; a transport that heard
+                // it too could answer in the poll it arrives in, and the
+                // interruption would settle as a provider failure.
                 result = swage_provider::withdrawal::within(
-                    withdrawal.clone().unwrap_or_else(|| stop.clone()),
+                    withdrawal.clone().unwrap_or_default(),
                     effect.run(&call),
                 ) => {
                     if withdrawal.as_ref().is_some_and(CancellationToken::is_cancelled) {
