@@ -8,6 +8,7 @@
 <script lang="ts">
   import DirectoryPicker from "./DirectoryPicker.svelte";
   import "./settings/catalogue.css";
+  import { offeredModelKeys } from "./settings/offered-models";
   import { ApiError } from "../api/error";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
   import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
@@ -45,6 +46,7 @@
   let bindingError = $state<{ plugin: string; message: string } | null>(null);
   let loadGeneration = 0;
 
+  const modelKeys = $derived(offeredModelKeys(models));
   const selected = $derived(plugins.find((plugin) => plugin.name === selectedName) ?? null);
 
   $effect(() => {
@@ -308,7 +310,7 @@
           {/if}
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
             {#if section.varies_by === "model"}
-              <ScopedPluginSettings plugin={selected.name} {section} {completionModels} keys={Object.keys(models).sort()} />
+              <ScopedPluginSettings plugin={selected.name} {section} {completionModels} keys={modelKeys} />
             {:else}
               <PluginSettingsSectionForm plugin={selected.name} {section} {completionModels} />
             {/if}
