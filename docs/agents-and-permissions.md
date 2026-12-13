@@ -452,8 +452,9 @@ still refuses changes.
 
 ### Default grants
 
-A fresh configuration allows all tools (`allow: ["*"]`), denies none and
-requires approval for none: inside the workspace, the sandbox and the preset
+A fresh configuration allows all tools (`allow: ["*"]`) but
+`security_settings`, which a wildcard never grants and must be granted by
+name or bundle; it denies none and requires approval for none: inside the workspace, the sandbox and the preset
 decide what runs. A `require_approval` list adds a review to a granted tool
 — an attended session pauses each call until you approve or reject it. A
 Python program's own calls through the `swage` module meet the same review:
@@ -479,8 +480,10 @@ checks permissions in this order:
 3. **Approval check.** In an attended session, if the tool matches a
    `require_approval` entry, the call pauses for human approval before
    proceeding. Unattended turns pass tool and hook review automatically.
-   A request beyond the turn's location grants needs approval from the
-   request judge. If no judge is configured, Swage refuses the request.
+   A request beyond the turn's location grants is decided before it runs:
+   an attended session asks the person unless a configured judge is
+   confident, and an unattended one is refused unless the judge allows it
+   (see [Requests beyond the grants](#requests-beyond-the-grants)).
 4. **Allowed.** The call proceeds.
 
 Because the allow gate precedes the approval check, `require_approval`
@@ -806,12 +809,17 @@ and turn that delegated, so they appear when you look at that
 conversation.
 
 `python_execute` is offered on every machine, and a program runs where the
-turn's commands do. Without the sandbox, the shell and Python run on the
-host, held by Landlock to what the turn may write, as far as the running
-kernel's Landlock supports; on a kernel without Landlock they run with
-nothing confining what they write. Either way, nothing hides the files the sandbox would have masked.
-Only with the sandbox turned off do both run on the host with no such
-rules. Where Python itself cannot run, as when no Python runtime is found,
+turn's commands do:
+
+- **Run without isolation after the sandbox could not start** (the question
+  allowed, or `allow_degraded_execution`): the shell and Python run on the
+  host, held by Landlock to what the turn may write, as far as the running
+  kernel's Landlock supports; on a kernel without Landlock nothing confines
+  what they write.
+- **Sandbox turned off** (`enabled = false`, or *Sandbox: Off*): both run
+  on the host with no such rules.
+
+In neither case is anything hidden that the sandbox would have masked. Where Python itself cannot run, as when no Python runtime is found,
 the tool refuses each call with the reason.
 
 On a machine that can sandbox, a turn whose sandbox still fails to start is

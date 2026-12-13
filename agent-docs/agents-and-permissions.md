@@ -540,14 +540,18 @@ current `deny` list. Changes saved in Settings apply to new turns.
 1. **Deny wins.** A tool name or glob pattern matching the tool returns
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
-   `"*"` wildcard, or bundle expansion. No match → `PermissionDenied(NotAllowed)`.
+   `"*"` wildcard, or bundle expansion. `"*"` never matches
+   `security_settings` (`EXPLICIT_GRANT_TOOLS`), which needs a direct or
+   bundle grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` with optional
    per-entry `timeout_secs` and `timeout_policy` overrides. An attended turn
    pauses for the operator's decision. Turns with
    `approval_prompts_enabled = false` pass tool and hook review automatically.
-   Out-of-grant location requests go to the request judge and are refused if
-   no judge is configured.
+   An out-of-grant location request in an unattended turn goes to the
+   request judge and is refused without its clear yes, or with no judge
+   configured; an attended turn asks the person unless the judge is
+   confident.
 4. **Allow.** Return `Allowed`.
 
 `require_approval` entries never grant access — they only gate tools already
@@ -559,7 +563,7 @@ The file-config default (`ToolPermissionConfig::default()`, declared in
 `swage-protocol/src/client/runtime_settings/tool_settings.rs` and
 re-exported by `swage-config/src/model.rs`) is:
 
-- `allow: ["*"]` — all tools permitted
+- `allow: ["*"]` — all tools permitted but `security_settings`
 - `deny: []`
 - `require_approval: []` — nothing asks by default; the sandbox and the
   session's preset decide what runs inside the workspace. A

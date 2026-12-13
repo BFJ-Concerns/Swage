@@ -101,16 +101,25 @@ The `PATH` change applies to this terminal only. In each new terminal,
 repeat the `export PATH` command from the repository root. Examples using
 `./target/debug/swage` also assume the repository root.
 
-To test the source build from the repository root, run:
+Testing the source build needs the [just command runner](https://just.systems/)
+and, for the default Rust runner, [cargo-nextest](https://nexte.st/docs/installation/).
+From the repository root, run:
 
 ```bash
 just test
+# or, without cargo-nextest:
+SWAGE_TEST_RUNNER=cargo just test
 ```
 
 See [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands)
-for just, Rust runner, desktop and browser prerequisites.
+for the desktop and browser prerequisites.
 
-Start the gateway; it can run before a provider is configured:
+Start the gateway; it can run before a provider is configured. To try
+Swage without touching a real installation, start it with `SWAGE_HOME`
+pointing at a throwaway directory instead, as in
+`SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway start`; if Swage is
+already running, also give it its own port, as in
+[A second, isolated instance](#a-second-isolated-instance).
 
 ```bash
 ./target/debug/swage gateway start          # listens on 127.0.0.1:3000
@@ -154,9 +163,6 @@ for a small tool action, such as using the shell to print the working
 directory. Handle any sandbox or tool approval when it appears, after
 provider setup. [First session](docs/first-session.md) covers topics
 and workspaces; neither is required for a first conversation.
-
-To try Swage without touching a real installation, point `SWAGE_HOME` at a
-throwaway directory: `SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway start`.
 
 ## Documentation
 
@@ -363,7 +369,7 @@ bear on this, only a denial stops the commands:
   the person in the conversation, or an agent allowed to change the
   session's preset, can switch it to **Workspace** without a question, and
   a topic's own `permission_preset` replaces it.
-- A review (`require_approval`, as in the example below) pauses a call only
+- A review (`require_approval = ["shell", "python_execute"]`) pauses a call only
   in a session someone attends. A turn nobody attends, such as a schedule's
   or a channel's, or one that skips questions, runs the call without
   asking.
@@ -389,13 +395,17 @@ The rest of the setup:
 [server]
 host = "0.0.0.0"
 port = 3000
+```
 
-# Only where the container cannot host the sandbox:
+Only where the container cannot host the sandbox, switch it off and deny the
+code tools, so that no turn runs commands beside the data root:
+
+```toml
 [sandbox]
 enabled = false
 
 [tools]
-require_approval = ["shell", "python_execute"]
+deny = ["shell", "python_execute"]
 ```
 
 ### A second, isolated instance
