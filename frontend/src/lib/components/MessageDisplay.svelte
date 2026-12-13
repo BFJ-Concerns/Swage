@@ -120,7 +120,7 @@
     type DisplayPreferences,
   } from "../display-preferences";
   import type { MessageView, TurnPrompt } from "../types";
-  import { callsOf, drawingOf, endingOnPassage, type DrawnPart } from "../message-parts";
+  import { callsOf, drawingOf, endingOnPassage, hasReplyOutput, type DrawnPart } from "../message-parts";
   import { openableByRun, openableResults, type OpenableKind, type OpenableResult } from "../tool-result-links";
   import { stirField } from "../motion/hatching-field";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
@@ -405,7 +405,7 @@
     const drawn = drawingOf(liveParts);
     return isGenerating && !thinking && !running ? endingOnPassage(drawn) : drawn;
   });
-  const preparing = $derived(isGenerating && (preparingTool || liveParts.length === 0) && !providerRetry);
+  const preparing = $derived(isGenerating && (preparingTool || !hasReplyOutput(liveParts)) && !providerRetry);
   const preparation = $derived(preparingTool ? `Preparing ${preparingTool}`
     : stream?.compacting ? "Summarising conversation history" : "Preparing reply");
   let waitingSeconds = $state(0);

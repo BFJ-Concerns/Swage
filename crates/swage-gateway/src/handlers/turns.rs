@@ -170,13 +170,10 @@ pub(crate) async fn accept_submission(
     )
     .await
     .map_err(ApiError::from)?;
-    if activate_named_skill
-        && let Some((_, _, Some(message))) =
-            crate::websocket::activate_message_skill(&state, req.conversation_id, &req.message)
-                .await
-                .map_err(|(_, message)| ApiError::internal(message))?
-    {
-        req.message = message;
+    if activate_named_skill {
+        crate::websocket::activate_message_skills(&state, req.conversation_id, &mut req.message)
+            .await
+            .map_err(|(_, message)| ApiError::internal(message))?;
     }
     // A message that arrives while a turn is running is held for the next
     // turn, as is one behind a standing queue: the store records no turn of

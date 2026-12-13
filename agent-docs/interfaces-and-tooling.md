@@ -1596,7 +1596,9 @@ ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 
 - `context` adds context assembly reports, output schema retries and
   available usage fields on `turn_complete`.
-- `tools` adds `tool_preparing`, `tool_preparation_ended`, `tool_start` and `tool_end`.
+- `tools` adds `skills_loaded` (the turn ID and the names of skills in its
+  opening context), `tool_preparing`, `tool_preparation_ended`, `tool_start`
+  and `tool_end`.
 - `tool_arguments` adds partial argument text for tools being prepared.
 - `retry` adds provider retry progress.
 
@@ -1730,8 +1732,8 @@ If the stream drops before its terminal frame, poll
 `GET /api/turns/{turn_id}` using the ID from `ready`. Closing the stream
 leaves any accepted submission queued or running.
 
-`swage run` uses this stream. A known slash command at the start of the
-prompt activates its skill. On an incomplete reply, the command keeps the
+`swage run` uses this stream. Each standalone slash name in the prompt
+activates its matching skill once. Inline mentions stay in the request. On an incomplete reply, the command keeps the
 partial reply on stdout and reports the failure on stderr.
 
 ## Build and test commands
@@ -1834,8 +1836,8 @@ A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. A `MessageView` carries its
 reply text, readable reasoning and tool calls as `parts` in arrival order.
 Only `{"type":"text","text":…}` parts contribute to `content`.
-`{"type":"reasoning","text":…}` and `{"type":"tool_call","call":…}`
-parts sit alongside them. Where only the provider replay record gives
+`{"type":"skills_loaded","names":[…]}`, `{"type":"reasoning","text":…}`
+and `{"type":"tool_call","call":…}` parts sit alongside them. Where only the provider replay record gives
 the reasoning, its readable text precedes that round's answer. Text the gateway kept from views while it
 ran (hooks or an output schema may rewrite a reply until its turn ends)
 comes where views were sent it, after the calls made before then. A reply
@@ -2322,7 +2324,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 | Tool | Use |
 |---|---|
 | `session_values` | Set or remove a named session value. |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Session tool approvals still apply. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — held by the platform's memory curator alone; withheld from every other agent |
 | `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |

@@ -17,7 +17,8 @@ impl Tool for SkillActivateTool {
 
     fn description(&self) -> &str {
         "Load a skill's instructions and directory for use now and keep it active in this session. \
-         Loading it again returns the instructions again. A skill grants no tools or permissions."
+         Use the returned directory to read bundled files and run scripts with the session's tools. \
+         The directory is read-only. Normal tool and sandbox rules apply."
     }
 
     fn parameters(&self) -> Value {
@@ -42,7 +43,7 @@ impl Tool for SkillActivateTool {
     }
 
     fn effect(&self, _params: &Value) -> CallEffect {
-        // Only the session's own context changes.
+        // Loading the instructions and reading their files need no write access.
         CallEffect::Observe
     }
 
@@ -52,9 +53,16 @@ impl Tool for SkillActivateTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let tool = self.name();
-        let state =
-            super::require_gateway_state(ctx, tool, "Skill activation requires a gateway session.")
-                .map_err(ToolError::before_execution)?;
+        let message = "Skill activation requires a gateway session.";
+        let gateway = super::require_gateway_context(ctx, tool, message)
+            .map_err(ToolError::before_execution)?;
+        let state = gateway.app_state().ok_or_else(|| {
+            ToolError::ExecutionFailed {
+                name: tool.into(),
+                message: message.into(),
+            }
+            .before_execution()
+        })?;
         let session_id = ctx.session_id().parse().map_err(|_| {
             ToolError::ExecutionFailed {
                 name: tool.into(),
@@ -72,26 +80,30 @@ impl Tool for SkillActivateTool {
                 .before_execution()
             })?;
         let name = params["name"].as_str().unwrap_or_default();
-        let skill = available
-            .iter()
-            .find(|skill| skill.name == name)
-            .ok_or_else(|| ToolError::InvalidParameters {
+        let (skill, _) = crate::skill::SkillManager::activate_definition(
+            session_id,
+            name,
+            &available,
+            state.storage.as_ref(),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::skill::SkillError::NotFound(_) => ToolError::InvalidParameters {
                 name: tool.into(),
                 message: format!(
                     "Skill {name:?} is unavailable. Choose a name from this session's skills."
                 ),
-            })?;
-        state
-            .storage
-            .activate_skill(session_id, name)
-            .await
-            .map_err(|error| {
+            },
+            error => {
+                tracing::warn!(%session_id, skill = %name, ?error, "skill activation failed");
                 ToolError::ExecutionFailed {
                     name: tool.into(),
-                    message: format!("Could not activate {name}: {error}"),
+                    message: format!("Could not activate {name}."),
                 }
                 .after_execution()
-            })?;
+            }
+        })?;
+        gateway.skill_files.activate(state, skill);
         Ok(json!({
             "name": name,
             "directory": skill.source_path.parent(),
@@ -108,13 +120,19 @@ mod tests {
 
     #[tokio::test]
     async fn skill_activation_reads_only_the_effective_definition_and_can_be_repeated() {
-        let (state, session) = crate::test_support::make_state_with_session(vec![]).await;
+        use crate::tool::workspace::{require_workspace_write_access, resolve_context_path};
         let root = tempfile::tempdir().unwrap();
-        let _guard = crate::skill::TestSkillRootGuard::at(session, root.path());
+        let (state, session) = crate::test_support::make_state_with_storage_and_root(
+            Vec::new(),
+            std::sync::Arc::new(crate::test_support::MockStorage::new()),
+            Some(root.path().to_owned()),
+        )
+        .await;
         for (directory, body) in [
             ("skills/notes", "Global body"),
             ("general/skills/notes", "Topic body"),
             ("general/agents/other/skills/private", "Other body"),
+            ("general/agents/gateway/skills/own", "Agent body"),
         ] {
             let dir = root.path().join(directory);
             std::fs::create_dir_all(&dir).unwrap();
@@ -124,10 +142,17 @@ mod tests {
             )
             .unwrap();
         }
+        let notes = root.path().join("general/skills/notes");
+        let reference = notes.join("refs/example");
+        std::fs::create_dir(notes.join("refs")).unwrap();
+        std::fs::write(&reference, "sample").unwrap();
         let base = MockToolContext::new("gateway", session.to_string());
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let context =
             GatewayToolContext::new(&base, tx, state.storage.clone()).with_app_state(Some(state));
+        let resolve =
+            |path: &std::path::Path| resolve_context_path(&context, path.to_str().unwrap());
+        assert!(resolve(&reference).is_err());
         for _ in 0..2 {
             let result = SkillActivateTool
                 .execute(json!({"name":"notes"}), &context)
@@ -141,6 +166,39 @@ mod tests {
                 result["directory"],
                 json!(root.path().join("general/skills/notes"))
             );
+        }
+        let own = SkillActivateTool
+            .execute(json!({"name":"own"}), &context)
+            .await
+            .unwrap();
+        let own_dir = root.path().join("general/agents/gateway/skills/own");
+        assert_eq!(own["directory"], json!(own_dir));
+        assert_eq!(own["instructions"].as_str().unwrap().trim(), "Agent body");
+        assert!(resolve(&own_dir.join("SKILL.md")).is_ok());
+        let file = resolve(&reference).unwrap();
+        assert_eq!(file.root, notes.canonicalize().unwrap());
+        let denied = require_workspace_write_access(&context, &file.path, "file_edit")
+            .await
+            .unwrap_err();
+        assert!(denied.to_string().contains("read-only"));
+        let shadowed = root.path().join("skills/notes");
+        assert!(resolve(&shadowed.join("SKILL.md")).is_err());
+        assert!(
+            resolve(
+                &root
+                    .path()
+                    .join("general/agents/other/skills/private/SKILL.md")
+            )
+            .is_err()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&shadowed, notes.join("escape")).unwrap();
+            assert!(resolve(&notes.join("escape/SKILL.md")).is_err());
+            std::fs::rename(&notes, root.path().join("original")).unwrap();
+            symlink(&shadowed, &notes).unwrap();
+            assert!(resolve(&notes.join("SKILL.md")).is_err());
         }
         let error = SkillActivateTool
             .execute(json!({"name":"private"}), &context)

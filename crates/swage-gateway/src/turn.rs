@@ -1508,6 +1508,7 @@ async fn coordinate_turn(
         Some(browser),
     )
     .await;
+    tool_surface.skill_files.set_active(&active_skills);
     let offered_tools = dispatcher::turn_offered_tools(
         state,
         &config,

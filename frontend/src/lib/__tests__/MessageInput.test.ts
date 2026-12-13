@@ -144,6 +144,59 @@ describe("MessageInput", () => {
     expect(store.startTurn).not.toHaveBeenCalled();
   });
 
+  it("keeps a partial inline name in the draft while suggestions load", () => {
+    vi.mocked(listSkills).mockReturnValueOnce(new Promise(() => {}));
+    const store = mountComponent();
+    setTextareaValue("Try /no");
+    flushSync(() => textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+    expect(store.startTurn).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("Try /no");
+  });
+
+  it("completes the slash name at the caret and preserves the surrounding text", async () => {
+    vi.mocked(listSkills).mockResolvedValue([{
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+    }]);
+    const store = mountComponent();
+    for (const text of ["https://example.org/no", "Open /notes/file", "A/B", "Try `use /no"]) {
+      setTextareaValue(text);
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+    }
+    setTextareaValue("Use /no here.");
+    flushSync(() => {
+      textarea().setSelectionRange(7, 7);
+      textarea().dispatchEvent(new Event("selectionchange"));
+    });
+    const option = () => document.querySelector<HTMLButtonElement>('[role="option"]');
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes here.");
+    expect(textarea().selectionStart).toBe("Use /notes ".length);
+    expect(store.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("replaces the rest of a name at the caret and keeps a word that follows a newly typed slash", async () => {
+    vi.mocked(listSkills).mockResolvedValue([{
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+    }]);
+    mountComponent();
+    const option = () => document.querySelector<HTMLButtonElement>('[role="option"]');
+    const edit = (value: string, caret: number, typed: string | null = null) => flushSync(() => {
+      textarea().value = value;
+      textarea().setSelectionRange(caret, caret);
+      textarea().dispatchEvent(new InputEvent("input", { data: typed, bubbles: true }));
+    });
+    edit("Use /note here.", "Use /no".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes here.");
+    edit("Use /for now", "Use /".length, "/");
+    edit("Use /nofor now", "Use /no".length, "o");
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for now");
+  });
+
   it.each(["delegation", "schedule"])("offers Stop for an opened processing %s turn and settles its cancellation", async (origin) => {
     vi.mocked(conversationsApi.getConversation).mockResolvedValue({
       id: "external", topic_id: null, created_at: "2026-10-20T00:00:00Z", last_activity: "2026-10-20T00:00:00Z",

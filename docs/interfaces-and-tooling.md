@@ -108,7 +108,7 @@ in `gateway-pairings.json` in its profile directory, and the browser as its
 cookie. Nothing is asked again.
 
 `swage run` streams its own reply while a browser can view the conversation.
-A prompt beginning with a known skill's slash command activates that skill.
+A skill name such as `/research` anywhere in the prompt activates that skill.
 The run is unattended, so a tool call that needs a new approval fails without
 waiting for someone to answer. If the provider cuts a reply short, the command
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
@@ -354,16 +354,22 @@ the thread's state: `idle`, `processing`, `interrupted`, `completed`, or
 
 ## Commands and skills
 
-Start a message with `/` to see the commands and skills available to the
-selected agent in this topic. Type part of the name to narrow the list.
+Type `/` at the start of a word anywhere in a message to see the commands
+and skills available to the selected agent in this topic. Type part of the
+name to narrow the list.
 Click a suggestion or use the arrow keys and press Enter or Tab to insert
 it. Add your request if you have one, then send the message. Escape closes
-the list and keeps what you typed. Unknown commands and paths pass through
-as ordinary text.
+the list and keeps what you typed. You can use several skills in one message.
+For example, “Please use /research for the comparison” loads the research
+skill and sends the whole sentence. Unknown names, paths, URLs and examples
+inside backticks pass through as ordinary text.
 
 The agent sees skill names and descriptions. When a task fits, it can call
 `skill_activate` to read the instructions. A skill loaded by either of you
-stays active in that session. It grants no additional permissions.
+stays active in that session. The agent can read the skill’s reference files
+and run its scripts without asking for separate access to the folder. The
+folder is read-only. Scripts run with the session’s usual sandbox limits
+and tool approvals.
 
 Open the folded line above a reply to see which skills the turn started
 with. A skill the agent loaded during the reply appears among its tool calls.

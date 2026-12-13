@@ -16,6 +16,7 @@ function openStore() {
   const conversationStore = {
     activeConversation: { id: CONVERSATION, messages },
     appendOptimisticUserMessage: vi.fn(),
+    settleUnansweredRequest: vi.fn(),
     appendAssistantMessage: vi.fn((message: Omit<MessageView, "role">) => {
       messages.push({ role: "assistant", ...message });
     }),
@@ -23,7 +24,7 @@ function openStore() {
   const store = createStreamingStore({ conversationStore: conversationStore as never });
   const send = (...events: ServerEvent[]) => events.forEach((event) => store.handleServerEvent(event, CONVERSATION));
   const stream = () => store.streamFor!(CONVERSATION);
-  return { store, send, stream, messages };
+  return { store, send, stream, messages, conversationStore };
 }
 
 /** The parts as a reader would list them: passages, and calls by id and status. */
@@ -53,6 +54,16 @@ describe("a running turn's output", () => {
       { type: "turn_replay_ended", turn_id: "one" }, { type: "turn_complete", turn_id: "one" });
     expect(listed(messages[0].parts!)).toEqual(["research", "read:success", "Done"]);
     expect(messages[0].content).toBe("Done");
+  });
+
+  it("keeps opening skills on the unanswered request when the provider fails", () => {
+    const { send, messages, conversationStore } = openStore();
+    send(attached(), started("one"), { type: "skills_loaded", turn_id: "one", names: ["research"] },
+      { type: "error", code: "agent_error", message: "Provider unavailable" });
+    expect(messages).toEqual([]);
+    expect(conversationStore.settleUnansweredRequest).toHaveBeenCalledWith(expect.objectContaining({
+      turn_state: "failed", turn_id: "one", entries: [{ type: "skills_loaded", names: ["research"] }],
+    }), CONVERSATION);
   });
 
   it("replays provisional tool progress without recording a call or leaking it into another turn", () => {

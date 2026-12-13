@@ -66,6 +66,7 @@ pub(crate) enum ToolInvocation {
 
 #[derive(Clone)]
 pub struct GatewayToolContext {
+    pub(crate) skill_files: crate::skill::TurnSkillFiles,
     questions: Option<Arc<dyn swage_tool::question::AskQuestion>>,
     /// The policy the turn's dispatcher decides this call under, for a tool
     /// that decides its own reach — a browser destination — the same way.
@@ -127,6 +128,7 @@ impl GatewayToolContext {
         storage: Arc<dyn Storage>,
     ) -> Self {
         Self {
+            skill_files: Default::default(),
             questions: ctx.questions(),
             call_policy: None,
             can_read_topic_security: false,
@@ -409,6 +411,7 @@ impl ToolExecutionStrategy for SandboxedExecutor {
 /// delegate unchanged to the optional inner strategy (typically
 /// `SandboxedExecutor`) or direct execution.
 pub struct GatewayExecutionStrategy {
+    skill_files: crate::skill::TurnSkillFiles,
     /// Optional inner strategy — e.g. `SandboxedExecutor` when sandbox is enabled.
     inner: Option<Arc<dyn ToolExecutionStrategy>>,
     python_execution: Option<PythonExecution>,
@@ -440,6 +443,11 @@ pub struct GatewayExecutionStrategy {
 }
 
 impl GatewayExecutionStrategy {
+    pub(crate) fn with_skill_files(mut self, files: crate::skill::TurnSkillFiles) -> Self {
+        self.skill_files = files;
+        self
+    }
+
     pub fn new(
         inner: Option<Arc<dyn ToolExecutionStrategy>>,
         ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -449,6 +457,7 @@ impl GatewayExecutionStrategy {
         app_state: Option<AppState>,
     ) -> Self {
         Self {
+            skill_files: Default::default(),
             inner,
             python_execution: None,
             ws_tx,
@@ -522,6 +531,7 @@ impl GatewayExecutionStrategy {
                 .with_session_dispatcher(self.session_dispatcher.clone())
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
+        gateway_ctx.skill_files = self.skill_files.clone();
         gateway_ctx.can_read_topic_security = self.can_read_topic_security;
         gateway_ctx.admission = self.admission.clone();
         gateway_ctx.call_stop = ctx.call_stop().cloned();

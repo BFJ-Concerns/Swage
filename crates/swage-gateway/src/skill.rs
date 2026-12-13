@@ -5,73 +5,34 @@
 //! (swage-config) and the storage-backed activation state (swage-storage),
 //! providing the gateway with a single entry point for all skill operations.
 
+mod files;
+pub(crate) use files::TurnSkillFiles;
+
 // ---------------------------------------------------------------------------
 // Slash command parser
 // ---------------------------------------------------------------------------
 
-/// Result of parsing a user message for a slash-command prefix.
-#[derive(Debug, PartialEq)]
-pub enum SlashCommandResult {
-    /// Input does not look like a slash command — pass it through unchanged.
-    NotACommand,
-    /// Input starts with `/<skill-name>`.
-    ///
-    /// `remaining_text` holds any text that follows the skill name, stripped of
-    /// leading whitespace. It is `None` when the slash command is bare (no
-    /// trailing text), and `Some(text)` only when there is non-empty text after
-    /// the skill name — the caller should forward it as a user message.
-    SkillActivation {
-        skill_name: String,
-        remaining_text: Option<String>,
-    },
-}
-
-/// Parse a user message for a leading slash-command prefix.
-///
-/// A valid slash command must:
-/// - Start with `/` as the very first character
-/// - Be followed by a name matching `[a-z0-9-]+` (lowercase, digits, hyphens)
-///
-/// If the candidate name does not match — e.g. it contains uppercase letters,
-/// forward slashes (file paths), or is empty — the input is treated as a plain
-/// message and `NotACommand` is returned.
-///
-/// This function performs **syntax parsing only**. It does not check whether
-/// the named skill actually exists; that resolution is the caller's responsibility.
-pub fn parse_slash_command(input: &str) -> SlashCommandResult {
-    // Must start with `/`.
-    let after_slash = match input.strip_prefix('/') {
-        Some(rest) => rest,
-        None => return SlashCommandResult::NotACommand,
-    };
-
-    // Split at the first topic to separate the candidate name from any trailing text.
-    let (candidate, tail) = match after_slash.find(' ') {
-        Some(pos) => (&after_slash[..pos], &after_slash[pos + 1..]),
-        None => (after_slash, ""),
-    };
-
-    // Reject empty candidates (bare `/` or `/ topics`).
-    if candidate.is_empty() {
-        return SlashCommandResult::NotACommand;
-    }
-
-    // Validate: only lowercase ASCII letters, digits, and hyphens are allowed.
-    // Anything else (uppercase, `/`, `.`, etc.) is treated as a non-command.
-    if !crate::service::is_lowercase_identifier(candidate) {
-        return SlashCommandResult::NotACommand;
-    }
-
-    let remaining_text = if tail.is_empty() {
-        None
-    } else {
-        Some(tail.to_string())
-    };
-
-    SlashCommandResult::SkillActivation {
-        skill_name: candidate.to_string(),
-        remaining_text,
-    }
+/// Standalone slash names in message order. A path or URL is a single
+/// word too, so never match a prefix or a slash inside it. Leave examples
+/// between backticks alone.
+pub(crate) fn slash_skill_names(input: &str) -> impl Iterator<Item = &str> {
+    let mut in_code = false;
+    input.split_whitespace().filter_map(move |word| {
+        if word.contains('`') {
+            if word.matches('`').count() % 2 == 1 {
+                in_code = !in_code;
+            }
+            return None;
+        }
+        if in_code {
+            return None;
+        }
+        let name = word
+            .trim_start_matches(['(', '['])
+            .strip_prefix('/')?
+            .trim_end_matches(['.', ',', '!', '?', ':', ';', ')', ']']);
+        crate::service::is_lowercase_identifier(name).then_some(name)
+    })
 }
 
 use std::{collections::HashSet, path::Path};
@@ -98,7 +59,7 @@ pub(crate) static TEST_SKILL_ROOTS: std::sync::LazyLock<
 ///
 /// Contains all data the assembly engine needs to render skill instructions
 /// into context, including the ordering information required to sort agent-level
-/// skills ahead of user-activated ones.
+/// skills ahead of global and topic skills.
 #[derive(Debug, Clone)]
 pub struct ActiveSkillInfo {
     /// Canonical skill name.
@@ -392,12 +353,27 @@ impl SkillManager {
         (authored, warnings)
     }
 
-    /// Activate a skill for a session.
-    ///
-    /// Returns [`SkillActivationResult::NotFound`] if the skill name is not in
-    /// `available`, [`SkillActivationResult::AlreadyActive`] if already stored,
-    /// or [`SkillActivationResult::Activated`] on success with skill metadata
-    /// and the token count of the instruction body.
+    /// Resolve the effective definition even on repeat loads. The flag
+    /// tells clients whether this call added it to the active set.
+    pub(crate) async fn activate_definition<'a>(
+        session_id: Uuid,
+        skill_name: &str,
+        available: &'a [SkillDefinition],
+        storage: &dyn SkillActivationStore,
+    ) -> Result<(&'a SkillDefinition, bool), SkillError> {
+        let skill = available
+            .iter()
+            .find(|skill| skill.name == skill_name)
+            .ok_or_else(|| SkillError::NotFound(skill_name.to_owned()))?;
+        let active = storage.list_active_skills(session_id).await?;
+        if active.iter().any(|record| record.skill_name == skill_name) {
+            return Ok((skill, false));
+        }
+        storage.activate_skill(session_id, skill_name).await?;
+        Ok((skill, true))
+    }
+
+    /// Activate a skill and report its metadata and context cost to the client.
     pub async fn activate(
         session_id: Uuid,
         skill_name: &str,
@@ -405,36 +381,19 @@ impl SkillManager {
         storage: &dyn SkillActivationStore,
         tokeniser: &dyn Tokeniser,
     ) -> Result<SkillActivationResult, SkillError> {
-        let skill = available
-            .iter()
-            .find(|s| s.name == skill_name)
-            .ok_or_else(|| SkillError::NotFound(skill_name.to_string()))?;
-
-        // Count tokens and clone all metadata synchronously — before the first
-        // await — so we don't hold &dyn Tokeniser across await points (Tokeniser
-        // doesn't require Sync, so the reference would make the future !Send).
-        let token_count = tokeniser.count_text(&skill.instructions);
-        let display_name = skill
-            .display_name
-            .clone()
-            .unwrap_or_else(|| skill.name.clone());
-        let name = skill.name.clone();
-        let description = skill.description.clone();
-
-        // Check before storing to give a clean AlreadyActive signal without
-        // relying on the INSERT OR IGNORE idempotency as the primary feedback path.
-        let active = storage.list_active_skills(session_id).await?;
-        if active.iter().any(|r| r.skill_name == skill_name) {
+        let (skill, added) =
+            Self::activate_definition(session_id, skill_name, available, storage).await?;
+        if !added {
             return Ok(SkillActivationResult::AlreadyActive);
         }
-
-        storage.activate_skill(session_id, skill_name).await?;
-
         Ok(SkillActivationResult::Activated {
-            name,
-            display_name,
-            description,
-            token_count,
+            name: skill.name.clone(),
+            display_name: skill
+                .display_name
+                .clone()
+                .unwrap_or_else(|| skill.name.clone()),
+            description: skill.description.clone(),
+            token_count: tokeniser.count_text(&skill.instructions),
         })
     }
 
@@ -904,78 +863,41 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // parse_slash_command
+    // Slash names
     // -----------------------------------------------------------------------
 
     #[test]
-    fn plain_skill_name_returns_activation_with_no_remaining() {
-        let result = parse_slash_command("/code-review");
-        assert!(
-            matches!(result, SlashCommandResult::SkillActivation { skill_name, remaining_text: None } if skill_name == "code-review"),
-            "expected SkillActivation for /code-review"
-        );
-    }
-
-    #[test]
-    fn skill_name_with_remaining_text() {
-        let result = parse_slash_command("/code-review fix the bug");
-        match result {
-            SlashCommandResult::SkillActivation {
-                skill_name,
-                remaining_text,
-            } => {
-                assert_eq!(skill_name, "code-review");
-                assert_eq!(remaining_text, Some("fix the bug".to_string()));
-            }
-            SlashCommandResult::NotACommand => panic!("expected SkillActivation, got NotACommand"),
+    fn skill_names_can_appear_anywhere_in_prose() {
+        for (text, expected) in [
+            ("/code-review", vec!["code-review"]),
+            ("/code-review fix the bug", vec!["code-review"]),
+            ("Please use /123, then\n/research.", vec!["123", "research"]),
+            (
+                "Try (/notes) or /code-review?",
+                vec!["notes", "code-review"],
+            ),
+        ] {
+            assert_eq!(slash_skill_names(text).collect::<Vec<_>>(), expected);
         }
     }
 
     #[test]
-    fn path_like_input_returns_not_a_command() {
-        // Contains `/` after the initial slash — looks like a file path.
-        let result = parse_slash_command("/path/to/file");
-        assert!(matches!(result, SlashCommandResult::NotACommand));
-    }
-
-    #[test]
-    fn input_without_leading_slash_returns_not_a_command() {
-        let result = parse_slash_command("not a command");
-        assert!(matches!(result, SlashCommandResult::NotACommand));
-    }
-
-    #[test]
-    fn uppercase_skill_name_returns_not_a_command() {
-        let result = parse_slash_command("/Code-Review");
-        assert!(matches!(result, SlashCommandResult::NotACommand));
-    }
-
-    #[test]
-    fn slash_with_topic_first_returns_not_a_command() {
-        // Empty candidate name (topic immediately after slash).
-        let result = parse_slash_command("/ topics");
-        assert!(matches!(result, SlashCommandResult::NotACommand));
-    }
-
-    #[test]
-    fn digits_only_skill_name_is_valid() {
-        let result = parse_slash_command("/123");
-        assert!(
-            matches!(result, SlashCommandResult::SkillActivation { skill_name, remaining_text: None } if skill_name == "123"),
-            "expected SkillActivation for /123"
-        );
-    }
-
-    #[test]
-    fn empty_string_returns_not_a_command() {
-        let result = parse_slash_command("");
-        assert!(matches!(result, SlashCommandResult::NotACommand));
-    }
-
-    #[test]
-    fn bare_slash_returns_not_a_command() {
-        // Just "/" with no name after it.
-        let result = parse_slash_command("/");
-        assert!(matches!(result, SlashCommandResult::NotACommand));
+    fn paths_urls_code_and_invalid_names_are_plain_text() {
+        for text in [
+            "",
+            "/",
+            "/ topics",
+            "plain text",
+            "/Code-Review",
+            "/path/to/file",
+            "Open /notes.md and /notes/first",
+            "https://example.org/notes",
+            "a/b",
+            "see `/notes`",
+            "explain `try /notes here`",
+            "```sh\n/notes\n```",
+        ] {
+            assert_eq!(slash_skill_names(text).next(), None, "{text}");
+        }
     }
 }

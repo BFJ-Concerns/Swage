@@ -16,7 +16,7 @@ import type { MessageAttachment } from "../protocol/MessageAttachment";
 import type { QuestionSubject } from "../protocol/QuestionSubject";
 import { stopConversationTurn } from "../api/conversations";
 import {
-  appendText, callsOf, endCall, startCall, textOf, withCalls, type MessagePart, type RunEntry,
+  appendText, callsOf, endCall, hasReplyOutput, startCall, textOf, withCalls, type MessagePart, type RunEntry,
 } from "../message-parts";
 import type { ConversationDetail, MessageView, ServerEvent, ToolCallView, TurnPrompt } from "../types";
 import type { ConversationStore } from "./conversations";
@@ -580,7 +580,7 @@ export function createStreamingStore(
     if (recovering) {
       // Keep any partial reply until the record supplies its output and outcome.
       const parts = get(stream.partsStore);
-      if (parts.length) {
+      if (hasReplyOutput(parts)) {
         pushAssistantMessage(conversationId, parts, null, stream.runningTurnId ?? undefined);
       }
       dropTurnQuestions(stream, stream.runningTurnId);
@@ -605,13 +605,15 @@ export function createStreamingStore(
     parts: MessagePart[],
     failureMessage?: string,
   ): void {
-    if (parts.length > 0) {
+    if (hasReplyOutput(parts)) {
       pushAssistantMessage(conversationId, parts, turnState, turnId, failureMessage);
     } else if (callsOf(get(stream.partsStore)).length === 0) {
+      const skills = get(stream.partsStore).filter((part) => part.type === "skills_loaded");
       options?.conversationStore?.settleUnansweredRequest?.(
         {
           turn_state: turnState,
           tool_calls: [],
+          ...(skills.length ? { entries: skills } : {}),
           thread_id: stream.threadId,
           ...(stream.runningTurnId ? { turn_id: stream.runningTurnId } : {}),
           ...(stream.pendingRequest && !stream.pendingRequest.queued ? { client_id: stream.pendingRequest.message.client_id } : {}),

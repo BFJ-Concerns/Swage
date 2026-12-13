@@ -46,6 +46,11 @@
   export function handleKey(event: KeyboardEvent): boolean {
     if (event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return false;
     if (event.key === "Escape") dismiss();
+    else if (!skills && !failed && event.key === "Enter") {
+      // While the list loads, Enter must never send an unfinished name.
+      event.preventDefault();
+      return true;
+    }
     else if (!selected) return false;
     else if (event.key === "ArrowDown") index = (index + 1) % matches.length;
     else if (event.key === "ArrowUp") index = (index + matches.length - 1) % matches.length;

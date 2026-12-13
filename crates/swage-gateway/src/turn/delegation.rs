@@ -521,6 +521,9 @@ impl GatewayDelegatedContextAssembler {
         )
         .await
         .map_err(AgentError::InvalidConfig)?;
+        if let Some(tools) = &self.delegated_tools {
+            tools.set_active_skills(&active_skills);
+        }
         let context_choices = select_context_assembly(
             &self.state,
             &self.config,

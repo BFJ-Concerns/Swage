@@ -24,6 +24,11 @@ export type DrawnPart =
 type ToolStart = Extract<ServerEvent, { type: "tool_start" }>;
 type ToolEnd = Extract<ServerEvent, { type: "tool_end" }>;
 
+/** Skills can be in context before the agent produces any output. */
+export function hasReplyOutput(parts: readonly MessagePart[]): boolean {
+  return parts.some((part) => part.type !== "skills_loaded");
+}
+
 /** The parts' whole text. */
 export function textOf(parts: readonly MessagePart[]): string {
   let text = "";

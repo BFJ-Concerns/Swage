@@ -143,6 +143,25 @@ test("discovers slash commands and shows loaded skills live and after reload", a
   await expect(loaded).toBeVisible();
 });
 
+test("completes a skill inside a draft and sends the whole sentence with its instructions", async ({ page }) => {
+  await page.goto("/");
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.fill("Please use for this comparison.");
+  await composer.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(11, 11));
+  await composer.pressSequentially("/rese");
+  const menu = page.getByRole("listbox", { name: "Commands and skills" });
+  await expect(menu.getByRole("option")).toHaveCount(1);
+  await composer.press("Tab");
+  await composer.pressSequentially("sources ");
+  const prompt = "Please use /research sources for this comparison.";
+  await expect(composer).toHaveValue(prompt);
+  await composer.press("Enter");
+  await expect(page.getByRole("button", { name: "Loaded research", exact: true })).toBeVisible();
+  await expect(page.getByText("Streamed response reached the browser.")).toBeVisible();
+  const sent = (await providerRequests()).find((entry) => entry.prompt === prompt);
+  expect(JSON.stringify(sent?.system)).toContain("Active skill: research.");
+});
+
 test("an agent can load instructions on demand and keep them for the next turn", async ({ page }) => {
   await send(page, "load the research skill");
   await expect(page.getByText("Received the research instructions.")).toBeVisible();
