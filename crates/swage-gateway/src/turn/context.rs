@@ -175,18 +175,8 @@ pub(crate) fn build_session_environment(
         });
 
     SessionEnvironment {
-        // The general scope is the absence of a topic, and the orientation
-        // says so rather than naming the scope row.
-        topic_name: if topic.is_general {
-            String::new()
-        } else {
-            topic.name.clone()
-        },
-        topic_description: if topic.is_general {
-            String::new()
-        } else {
-            topic.description.clone()
-        },
+        topic_name: topic.display_name().to_owned(),
+        topic_description: topic.description.clone(),
         tool_root: match tool_root.source {
             ToolRootSource::WorkerPlacement | ToolRootSource::AttachedWorkspace => {
                 ToolRoot::WorkingDirectory(tool_root.path.display().to_string())
@@ -309,7 +299,7 @@ pub(crate) fn resolve_requested_skills_for_agent(
 }
 
 /// Construct the shared config hierarchy for a scope and an optional agent:
-/// Global → Topic → Agent for a topic, Global → Agent for the general scope.
+/// Global → Topic → Agent, including sessions in General.
 ///
 /// The workflow-ephemeral agent is a dispatch-only identity, not an
 /// operator-configurable agent. Its hierarchy carries no agent level so no

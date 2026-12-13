@@ -236,6 +236,7 @@ function mockTopicStore(
   };
 
   return {
+    general: null,
     get topics() {
       return hasCurrentTopic ? [topic] : [];
     },
@@ -493,7 +494,7 @@ describe("AppLayout shell navigation", () => {
     const options = Array.from(
       labelledControl<HTMLSelectElement>("Topic").options,
     ).map((option) => option.textContent);
-    expect(options[0]).toBe("General (no topic)");
+    expect(options[0]).toBe("General (default)");
   });
 
   it("places the new-session control above the listed sessions so a growing list cannot push it down", async () => {
@@ -564,7 +565,20 @@ describe("AppLayout shell navigation", () => {
     expect(onNavigate).toHaveBeenCalledWith("/settings/topic/default/overview");
   });
 
-  it("names the general scope for a session without a topic", () => {
+  it("opens the renamed default topic from a session that carries no topic id", () => {
+    const onNavigate = vi.fn();
+    const general = { ...topicNamed("scope-id"), slug: "general", name: "Everyday", isGeneral: true };
+    component = mountLayout({
+      onNavigate,
+      topicStore: { ...mockTopicStore(false), general },
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
+    const header = document.querySelector('section[aria-label="Session"] header')!;
+    flushSync(() => buttonNamed("Everyday", header).click());
+    expect(onNavigate).toHaveBeenCalledWith("/settings/topic/general/overview");
+  });
+
+  it("names General while its settings are unavailable", () => {
     component = mountLayout({
       hasCurrentTopic: false,
       pendingStart: null,
@@ -602,7 +616,7 @@ describe("AppLayout shell navigation", () => {
 
     const topic = labelledControl<HTMLSelectElement>("Topic");
     const names = Array.from(topic.options).map((option) => option.textContent);
-    expect(names[0]).toBe("General (no topic)");
+    expect(names[0]).toBe("General (default)");
     expect(names).toContain("Topic 59");
     chooseOption(topic, "t-59");
     expect(onStartSession).toHaveBeenCalledWith({ topicId: "t-59", agentId: null });

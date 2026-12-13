@@ -25,10 +25,9 @@ pub enum SettingsScope {
     Install,
     /// One topic: its configuration overlays the install's for its sessions.
     Topic { topic_id: Uuid },
-    /// One authored agent's own configuration, which overlays its topic's
-    /// (or, with no topic, the install's) for the turns it runs. It is read
-    /// from the agent's file and recorded in the audit trail; the settings
-    /// surface neither reads nor writes it.
+    /// An authored agent's configuration overlays its topic's settings.
+    /// An absent topic id here means General. The audit trail records this
+    /// layer from the agent's file. The settings surface cannot edit it.
     Agent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]

@@ -9,13 +9,14 @@
   import { CHANNEL_NAMES, channelName } from "../channel-names";
 
   interface Props {
+    generalName?: string;
     topicId?: string | null;
     topics?: Topic[];
   }
 
-  let { topicId = null, topics = [] }: Props = $props();
+  let { topicId = null, topics = [], generalName = "General" }: Props = $props();
 
-  const scopeName = $derived(topicId ? topics.find((topic) => topic.id === topicId)?.name ?? topicId : "General");
+  const scopeName = $derived(topicId ? topics.find((topic) => topic.id === topicId)?.name ?? topicId : generalName);
 
   let channels = $state<ChannelStatusResponse[]>([]);
   let links = $state<ChannelLinkResponse[]>([]);

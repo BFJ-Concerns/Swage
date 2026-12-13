@@ -82,7 +82,7 @@ async function send(page: Page, prompt: string): Promise<void> {
   await expect(page.getByLabel("Your message").getByText(prompt, { exact: true })).toBeVisible();
 }
 
-async function providerRequests(): Promise<Array<{ prompt: unknown; effort: string | null; model: string }>> {
+async function providerRequests(): Promise<Array<{ prompt: unknown; system: unknown; effort: string | null; model: string }>> {
   const root = process.env.SWAGE_E2E_INVOCATION_DIR;
   if (!root) throw new Error("The E2E invocation directory was not provided");
   try {
@@ -90,7 +90,7 @@ async function providerRequests(): Promise<Array<{ prompt: unknown; effort: stri
       .trim()
       .split("\n")
       .filter(Boolean)
-      .map((line) => JSON.parse(line) as { prompt: unknown; effort: string | null; model: string });
+      .map((line) => JSON.parse(line) as { prompt: unknown; system: unknown; effort: string | null; model: string });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
@@ -105,6 +105,74 @@ async function sendNewConversation(page: Page, prompt: string, effort?: "high"):
   await expect(page.getByLabel("Your message").getByText(prompt, { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
 }
+
+test("General keeps its own settings and supplies only trusted folders to new chats", async ({ page, request }) => {
+  const { general } = await (await request.get("/api/topics")).json();
+  const base = `/api/topics/${general.id}`;
+  const folder = await mkdtemp(join(process.env.SWAGE_E2E_INVOCATION_DIR!, "general-folder-"));
+  const description = "Plan the garden together.";
+  const sessions: string[] = [];
+  const tab = (name: string) => page.getByRole("navigation", { name: "This topic’s settings" })
+    .getByRole("button", { name, exact: true });
+  const start = async (prompt: string) => {
+    await page.goto("/");
+    const picker = page.getByRole("combobox", { name: "Topic", exact: true });
+    await expect(picker).toHaveValue("");
+    await expect(picker.locator("option:checked")).toHaveText("Everyday (default)");
+    await expect(picker.locator(`option[value="${general.id}"]`)).toHaveCount(0);
+    await sendNewConversation(page, prompt);
+    const id = new URL(page.url()).pathname.split("/").at(-1)!;
+    sessions.push(id);
+    const session = await (await request.get(`/api/conversations/${id}`)).json();
+    expect(session.topic_id ?? null).toBeNull();
+    const recorded = (await providerRequests()).find((entry) => entry.prompt === prompt);
+    expect(recorded).toBeDefined();
+    return JSON.stringify(recorded!.system);
+  };
+  try {
+    await page.goto("/settings/providers");
+    await page.getByRole("link", { name: "General", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "General", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Delete topic…" })).toHaveCount(0);
+    await page.locator("#topic-name").fill("Everyday");
+    await page.getByLabel("Topic about text").fill(description);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Everyday", exact: true })).toBeVisible();
+    await tab("Folders").click();
+    await page.locator("#workspace-path").fill(folder);
+    await page.getByRole("checkbox", { name: "Agents may change files in it" }).uncheck();
+    await page.getByRole("button", { name: "Attach the folder" }).click();
+    const row = page.getByRole("listitem").filter({ hasText: folder });
+    await expect(row).toContainText("agents may only read");
+    await page.reload();
+    await expect(row).toContainText("the working folder");
+
+    const trusted = await start("Which directory holds the garden plans?");
+    expect(trusted).toContain(`Topic: Everyday — ${description}`);
+    expect(trusted).toContain(`Working directory: ${folder}`);
+    expect(trusted).toContain(`Workspace: ${folder} — read-only`);
+    await page.getByRole("button", { name: "Everyday", exact: true }).click();
+    await expect(page.getByLabel("Topic about text")).toHaveValue(description);
+    await tab("Folders").click();
+    await row.getByRole("button", { name: "Stop trusting" }).click();
+    await expect(row).toContainText("Not trusted");
+    const untrusted = await start("Where can we work on the garden now?");
+    expect(untrusted).not.toContain(folder);
+    expect(untrusted).toContain("No workspace is attached.");
+    await page.getByRole("button", { name: "Everyday", exact: true }).click();
+    await tab("Folders").click();
+    await row.getByRole("button", { name: "Detach" }).click();
+    await expect(page.getByText("No folder is attached to this topic.")).toBeVisible();
+  } finally {
+    for (const id of sessions) await request.delete(`/api/conversations/${id}`);
+    const { workspaces } = await (await request.get(`${base}/workspaces`)).json();
+    for (const workspace of workspaces) {
+      if (workspace.path === folder) await request.delete(`${base}/workspaces/${workspace.id}`);
+    }
+    await request.put(base, { data: { name: general.name, description: general.description } });
+    await rm(folder, { recursive: true, force: true });
+  }
+});
 
 test("colours code tokens and follows message links with native fragment behaviour", async ({ page }) => {
   await page.goto("/");

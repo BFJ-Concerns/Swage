@@ -1037,16 +1037,23 @@ async fn memory_is_isolated_between_topics() {
 // ---------------------------------------------------------------------------
 // Spans: topic CRUD handlers, storage CRUD
 //
-// Proves: the general scope is neither listed nor deletable.
+// General has addressable settings but no second entry in the session picker.
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_general_scope_is_not_a_topic_the_api_can_reach() {
+async fn general_settings_are_listed_separately_and_protected_from_deletion() {
     let (router, storage) = make_test_router();
     let general = storage.general_scope().await.expect("general scope");
 
-    // Absent from the topic list …
+    // Settings are separate from explicit topic choices.
     let (list_status, list_body) = http_json(&router, "GET", "/api/topics", None).await;
     assert_eq!(list_status, StatusCode::OK);
+    assert_eq!(list_body["general"]["id"], json!(general.id));
+    assert_eq!(list_body["general"]["name"], "General");
+    assert_eq!(list_body["general"]["workspaces"], json!([]));
+    assert_eq!(
+        list_body["general"]["security"]["scope"]["topic_id"],
+        json!(general.id)
+    );
     assert!(
         list_body["topics"]
             .as_array()
@@ -1056,7 +1063,7 @@ async fn the_general_scope_is_not_a_topic_the_api_can_reach() {
         "the general scope must not be listed as a topic"
     );
 
-    // … and protected from deletion: it is where every topicless session lives.
+    // General is where every session without a topic lives.
     let (status, _body) = http_json(
         &router,
         "DELETE",
@@ -1223,6 +1230,26 @@ async fn installation_default_uses_global_definitions_when_general_shadows_them(
 
     let (_, session) = http_json(&router, "POST", "/api/conversations", None).await;
     assert_eq!(session["agent_display_name"], "General researcher");
+    let (status, body) = http_json(
+        &router,
+        "PUT",
+        path,
+        Some(json!({"topic_id":general, "agent_id":"local"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, session) = http_json(&router, "POST", "/api/conversations", None).await;
+    assert_eq!(session["agent_display_name"], "General helper");
+    let (_, catalogue) = http_json(&router, "GET", "/api/agent-definitions", None).await;
+    assert_eq!(catalogue["default_agent"], "shared");
+    let (_, catalogue) = http_json(
+        &router,
+        "GET",
+        &format!("/api/topics/{general}/agent-definitions"),
+        None,
+    )
+    .await;
+    assert_eq!(catalogue["default_agent"], "local");
     let (_, topic) = http_json(
         &router,
         "POST",

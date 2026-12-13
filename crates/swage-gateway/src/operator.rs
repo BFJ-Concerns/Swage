@@ -227,11 +227,7 @@ async fn list_operator_sessions(
             sessions.push(OperatorSessionSummary {
                 id: session.id,
                 topic_id: topic.client_topic_id(),
-                topic_name: if topic.is_general {
-                    "General".to_string()
-                } else {
-                    topic.name.clone()
-                },
+                topic_name: topic.display_name().to_owned(),
                 created_at: session.created_at,
                 last_activity: session.updated_at,
                 message_preview: activity.latest_message,

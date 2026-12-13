@@ -46,6 +46,7 @@
     topics?: Topic[];
     /** The topic the session in view belongs to; null in the general scope. */
     currentTopic?: Topic | null;
+    general?: Topic | null;
     /** Moves a session that has not started into another topic. */
     onChooseDraftTopic?: (topicId: string | null) => void;
     /** Creates a topic and moves the unstarted session into it. */
@@ -77,6 +78,7 @@
     onNavigate,
     topics = [],
     currentTopic = null,
+    general = null,
     onChooseDraftTopic,
     onCreateTopic,
     onOpenTopicSettings,
@@ -85,6 +87,7 @@
     onSetSurfacesOpen,
   }: Props = $props();
 
+  const scope = $derived(currentTopic ?? general);
   const activeConversation = $derived(conversationStore.activeConversation);
   const sessionAgentLabel = $derived(activeConversation?.agent_display_name);
   const activeStream = $derived(
@@ -252,8 +255,8 @@
       <h1 title={sessionTitle}>{sessionTitle}</h1>
       {#if activeConversation}
         <p class="facts">
-          {#if currentTopic}
-            <button type="button" class="text-btn" title="Open this topic's settings" onclick={() => onOpenTopicSettings?.()}>{currentTopic.name}</button>
+          {#if scope}
+            <button type="button" class="text-btn" title="Open this topic's settings" onclick={() => onOpenTopicSettings?.()}>{scope.name}</button>
           {:else}
             <span>General</span>
           {/if}
@@ -269,7 +272,7 @@
             value={currentTopic?.id ?? ""}
             onchange={(event) => chooseTopic(event.currentTarget)}
           >
-            <option value="">General (no topic)</option>
+            <option value="">{general?.name ?? "General"} (default)</option>
             {#each topics as topic (topic.id)}
               <option value={topic.id}>{topic.name}</option>
             {/each}
@@ -313,7 +316,7 @@
                 </div>
                 {#if deleteError}<p class="menu-error" role="alert">{deleteError}</p>{/if}
               {:else}
-                {#if currentTopic}
+                {#if scope}
                   <button type="button" class="menu-item" onclick={() => { closeMenu(); onOpenTopicSettings?.(); }}><Icon name="settings" /><span>Topic settings</span></button>
                 {/if}
                 <button type="button" class="menu-item danger" onclick={() => (confirmingDelete = true)}><Icon name="trash" /><span>Delete session…</span></button>

@@ -686,12 +686,13 @@ it("distinguishes identical library cards by their recorded save times", () => {
   const store = fakeStore(surface([]));
   const times = ["2026-10-01T10:00:00Z", "2026-10-02T10:00:00Z"];
   Object.assign(store, { library: times.map((updated_at, i) => ({ id: String(i), name: "Plan", description: "Plan", tags: [], updated_at, origin_topic_deleted: false })) });
-  const component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+  const component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null, generalName: "Everyday" } });
   flushSync();
   try {
     const cards = Array.from(document.querySelectorAll('section[aria-label="Surface library"] li'));
     expect(cards).toHaveLength(times.length);
     cards.forEach((card, index) => {
+      expect(card.textContent).toContain("Saved from Everyday");
       const savedAt = card.querySelector("time");
       expect(savedAt?.dateTime, `save time on card ${index}`).toBe(times[index]);
       expect(savedAt?.textContent).toBe(

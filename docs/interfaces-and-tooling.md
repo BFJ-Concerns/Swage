@@ -1118,7 +1118,7 @@ The library's catalogue lists names, descriptions and tags, never module
 content. A topic can designate library entries as its defaults, which open
 in each of the topic's new person-opened sessions (sessions with origin
 `direct`); schedule runs and other automated sessions do not open default
-surfaces, and the general scope designates no defaults. Any other entry is
+surfaces. General has its own defaults. Any other entry is
 added on demand.
 
 When a topic is deleted, the entries saved from it remain in the catalogue —
@@ -2060,10 +2060,9 @@ scope has no saved answer. Deleting a topic records a
 `plugin_enablement_cleared` event for each saved plugin decision it clears.
 
 Settings → Plugins labels its switches **Enabled for the install** and
-**Enabled in this topic**. The general scope has no Settings switch.
-It applies to sessions started without a topic and inherits the install's
-answer unless a request uses its stored ID as `topic_id`. The audit record
-labels that decision **Enabled in the general scope**.
+**Enabled in this topic**. Choose **The topic General** under **Showing**
+to override the installation’s choice for General sessions. The audit
+record labels that decision **Enabled in the general scope**.
 
 `DELETE /api/plugins/{name}` uninstalls the plugin and stops its
 execution. It returns HTTP 204 on success, 404 for a name that is not

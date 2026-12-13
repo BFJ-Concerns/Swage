@@ -289,7 +289,7 @@ describe("SchedulesPage", () => {
     await flushUi();
 
     const item = scheduleItem("Review the queue.");
-    expect(fact(item, "Where")).toBe("A new session each time, in no topic, as Assistant");
+    expect(fact(item, "Where")).toBe("A new session each time, in General, as Assistant");
     expect(fact(item, "Made by")).toBe("the agent Researcher");
   });
 

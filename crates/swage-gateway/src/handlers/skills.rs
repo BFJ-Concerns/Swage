@@ -16,7 +16,7 @@ use crate::{
 #[derive(Debug, Deserialize)]
 pub struct SkillsQueryParams {
     /// The topic whose hierarchy to resolve skills against; absent resolves
-    /// the general scope, which has no topic layer.
+    /// the general scope.
     pub topic_id: Option<Uuid>,
     /// Agent ID to include agent-level skills. When provided, the agent's
     /// directory is searched for a `skills/` folder.
@@ -32,7 +32,7 @@ pub struct SkillsQueryParams {
 /// Returns 404 if `topic_id` does not correspond to a known topic.
 /// Returns 400 if `topic_id` is not a valid UUID (axum `Query` extractor
 /// enforces this automatically). Without a `topic_id`, lists the general
-/// scope's skills: the global layer and the agent's own.
+/// scope's skills, including the global and agent layers.
 ///
 /// When the Swage config root directory does not exist (e.g. on a fresh
 /// install or in a test environment without `SWAGE_HOME`), returns an empty

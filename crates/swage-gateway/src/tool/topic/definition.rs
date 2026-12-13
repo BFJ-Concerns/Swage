@@ -3,8 +3,9 @@ use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "List this installation's topics with their current configuration, or change one \
      topic's name, description or tags. A topic is shared context a session can be started \
-     in: its memory, its attached workspaces and its own configuration. `list` returns every \
-     topic with its id, name, description and tags; as `effective_default_model`, the model \
+     in with its own memory, workspaces and configuration. `list` returns the default \
+     topic under `general` and the other topics under `topics`, each \
+     with its id, name, description and tags; as `effective_default_model`, the model \
      its sessions use by default; as `workspaces`, the folders attached to it; as \
      `security`, its security checks, where you may read them without the person's \
      approval; and, as `slug`, the name of the directory that holds its memory, files and \

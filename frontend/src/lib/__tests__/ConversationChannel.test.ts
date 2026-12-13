@@ -368,8 +368,8 @@ describe("ConversationChannel session header controls", () => {
     const select = label?.control;
     expect(select).toBeInstanceOf(HTMLSelectElement);
     const picker = select as HTMLSelectElement;
-    expect(picker.selectedOptions[0]?.textContent).toBe("General (no topic)");
-    expect(Array.from(picker.options, (option) => option.textContent)).toEqual(["General (no topic)", "Research"]);
+    expect(picker.selectedOptions[0]?.textContent).toBe("General (default)");
+    expect(Array.from(picker.options, (option) => option.textContent)).toEqual(["General (default)", "Research"]);
 
     picker.value = topic.id;
     flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));

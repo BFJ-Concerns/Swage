@@ -947,7 +947,7 @@ mod tests {
             Box::new(OrientationElement::new(
                 SessionEnvironment {
                     workspaces: vec![],
-                    topic_name: String::new(),
+                    topic_name: "General".into(),
                     topic_description: String::new(),
                     tool_root: crate::orientation::ToolRoot::ManagedScratch(
                         "/scratch/session".into(),

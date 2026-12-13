@@ -33,7 +33,7 @@ pub async fn create_topic(
 
 /// `GET /api/topics` — list all topics.
 ///
-/// Returns 200 with `{ topics: [...] }`.
+/// Returns the general settings separately from the selectable topics.
 pub async fn list_topics(
     State(state): State<AppState>,
 ) -> Result<Json<TopicListResponse>, ApiError> {

@@ -60,6 +60,15 @@ test("new chats inherit the installation agent and respect topic choices", async
     const picker = page.getByRole("combobox", { name: "Agent", exact: true });
     await expect(picker.locator("option:checked")).toHaveText("Companion");
     await picker.selectOption({ label: "Assistant" });
+    await page.goto("/settings/topic/general/agents");
+    await expect(setting.locator("option:checked")).toHaveText("Use installation default");
+    expect(await setting.evaluate((select) => select.clientWidth)).toBeGreaterThan(150);
+    await setting.selectOption({ label: "Assistant" });
+    await expect(setting).toBeEnabled();
+    await page.goto("/");
+    await expect(picker.locator("option:checked")).toHaveText("Assistant");
+    await page.goto("/settings/agents");
+    await expect(setting).toHaveValue(agent);
     await page.goto(`/settings/topic/${topic.slug}/agents`);
     await setting.selectOption({ label: "Assistant" });
     await expect(setting).toBeEnabled();
@@ -77,6 +86,8 @@ test("new chats inherit the installation agent and respect topic choices", async
     await expect(fallback).toBeOK();
     expect((await fallback.json()).agent_display_name).toBe("Assistant");
   } finally {
+    const { general } = await (await request.get("/api/topics")).json();
+    await request.put("/api/agent-definitions/default", { data: { topic_id: general.id, agent_id: null } });
     await request.put("/api/agent-definitions/default", { data: { agent_id: null } });
     await request.delete(`/api/operator/agent-definitions/${agent}`);
     await request.delete(`/api/topics/${topic.id}`);

@@ -362,8 +362,7 @@ async fn ensure_session_for_origin(
 }
 
 /// Both channel opening routes establish the root thread before applying a
-/// topic's default surfaces. The general scope has no defaults, but shares the
-/// same ordering when a session is opened there.
+/// topic's default surfaces, including those of General.
 async fn create_channel_session(
     state: &AppState,
     origin: &ChannelOrigin,
@@ -1733,7 +1732,7 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty(),
-            "the general scope has no default surfaces"
+            "no default surfaces were selected for General"
         );
     }
 

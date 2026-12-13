@@ -21,6 +21,8 @@ export type CreateWorkspaceAttachmentRequest = Omit<
 export type { UpdateWorkspaceTrustRequest } from "./protocol/UpdateWorkspaceTrustRequest";
 
 export type Topic = TopicResponse & {
+  /** Settings belong to this record, but session requests omit its id. */
+  isGeneral?: boolean;
   /** Client-side recency marker until the gateway persists last_opened_at. */
   last_opened_at?: string | null;
 };

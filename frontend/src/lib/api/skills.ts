@@ -4,7 +4,7 @@ import { ApiError } from "./error";
 
 /**
  * The skills resolved for a topic's hierarchy, or — with no topic — for the
- * general scope, which has the global layer alone beneath the agent's own.
+ * general scope.
  */
 export async function listSkills(topicId: string | null): Promise<SkillItem[]> {
   const path = topicId

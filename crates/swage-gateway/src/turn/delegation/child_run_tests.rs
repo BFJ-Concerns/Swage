@@ -954,7 +954,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         "delegated provider request should include platform identity: {child_request_text}"
     );
     assert!(
-        child_request_text.contains("Topic: none — this session was started without a topic")
+        child_request_text.contains("Topic: General")
             && child_request_text.contains("No workspace is attached.")
             && child_request_text.contains("Tool paths resolve at")
             && child_request_text.contains("Session started:"),
@@ -1610,8 +1610,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
     let _guard = SwageHomeGuard::set_to(swage_home.path());
 
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
-    // The session runs in the general scope, whose only levels are Global and
-    // Agent: a shared briefing element lives at the global root.
+    // The shared briefing element lives at the global root.
     let topic = storage.general_scope().await.expect("general scope");
     let element_path = swage_home.path().join("elements/current-work.md");
     std::fs::create_dir_all(element_path.parent().unwrap()).expect("create element directory");

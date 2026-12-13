@@ -411,17 +411,23 @@ async fn topic_list_tool_uses_the_callers_security_grant_and_review_policy() {
                 std::fs::write(directory.join("config.toml"), "[sandbox").unwrap();
             }
         }
+        let mut requests = vec![StreamChunk::ToolUse {
+            call_id: "list".into(),
+            name: "topic".into(),
+            arguments: json!({"action": "list"}),
+        }];
+        if can_read {
+            requests.push(StreamChunk::ToolUse {
+                call_id: "current".into(),
+                name: "security_settings".into(),
+                arguments: json!({"action": "read", "scope": "topic"}),
+            });
+        }
+        requests.push(StreamChunk::Done {
+            finish_reason: None,
+        });
         let provider = Arc::new(crate::test_support::MultiRoundMockProvider::new(vec![
-            vec![
-                StreamChunk::ToolUse {
-                    call_id: "list".into(),
-                    name: "topic".into(),
-                    arguments: json!({"action": "list"}),
-                },
-                StreamChunk::Done {
-                    finish_reason: None,
-                },
-            ],
+            requests,
             vec![
                 StreamChunk::Delta {
                     content: "Listed topics.".into(),
@@ -478,7 +484,14 @@ async fn topic_list_tool_uses_the_callers_security_grant_and_review_policy() {
         let result: Value = serde_json::from_str(call.result.as_deref().unwrap()).unwrap();
         let topics = result["topics"].as_array().unwrap();
         assert_eq!(topics.len(), 2);
-        for topic in topics {
+        assert_eq!(result["general"]["id"], json!(general.id));
+        if can_read {
+            let current = calls.iter().find(|call| call.call_id == "current").unwrap();
+            assert_eq!(current.status.as_deref(), Some("success"));
+            let reading: Value = serde_json::from_str(current.result.as_deref().unwrap()).unwrap();
+            assert_eq!(reading, result["general"]["security"]);
+        }
+        for topic in topics.iter().chain([&result["general"]]) {
             let broken = topic["slug"] == "broken";
             assert_eq!(topic.get("security").is_some(), can_read && !broken);
             assert_eq!(topic.get("security_error").is_some(), can_read && broken);

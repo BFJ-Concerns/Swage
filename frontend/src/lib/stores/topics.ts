@@ -10,6 +10,7 @@ import * as api from "../api/topics";
 
 export interface TopicStore {
   readonly topics: Topic[];
+  readonly general: Topic | null;
   readonly currentTopic: Topic | null;
   readonly isLoading: boolean;
   loadTopics(): Promise<void>;
@@ -24,6 +25,8 @@ export function createTopicStore(): TopicStore {
   // Back the custom API with real Svelte stores so topic changes propagate
   // into mounted components after async actions complete.
   const topicsStore = writable<Topic[]>([]);
+  const generalStore = writable<Topic | null>(null);
+  const generalState = fromStore(generalStore);
   const currentTopicStore = writable<Topic | null>(null);
   const isLoadingStore = writable(false);
   let topicsRequest = 0;
@@ -39,6 +42,10 @@ export function createTopicStore(): TopicStore {
 
     get topics() {
       return topicsState.current;
+    },
+
+    get general() {
+      return generalState.current;
     },
 
     get currentTopic() {
@@ -57,8 +64,10 @@ export function createTopicStore(): TopicStore {
       const request = ++topicsRequest;
       isLoadingStore.set(true);
       try {
-        const topics = await api.listTopics();
+        const scopes = await api.listTopics();
         if (request !== topicsRequest) return;
+        generalStore.set(scopes.find((topic) => topic.isGeneral) ?? null);
+        const topics = scopes.filter((topic) => !topic.isGeneral);
         topicsStore.set(topics);
         const currentTopicId = get(currentTopicStore)?.id;
         currentTopicStore.set(

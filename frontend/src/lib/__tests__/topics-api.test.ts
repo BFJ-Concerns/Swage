@@ -104,6 +104,12 @@ describe("listTopics", () => {
     expect(result[0].slug).toBe("my-topic");
   });
 
+  it("identifies General by its place in the response even after a rename", async () => {
+    const general = { ...sampleTopic, id: "scope", name: "Everyday", slug: "general" };
+    vi.mocked(fetch).mockResolvedValueOnce(mockResponse({ general, topics: [sampleTopic] }));
+    expect(await listTopics()).toEqual([{ ...general, isGeneral: true }, sampleTopic]);
+  });
+
   it("returns an empty array when there are no topics", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(mockResponse({ topics: [] }));
 

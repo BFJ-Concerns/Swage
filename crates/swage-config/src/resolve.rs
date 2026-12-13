@@ -10,10 +10,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use swage_core::ScopeLocation;
 
-/// Construct the active configuration hierarchy for a scope and an optional
-/// agent: Global → Topic → Agent for a topic, Global → Agent for the general
-/// scope, which has no scope-level layer (its agent overlays still live
-/// beneath its own directory).
+/// Installation settings apply before any session selects a scope.
+pub fn installation_hierarchy(root: &Path) -> Vec<(HierarchyLevel, PathBuf)> {
+    vec![(HierarchyLevel::Global, root.to_path_buf())]
+}
+
+/// Every session, including one in General, inherits the installation
+/// settings and overlays its own topic and optional agent settings.
 ///
 /// The reserved workflow identity is dispatch-only, so it intentionally never
 /// addresses an authored agent directory.
@@ -22,10 +25,8 @@ pub fn configuration_hierarchy(
     scope: &ScopeLocation,
     agent: Option<&str>,
 ) -> Vec<(HierarchyLevel, PathBuf)> {
-    let mut hierarchy = vec![(HierarchyLevel::Global, root.to_path_buf())];
-    if !scope.is_general() {
-        hierarchy.push((HierarchyLevel::Topic, scope.data_dir(root)));
-    }
+    let mut hierarchy = installation_hierarchy(root);
+    hierarchy.push((HierarchyLevel::Topic, scope.data_dir(root)));
     if let Some(agent) = agent.filter(|agent| *agent != RESERVED_WORKFLOW_AGENT_ID) {
         hierarchy.push((HierarchyLevel::Agent, scope.agent_dir(root, agent)));
     }
@@ -117,12 +118,7 @@ pub fn load_running_config() -> Result<ResolvedConfig, ConfigError> {
 /// Load the gateway's running configuration from an explicit root directory
 /// (see [`load_running_config`]).
 pub fn load_running_config_from(root: &Path) -> Result<ResolvedConfig, ConfigError> {
-    resolve_layers(
-        root,
-        None,
-        &configuration_hierarchy(root, &ScopeLocation::General, None),
-        None,
-    )
+    resolve_layers(root, None, &installation_hierarchy(root), None)
 }
 
 /// Load configuration for a store carry. A saved listing that cannot be
@@ -130,12 +126,7 @@ pub fn load_running_config_from(root: &Path) -> Result<ResolvedConfig, ConfigErr
 pub fn load_running_config_for_carry(root: &Path) -> Result<ResolvedConfig, ConfigError> {
     let listings =
         crate::ModelListings::load(root).map_err(|problem| ConfigError::new(vec![problem]))?;
-    resolve_layers(
-        root,
-        None,
-        &configuration_hierarchy(root, &ScopeLocation::General, None),
-        Some(listings),
-    )
+    resolve_layers(root, None, &installation_hierarchy(root), Some(listings))
 }
 
 /// Overlay a session's scope layers — its topic's `config.toml` and
@@ -624,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn the_general_scope_has_no_scope_layer_but_keeps_its_agent_overlay() {
+    fn general_overlays_the_install_only_for_its_sessions_before_the_agent() {
         let tmp = TempDir::new().unwrap();
         fs::write(
             tmp.path().join("config.toml"),
@@ -635,19 +626,31 @@ mod tests {
         fs::create_dir_all(&agent_dir).unwrap();
         fs::write(agent_dir.join("config.toml"), "[server]\nport = 4000\n").unwrap();
 
+        fs::write(
+            tmp.path().join("general/config.toml"),
+            "[server]\nhost = \"localhost\"\nport = 3500\n",
+        )
+        .unwrap();
+        let running = load_running_config_from(tmp.path()).unwrap();
+        assert_eq!(running.server.host, "10.0.0.1");
+        assert_eq!(running.server.port, 3000);
         let hierarchy = configuration_hierarchy(tmp.path(), &ScopeLocation::General, Some("bot"));
         assert_eq!(
             hierarchy
                 .iter()
                 .map(|(level, _)| level.clone())
                 .collect::<Vec<_>>(),
-            vec![HierarchyLevel::Global, HierarchyLevel::Agent]
+            vec![
+                HierarchyLevel::Global,
+                HierarchyLevel::Topic,
+                HierarchyLevel::Agent
+            ]
         );
-        assert_eq!(hierarchy[1].1, agent_dir);
+        assert_eq!(hierarchy[2].1, agent_dir);
 
         let cfg = load_resolved_config_from(tmp.path(), &ScopeLocation::General, "bot")
             .expect("general scope resolves");
-        assert_eq!(cfg.server.host, "10.0.0.1");
+        assert_eq!(cfg.server.host, "localhost");
         assert_eq!(
             cfg.server.port, 4000,
             "the general scope's agent overlay applies"

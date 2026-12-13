@@ -6,8 +6,7 @@
   import { setDefaultAgent } from "../protocol/client";
 
   interface Props {
-    // The scope whose effective definitions are shown: a topic, or null
-    // for the general scope.
+    // A topic id edits its override. Null edits the installation default.
     topicId: string | null;
   }
 
@@ -89,10 +88,10 @@
   {:else if error}
     <p class="catalogue-state error" role="alert">{error}</p>
   {:else if definitions.length === 0}
-    <p class="catalogue-state">No agents are defined for {topicId ? "this topic" : "sessions without a topic"}.</p>
+    <p class="catalogue-state">No agents are defined for {topicId ? "this topic" : "this installation"}.</p>
   {:else}
     <label class="setting">
-      <span>Default agent for new chats</span>
+      <span class="setting-text">Default agent for new chats</span>
       <select class="input" value={installationAssistant ? "" : defaultAgent ?? ""} disabled={saving} onchange={(event) => void changeDefault(event.currentTarget)}>
         <option value="">{topicId ? "Use installation default" : "Assistant (built in)"}</option>
         {#each defaultOptions as agent (agent.id)}
@@ -103,7 +102,7 @@
         {/if}
       </select>
     </label>
-    {#if saveError}<p role="alert">{saveError}</p>{/if}
+    {#if saveError}<p class="catalogue-state error" role="alert">{saveError}</p>{/if}
     <div class="catalogue-list" role="list" aria-label="Effective agent definitions">
       {#each definitions as definition (definition.id)}
         <button

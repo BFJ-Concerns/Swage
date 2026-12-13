@@ -671,7 +671,7 @@ describe("TopicSettingsPage", () => {
       }).format(new Date(savedAt));
       expect(timestamp?.textContent).toBe(displayedTime);
       expect(rows[0].querySelector("strong")?.textContent).toBe("Plan");
-      expect(rows[0].textContent).toContain(`Saved ${displayedTime} from a session without a topic`);
+      expect(rows[0].textContent).toContain(`Saved ${displayedTime} from the default topic`);
     }
   });
 

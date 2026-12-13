@@ -85,7 +85,7 @@ impl TopicService {
         };
         Ok(TopicResponse {
             id: topic.id,
-            name: topic.name,
+            name: topic.display_name().to_owned(),
             description: topic.description,
             slug: topic.slug.to_string(),
             tags: topic.tags,
@@ -243,9 +243,11 @@ pub(crate) async fn list_topics(
     include_security: bool,
 ) -> Result<TopicListResponse, GatewayError> {
     let service = TopicService::for_gateway(state);
-    let topics = service.topic_store.list_all().await?;
-    let mut entries = Vec::with_capacity(topics.len());
-    for topic in topics {
+    let scopes = service.topic_store.list_scopes().await?;
+    let mut general = None;
+    let mut entries = Vec::with_capacity(scopes.len());
+    for topic in scopes {
+        let is_general = topic.is_general;
         let mut entry = service.topic_to_response(topic)?;
         match state
             .storage
@@ -273,9 +275,16 @@ pub(crate) async fn list_topics(
                 Err(error) => entry.security_error = Some(error.message().to_owned()),
             }
         }
-        entries.push(entry);
+        if is_general {
+            general = Some(entry);
+        } else {
+            entries.push(entry);
+        }
     }
-    Ok(TopicListResponse { topics: entries })
+    Ok(TopicListResponse {
+        general,
+        topics: entries,
+    })
 }
 
 /// Update the topic's authored fields and attribute the change to its caller.

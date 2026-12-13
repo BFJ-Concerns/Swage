@@ -86,7 +86,11 @@ pub async fn list_general_agent_definitions(
         .general_scope()
         .await
         .map_err(GatewayError::from)?;
-    effective_agent_definitions_for_scope(&state, general.id).await
+    // The installation picker lists agents available in General but edits
+    // the inherited default. Each topic picker reads its own override.
+    let mut catalogue = effective_agent_definitions_for_scope(&state, general.id).await?;
+    catalogue.0.default_agent = state.active_config().default_agent;
+    Ok(catalogue)
 }
 
 async fn effective_agent_definitions_for_scope(

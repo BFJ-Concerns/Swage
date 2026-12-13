@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 use swage_config::resolve::scoped_overlay_problems;
 use swage_config::{HierarchyLevel, configuration_hierarchy};
+#[cfg(test)]
 use swage_core::ScopeLocation;
 use swage_protocol::client::access::AccessGateMode;
 use swage_protocol::client::permission::PermissionPreset;
@@ -139,10 +140,10 @@ pub(crate) async fn record_relaxations_set_in_files(
             .topic_store
             .get(id)
             .await?
-            .filter(|topic| !topic.is_general),
-        None => None,
+            .ok_or(swage_core::GatewayError::TopicNotFound { id })?,
+        None => state.topic_store.general_scope().await?,
     };
-    let resolved = ResolvedScope::from_location(state, topic, Some(agent_id));
+    let resolved = ResolvedScope::from_location(state, Some(topic), Some(agent_id));
     let _config_update = state.config_updates.lock().await;
     for end in 1..=resolved.files.len() {
         let scope = resolved.prefix(end);
@@ -382,13 +383,15 @@ impl ResolvedScope {
                     .await
                     .map_err(storage_error)?
                     .ok_or_else(|| ApiError::not_found("topic", id))?;
-                if topic.is_general {
-                    return Err(ApiError::validation(
-                        "the general scope has no settings of its own; its sessions run under the install's".into(),
-                    ));
-                }
                 Some(topic)
             }
+            None if agent.is_some() => Some(
+                state
+                    .topic_store
+                    .general_scope()
+                    .await
+                    .map_err(storage_error)?,
+            ),
             None => None,
         };
         Ok(Self::from_location(state, topic, agent))
@@ -399,20 +402,20 @@ impl ResolvedScope {
         topic: Option<swage_storage::Topic>,
         agent: Option<&str>,
     ) -> Self {
-        let location = topic
-            .as_ref()
-            .map_or(ScopeLocation::General, |topic| topic.location());
-        let topic_id = topic.as_ref().map(|topic| topic.id);
-        let files = configuration_hierarchy(&state.config_root, &location, agent)
+        let hierarchy = match &topic {
+            Some(topic) => configuration_hierarchy(&state.config_root, &topic.location(), agent),
+            None => swage_config::resolve::installation_hierarchy(&state.config_root),
+        };
+        let files = hierarchy
             .into_iter()
             .map(|(level, dir)| {
                 let scope = match level {
                     HierarchyLevel::Global => SettingsScope::Install,
                     HierarchyLevel::Topic => SettingsScope::Topic {
-                        topic_id: topic_id.expect("topic layer has a topic"),
+                        topic_id: topic.as_ref().expect("topic layer has a topic").id,
                     },
                     HierarchyLevel::Agent => SettingsScope::Agent {
-                        topic_id,
+                        topic_id: topic.as_ref().and_then(|topic| topic.client_topic_id()),
                         agent_id: agent.expect("agent layer has an agent").to_owned(),
                     },
                 };
@@ -425,7 +428,7 @@ impl ResolvedScope {
             .collect();
         Self {
             files,
-            topic_name: topic.map(|topic| topic.name),
+            topic_name: topic.map(|topic| topic.display_name().to_owned()),
         }
     }
 

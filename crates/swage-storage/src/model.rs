@@ -249,6 +249,15 @@ pub struct Topic {
 }
 
 impl Topic {
+    /// The seeded scope has a lower-case storage name until renamed.
+    pub fn display_name(&self) -> &str {
+        if self.is_general && self.name == "general" {
+            "General"
+        } else {
+            &self.name
+        }
+    }
+
     /// Where this scope keeps its files and which configuration layers apply.
     pub fn location(&self) -> swage_core::ScopeLocation {
         if self.is_general {

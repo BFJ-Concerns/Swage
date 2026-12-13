@@ -93,15 +93,9 @@ impl super::Tool for SecuritySettingsTool {
                 let topic_id = match id {
                     Some(id) => id,
                     None => {
-                        let (id, location, _) =
-                            super::knowledge::session_topic(NAME, state, context).await?;
-                        if location.is_general() {
-                            return Err(super::invalid_configuration_call(
-                                NAME,
-                                "This session has no topic. Use topic_id to name one.".into(),
-                            ));
-                        }
-                        id
+                        super::knowledge::session_topic(NAME, state, context)
+                            .await?
+                            .0
                     }
                 };
                 SettingsScope::Topic { topic_id }

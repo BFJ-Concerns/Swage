@@ -123,7 +123,7 @@ fn scope_layers(root: &Path) -> Vec<ScopeLayers> {
     );
     let mut layers = Vec::new();
     for (scope, agents) in scopes {
-        if !scope.is_general() && has_file(scope.data_dir(root)) {
+        if has_file(scope.data_dir(root)) {
             layers.push(ScopeLayers {
                 scope: scope.clone(),
                 agent: None,

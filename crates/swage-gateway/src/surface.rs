@@ -182,8 +182,7 @@ async fn create_surface_recorded(
 
 /// Seed a new session's default surfaces: its topic's designated library
 /// entries, each added as the session's own copy through the same
-/// content rule as any other add. The general scope designates none, so a
-/// topicless session opens with nothing. Called wherever a person's
+/// content rule as any other add. Called wherever a person's
 /// session is opened — the conversation service's two creation paths, the
 /// channel paths — never for a worker or a delegated child, whose surfaces
 /// are the dispatcher's concern.
@@ -407,9 +406,6 @@ pub async fn topic_defaults(
         .get(topic_id)
         .await?
         .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
-    if topic.is_general {
-        return Err(GatewayError::TopicNotFound { id: topic_id });
-    }
     let scopes = state.topic_store.list_scopes().await?;
     let entries = state
         .storage
@@ -2352,13 +2348,31 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_general_scope_designates_no_defaults() {
-        let (state, storage, _, _, _) = seeded().await;
+    async fn general_sessions_open_their_own_default_surfaces() {
+        let (state, storage, surface_id, _, _) = seeded().await;
         let general = storage.general_scope().await.unwrap();
-        let error = topic_defaults(&state, general.id)
+        let entry = save_surface_to_library(&state, surface_id, save_request("Notes", &[]), "user")
             .await
-            .expect_err("the general scope is not a topic");
-        assert!(matches!(error, GatewayError::TopicNotFound { .. }));
+            .unwrap();
+        add_topic_default(
+            &state,
+            general.id,
+            TopicDefaultSurfaceRequest {
+                library_entry_id: entry.id,
+            },
+        )
+        .await
+        .unwrap();
+        let service = crate::service::ConversationService::new(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+        );
+        let session = service.create_conversation().await.unwrap();
+        assert_eq!(session.topic_id, None);
+        let opened = storage.list_surfaces_by_session(session.id).await.unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].library_entry_id, Some(entry.id));
+        assert_eq!(module_sources(&state, opened[0].id).await, vec![""]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

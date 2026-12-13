@@ -549,10 +549,11 @@
   let switchedOffModels = $state<string[]>([]);
   let modelCatalogueReady = $state(false);
   let globalDefaultModelId = $state<string | null>(null);
-  const topicConfigurationError = $derived(topicStore.currentTopic?.configuration_error ?? null);
-  const defaultModelId = $derived(topicStore.currentTopic
-    ? topicStore.currentTopic.effective_default_model ?? null : globalDefaultModelId);
-  const modelOptions = $derived(topicStore.currentTopic && !defaultModelId ? []
+  const sessionScope = $derived(topicStore.currentTopic ?? topicStore.general);
+  const topicConfigurationError = $derived(sessionScope?.configuration_error ?? null);
+  const defaultModelId = $derived(sessionScope
+    ? sessionScope.effective_default_model ?? null : globalDefaultModelId);
+  const modelOptions = $derived(sessionScope && !defaultModelId ? []
     : defaultModelId && !globalModelOptions.includes(defaultModelId)
       ? [...globalModelOptions, defaultModelId] : globalModelOptions);
   // The definitions offered by the scope in view: the composer's agent list.

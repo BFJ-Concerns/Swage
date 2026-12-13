@@ -23,15 +23,16 @@
     sessionId: string | null;
     // Names the scope each entry was saved from.
     topics?: Topic[];
+    generalName?: string;
     onClose?: () => void;
     // The entry was added as a surface of the session: show it.
     onSurfaceAdded?: (surfaceId: string) => void;
   }
 
-  let { store, sessionId, topics = [], onClose, onSurfaceAdded }: Props = $props();
+  let { store, sessionId, topics = [], generalName = "General", onClose, onSurfaceAdded }: Props = $props();
 
   function originName(topicId: string | undefined): string {
-    if (!topicId) return "a session without a topic";
+    if (!topicId) return generalName;
     return topics.find((topic) => topic.id === topicId)?.name ?? "another topic";
   }
 

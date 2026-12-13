@@ -1628,7 +1628,7 @@
           ]
         },
         "topic_name": {
-          "description": "The topic's name, or \"General\" for a session without one.",
+          "description": "The topic's display name, including the current name of the default topic.",
           "type": "string"
         },
         "workflow_run_id": {
