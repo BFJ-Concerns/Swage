@@ -395,12 +395,13 @@ impl GatewayDelegatedContextAssembler {
         }
         let provider =
             crate::startup::conversation_completion_provider(&self.state, &self.config).await;
+        let plugin_stop = crate::plugin::invocation::TurnStop::current(cancel_token);
         let hook_turn = crate::plugin::slot::HookTurn {
             topic_id: Some(session.topic_id),
             config: &self.config,
             turn_id: Some(turn_id),
             provider: &provider,
-            stop: Some(cancel_token),
+            stop: Some(&plugin_stop),
         };
         // The hooks at `turn_end` are told of a child that was stopped as of
         // any other, so its Stop does not end them.
@@ -453,6 +454,17 @@ impl GatewayDelegatedContextAssembler {
         // read where the calls are dispatched.
         let step_failures = Arc::new(crate::turn_graph::steps::StepFailurePolicy::default());
         let model_choices = crate::turn_graph::model_call::ModelChoices::default();
+        let step_turn = crate::turn_graph::steps::StepTurn {
+            config: &self.config,
+            context: &slot_context,
+            topic_id: self.topic.id,
+            session_id: session.id,
+            turn_id,
+            graph_revision: active_graph.revision,
+            provider: &provider,
+            stop: Some(&plugin_stop),
+            failures: Some(&step_failures),
+        };
         let dispatcher = match &self.delegated_tools {
             Some(tools) => {
                 let hooks = account(hooks_at(HookPoint::ToolCall).await);
@@ -462,15 +474,8 @@ impl GatewayDelegatedContextAssembler {
                     Some(session.id),
                     &active_graph,
                     Some(&crate::turn_graph::steps::StepTurn {
-                        config: &self.config,
-                        context: &slot_context,
                         topic_id: session.topic_id,
-                        session_id: session.id,
-                        turn_id,
-                        graph_revision: active_graph.revision,
-                        provider: &provider,
-                        stop: Some(cancel_token),
-                        failures: Some(&step_failures),
+                        ..step_turn
                     }),
                     &model_choices,
                 );
@@ -618,21 +623,7 @@ impl GatewayDelegatedContextAssembler {
             },
         )
         .await
-        .serving(
-            &self.state,
-            &active_graph,
-            &crate::turn_graph::steps::StepTurn {
-                config: &self.config,
-                context: &slot_context,
-                topic_id: self.topic.id,
-                session_id: session.id,
-                turn_id,
-                graph_revision: active_graph.revision,
-                provider: &provider,
-                stop: Some(cancel_token),
-                failures: Some(&step_failures),
-            },
-        );
+        .serving(&self.state, &active_graph, &step_turn);
         let output = context_program
             .assemble(&elements)
             .await
@@ -654,7 +645,7 @@ impl GatewayDelegatedContextAssembler {
                 focus: None,
                 variables: &session_variables,
                 tokeniser: &tokeniser,
-                stop: Some(cancel_token),
+                stop: Some(&plugin_stop),
                 failures: Some(&step_failures),
             },
             elements,
@@ -699,17 +690,7 @@ impl GatewayDelegatedContextAssembler {
         let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
             &self.state,
             &active_graph,
-            &crate::turn_graph::steps::StepTurn {
-                config: &self.config,
-                context: &slot_context,
-                topic_id: self.topic.id,
-                session_id: session.id,
-                turn_id,
-                graph_revision: active_graph.revision,
-                provider: &provider,
-                stop: Some(cancel_token),
-                failures: Some(&step_failures),
-            },
+            &step_turn,
             &model_choices,
             &super::configuration::session_tool_output_directory(
                 &self.state.config_root,

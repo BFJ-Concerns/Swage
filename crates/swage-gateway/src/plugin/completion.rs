@@ -43,7 +43,7 @@ pub(super) async fn complete(
     request: Value,
 ) -> Result<Value, HostCallFailure> {
     let reply = lifetime
-        .effect(ModelCompletion {
+        .model_effect(ModelCompletion {
             state: state.clone(),
             config,
             caller: caller.clone(),

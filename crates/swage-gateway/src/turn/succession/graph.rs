@@ -48,7 +48,7 @@ pub(in crate::turn) struct SuccessionTurn<'a> {
     pub variables: &'a BTreeMap<String, String>,
     pub tokeniser: &'a TiktokenTokeniser,
     /// The turn's Stop: it ends a visit to the step where it stands.
-    pub stop: Option<&'a CancellationToken>,
+    pub stop: Option<&'a crate::plugin::invocation::TurnStop>,
     pub failures: Option<&'a Arc<StepFailurePolicy>>,
 }
 
@@ -264,7 +264,7 @@ pub(super) struct SummaryVisit {
 
 impl SummaryVisit {
     pub(super) fn stop(&self) -> Option<&CancellationToken> {
-        self.serving.stop.as_ref()
+        self.serving.cancellation()
     }
 
     pub(super) async fn compacting(&self, active: bool) {
@@ -321,7 +321,7 @@ impl SummaryVisit {
                 fallback,
                 input: Some(input),
                 failures: self.failures.as_deref(),
-                cancellation: self.serving.stop.as_ref(),
+                cancellation: self.serving.cancellation(),
             },
             result,
         )
@@ -418,7 +418,7 @@ impl SummaryExecutor<'_> {
                     Some(visit.topic_id),
                     visit.model_key.clone(),
                     Some(&call.step.id),
-                    visit.serving.stop.as_ref(),
+                    visit.serving.cancellation(),
                 ))
                 .await
             }

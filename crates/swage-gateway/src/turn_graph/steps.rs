@@ -549,7 +549,7 @@ pub(crate) struct StepTurn<'a> {
     pub turn_id: Uuid,
     pub graph_revision: u32,
     pub provider: &'a Arc<dyn LlmProvider>,
-    pub stop: Option<&'a tokio_util::sync::CancellationToken>,
+    pub stop: Option<&'a crate::plugin::invocation::TurnStop>,
     pub failures: Option<&'a Arc<StepFailurePolicy>>,
 }
 
@@ -663,11 +663,11 @@ impl StepRunner {
                     Some(self.topic_id),
                     self.model_key.clone(),
                     Some(&call.step.id),
-                    self.serving.stop.as_ref(),
+                    self.serving.cancellation(),
                 ));
                 // Stopping the turn drops the wait, which cancels the run. A
                 // run that ended because of the Stop reads as the Stop.
-                match &self.serving.stop {
+                match self.serving.cancellation() {
                     Some(stop) => tokio::select! {
                         biased;
                         () = stop.cancelled() => Err(StepFailure::host("the turn was stopped")),
@@ -694,7 +694,7 @@ impl StepRunner {
             fallback,
             input: given,
             failures: self.failures.clone(),
-            cancellation: self.serving.stop.clone(),
+            cancellation: self.serving.cancellation().cloned(),
             result: Err(StepFailure::host(
                 "the turn was stopped before the step's value was taken",
             )
@@ -1122,7 +1122,7 @@ mod tests {
                 turn_id: turn.id,
                 graph_revision: 1,
                 provider: &provider,
-                stop: Some(&stop),
+                stop: Some(&crate::plugin::invocation::TurnStop::current(&stop)),
                 failures: Some(&policy),
             },
         );
