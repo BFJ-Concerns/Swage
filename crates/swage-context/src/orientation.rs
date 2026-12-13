@@ -25,8 +25,7 @@ use crate::tokeniser::Tokeniser;
 /// operator configuration.
 #[derive(Debug, Clone)]
 pub struct SessionEnvironment {
-    /// Topic name; empty means the session was started without a topic and
-    /// runs in the general scope.
+    /// The session's topic name, including the general scope's display name.
     pub topic_name: String,
     /// Topic description, when the operator has written one.
     pub topic_description: String,
@@ -258,21 +257,11 @@ impl OrientationElement {
         ));
 
         let mut place = String::from("## Where you are\n");
-        if self.environment.topic_name.is_empty() {
-            // Stated, never left to inference: a session that was started
-            // without a topic must not read a previous topic as current.
-            place.push_str(
-                "Topic: none — this session was started without a topic. It is a general \
-                 assistant and inherits nothing from any topic: no topic's memory, folders or \
-                 settings apply to it.\n",
-            );
-        } else {
-            place.push_str(&format!("Topic: {}", self.environment.topic_name));
-            if !self.environment.topic_description.is_empty() {
-                place.push_str(&format!(" — {}", self.environment.topic_description));
-            }
-            place.push('\n');
+        place.push_str(&format!("Topic: {}", self.environment.topic_name));
+        if !self.environment.topic_description.is_empty() {
+            place.push_str(&format!(" — {}", self.environment.topic_description));
         }
+        place.push('\n');
         match &self.environment.tool_root {
             ToolRoot::WorkingDirectory(dir) => {
                 place.push_str(&format!("Working directory: {dir}. {WORKING_FILES}\n"));
@@ -372,7 +361,7 @@ mod tests {
 
     fn bare_environment() -> SessionEnvironment {
         SessionEnvironment {
-            topic_name: String::new(),
+            topic_name: "General".into(),
             topic_description: String::new(),
             tool_root: ToolRoot::ManagedScratch("/scratch/general/sessions/example".into()),
             started_at: DateTime::parse_from_rfc3339("2026-08-09T18:30:00Z")
@@ -396,8 +385,7 @@ mod tests {
 
         let text = content[0].text_content();
         assert!(text.contains("agent running on Swage"));
-        assert!(text.contains("Topic: none — this session was started without a topic"));
-        assert!(text.contains("inherits nothing from any topic"));
+        assert!(text.contains("Topic: General"));
         assert!(text.contains("No workspace is attached."));
         assert!(text.contains("Tool paths resolve at /scratch/general/sessions/example"));
         assert!(text.contains("a scratch directory for this work"));

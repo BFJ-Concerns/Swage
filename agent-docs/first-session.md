@@ -18,7 +18,7 @@ checks that the configured route can answer and run a tool.
 ## Starting a session
 
 The web UI opens on **Sessions** with a new session ready to write: a
-**Topic** list above the page takes a topic (or **General (no topic)**), and
+**Topic** list above the page takes a topic (or **General (default)**), and
 the composer takes the agent. The conversation is created (`POST /api/topics/{topic_id}/sessions`,
 or `POST /api/conversations` for the general scope) by whichever comes
 first: the first send, or attaching a text file or folder, whose material
@@ -45,27 +45,19 @@ Selecting an entry resumes it (`/conversations/{id}`, or
 
 ## Topics
 
-A topic is optional shared context — memory, knowledge base, attached
-workspaces, configuration — for the sessions started in it. A session
-started without one runs in the general scope: general memory, the general
-knowledge base, no inherited files or context from any topic, and no
-`topic_id` on the wire. `GET /api/topics` never lists the general scope,
-and it cannot be opened or deleted. Schedules can run in the general scope:
-a schedule created without a topic resolves to the general scope.
-A topic's `slug` is fixed when it is created and names the directory that
-holds its memory, files and configuration; renaming the topic keeps the
-`slug`, so take a topic's directory from `slug`, never from its `name`.
+`GET /api/topics` returns the default scope under `general` and explicit
+topic choices under `topics`. Both carry the same settings. Use `general.id`
+on the topic settings routes, including workspaces, security, starting
+agent and default surfaces. General cannot be deleted. Start a General
+session with `POST /api/conversations`. It carries no `topic_id` on the
+wire. A schedule with no topic also runs in General.
 
-A session without a topic sees a built-in orientation element at every
-turn. It identifies the general scope and the session's scratch directory
-(`scratch/general/sessions/<session_id>` under the data root). A session
-in a topic sees a workspace's working directory instead only when an
-attached workspace is trusted, grants read or write, and is the session's
-active workspace or, when none is active, the topic's default
-(`turn/workspace.rs`);
-otherwise it works in scratch, attached workspaces or not;
-the scratch layout for topic sessions is
-`scratch/topics/<topic>/sessions/<session_id>`.
+The orientation names the scope and its working directory. A trusted,
+readable active workspace takes precedence. With no active workspace,
+the topic's trusted default is used. Otherwise the session uses
+`scratch/general/sessions/<session_id>` or
+`scratch/topics/<slug>/sessions/<session_id>` under the data root.
+Renaming a topic preserves its slug and data directory.
 
 ## Attach, trust or detach a workspace
 

@@ -37,12 +37,12 @@ The layers' directories, relative to the data root (`~/.swage`, or
 | Layer | Directory |
 |---|---|
 | Global | the data root itself |
-| Topic | `topics/<slug>/`; `slug` is the topic's field in `GET /api/topics` or the `topic` tool's `list` |
+| General | `general/` |
+| Other topics | `topics/<slug>/`; `slug` is the topic's field in `GET /api/topics` or the `topic` tool's `list` |
 | Agent in a topic | `topics/<slug>/agents/<agent_id>/` |
 | Agent in the general scope | `general/agents/<agent_id>/` |
 
-`agent_id` is the session's `agent_id` (on every conversation read). The
-general scope has no topic layer.
+`agent_id` is the session's `agent_id` (on every conversation read).
 
 
 1. Instructions are appended to the configuration's `instructions`

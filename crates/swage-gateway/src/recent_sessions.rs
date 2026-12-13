@@ -46,11 +46,7 @@ pub async fn list_recent_sessions(
         .await?
         .into_iter()
         .map(|topic| {
-            let name = if topic.is_general {
-                "General".to_string()
-            } else {
-                topic.name.clone()
-            };
+            let name = topic.display_name().to_owned();
             (topic.id, (topic.client_topic_id(), name))
         })
         .collect();

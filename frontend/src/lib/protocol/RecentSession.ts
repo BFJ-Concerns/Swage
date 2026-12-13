@@ -11,7 +11,7 @@ export type RecentSession = { id: string,
  */
 topic_id?: string | null,
 /**
- * The topic's name, or "General" for a session without one.
+ * The topic's display name, including the current name of the default topic.
  */
 topic_name: string, agent_id: string, origin: SessionOrigin, created_at: string,
 /**

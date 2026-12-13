@@ -7006,7 +7006,7 @@
           ]
         },
         "topic_name": {
-          "description": "The topic's name, or \"General\" for a session without one.",
+          "description": "The topic's display name, including the current name of the default topic.",
           "type": "string"
         }
       },
@@ -10560,7 +10560,7 @@
           "type": "object"
         },
         {
-          "description": "One authored agent's own configuration, which overlays its topic's\n(or, with no topic, the install's) for the turns it runs. It is read\nfrom the agent's file and recorded in the audit trail; the settings\nsurface neither reads nor writes it.",
+          "description": "An authored agent's configuration overlays its topic's settings.\nAn absent topic id here means General. The audit trail records this\nlayer from the agent's file. The settings surface cannot edit it.",
           "properties": {
             "agent_id": {
               "type": "string"
@@ -11746,7 +11746,19 @@
     },
     "TopicListResponse": {
       "properties": {
+        "general": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TopicResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The default topic. Its id addresses its settings and session list.\nSessions started here still omit `topic_id`."
+        },
         "topics": {
+          "description": "Explicit choices for sessions.",
           "items": {
             "$ref": "#/$defs/TopicResponse"
           },
@@ -11759,7 +11771,7 @@
       "type": "object"
     },
     "TopicResponse": {
-      "description": "A topic the user can choose. The general scope — the scope of a session\nstarted without a topic — is never listed here: it is not a topic, and a\nsession in it carries no `topic_id` on the wire.",
+      "description": "Settings for one topic or the general scope.",
       "properties": {
         "configuration_error": {
           "description": "Why the topic's default model could not be resolved.",

@@ -59,7 +59,7 @@
   // Where a library surface was saved from, by name.
   function savedFrom(entry: LibraryEntrySummary): string {
     if (entry.origin_topic_deleted) return "a topic since deleted";
-    if (!entry.origin_topic_id) return "a session without a topic";
+    if (!entry.origin_topic_id) return topic?.isGeneral ? "this topic" : "the default topic";
     return entry.origin_topic_id === topic?.id ? "this topic" : "another topic";
   }
 
@@ -224,6 +224,7 @@
       const updated = await updateTopic(topic.id, { tags });
       tagsDraft = (updated.tags ?? []).join(", ");
       tagsNotice = "Saved.";
+      await onTopicsChanged?.();
     } catch (err) {
       error = err instanceof Error ? err.message : "The tags could not be saved.";
     } finally {
@@ -374,9 +375,11 @@
     </header>
   {:else}
     <header class="settings-head">
-      <p class="eyebrow">Topic</p>
+      <p class="eyebrow">{topic.isGeneral ? "Default topic" : "Topic"}</p>
       <h1>{topic.name}</h1>
-      <p class="summary">Settings that belong to this topic alone. Its agents, skills, plugins and channels are on their own pages, under “Showing”.</p>
+      <p class="summary">{topic.isGeneral
+        ? "These settings apply to sessions started without choosing another topic."
+        : "Settings that belong to this topic alone. Its agents, skills, plugins and channels are on their own pages, under “Showing”."}</p>
     </header>
     {#if onNavigate}
       <nav class="segmented topic-tabs" aria-label="This topic’s settings">
@@ -438,18 +441,20 @@
         </dl>
       </section>
 
-      <section class="settings-group">
-        <h2>Delete this topic</h2>
-        <p class="settings-group-lead">Deleting a topic deletes its sessions and their surfaces. Surfaces saved from it to the library are kept.</p>
-        {#if pendingDelete}
-          <div class="row-actions">
-            <button type="button" class="btn danger" disabled={isMutating} onclick={() => void removeTopic()}>Delete {topic.name}</button>
-            <button type="button" class="btn quiet" onclick={() => (pendingDelete = false)}>Keep</button>
-          </div>
-        {:else}
-          <button type="button" class="btn danger" onclick={() => (pendingDelete = true)}>Delete topic…</button>
-        {/if}
-      </section>
+      {#if !topic.isGeneral}
+        <section class="settings-group">
+          <h2>Delete this topic</h2>
+          <p class="settings-group-lead">Deleting a topic deletes its sessions and their surfaces. Surfaces saved from it to the library are kept.</p>
+          {#if pendingDelete}
+            <div class="row-actions">
+              <button type="button" class="btn danger" disabled={isMutating} onclick={() => void removeTopic()}>Delete {topic.name}</button>
+              <button type="button" class="btn quiet" onclick={() => (pendingDelete = false)}>Keep</button>
+            </div>
+          {:else}
+            <button type="button" class="btn danger" onclick={() => (pendingDelete = true)}>Delete topic…</button>
+          {/if}
+        </section>
+      {/if}
     {:else if tab === "agents"}
       <AgentDefinitionsPanel topicId={topic.id} />
     {:else if tab === "workspaces"}

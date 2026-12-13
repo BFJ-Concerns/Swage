@@ -7,7 +7,7 @@ export type OperatorSessionSummary = { id: string,
  */
 topic_id?: string | null,
 /**
- * The topic's name, or "General" for a session without one.
+ * The topic's display name, including the current name of the default topic.
  */
 topic_name: string, created_at: string, last_activity: string, message_preview?: string | null, has_interrupted_turn: boolean, has_active_connection: boolean, has_running_turn: boolean,
 /**

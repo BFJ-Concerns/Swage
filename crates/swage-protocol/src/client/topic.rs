@@ -56,9 +56,7 @@ pub struct UpdateTopicRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
-/// A topic the user can choose. The general scope — the scope of a session
-/// started without a topic — is never listed here: it is not a topic, and a
-/// session in it carries no `topic_id` on the wire.
+/// Settings for one topic or the general scope.
 pub struct TopicResponse {
     pub id: Uuid,
     pub name: String,
@@ -99,6 +97,11 @@ pub struct TopicResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct TopicListResponse {
+    /// The default topic. Its id addresses its settings and session list.
+    /// Sessions started here still omit `topic_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub general: Option<TopicResponse>,
+    /// Explicit choices for sessions.
     pub topics: Vec<TopicResponse>,
 }
 

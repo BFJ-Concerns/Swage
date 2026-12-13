@@ -61,7 +61,7 @@ pub(super) fn parameters() -> Value {
             "topic_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "With scope `topic`, the id of the topic as the `topic` tool lists it. Leave it out for the topic of the session you are in; a session started without a topic has none, and must name one."
+                "description": "With scope `topic`, the id of the topic as the `topic` tool lists it. Leave it out to use the session's own topic, including General."
             },
             "sandbox_enabled": {
                 "type": ["boolean", "null"],

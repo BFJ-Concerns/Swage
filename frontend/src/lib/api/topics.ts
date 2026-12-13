@@ -59,7 +59,7 @@ async function request(
 /** Fetch all topics. */
 export async function listTopics(): Promise<Topic[]> {
   const body = await generated.listTopics();
-  return body.topics;
+  return body.general ? [{ ...body.general, isGeneral: true }, ...body.topics] : body.topics;
 }
 
 /** Create a new topic and return its metadata. */

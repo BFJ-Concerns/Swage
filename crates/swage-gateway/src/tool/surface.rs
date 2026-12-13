@@ -729,7 +729,7 @@ impl Tool for SurfaceLibraryTool {
     }
 
     fn description(&self) -> &str {
-        "Find a reusable surface in the shared library, or add one to this session. Without arguments, returns the catalogue narrowed to this session's topic tags — each entry's name, its description of what it does and when to use it, and its tags; no module content is loaded. A session without a topic sees the whole library. Pass all: true to see the whole library regardless of topic tags, or tag to narrow to entries carrying that tag. Choose by reading the descriptions; a tag match is a hint, not a choice. Pass add with an entry id (and optionally title) to add that surface to this session as a new surface of its own — saved content comes with it only when the entry was saved from this session's own scope (its topic, or the general scope for a topicless session); from any other scope the shape comes over and the content starts empty for this session's own data. The result of add carries view_url, the address of the new surface's page in the app."
+        "Find a reusable surface in the shared library, or add one to this session. Without arguments, returns the catalogue narrowed to this session's topic tags — each entry's name, its description of what it does and when to use it, and its tags; no module content is loaded. With no tags set the whole library is visible. Pass all: true to see the whole library regardless of topic tags, or tag to narrow to entries carrying that tag. Choose by reading the descriptions; a tag match is a hint, not a choice. Pass add with an entry id (and optionally title) to add that surface to this session as a new surface of its own — saved content comes with it only when the entry was saved from this session's own scope (its topic, or the general scope for a topicless session); from any other scope the shape comes over and the content starts empty for this session's own data. The result of add carries view_url, the address of the new surface's page in the app."
     }
 
     fn parameters(&self) -> Value {
@@ -802,9 +802,8 @@ impl Tool for SurfaceLibraryTool {
             return Ok(naming_surface_page(result, ctx, response.id));
         }
 
-        // The default catalogue is narrowed by the session's topic tags; a
-        // topicless session, an explicit `all`, or a topic with no tags sees
-        // everything. An explicit `tag` narrows instead.
+        // The session's tags narrow the catalogue unless the caller selects
+        // a specific tag or asks for everything.
         let tags = if let Some(tag) = params.get("tag").and_then(Value::as_str) {
             vec![tag.to_string()]
         } else if params.get("all").and_then(Value::as_bool).unwrap_or(false) {
@@ -815,7 +814,6 @@ impl Tool for SurfaceLibraryTool {
                 .get(session.topic_id)
                 .await
                 .map_err(|error| failed(LIBRARY_TOOL, error))?
-                .filter(|topic| !topic.is_general)
                 .map(|topic| topic.tags)
                 .unwrap_or_default()
         };

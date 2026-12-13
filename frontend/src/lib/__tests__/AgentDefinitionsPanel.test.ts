@@ -121,7 +121,7 @@ describe("AgentDefinitionsPanel", () => {
 
   it.each([
     { topicId: "topic-1", scope: "this topic" },
-    { topicId: null, scope: "sessions without a topic" },
+    { topicId: null, scope: "this installation" },
   ])("explains an empty agent inventory for $scope", async ({ topicId, scope }) => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ definitions: [] }));
     component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId } });

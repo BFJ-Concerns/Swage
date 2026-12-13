@@ -98,6 +98,17 @@ describe("loadTopics", () => {
     expect(store.isLoading).toBe(false);
   });
 
+  it("keeps General available to settings without selecting it as a named topic", async () => {
+    const general = { ...makeTopic("scope", "Everyday"), isGeneral: true };
+    vi.mocked(api.listTopics).mockResolvedValueOnce([general, topicA]);
+    const store = createTopicStore();
+    await store.loadTopics();
+    expect(store.general).toEqual(general);
+    expect(store.topics).toEqual([topicA]);
+    expect(store.currentTopic).toBeNull();
+    await expect(store.selectTopic(general.id)).rejects.toThrow("Topic not found");
+  });
+
   it("fetches topics and stores them", async () => {
     const store = createTopicStore();
     vi.mocked(api.listTopics).mockResolvedValueOnce([topicA, topicB]);

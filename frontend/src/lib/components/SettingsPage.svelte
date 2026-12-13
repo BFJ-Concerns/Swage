@@ -30,6 +30,7 @@
   import type { GenerationPresetConfig, SettingsPayload, SettingsResponse, Topic } from "../types";
 
   interface Props {
+    general?: Topic | null;
     active?: boolean;
     // Keep the save and its draft mounted when the Settings route leaves.
     retainDraft?: boolean;
@@ -51,6 +52,7 @@
     tab = "providers",
     topicId = null,
     topics = [],
+    general = null,
     memoryPage = null,
     provider = null,
     settingsRevision = 0,
@@ -457,12 +459,18 @@
   const variesByTopic = $derived(TOPIC_SCOPED_TABS.has(tab));
   let chosenScope = $state<string | undefined>(undefined);
   const scopeChoice = {
-    get value() { return chosenScope ?? topicId ?? ""; },
+    get value() {
+      const selected = chosenScope ?? topicId;
+      return scopeTopics.find((topic) => topic.id === selected)?.id ?? "";
+    },
     set value(next: string) { chosenScope = next; },
   };
-  const scopeTopicId = $derived(
-    topics.some((topic) => topic.id === scopeChoice.value) ? scopeChoice.value : null,
-  );
+  const generalName = $derived(general?.name ?? "General");
+  // Agents and plugins have installation-wide choices as well as topic
+  // overrides. Other pages address General by omitting the topic id.
+  const hasInstallChoice = $derived(tab === "agents" || tab === "plugins");
+  const scopeTopics = $derived(hasInstallChoice && general ? [general, ...topics] : topics);
+  const scopeTopicId = $derived(scopeChoice.value || null);
 
   $effect(() => {
     if (active) retainDraft = true;
@@ -531,8 +539,8 @@
     <label class="scope">
       <span>Showing</span>
       <select class="input" bind:value={scopeChoice.value} aria-label="Whose settings are shown">
-        <option value="">Sessions without a topic</option>
-        {#each topics as topic (topic.id)}
+        <option value="">{hasInstallChoice ? "Installation defaults" : generalName}</option>
+        {#each scopeTopics as topic (topic.id)}
           <option value={topic.id}>The topic {topic.name}</option>
         {/each}
       </select>
@@ -588,13 +596,13 @@
     {:else if tab === "skills"}
       <SkillsPanel topicId={scopeTopicId} />
     {:else if tab === "memory"}
-      <MemoryPanel {topics} page={memoryPage} />
+      <MemoryPanel {topics} {generalName} page={memoryPage} />
     {:else if tab === "plugins"}
       <PluginsPanel topicId={scopeTopicId} models={saved?.models} providers={saved?.providers} />
     {:else if tab === "turn-graph"}
       <TurnGraphPanel />
     {:else if tab === "channels"}
-      <ChannelsPanel topicId={scopeTopicId} {topics} />
+      <ChannelsPanel topicId={scopeTopicId} {topics} {generalName} />
     {:else if tab === "devices"}
       <DevicesPanel />
     {:else if tab === "recovery"}

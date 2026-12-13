@@ -503,7 +503,7 @@ async fn external_delegate_message_uses_shared_context_assembly() {
         "external delegated provider request should include platform identity: {request_text}"
     );
     assert!(
-        request_text.contains("Topic: none — this session was started without a topic")
+        request_text.contains("Topic: General")
             && request_text.contains("No workspace is attached. Tool paths resolve at ")
             && request_text.contains("/scratch/general/sessions/")
             && !request_text.contains("Working directory:")

@@ -89,7 +89,7 @@ impl MaterialQuoting {
 }
 
 /// The reference material a turn in `session_id` sees: the session's own
-/// active materials and, inside a topic, the topic's. `None` when nothing is
+/// active materials and the topic's, including General's. `None` when nothing is
 /// active, so the assembly carries no empty element. A store that cannot be
 /// read is omitted with a warning — the turn runs with what could be read,
 /// never with material nobody attached.
@@ -110,16 +110,14 @@ pub async fn load_reference_materials(
             tracing::warn!(%error, %session_id, "the session's materials could not be listed; omitted")
         }
     }
-    if !topic.is_general {
-        match storage.list_materials_by_topic(topic.id).await {
-            Ok(shared) => active.extend(
-                shared
-                    .into_iter()
-                    .map(|m| (m, ReferenceMaterialScope::Topic)),
-            ),
-            Err(error) => {
-                tracing::warn!(%error, topic_id = %topic.id, "the topic's materials could not be listed; omitted")
-            }
+    match storage.list_materials_by_topic(topic.id).await {
+        Ok(shared) => active.extend(
+            shared
+                .into_iter()
+                .map(|m| (m, ReferenceMaterialScope::Topic)),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, topic_id = %topic.id, "the topic's materials could not be listed; omitted")
         }
     }
     active.retain(|(material, _)| material.status == MaterialStatus::Active);

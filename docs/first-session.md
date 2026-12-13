@@ -16,7 +16,7 @@ start without either.
 1. Configure a provider and choose its default model in
    [Provider setup](interfaces-and-tooling.md#provider-setup).
 2. Open the web UI. It opens on **Sessions** with a new session ready:
-   leave **Topic** at **General (no topic)** above the page, and keep
+   leave **Topic** at **General (default)** above the page, and keep
    **Assistant** as the agent in the composer.
 3. Send “Use the shell to print your working directory.” The first send
    creates the conversation. If Swage asks to run `shell`, review the
@@ -49,35 +49,21 @@ grouping and archiving.
 
 ## Topics
 
-A topic is optional shared context: its own memory and knowledge base, its
-attached workspaces, and its configuration, applied to every session started
-in it. A session started without one is a fully usable general assistant in
-the general scope — general memory, the general knowledge base, the ordinary
-granted tools — and inherits nothing from any topic, least of all the last
-one used. The general scope is not a topic: it is never listed, and cannot
-be opened or deleted. Schedules can run in the general scope: a schedule
-created without a topic resolves to the general scope.
+Each topic has its own memory, knowledge base, folders and settings.
+**General** is the default for sessions and schedules started without
+choosing another topic. You can rename it, but you cannot delete it.
 
-A session without a topic receives a built-in orientation at every turn,
-describing the general scope and the session's scratch working directory. A session in a topic whose trusted workspace is
-active, or set as the topic's default, works in that workspace instead;
-otherwise it keeps its scratch directory.
-
-The line above a session names its topic (or **General**). Clicking a
-topic's name opens its settings, where its name, description, folders,
-default surfaces, tags and sessions are managed; every topic is also listed
-under **Topics** in **Settings**. Renaming a topic changes only the name people
-see: its memory, files and configuration stay in the directory it was given
-when it was created.
+Click the topic name above a session or open **Settings → Topics** and
+choose the topic. You can edit its name and description, choose a starting
+agent, manage folders, default surfaces and tags, browse its sessions and
+adjust its security settings. Renaming a topic keeps its files in place.
 
 ## Attach a workspace
 
-A workspace is attached to a topic. If you have none yet, start a new
-session and choose **New topic…** in its **Topic** list, or choose **New
-topic** under **Topics** in **Settings**, and give it a name.
-
-Open the topic's settings — click its name above a session in it, or choose
-it under **Settings** — and choose **Folders**.
+For the default topic, open **Settings → Topics → General → Folders**.
+An attached folder is available to all sessions in that topic. To keep
+a project separate, choose **New topic** in Settings, give it a name and
+open its **Folders** tab.
 
 The workspaces section shows an empty list and a path field. Type the
 path to the repository directory you want this topic to work with — for
@@ -85,11 +71,13 @@ example, the project you want agents to know about. The gateway
 canonicalises the path, so a relative path resolves against the gateway
 process's working directory; an absolute path is the safer choice.
 
-**Allow file changes** is selected by default. Leave it selected for coding,
+**Agents may change files in it** is selected by default. Leave it selected for coding,
 or clear it for a repository the agent should only read. An API attach also
 grants file changes when the request omits `permissions`. Click **Attach
-workspace**. The first folder you attach to a topic becomes the working
-folder for conversations without an explicit workspace selection.
+the folder**. The first folder you attach to a topic becomes the working
+folder for conversations without an explicit workspace selection. Until a
+trusted working folder is available, tools work in the session's own
+scratch directory.
 
 Attaching a folder trusts it. The attachment appears in the list, showing
 the directory path, a trust indicator and its configured read/write access.
@@ -125,7 +113,7 @@ trust you revoke, has its next sandboxed command refused.
 
 ## Choose an agent
 
-Choose the starting agent under **Settings → Agents** in the general scope. The agent picker in the composer lets you choose a different agent for this session. It lists **Assistant** and the authored
+Choose the installation default under **Settings → Agents**. To override it for General alone, open **Settings → Topics → General → Agents**. The agent picker in the composer lets you choose a different agent for this session. It lists **Assistant** and the authored
 definitions visible in the selected scope. In a session without a topic,
 general-scope definitions hide global definitions with the same id.
 

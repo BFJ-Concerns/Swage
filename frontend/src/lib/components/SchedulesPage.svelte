@@ -50,6 +50,7 @@
   import type { ServerEvent, Topic } from "../types";
 
   interface Props {
+    generalName?: string;
     /** The topic a new schedule's sessions start in unless another is chosen; null for none. */
     topicId: string | null;
     topics?: Topic[];
@@ -57,7 +58,7 @@
     channelFactory?: () => WorkSurfaceChannel;
   }
 
-  let { topicId, topics = [], onNavigate, channelFactory }: Props = $props();
+  let { topicId, topics = [], generalName = "General", onNavigate, channelFactory }: Props = $props();
 
   // ---- The schedules and their runs -----------------------------------------
 
@@ -188,7 +189,7 @@
   let agents = $state<EffectiveAgentDefinitionResponse[]>([]);
 
   function topicName(id: string | null | undefined): string {
-    if (!id) return "no topic";
+    if (!id) return generalName;
     return topics.find((topic) => topic.id === id)?.name ?? "a topic that no longer exists";
   }
 
@@ -518,7 +519,7 @@
                 <label>
                   <span>Topic</span>
                   <select class="input" bind:value={formTopicId}>
-                    <option value="">No topic</option>
+                    <option value="">{generalName} (default)</option>
                     {#each topics as topic (topic.id)}
                       <option value={topic.id}>{topic.name}</option>
                     {/each}

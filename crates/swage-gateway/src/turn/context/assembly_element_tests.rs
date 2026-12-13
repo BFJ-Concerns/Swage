@@ -581,6 +581,16 @@ mod reference_materials {
             ))
             .await
             .unwrap();
+        storage
+            .create_material(new_material(
+                AttachmentScopeKind::Topic,
+                None,
+                Some(general.id),
+                "Shared guide",
+                "Bring a map.",
+            ))
+            .await
+            .unwrap();
         let archived = storage
             .create_material(new_material(
                 AttachmentScopeKind::Session,
@@ -636,10 +646,13 @@ mod reference_materials {
             !text.contains(&long_text),
             "a long material is listed, never quoted"
         );
+        assert!(
+            text.contains("- Shared guide (text/markdown, 12 bytes, attached to the topic; id ")
+        );
         assert!(!text.contains("Old") && !text.contains("Theirs"), "{text}");
         assert_eq!(
             element.source(),
-            "reference materials (2 active, some quoted inline)"
+            "reference materials (3 active, some quoted inline)"
         );
     }
 

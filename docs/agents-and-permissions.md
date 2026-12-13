@@ -34,9 +34,10 @@ Each layer's files sit in a directory under the data root (`~/.swage`, or
 | Layer | Directory |
 |---|---|
 | Global | the data root itself |
-| Topic | `topics/<slug>/`, where `slug` is the topic's short name, listed by `GET /api/topics` |
+| General | `general/` |
+| Other topics | `topics/<slug>/`, where `slug` is the topic's short name, listed by `GET /api/topics` |
 | Agent in a topic | `topics/<slug>/agents/<agent_id>/` |
-| Agent outside any topic | `general/agents/<agent_id>/` |
+| Agent in General | `general/agents/<agent_id>/` |
 
 `agent_id` is the id of the agent the session runs as. Wherever this page
 says to edit a topic's or an agent's `config.toml`, it is the one in that

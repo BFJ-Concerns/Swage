@@ -3,9 +3,7 @@ import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
 import type { WorkspaceAttachmentResponse } from "./WorkspaceAttachmentResponse";
 
 /**
- * A topic the user can choose. The general scope — the scope of a session
- * started without a topic — is never listed here: it is not a topic, and a
- * session in it carries no `topic_id` on the wire.
+ * Settings for one topic or the general scope.
  */
 export type TopicResponse = { id: string, name: string, description: string, slug: string,
 /**

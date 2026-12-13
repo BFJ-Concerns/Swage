@@ -580,7 +580,7 @@ describe("App", () => {
     // has been created yet.
     const topic = draftTopicSelect();
     expect(topic?.value).toBe("");
-    expect(topic?.selectedOptions[0]?.textContent).toBe("General (no topic)");
+    expect(topic?.selectedOptions[0]?.textContent).toBe("General (default)");
     expect(conversationsApi.createConversation).not.toHaveBeenCalled();
     expect(
       agentDefinitionsApi.listEffectiveAgentDefinitions,

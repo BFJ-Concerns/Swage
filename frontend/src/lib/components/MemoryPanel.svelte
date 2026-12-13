@@ -9,6 +9,7 @@
   import type { Topic } from "../types";
 
   interface Props {
+    generalName?: string;
     // Every topic whose memory is listed beside the general scope.
     topics: Topic[];
     // The page to open on load — the one a curator notice links to.
@@ -22,7 +23,7 @@
     error: string | null;
   }
 
-  let { topics, page }: Props = $props();
+  let { topics, page, generalName = "General" }: Props = $props();
   let groups = $state<ScopeGroup[]>([]);
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -36,7 +37,7 @@
   let pendingNotice: { address: MemoryPageAddress; selectionGeneration: number } | null = null;
   let selected: { topicId: string | null; reference: string } | null = null;
   const scopes = $derived([
-    { topicId: null, label: "General" },
+    { topicId: null, label: generalName },
     ...topics.map((topic) => ({ topicId: topic.id, label: topic.name })),
   ]);
 
@@ -274,7 +275,7 @@
         <h2>Change what is remembered</h2>
         <p class="lead">Say what to add, correct or forget, and the curator rewrites the pages.</p>
         <select class="input" aria-label="Memory to instruct about" bind:value={instructionScope}>
-          <option value="">General memory</option>
+          <option value="">{generalName} memory</option>
           {#each topics as topic (topic.id)}
             <option value={topic.id}>{topic.name}</option>
           {/each}

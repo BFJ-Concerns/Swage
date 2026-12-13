@@ -509,7 +509,7 @@ pub struct RecentSession {
     /// Absent for a session in the general scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<Uuid>,
-    /// The topic's name, or "General" for a session without one.
+    /// The topic's display name, including the current name of the default topic.
     pub topic_name: String,
     pub agent_id: String,
     pub origin: SessionOrigin,

@@ -280,8 +280,9 @@ order. The data root contains:
 - `skills/<name>/` — skills, one directory each.
 - `topics/<topic>/` — a topic's own instructions, skills, per-agent overlays,
   memory and knowledge base.
-- `general/` and `scratch/` — memory for sessions without a topic, and scratch
-  directories for sessions without a workspace.
+- `general/` — the default topic's configuration, instructions, skills,
+  agent overlays, memory and knowledge base.
+- `scratch/` — working directories for sessions without a workspace.
 - `swage.db` — the SQLite store: conversations, turns, the audit trail, the
   knowledge base and workflow runs. A store made by a release this build
   upgrades from, as `CHANGELOG.md` lists them, opens with all its data,

@@ -4,6 +4,19 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+### Before upgrading
+
+- Check any files you placed directly under `general/` for topic settings.
+  General sessions now load `general/config.toml`, instructions and skills
+  from that directory before applying agent overrides.
+
+### Added
+
+- Open **Settings → Topics → General** or click **General** above a chat to
+  attach folders, edit the name and description, choose a starting agent,
+  set default surfaces and tags, view sessions or adjust security for the
+  default topic.
+
 ## 0.0.6
 
 ### Before upgrading

@@ -1184,8 +1184,8 @@ library entry it was seeded from is deleted.
 `DELETE /api/topics/{topic_id}/default-surfaces/{entry_id}` manage a topic's
 default entries; the gateway opens them in every person-opened session of
 the topic (sessions with origin `direct`). Schedule runs and other
-automated sessions do not open default surfaces, and the general scope
-designates no defaults. `topics.tags` (`UpdateTopicRequest.tags`) are the
+automated sessions do not open default surfaces. General uses its own
+defaults. `topics.tags` (`UpdateTopicRequest.tags`) are the
 labels the `surface_library` tool narrows the catalogue by for a topic's
 sessions.
 

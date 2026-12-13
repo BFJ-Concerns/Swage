@@ -118,6 +118,9 @@
 
   const currentTopic = $derived(topicStore?.currentTopic ?? null);
   const topics = $derived(topicStore?.topics ?? []);
+  const general = $derived(topicStore?.general ?? null);
+  const generalName = $derived(general?.name ?? "General");
+  const allTopics = $derived(general ? [general, ...topics] : topics);
   const activeConversation = $derived(conversationStore.activeConversation);
 
   // The agent the composer starts the next session under. Seeded from the
@@ -220,7 +223,7 @@
   const libraryMode = $derived(route?.library ?? false);
   const settingsTopic = $derived(
     settingsTopicSlug
-      ? topics.find((topic) => topic.slug === settingsTopicSlug) ?? null
+      ? allTopics.find((topic) => topic.slug === settingsTopicSlug) ?? null
       : null,
   );
   const place = $derived<PlaceId>(settingsMode ? "settings" : route?.place ?? "sessions");
@@ -261,7 +264,8 @@
   }
 
   function openTopicSettings(): void {
-    if (currentTopic) onNavigate?.(`/settings/topic/${encodeURIComponent(currentTopic.slug)}/overview`);
+    const scope = currentTopic ?? general;
+    if (scope) onNavigate?.(`/settings/topic/${encodeURIComponent(scope.slug)}/overview`);
   }
 
   /** Starts a new session in the topic the person chose for it. */
@@ -328,7 +332,7 @@
   {#if place === "sessions"}
     <aside class="index">
       <SessionIndex
-        {topics}
+        topics={allTopics}
         activeSessionId={activeConversation?.id ?? null}
         onNewSession={() => onNewConversation?.()}
         onSelectSession={(id) => void conversationStore.selectConversation(id)}
@@ -339,7 +343,7 @@
     <aside class="index">
       <SettingsIndex
         tab={settingsTab}
-        {topics}
+        topics={allTopics}
         topicSlug={settingsTopicSlug}
         {onNavigate}
         onCreateTopic={onCreateTopic ? createTopicInSettings : undefined}
@@ -370,6 +374,7 @@
             tab={settingsTab ?? undefined}
             topicId={currentTopic?.id ?? null}
             {topics}
+            {general}
             memoryPage={route?.settingsMemoryPage ?? null}
             provider={route?.settingsProvider ?? null}
             {settingsRevision}
@@ -378,7 +383,9 @@
           />
         {/if}
         {#if settingsTopicSlug}
-          <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} onTopicsChanged={() => topicStore?.loadTopics()} />
+          {#key settingsTopic?.id}
+            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} onTopicsChanged={() => topicStore?.loadTopics()} />
+          {/key}
         {/if}
       </div>
     {/if}
@@ -386,7 +393,7 @@
     {#if place === "activity"}
       <main class="scroll-page reading-band" use:fieldClearing><ActivityPage {onNavigate} /></main>
     {:else if place === "schedules"}
-      <main class="scroll-page reading-band" use:fieldClearing><SchedulesPage topicId={currentTopic?.id ?? null} {topics} {onNavigate} /></main>
+      <main class="scroll-page reading-band" use:fieldClearing><SchedulesPage topicId={currentTopic?.id ?? null} {topics} {generalName} {onNavigate} /></main>
     {:else if place === "sessions"}
       {#if workflowRunId}
         <!-- A run addressed directly by URL owns the page: its account and
@@ -414,6 +421,7 @@
               store={surfacesStore}
               sessionId={activeConversation?.id ?? null}
               {topics}
+              {generalName}
               onClose={() => onNavigate?.(sessionPath())}
               onSurfaceAdded={(surfaceId) => {
                 onSetSurfacesOpen?.(true);
@@ -445,6 +453,7 @@
             {onNavigate}
             {topics}
             {currentTopic}
+            {general}
             onChooseDraftTopic={chooseDraftTopic}
             onCreateTopic={onCreateTopic ? createTopicForDraft : undefined}
             onOpenTopicSettings={openTopicSettings}

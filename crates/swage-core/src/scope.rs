@@ -4,13 +4,9 @@
 //! the **general scope** — the scope of a session started without a topic.
 //! Both are rows in the same table and both own memory, a knowledge base,
 //! materials and agent overlays, so storage never has to special-case an
-//! absent topic. What differs is where those things live on disk and which
-//! configuration layers apply, and that difference is this type's whole job:
-//! callers that touch the filesystem or the configuration cascade ask the
-//! scope for its location instead of building paths from a slug.
-//!
-//! The general scope has no scope-level configuration layer: its cascade is
-//! Global → Agent. A topic's cascade is Global → Topic → Agent.
+//! absent topic. Both overlay their own settings on the installation,
+//! followed by the agent's settings. Callers ask the scope for its
+//! location instead of building paths from a slug.
 
 use std::path::{Path, PathBuf};
 

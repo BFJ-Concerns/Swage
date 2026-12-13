@@ -81,7 +81,7 @@ describe("SkillsPanel", () => {
 
   it.each([
     { topicId: "topic-1", message: "No skills are available for this topic." },
-    { topicId: null, message: "No skills are available for sessions without a topic." },
+    { topicId: null, message: "No skills are available for the default topic." },
   ])("shows an empty result without a selected detail ($message)", async ({ topicId, message }) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
     component = mount(SkillsPanel, { target: document.body, props: { topicId } });

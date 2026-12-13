@@ -64,7 +64,7 @@ describe("CommandsPanel", () => {
 
   it.each([
     { topicId: "topic-1", message: "No commands are available for this topic." },
-    { topicId: null, message: "No commands are available for sessions without a topic." },
+    { topicId: null, message: "No commands are available for the default topic." },
   ])("shows '$message' without a selected detail", async ({ topicId, message }) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
     component = mount(CommandsPanel, { target: document.body, props: { topicId } });

@@ -167,7 +167,7 @@ describe("Channel linking controls", () => {
 
     const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Whose settings are shown"]');
     expect(scope).toHaveAccessibleName("Whose settings are shown");
-    expect(scope?.selectedOptions[0]?.textContent).toBe("Sessions without a topic");
+    expect(scope?.selectedOptions[0]?.textContent).toBe("General");
     const topicOption = Array.from(scope!.options).find((option) => option.textContent === "The topic Witness links");
     expect(topicOption?.value).toBe(topic.id);
     selectOption(scope!, topicOption!.value);

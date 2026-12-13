@@ -36,15 +36,11 @@ pub(crate) async fn configured(
     topic: &Topic,
     storage: &dyn Storage,
 ) -> Result<Choice, GatewayError> {
-    let configured = if topic.is_general {
-        config.default_agent.clone()
-    } else {
-        let path = topic.location().data_dir(root).join("config.toml");
-        read_partial(&path, &HierarchyLevel::Topic)
-            .await
-            .map_err(|error| GatewayError::ConfigError(error.to_string()))?
-            .default_agent
-    };
+    let path = topic.location().data_dir(root).join("config.toml");
+    let configured = read_partial(&path, &HierarchyLevel::Topic)
+        .await
+        .map_err(|error| GatewayError::ConfigError(error.to_string()))?
+        .default_agent;
     let target = configured.as_ref().or(config.default_agent.as_ref());
     let effective = match target {
         Some(id)
@@ -69,22 +65,28 @@ pub(crate) async fn save(
     caller: ConfigChangeCaller<'_>,
 ) -> Result<(), ApiError> {
     let _lock = state.config_updates.lock().await;
-    let topic = match topic_id {
-        Some(id) => state
-            .topic_store
-            .get(id)
-            .await
-            .map_err(GatewayError::from)?
-            .filter(|topic| !topic.is_general)
-            .ok_or_else(|| ApiError::not_found("topic", id))?,
-        None => state
-            .topic_store
-            .general_scope()
-            .await
-            .map_err(GatewayError::from)?,
+    let (dir, level, entity_id) = match topic_id {
+        Some(id) => {
+            let topic = state
+                .topic_store
+                .get(id)
+                .await
+                .map_err(GatewayError::from)?
+                .ok_or_else(|| ApiError::not_found("topic", id))?;
+            (
+                topic.location().data_dir(&state.config_root),
+                HierarchyLevel::Topic,
+                id.to_string(),
+            )
+        }
+        None => (
+            state.config_root.clone(),
+            HierarchyLevel::Global,
+            "install".to_owned(),
+        ),
     };
-    let id = match id {
-        Some(id) if topic.is_general => {
+    let id = match (id, topic_id) {
+        (Some(id), None) => {
             let globals = state
                 .storage
                 .list_agent_definitions(None)
@@ -100,24 +102,16 @@ pub(crate) async fn save(
                 ));
             }
         }
-        Some(id) => {
-            let id = agent_selector(state.storage.as_ref(), topic.id, &id, None).await?;
-            admit_named_agent(state.storage.as_ref(), &id, topic.id).await?;
+        (Some(id), Some(topic_id)) => {
+            let id = agent_selector(state.storage.as_ref(), topic_id, &id, None).await?;
+            admit_named_agent(state.storage.as_ref(), &id, topic_id).await?;
             Some(id)
         }
-        None => None,
-    };
-    let (dir, level) = if topic.is_general {
-        (state.config_root.clone(), HierarchyLevel::Global)
-    } else {
-        (
-            topic.location().data_dir(&state.config_root),
-            HierarchyLevel::Topic,
-        )
+        (None, _) => None,
     };
     let path = dir.join("config.toml");
     let mut partial = read_partial(&path, &level).await?;
-    let prior = if topic.is_general {
+    let prior = if topic_id.is_none() {
         state.active_config().default_agent
     } else {
         partial.default_agent.clone()
@@ -127,7 +121,7 @@ pub(crate) async fn save(
     }
     partial.default_agent.clone_from(&id);
     write_partial(&path, &level, &partial).await?;
-    if topic.is_general {
+    if topic_id.is_none() {
         state
             .runtime_config
             .write()
@@ -143,7 +137,7 @@ pub(crate) async fn save(
         state,
         ConfigChange {
             entity_kind: "agent_definition",
-            entity_id: &topic.id.to_string(),
+            entity_id: &entity_id,
             action: "set_default_agent",
             source,
             session_id,

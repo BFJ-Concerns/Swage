@@ -63,7 +63,7 @@
   {:else if error}
     <p class="catalogue-state error" role="alert">{error}</p>
   {:else if skills.length === 0}
-    <p class="catalogue-state">No {resourceName} are available for {topicId ? "this topic" : "sessions without a topic"}.</p>
+    <p class="catalogue-state">No {resourceName} are available for {topicId ? "this topic" : "the default topic"}.</p>
   {:else}
     <div class="catalogue-list" role="list" aria-label={listLabel}>
       {#each skills as skill (skill.name)}
