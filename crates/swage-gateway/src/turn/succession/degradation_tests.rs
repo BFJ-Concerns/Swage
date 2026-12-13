@@ -146,7 +146,7 @@ async fn rejected_and_interrupted_calls_are_not_walls() {
 
 /// Three turns that each failed the same read, so the detector fires;
 /// returns the walls they recorded, as the diagnosis names them.
-async fn seed_three_failed_reads(storage: &MockStorage, thread_id: Uuid) -> Vec<String> {
+pub(super) async fn seed_three_failed_reads(storage: &MockStorage, thread_id: Uuid) -> Vec<String> {
     let missing = serde_json::json!({"path": "notes/missing.md"});
     let mut walls = Vec::new();
     for _ in 0..3 {

@@ -2006,54 +2006,68 @@ impl Agent {
                 .map(ChatMessage::without_images)
                 .collect();
         }
-        let supplied_reasoning =
-            crate::compaction::SuppliedReasoning::for_model(self.config.accepts_supplied_reasoning);
-        let threshold_evaluation = crate::compaction::exceeds_threshold_with_model(
-            &request.assembled_context,
+        // The compactor checks the threshold before it tries a summary.
+        // Stop covers that first count and every subsequent tier together.
+        let prepare = crate::compaction::compact_with_model(
+            request.assembled_context,
             &self.config.compaction_threshold,
             self.provider.as_ref(),
+            self.storage.as_ref(),
+            thread_id,
+            compaction_focus.as_deref(),
             self.config.model_id.as_deref(),
-            supplied_reasoning,
+            crate::compaction::SuppliedReasoning::for_model(self.config.accepts_supplied_reasoning),
             false,
-        )
-        .await;
-        let assembled_context = if threshold_evaluation.exceeds {
-            match crate::compaction::compact_with_model(
-                request.assembled_context,
-                &self.config.compaction_threshold,
-                self.provider.as_ref(),
-                self.storage.as_ref(),
-                thread_id,
-                compaction_focus.as_deref(),
-                self.config.model_id.as_deref(),
-                supplied_reasoning,
-                threshold_evaluation.native_breach,
-                self.compaction_summariser.as_deref(),
-            )
-            .await
-            {
-                Ok((context, record)) => {
-                    if let Some(record) = record {
-                        let _ = event_tx.send(AgentEvent::CompactionApplied {
-                            turn_id: turn.id,
-                            record,
-                        });
-                    }
-                    context
-                }
-                Err(error) => {
-                    let failed = AgentEvent::Error {
-                        message: error.to_string(),
-                        provider_failure: false,
-                    };
-                    self.fail_turn_and_idle(turn.id, thread_id, &error.to_string(), &failed)
-                        .await;
-                    let _ = event_tx.send(failed);
-                    return Err(error);
-                }
-            }
+            self.compaction_summariser.as_deref(),
+        );
+        let prepared = crate::compaction::while_active(Some(&cancel_token), prepare).await;
+
+        let secrets = self.storage.registered_secret_values();
+        let has_registered_secrets = !secrets.current().is_empty();
+        // Whole-reply hooks and pattern scans can rewrite any earlier text.
+        // Schema-bound replies also wait for an accepted attempt.
+        let reply_text = if self.hook_registry.is_some()
+            || self.leak_detector.is_some()
+            || self.config.output_schema.is_some()
+        {
+            ReplyText::Held
+        } else if has_registered_secrets {
+            ReplyText::Start(String::new())
         } else {
-            request.assembled_context
+            ReplyText::Plain
+        };
+        let mut reply_events = ReplyEvents {
+            sender: &event_tx,
+            text: reply_text,
+            secrets,
+            emitted_since_record: String::new(),
+        };
+
+        let assembled_context = match prepared {
+            None => {
+                return Err(self
+                    .settle_stopped_turn(thread_id, turn.id, "", &mut reply_events)
+                    .await);
+            }
+            Some(Ok((context, record))) => {
+                if let Some(record) = record {
+                    let _ = event_tx.send(AgentEvent::CompactionApplied {
+                        turn_id: turn.id,
+                        record,
+                    });
+                }
+                context
+            }
+            Some(Err(error)) => {
+                let failed = AgentEvent::Error {
+                    message: error.to_string(),
+                    provider_failure: false,
+                };
+                self.fail_turn_and_idle(turn.id, thread_id, &error.to_string(), &failed)
+                    .await;
+                let _ = event_tx.send(failed);
+                return Err(error);
+            }
         };
 
         // 4. Build initial CompletionRequest from the assembled context.
@@ -2093,26 +2107,6 @@ impl Agent {
                 .unwrap_or_default(),
         };
 
-        let secrets = self.storage.registered_secret_values();
-        let has_registered_secrets = !secrets.current().is_empty();
-        // Whole-reply hooks and pattern scans can rewrite any earlier text.
-        // Schema-bound replies also wait for an accepted attempt.
-        let reply_text = if self.hook_registry.is_some()
-            || self.leak_detector.is_some()
-            || self.config.output_schema.is_some()
-        {
-            ReplyText::Held
-        } else if has_registered_secrets {
-            ReplyText::Start(String::new())
-        } else {
-            ReplyText::Plain
-        };
-        let mut reply_events = ReplyEvents {
-            sender: &event_tx,
-            text: reply_text,
-            secrets,
-            emitted_since_record: String::new(),
-        };
         // 5–6. Streaming LLM loop with tool dispatch.
         let mut accumulated = String::new();
         let mut total_input_tokens: u32 = 0;

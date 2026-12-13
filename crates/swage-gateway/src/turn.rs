@@ -1629,11 +1629,7 @@ async fn coordinate_turn(
             .await;
         }
     };
-    let succession::SuccessionOutcome {
-        output,
-        account: succession_record,
-        compaction_summariser,
-    } = match Box::pin(succession::apply_succession(
+    let preparation = succession::apply_succession(
         succession::SuccessionTurn {
             state,
             graph: &active_graph,
@@ -1652,6 +1648,14 @@ async fn coordinate_turn(
         elements,
         output,
         &mut context_program,
+    );
+    let succession::SuccessionOutcome {
+        output,
+        account: succession_record,
+        compaction_summariser,
+    } = match Box::pin(swage_provider::withdrawal::within(
+        provider_withdrawal.clone(),
+        preparation,
     ))
     .await
     {

@@ -102,6 +102,15 @@ pub(super) struct SuccessionSite<'a> {
     pub summary_instructions: &'a dyn SummaryInstructionSource,
 }
 
+impl SuccessionSite<'_> {
+    async fn prepare<T>(&self, work: impl Future<Output = T>) -> Result<T, SuccessionError> {
+        let stop = self.graph_visit.and_then(graph::SummaryVisit::stop);
+        swage_agent::compaction::while_active(stop, work)
+            .await
+            .ok_or(SuccessionError::Stopped)
+    }
+}
+
 /// What summarises: the kernel's provider call, a plugin's slot, or a
 /// saved workflow run with the summariser's request.
 #[derive(Clone)]
@@ -256,6 +265,8 @@ pub(super) use graph::{SuccessionOutcome, SuccessionTurn, apply_succession};
 
 #[cfg(test)]
 mod degradation_tests;
+#[cfg(test)]
+mod stop_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -449,19 +460,20 @@ pub(super) async fn succeed_over_threshold(
         let outcome = match outcome {
             Ok(successor) => {
                 async {
-                    let established = succession::summarise(
-                        selected_summary_instructions(&site).await?,
-                        &SuccessionRequest {
-                            carried: &carried,
-                            history: &history[..successor.record.messages_removed],
-                            focus: site.focus,
-                            model: site.model,
-                            retain_at_most: None,
-                        },
-                        site.provider,
-                        &mut calls,
-                    )
-                    .await?;
+                    let established = site
+                        .prepare(succession::summarise(
+                            selected_summary_instructions(&site).await?,
+                            &SuccessionRequest {
+                                carried: &carried,
+                                history: &history[..successor.record.messages_removed],
+                                focus: site.focus,
+                                model: site.model,
+                                retain_at_most: None,
+                            },
+                            site.provider,
+                            &mut calls,
+                        ))
+                        .await??;
                     succession::successor_after(
                         &SuccessionRequest {
                             carried: &carried,
@@ -513,15 +525,19 @@ pub(super) async fn succeed_over_threshold(
             }
         }
     }
-    let evaluation = exceeds_threshold_with_model(
-        &output.messages,
-        site.threshold,
-        site.provider,
-        site.model,
-        SuppliedReasoning::for_model(site.tokeniser.counts_supplied_reasoning()),
-        false,
-    )
-    .await;
+    let Ok(evaluation) = site
+        .prepare(exceeds_threshold_with_model(
+            &output.messages,
+            site.threshold,
+            site.provider,
+            site.model,
+            SuppliedReasoning::for_model(site.tokeniser.counts_supplied_reasoning()),
+            false,
+        ))
+        .await
+    else {
+        return Ok(output);
+    };
     if !evaluation.exceeds {
         return Ok(output);
     }
@@ -583,17 +599,16 @@ pub(super) async fn succeed_over_threshold(
         // the record's calls are the live pass's.
         if let Ok(live) = &live {
             for shadow in &site.shadows {
-                let shadow_summary = shadow
-                    .summariser
-                    .succeed(
+                let shadow_summary = site
+                    .prepare(shadow.summariser.succeed(
                         request(),
                         site.model_key,
                         instructions,
                         site.provider,
                         site.tokeniser,
                         &mut Vec::new(),
-                    )
-                    .await
+                    ))
+                    .await?
                     .map(|succession| succession.element.summary().to_owned())
                     .map_err(|error| error.to_string());
                 (shadow.record)(ShadowOutcome {
@@ -1162,16 +1177,19 @@ async fn diagnose(
     let reader_model = models.reader.as_deref();
     let slices = reader_slices(older, slice_len)?;
     let findings = futures::future::join_all(slices.iter().map(|slice| {
-        site.diagnosis_providers.reader.complete(diagnosis_request(
+        // Race each reader separately so the record keeps completed
+        // reports even when Stop drops another reader in the same batch.
+        site.prepare(site.diagnosis_providers.reader.complete(diagnosis_request(
             LOCATOR_INSTRUCTIONS,
             succession::transcript(slice),
             reader_model,
-        ))
+        )))
     }))
     .await;
     let mut reports = Vec::new();
     let mut failed_reader = false;
-    for finding in findings {
+    let stopped = findings.iter().any(Result::is_err);
+    for finding in findings.into_iter().flatten() {
         let mut call = succession::recorded_call(
             site.diagnosis_providers.reader,
             SuccessionStage::Reader,
@@ -1198,6 +1216,9 @@ async fn diagnose(
         }
         calls.push(call);
     }
+    if stopped {
+        return Err(SuccessionError::Stopped);
+    }
     if failed_reader {
         return Err(SuccessionError::Diagnosis(
             "one or more readers failed to examine their history".to_string(),
@@ -1222,17 +1243,19 @@ async fn diagnose(
         .join("\n\n");
     let synthesis_model = models.synthesis.as_deref();
     let synthesis = site
-        .diagnosis_providers
-        .synthesis
-        .complete(diagnosis_request(
-            SYNTHESIS_INSTRUCTIONS,
-            format!(
-                "{focus}## What the record shows\n\n{}\n\n## Readers' reports\n\n{reports}",
-                degradation.signal.describe()
-            ),
-            synthesis_model,
-        ))
-        .await;
+        .prepare(
+            site.diagnosis_providers
+                .synthesis
+                .complete(diagnosis_request(
+                    SYNTHESIS_INSTRUCTIONS,
+                    format!(
+                        "{focus}## What the record shows\n\n{}\n\n## Readers' reports\n\n{reports}",
+                        degradation.signal.describe()
+                    ),
+                    synthesis_model,
+                )),
+        )
+        .await?;
     calls.push(succession::recorded_call(
         site.diagnosis_providers.synthesis,
         SuccessionStage::Synthesis,

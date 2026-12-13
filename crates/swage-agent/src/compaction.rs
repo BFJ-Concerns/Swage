@@ -27,6 +27,28 @@ use crate::error::AgentError;
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Drop preparation work as soon as its provider calls are withdrawn. Stop
+/// records unanswered questions before signalling turn cancellation, so
+/// let that finish before the caller settles the turn. Give Stop priority
+/// even if the next stage could finish on its first poll.
+pub async fn while_active<T>(
+    stop: Option<&tokio_util::sync::CancellationToken>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(stop) = stop else {
+        return Some(work.await);
+    };
+    let withdrawal = swage_provider::withdrawal::current().unwrap_or_else(|| stop.clone());
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => return None,
+        () = withdrawal.cancelled() => {}
+        result = work => return Some(result),
+    }
+    stop.cancelled().await;
+    None
+}
+
 /// Byte-equivalent allowance for provider framing around each text message.
 ///
 /// The fast path only applies to text-only messages with no tool payloads.

@@ -27,10 +27,7 @@ use super::{
     DiagnosisProviders, SessionSummaryInstructions, SuccessionSite, Summariser, diagnosis_models,
     diagnosis_stage_provider, recent_degradation, succeed_over_threshold, summary_text,
 };
-use crate::plugin::{
-    invocation::cancelled,
-    slot::{ServingTurn, slot_for_plugin, slot_variant},
-};
+use crate::plugin::slot::{ServingTurn, slot_for_plugin, slot_variant};
 use crate::state::AppState;
 use crate::turn_graph::{
     ActiveGraph,
@@ -192,10 +189,14 @@ pub(in crate::turn) async fn apply_succession(
         },
         succeed_over_threshold(site, elements, output, assembler),
     ))
-    .await?;
-    if !output.report.compaction_applied.is_empty() {
+    .await;
+    if output
+        .as_ref()
+        .map_or(true, |output| !output.report.compaction_applied.is_empty())
+    {
         visit.compacting(false).await;
     }
+    let output = output?;
     let served = crate::turn::succession_ran(&output.report.compaction_applied)
         .then(|| summariser_name.clone());
     let summary_failed = output.report.compaction_applied.iter().any(|record| {
@@ -262,6 +263,10 @@ pub(super) struct SummaryVisit {
 }
 
 impl SummaryVisit {
+    pub(super) fn stop(&self) -> Option<&CancellationToken> {
+        self.serving.stop.as_ref()
+    }
+
     pub(super) async fn compacting(&self, active: bool) {
         self.state
             .send_to_session(
@@ -283,13 +288,12 @@ impl SummaryVisit {
         };
         // Stop ends the visit where it stands: a provider call is dropped, a
         // plugin's host calls are interrupted and a saved run is cancelled.
-        let outcome = tokio::select! {
-            biased;
-            () = cancelled(self.serving.stop.as_ref()) => {
-                return Err(SuccessionError::Summariser("the turn was stopped".into()));
-            }
-            outcome = self.graph.execute_slot(&mut executor, request) => outcome?,
-        };
+        let outcome = swage_agent::compaction::while_active(
+            self.stop(),
+            self.graph.execute_slot(&mut executor, request),
+        )
+        .await
+        .ok_or(SuccessionError::Stopped)??;
         match outcome {
             SlotOutcome::Served(summary) => Ok(summary),
             SlotOutcome::Removed(_) => Err(SuccessionError::Summariser(
