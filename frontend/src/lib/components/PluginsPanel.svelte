@@ -27,11 +27,6 @@
   }
 
   let { topicId, models = {}, providers = {} }: Props = $props();
-  const completionModels = $derived(Object.keys(models).filter((key) => {
-    const model = models[key];
-    const provider = providers[model.provider_id];
-    return model.offered !== false && provider && provider.protocol !== "codex";
-  }).sort());
   let plugins = $state<PluginSummary[]>([]);
   let selectedName = $state("");
   let loading = $state(false);
@@ -47,6 +42,10 @@
   let loadGeneration = 0;
 
   const modelKeys = $derived(offeredModelKeys(models));
+  const completionModels = $derived(modelKeys.filter((key) => {
+    const provider = providers[models[key].provider_id];
+    return provider && provider.protocol !== "codex";
+  }));
   const selected = $derived(plugins.find((plugin) => plugin.name === selectedName) ?? null);
 
   $effect(() => {
