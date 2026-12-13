@@ -82,10 +82,23 @@ pub(super) async fn run_continue_turn(state: &AppState, session_id: Uuid) {
 #[derive(Default)]
 pub(super) struct SummarisingCapturingProvider {
     pub(super) completions: AtomicUsize,
+    /// Each held count or completion waits for a reply. Closing the
+    /// receiver tells the test when it was answered or dropped.
+    pub(super) hold: Option<mpsc::UnboundedSender<mpsc::Sender<()>>>,
     pub(super) streamed: std::sync::Mutex<Vec<CompletionRequest>>,
 }
 
 pub(super) const SUCCESSOR_SUMMARY: &str = "The plot is twelve metres by eight.";
+
+impl SummarisingCapturingProvider {
+    async fn hold_request(&self) {
+        if let Some(queue) = &self.hold {
+            let (release, mut wait) = mpsc::channel(1);
+            queue.send(release).unwrap();
+            wait.recv().await.unwrap();
+        }
+    }
+}
 
 #[async_trait]
 impl LlmProvider for SummarisingCapturingProvider {
@@ -93,11 +106,17 @@ impl LlmProvider for SummarisingCapturingProvider {
         "mock-summarising-capturing"
     }
 
+    async fn count_tokens(&self, _: &CompletionRequest) -> Result<Option<u64>, ProviderError> {
+        self.hold_request().await;
+        Ok(self.hold.as_ref().map(|_| 1))
+    }
+
     async fn complete(
         &self,
         _request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
         self.completions.fetch_add(1, Ordering::SeqCst);
+        self.hold_request().await;
         Ok(CompletionResponse {
             content: SUCCESSOR_SUMMARY.into(),
             input_tokens: 1,
