@@ -35,7 +35,7 @@ async fn gateway_with_end_hook_under(
     gateway_with_end_hook_on(root, provider, config, storage).await
 }
 
-async fn gateway_with_end_hook_on(
+async fn gateway_for_hooks(
     root: &std::path::Path,
     provider: Arc<dyn LlmProvider>,
     config: swage_config::ResolvedConfig,
@@ -61,6 +61,16 @@ async fn gateway_with_end_hook_on(
         None,
         root.join("home"),
     ));
+    (state, session.id)
+}
+
+async fn gateway_with_end_hook_on(
+    root: &std::path::Path,
+    provider: Arc<dyn LlmProvider>,
+    config: swage_config::ResolvedConfig,
+    storage: Arc<swage_storage::SqliteStorage>,
+) -> (Arc<AppState>, Uuid) {
+    let (state, session_id) = gateway_for_hooks(root, provider, config, storage).await;
     let package = root.join("end-hook");
     std::fs::create_dir(&package).unwrap();
     std::fs::write(
@@ -106,7 +116,7 @@ async fn gateway_with_end_hook_on(
     ];
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
     assert_eq!(revision.activation, RevisionActivation::Active);
-    (state, session.id)
+    (state, session_id)
 }
 
 /// The session's one turn, as recorded.
@@ -650,4 +660,185 @@ async fn a_held_turn_end_tells_the_hooks_the_turn_resolved() {
         told[0].contains(&format!("ended {turn_id} completed on second\"")),
         "{told:?}"
     );
+}
+
+/// Hold the first completion before it leaves. The end hook's request
+/// goes straight through, witnessing that the endpoint is reachable.
+#[derive(Debug, Default)]
+struct HoldFirstCompletion {
+    withdrawal: std::sync::OnceLock<Option<CancellationToken>>,
+    started: Notify,
+    release: Notify,
+}
+
+#[async_trait::async_trait]
+impl swage_provider::CallWrapper for HoldFirstCompletion {
+    async fn before_send(
+        &self,
+        _: swage_provider::OutgoingCall,
+    ) -> Result<swage_provider::Admitted, swage_provider::CallStopped> {
+        if self
+            .withdrawal
+            .set(swage_provider::withdrawal::current())
+            .is_ok()
+        {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        Ok(swage_provider::Admitted::default())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_withdraws_plugin_completions_before_recording_questions() {
+    for hook in [true, false] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            stop_plugin_completion(hook),
+        )
+        .await
+        .expect("the plugin request and Stop must both settle");
+    }
+}
+
+async fn stop_plugin_completion(hook: bool) {
+    use crate::test_support::spawn_rejecting_capture_endpoint;
+    use swage_protocol::client::turn_graph::TurnSlot;
+    use swage_provider::{ProviderConfig, openai::OpenAiProvider};
+
+    let (url, received) = spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let wrapper = Arc::new(HoldFirstCompletion::default());
+    let provider = OpenAiProvider::from_config(
+        ProviderConfig::new("", "test-model", &url).with_call_wrapper(Some(wrapper.clone())),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let (state, session_id) = gateway_for_hooks(
+        root.path(),
+        Arc::new(provider),
+        swage_config::ResolvedConfig::default(),
+        storage,
+    )
+    .await;
+    let package = root.path().join("probe");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        r#"
+        name = "probe"
+        version = "1"
+        description = "Makes a completion at the selected point and when the turn ends."
+        script = "plugin.js"
+        grants = ["model"]
+        [[provides.hooks]]
+        point = "turn_start"
+        mode = "observe"
+        [[provides.hooks]]
+        point = "turn_end"
+        mode = "observe"
+        [[provides.slots]]
+        name = "context_program"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(package.join("plugin.js"), r#"
+        const ask = content => swage.complete({ messages: [{ role: "user", content }] }).catch(() => {});
+        swage.provide.hook("turn_start", async () => { await ask("start"); });
+        swage.provide.hook("turn_end", async () => { await ask("end"); });
+        swage.provide.slot("context_program", async input => {
+            await ask("context");
+            return { messages: input.elements.flatMap(element => element.messages) };
+        });
+    "#).unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("probe", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = if !hook && step.slot == TurnSlot::ContextProgram {
+            StepFiller::Plugin {
+                name: "probe".into(),
+            }
+        } else {
+            StepFiller::Builtin
+        };
+    }
+    let observe = |point| HookAttachment {
+        plugin: "probe".into(),
+        point,
+        mode: HookMode::Observe,
+        function: None,
+        placed_by: None,
+    };
+    graph.hooks = vec![observe(HookPoint::TurnEnd)];
+    if hook {
+        graph.hooks.push(observe(HookPoint::TurnStart));
+    }
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let running = state.clone();
+    let mut turn = tokio::spawn(async move {
+        process_turn(
+            &running,
+            session_id,
+            None,
+            "Hello".to_owned(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+    tokio::select! {
+        () = wrapper.started.notified() => {}
+        result = &mut turn => panic!("turn ended before the wrapper ran: {result:?}"),
+    }
+    let id = state
+        .turn_ownership
+        .session(session_id)
+        .stop(async |_| {
+            // Execution is still live until this callback returns.
+            wrapper.release.notify_one();
+            loop {
+                if let Some(event) = state
+                    .storage
+                    .list_audit_events()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.event_kind == "plugin_completion")
+                {
+                    assert!(
+                        received.lock().unwrap().is_empty(),
+                        "request left during Stop"
+                    );
+                    assert_eq!(event.metadata["outcome"], "interrupted");
+                    let token = wrapper.withdrawal.get().unwrap().as_ref().expect(
+                        "the transport must observe withdrawal independently of the plugin task",
+                    );
+                    assert!(token.is_cancelled());
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    let result = turn.await.unwrap();
+    assert_eq!(
+        state.storage.get_turn(id).await.unwrap().unwrap().state,
+        TurnState::Cancelled,
+        "{result:?}"
+    );
+    let sent = received.lock().unwrap();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["messages"][0]["content"], "end");
 }

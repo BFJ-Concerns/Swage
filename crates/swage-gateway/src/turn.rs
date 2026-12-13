@@ -1072,12 +1072,16 @@ async fn coordinate_turn(
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
     let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
+    let plugin_stop = crate::plugin::invocation::TurnStop {
+        execution: cancel_token.clone(),
+        withdrawal: provider_withdrawal.clone(),
+    };
     let hook_turn = crate::plugin::slot::HookTurn {
         topic_id: Some(topic_id),
         config: &config,
         turn_id: Some(prepared_turn_id),
         provider: &hook_provider,
-        stop: Some(&cancel_token),
+        stop: Some(&plugin_stop),
     };
     // The hooks at `turn_end` are told of a turn the person stopped as of
     // any other, so the turn's Stop does not end them.
@@ -1114,22 +1118,23 @@ async fn coordinate_turn(
     // What the steps after the turn's model calls change of the calls, read
     // where the calls are dispatched.
     let model_choices = crate::turn_graph::model_call::ModelChoices::default();
+    let step_turn = crate::turn_graph::steps::StepTurn {
+        config: &config,
+        context: &slot_context,
+        topic_id,
+        session_id,
+        turn_id: prepared_turn_id,
+        graph_revision: active_graph.revision,
+        provider: &hook_provider,
+        stop: Some(&plugin_stop),
+        failures: step_failures.as_ref(),
+    };
     let call_hook = dispatcher::call_hook_for(
         state,
         call_hooks,
         Some(session_id),
         &active_graph,
-        Some(&crate::turn_graph::steps::StepTurn {
-            config: &config,
-            context: &slot_context,
-            topic_id,
-            session_id,
-            turn_id: prepared_turn_id,
-            graph_revision: active_graph.revision,
-            provider: &hook_provider,
-            stop: Some(&cancel_token),
-            failures: step_failures.as_ref(),
-        }),
+        Some(&step_turn),
         &model_choices,
     );
 
@@ -1597,21 +1602,7 @@ async fn coordinate_turn(
         },
     )
     .await
-    .serving(
-        state,
-        &active_graph,
-        &crate::turn_graph::steps::StepTurn {
-            config: &config,
-            context: &slot_context,
-            topic_id,
-            session_id,
-            turn_id: prepared_turn_id,
-            graph_revision: active_graph.revision,
-            provider: &hook_provider,
-            stop: Some(&cancel_token),
-            failures: step_failures.as_ref(),
-        },
-    );
+    .serving(state, &active_graph, &step_turn);
     let output = match context_program.assemble(&elements).await {
         Ok(output) => output,
         Err(reason) => {
@@ -1642,7 +1633,7 @@ async fn coordinate_turn(
             focus: compaction_focus.as_deref(),
             variables: &session_variables,
             tokeniser: &tokeniser,
-            stop: Some(&cancel_token),
+            stop: Some(&plugin_stop),
             failures: step_failures.as_ref(),
         },
         elements,
@@ -1781,17 +1772,7 @@ async fn coordinate_turn(
     let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
         state,
         &active_graph,
-        &crate::turn_graph::steps::StepTurn {
-            config: &config,
-            context: &slot_context,
-            topic_id,
-            session_id,
-            turn_id: prepared_turn_id,
-            graph_revision: active_graph.revision,
-            provider: &hook_provider,
-            stop: Some(&cancel_token),
-            failures: step_failures.as_ref(),
-        },
+        &step_turn,
         &model_choices,
         agent_config
             .tool_output_directory

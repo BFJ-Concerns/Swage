@@ -230,7 +230,7 @@ async fn a_stopped_hook_settles_its_scoped_completion_against_the_turn() {
             config: &config,
             turn_id: Some(turn_id),
             provider: &provider,
-            stop: Some(&stop),
+            stop: Some(&TurnStop::current(&stop)),
         },
     )
     .await;
@@ -409,7 +409,7 @@ async fn attached_hook(
             config: &config,
             turn_id: Some(turn_id),
             provider: &provider,
-            stop: Some(stop),
+            stop: Some(&TurnStop::current(stop)),
         },
     )
     .await;
@@ -619,7 +619,7 @@ async fn a_hook_stopped_while_waiting_for_the_isolate_is_not_admitted() {
                 config: &config,
                 turn_id: Some(Uuid::new_v4()),
                 provider: &provider,
-                stop: Some(&stop),
+                stop: Some(&TurnStop::current(&stop)),
             },
         )
         .await;
@@ -836,7 +836,7 @@ async fn a_veto_given_as_the_turn_was_stopped_is_not_applied() {
             config: &config,
             turn_id: Some(Uuid::new_v4()),
             provider: &provider,
-            stop: Some(&stop),
+            stop: Some(&TurnStop::current(&stop)),
         },
     )
     .await;
@@ -934,7 +934,7 @@ async fn a_hook_whose_variant_cannot_be_chosen_is_recorded_as_that() {
             config: &config,
             turn_id: Some(turn_id),
             provider: &provider,
-            stop: Some(&stop),
+            stop: Some(&TurnStop::current(&stop)),
         },
     )
     .await;
@@ -1025,7 +1025,7 @@ async fn a_tool_call_hook_dropped_with_its_call_is_recorded() {
             config: &config,
             turn_id: Some(turn_id),
             provider: &provider,
-            stop: Some(&stop),
+            stop: Some(&TurnStop::current(&stop)),
         },
     )
     .await;

@@ -63,7 +63,7 @@ impl PluginInvocations {
         plugin: &str,
         revision: u32,
         session_id: Option<Uuid>,
-        owner_stop: Option<CancellationToken>,
+        owner_stop: Option<TurnStop>,
     ) -> Result<InvocationLifetime, HostCallFailure> {
         // Register before checking admission. A concurrent drain either sees
         // this ticket or has already closed admission.
@@ -110,13 +110,32 @@ impl Drop for AwaitedTurn {
     }
 }
 
+/// A turn withdraws provider requests before it cancels execution. Keep
+/// both signals with the invocation even when the host runs on another task.
+#[derive(Clone)]
+pub(crate) struct TurnStop {
+    pub execution: CancellationToken,
+    pub withdrawal: CancellationToken,
+}
+
+impl TurnStop {
+    /// Delegated turns run under their own provider withdrawal scope.
+    /// Without one, cancellation ends both kinds of work together.
+    pub fn current(execution: &CancellationToken) -> Self {
+        Self {
+            execution: execution.clone(),
+            withdrawal: swage_provider::withdrawal::current().unwrap_or_else(|| execution.clone()),
+        }
+    }
+}
+
 pub(crate) struct InvocationLifetime {
     pub id: Uuid,
     pub plugin: String,
     pub revision: u32,
     pub session_id: Option<Uuid>,
     stop: CancellationToken,
-    owner_stop: Option<CancellationToken>,
+    owner_stop: Option<TurnStop>,
     shutdown: CancellationToken,
     reason: OnceLock<String>,
     effects: TaskTracker,
@@ -151,7 +170,36 @@ impl InvocationLifetime {
     /// stops the work. Its settlement can still finish, and `finish` joins it.
     pub async fn effect<E: InvocationEffect>(
         &self,
+        effect: E,
+    ) -> Result<E::Output, HostCallFailure> {
+        self.run_effect(effect, None).await
+    }
+
+    pub async fn model_effect<E: InvocationEffect>(
+        &self,
+        effect: E,
+    ) -> Result<E::Output, HostCallFailure> {
+        let Some(owner) = &self.owner_stop else {
+            return self.effect(effect).await;
+        };
+        let result = self
+            .run_effect(effect, Some(owner.withdrawal.clone()))
+            .await;
+        // Settle the interrupted request promptly, but do not let the plugin
+        // act on a failure while Stop is still recording the turn's questions.
+        if owner.withdrawal.is_cancelled() {
+            tokio::select! {
+                () = self.stop.cancelled() => {}
+                () = owner.execution.cancelled() => {}
+            }
+        }
+        result
+    }
+
+    async fn run_effect<E: InvocationEffect>(
+        &self,
         mut effect: E,
+        withdrawal: Option<CancellationToken>,
     ) -> Result<E::Output, HostCallFailure> {
         let pending = self.effects.token();
         if self.effects.is_closed() {
@@ -159,7 +207,10 @@ impl InvocationLifetime {
         }
         let stop = self.execution_token();
         let _on_drop = stop.clone().drop_guard();
-        let owner_stop = self.owner_stop.clone();
+        let owner_stop = self
+            .owner_stop
+            .as_ref()
+            .map(|owner| owner.execution.clone());
         let call = InvocationCall {
             invocation_id: self.id,
             call_id: Uuid::new_v4(),
@@ -176,7 +227,23 @@ impl InvocationLifetime {
                 biased;
                 () = stop.cancelled() => Err(EffectError::Interrupted),
                 () = cancelled(owner_stop.as_ref()) => Err(EffectError::Interrupted),
-                result = effect.run(&call) => result.map_err(EffectError::Failed),
+                () = cancelled(withdrawal.as_ref()) => Err(EffectError::Interrupted),
+                // The transport checks at handoff even if withdrawal and
+                // the wrapper's answer arrive in the same poll. Only an
+                // owner's withdrawal reaches it. The invocation's own stop
+                // ends the effect in the arms above; a transport that heard
+                // it too could answer in the poll it arrives in, and the
+                // interruption would settle as a provider failure.
+                result = swage_provider::withdrawal::within(
+                    withdrawal.clone().unwrap_or_default(),
+                    effect.run(&call),
+                ) => {
+                    if withdrawal.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                        Err(EffectError::Interrupted)
+                    } else {
+                        result.map_err(EffectError::Failed)
+                    }
+                }
             };
             effect.settle(&call, &result).await?;
             result.map_err(|error| match error {
