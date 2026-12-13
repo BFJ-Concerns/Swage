@@ -2245,6 +2245,18 @@ against the session's scope (`conversation_model_config`,
   refusal meets an attachment and a reply control. Choosing a model for
   the conversation clears it.
 
+`SubmitTurnRequest.model` (`POST /api/turns`, the follow stream's `submit`,
+`swage run --model`) runs that one request on another model and leaves
+`selected_model_id` as it is; a conversation with no key does not take the
+default from it. The name is resolved to its catalogue key once, at
+submission (`resolve_requested_turn_model`), and a queued request runs on
+that key. The checks above do not apply to it; the submission is refused
+instead with 422 where the name is a key switched off in Settings
+("unknown model '<name>': it is switched off in Settings. Choose an
+offered model."), an alias several entries share ("ambiguous model alias
+'<name>'; choose a catalogue key"), or names nothing ("unknown model
+'<name>'; available models: …"), and where the scope offers no model.
+
 For file configuration, register a governed secret first (below), then use
 the returned `reference` verbatim. The IDs below are placeholders:
 
@@ -2984,39 +2996,72 @@ write can leave a gap.
 `swage gateway status` reports the running gateway's state: PID, discovery
 address, uptime, and health. When no runtime metadata file exists and no
 running gateway can be recovered at the recovery address, it prints
-"Gateway is not running" and exits successfully (exit 0). When stale
-metadata points to a dead PID, it removes the stale file and exits with
-an error (non-zero).
+"Gateway is not running" and exits successfully (exit 0). When the metadata
+names a PID that is no longer running, it prints "Gateway is not running
+(stale runtime metadata)", leaves the file in place and exits non-zero
+(`ClientError::GatewayNotRunning`). The next successful start publishes
+fresh metadata.
 
 ### Start recovery
 
-`swage gateway start` checks for an existing gateway before spawning. If
-runtime metadata names a PID that has terminated (even if the parent
-process has not yet reaped it), it cleans up the stale metadata file and
-proceeds with a fresh start. If no metadata file exists, it probes the
-address from explicit `--host` and `--port`, then lifecycle defaults from
-`service.json`, then `127.0.0.1:3000`. Status uses the saved lifecycle
-defaults or the built-in address. Recovery does not read `config.toml` for
-the probe. A successful probe writes recovery metadata and reports the
-existing gateway.
+`swage gateway start` (`cli/start.rs`) first takes the data-root hold
+(`DataRootHold::acquire`). Where the hold is `HoldRefused::Taken` and a launch
+record names the holder, it fails with `GatewayAlreadyRunning`, naming the
+root and that PID. It then looks for a serving gateway
+(`recovery::find_running`): runtime metadata counts only where its PID is a
+gateway process that owns the listener and published that metadata file;
+otherwise it probes the address from `--host` and `--port`, then the root's
+`service.json` lifecycle defaults, then `127.0.0.1:3000`. It never reads
+`config.toml` for the probe. A serving gateway found either way fails the
+start with `GatewayAlreadyRunning`. Stale metadata is ignored, not removed.
+
+A detached start waits up to 5 seconds for the launch to serve, reading the
+gateway's launch record (`launch::LaunchRecord`), kept outside the root
+under `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, or
+`~/.local/state/swage-launches`. Time in `Phase::Carrying` (rebuilding a
+release's store) does not count against the wait; `Phase::Failed` ends it
+with the launch's reason. Before `Launch::commit`, a failure (configuration,
+bind) leaves the store as it was (`Boundary::Before`); after it, the
+migrated store stays (`Boundary::After`). A store carried forward prints
+"The store was carried forward from the schema introduced in release
+<release>." on stderr.
 
 ### Data root anchoring
 
-`data_root_lock.rs` holds the data root as an open directory, not a path.
-`DataRootLock::acquire` canonicalises the path once, opens the directory
-without following a link and locks it; `path()` is the resolved path and
-`names_held_directory()` says whether it still names the held directory.
-The gateway process adopts the descriptor `pass_to` hands it
-(`inherited_or_acquire`) and refuses `HoldRefused::Moved` where its own
-path names another directory. A standalone `swage gateway restart` takes
-`DataRootLock::running` before the stop and passes the `RunningRoot` to
-`start::run_with_environment`, which holds that directory;
-`HoldRefused::NotHeld` refuses the restart where nothing holds the
-directory the path names, which includes a gateway of 0.0.2 or earlier. A
-service restart cannot pass a descriptor and starts on the path. A file
-that must be the operator's own is opened with
-`DataRootLock::open_entry`, beneath the descriptor, and checked on the
-descriptor it returns.
+`data_root_hold.rs` holds the data root as an open directory, not a path.
+`DataRootHold::reserve` canonicalises the path once, opens the directory and
+reserves the next hold; `acquire` reserves and holds. The account's lock is
+on `gateway.lock` (`LOCK_FILE`) beneath the root, which only the running
+account can open; the hold also takes the directory's own lock when it is
+free, so a 0.0.3 gateway, which locks only the directory, is kept out, and a
+directory lock held by this account's process refuses the hold.
+`holds_directory_lock()` is false where another account has that lock. The
+gateway process adopts the descriptor `pass_to` hands it
+(`DataRootHold::take_inherited`) and refuses `HoldRefused::Moved` where its
+own path names another directory. `path()` is the resolved path and
+`names_held_directory()` says whether it still names the held directory. A
+file that must be the operator's own is opened with `open_entry`, beneath
+the descriptor.
+
+A standalone `swage gateway restart` (`cli/restart.rs`) reserves the next
+hold on the running gateway's own data root before stopping it, and refuses
+(`GatewayRestartRefused`), leaving the gateway running, where:
+
+- the running gateway's data root and runtime directory cannot be recovered
+  from its process;
+- that PID is not among `Reserved::holders()` for the reserved directory,
+  unless it holds no lock, has runtime metadata and has the store's
+  database open (a gateway of 0.0.2 or earlier);
+- `startup::check_data_root_store` does not recognise the store.
+
+It then stops the gateway, takes the hold as it is released
+(`hold_once_released`) and starts on that directory with the old gateway's
+explicit bind. Where no gateway is found, restart refuses if the root is in
+use and otherwise starts. A restart through a systemd service
+(`supervisor::gateway_service`) refuses `--host`, `--port`, `--foreground`
+and `--log-file`, then restarts the unit; it first checks the data root
+the unit selects for its next start and leaves the service running where it
+cannot establish that root or recognise its store.
 
 ## Wire error contract
 
@@ -3160,6 +3205,13 @@ newlines. The gateway checks the thread, failed state and submission
 before linking attempts. A mismatch or an absent ID makes an ordinary
 send, even when the text repeats. A queued retry runs in its own turn.
 
+A `send_message` refused before it has a turn — for example because the
+conversation's model is switched off — neither starts a turn nor joins the
+queue, and nothing of it is recorded. The gateway answers that socket with
+`message_refused` (`client_id` as the frame carried it, `code`
+`request_failed`, `message` saying why); a running turn carries on. Give
+the message's text and attachments back to the composer.
+
 Wait for `attached` before submitting over HTTP.
 
 Keep reading the socket and send `POST /api/turns` with
@@ -3210,7 +3262,8 @@ pairs that supplied its reply or part of it, in order of first
 contribution, read from the turn's snapshot (`handlers::turns`): each
 provider attempt that succeeded or contributed output, then the models a
 runtime that owns its own calls (Codex) reported. `[]` means the record
-holds no such evidence; the field is absent while the turn runs, and where
+holds no such evidence; the field is absent while the turn runs, on a
+`queued` or `discarded` submission, which never became a turn, and where
 the snapshot could not be read.
 
 ### Follow one submission
@@ -3224,21 +3277,41 @@ views the same conversation. The client contract defines
 2. Read `ready` and keep its `turn_id`. Send one JSON text frame with
    `type: "submit"` and a `request` in the shape of `SubmitTurnRequest`.
    The submission uses the same unattended policy as `POST /api/turns`.
+   A text frame that does not parse as a submission, or a binary frame,
+   is answered with `not_accepted` and the stream closes.
 3. Read `accepted` with the thread and submission state, or `not_accepted`
    with the API error. After acceptance, `started` marks execution and
    `requeued` reports a return to the queue during admission. A submission
-   discarded before execution receives no `started` frame.
-4. Read masked `token` frames and any `incomplete` reason. The stream ends
-   with `ended` and its settled `TurnPollResponse`, or `record_lost` and
-   an audit error.
+   discarded before execution receives no `started` frame; it ends with
+   `ended` whose outcome has `state: "discarded"`.
+4. Read masked `token` frames, any `incomplete` reason, and
+   `approval_required` (`approval`: the `ApprovalSummary` that
+   `GET /api/approvals` lists) and `approval_settled` (`approval_id`,
+   `decision`, absent where nobody answered) for questions this turn
+   raised. The stream answers no question. The stream ends with `ended`
+   and its settled `TurnPollResponse`, or `record_lost` and an audit
+   error; a question still open at that point is first settled with no
+   decision.
 
-If the stream drops before its terminal frame, poll
-`GET /api/turns/{turn_id}` using the ID from `ready`. Closing the stream
-leaves any accepted submission queued or running.
+After `submit`, send nothing but WebSocket ping and pong frames: any other
+frame from the client closes the stream. The stream also closes without a
+terminal frame when the gateway shuts down or when the client falls 256
+notices behind.
+
+If the stream drops after `ready` and before its terminal frame, poll
+`GET /api/turns/{turn_id}` using the ID from `ready`. A 404 there means
+the gateway holds no submission under that ID: none was sent, or it was
+not accepted. A stream that drops before `ready` has submitted nothing and
+has no ID to poll. Closing the stream leaves any accepted submission queued
+or running.
 
 `swage run` uses this stream. A known slash command at the start of the
 prompt activates its skill. On an incomplete reply, the command keeps the
-partial reply on stdout and reports the failure on stderr.
+partial reply on stdout and reports the failure on stderr. Where the turn
+raises a question still open, the command exits non-zero with the question
+and the conversation's address to answer it in. Every ending but
+`completed` exits non-zero; a `completed` turn with `--audio-output` exits
+non-zero where the speech cannot be synthesised or written.
 
 ## Build and test commands
 
@@ -4322,7 +4395,13 @@ whether or not a connection was yet open, is recorded as interrupted. A
 person's Stop withdraws the turn's provider calls before it records its
 questions (`OwnedTurn::provider_withdrawal`, handed to the agent as
 `TurnRequest::provider_withdrawal`), and a withdrawn round reads nothing
-more and waits for the turn's cancellation. The
+more and waits for the turn's cancellation. The same withdrawal reaches
+the turn's plugin steps' and hooks' `swage.complete` calls
+(`InvocationLifetime::model_effect`), recorded as interrupted and returned to
+the plugin only once the turn's cancellation is signalled, and the turn's
+context preparation: succession's readers, synthesis and summary, shadow
+summaries and runtime compaction, whose completed reader reports are kept.
+A `turn_end` hook's calls are not withdrawn. The
 inspector shows a rewritten request as it left.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with
@@ -4946,6 +5025,8 @@ Concurrent host calls can complete in any order. The original run's
 `completed_order` column records the interleaving. On replay, completed
 entries wait in `await_replay_release` until a rank counter reaches their
 rank, preserving the original interleaving for deterministic scripts.
+`failed` entries return their recorded error at once and take no part in
+the release order.
 
 ### Journal entry kinds
 
@@ -5383,7 +5464,11 @@ Its watchdog checks the same token to stop running JavaScript, including a
 loop that never yields. The engine returns `WorkflowEngineError::Cancelled`.
 
 Send `POST /api/workflow-runs/{id}/cancel` with no body. It returns
-a `WorkflowRun`; refetch the run to observe active cancellation settle.
+a `WorkflowRun`: a run already in a terminal state as it stands, a
+`parked` or `interrupted` run as `cancelled`, and a running run as
+`running`; refetch that one to observe the cancellation settle. A run
+recorded as `running` with no engine generation installed is read again
+up to 20 times, 25 ms apart, then answers HTTP 409.
 The request runs detached from its caller (`cancellation::cancel_workflow_run`),
 so a dropped connection cannot leave a cancellation half-written.
 
