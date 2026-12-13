@@ -74,6 +74,8 @@ pub struct Succession {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SuccessionError {
+    #[error("the turn was stopped")]
+    Stopped,
     #[error("history holds {0} message(s); succession needs at least two")]
     TooShort(usize),
     #[error("the summarising provider failed: {0}")]
