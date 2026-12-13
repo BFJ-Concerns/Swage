@@ -11,6 +11,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::ToolError;
+use swage_protocol::client::question::QuestionSubject;
 use swage_safety::LeakDetector;
 
 use crate::context::ToolContext;
@@ -81,6 +82,17 @@ pub trait ToolExecutionStrategy: Send + Sync {
     /// superseded while its caller was running.
     fn check_admission(&self, _tool_name: &str) -> Result<(), ToolError> {
         Ok(())
+    }
+
+    /// Narrow a pending tool review to the specific resource this call uses.
+    /// Execution must honour the binding in the call's admission.
+    async fn review_subject(
+        &self,
+        _tool_name: &str,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+    ) -> Option<QuestionSubject> {
+        None
     }
 
     /// The tool's note for a person asked to allow a call
@@ -572,12 +584,19 @@ impl ToolDispatcher {
                 timeout_secs,
                 timeout_policy,
             } => {
+                let resource = match (&self.execution_strategy, ctx.call_admission()) {
+                    (Some(strategy), Some(admission)) => strategy
+                        .review_subject(tool_name, &params, ctx)
+                        .await
+                        .filter(|subject| admission.bind_review(subject.clone())),
+                    _ => None,
+                };
+                let subject = resource.unwrap_or_else(|| {
+                    crate::approval_subject::approval_subject(tool.as_ref(), &params)
+                });
                 return Err(ToolError::RequiresApproval {
                     name: tool_name.to_owned(),
-                    subject: Box::new(crate::approval_subject::approval_subject(
-                        tool.as_ref(),
-                        &params,
-                    )),
+                    subject: Box::new(subject),
                     arguments: params,
                     timeout_secs,
                     timeout_policy,

@@ -6,6 +6,7 @@
 //! providing the gateway with a single entry point for all skill operations.
 
 mod files;
+mod trust;
 pub(crate) use files::TurnSkillFiles;
 
 // ---------------------------------------------------------------------------

@@ -368,8 +368,19 @@ The agent sees skill names and descriptions. When a task fits, it can call
 `skill_activate` to read the instructions. A skill loaded by either of you
 stays active in that session. The agent can read the skill’s reference files
 and run its scripts without asking for separate access to the folder. The
-folder is read-only. Scripts run with the session’s usual sandbox limits
-and tool approvals.
+folder is read-only.
+
+When Swage asks about loading a skill or running one of its scripts in
+the sandbox, **Allow once** covers that call. Choose **Trust** to allow
+that version of the skill and its scripts for the session, in the topic
+or everywhere. Changing any file in the skill requires fresh approval.
+You can forget the answer in Settings.
+
+Scripts run with the session’s sandbox limits. A script run directly by
+its absolute path, with literal arguments, can use the skill’s approval.
+A command that adds a pipeline or another command still goes through the
+usual shell checks. Loading a skill yourself or letting the agent load it
+doesn’t grant permission to run arbitrary commands.
 
 Open the folded line above a reply to see which skills the turn started
 with. A skill the agent loaded during the reply appears among its tool calls.

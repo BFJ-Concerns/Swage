@@ -18,7 +18,8 @@ impl Tool for SkillActivateTool {
     fn description(&self) -> &str {
         "Load a skill's instructions and directory for use now and keep it active in this session. \
          Use the returned directory to read bundled files and run scripts with the session's tools. \
-         The directory is read-only. Normal tool and sandbox rules apply."
+         The directory is read-only. To use a skill approval, run a bundled script in its own \
+         shell call with its absolute path and literal arguments. Sandbox limits still apply."
     }
 
     fn parameters(&self) -> Value {

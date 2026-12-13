@@ -6773,6 +6773,31 @@
           "type": "object"
         },
         {
+          "description": "Activation or a direct call to a bundled script. A remembered\nanswer covers this exact definition and all files in its directory.",
+          "properties": {
+            "digest": {
+              "type": "string"
+            },
+            "directory": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "skill",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name",
+            "directory",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Reaching a directory outside the session's granted locations, for\nreading or for writing. `path` is the directory as the asker resolved\nit, absolute and canonical.",
           "properties": {
             "access": {
