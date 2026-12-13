@@ -21,7 +21,7 @@ export type ToolConfig = {
  */
 max_identical_failures: number,
 /**
- * Seconds a shell command may run before it is stopped.
+ * Default time limit in seconds for shell commands. A call can override it with timeout_secs.
  */
 shell_timeout_secs: number,
 /**

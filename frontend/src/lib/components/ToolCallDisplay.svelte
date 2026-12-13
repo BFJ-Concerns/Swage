@@ -158,15 +158,20 @@
         break;
       }
     }
+    let diagnostic = "";
     if (
       value !== null && typeof value === "object" &&
       "output" in value && typeof value.output === "string"
     ) {
+      if ("diagnostic" in value && typeof value.diagnostic === "string") {
+        diagnostic = value.diagnostic;
+      }
       value = value.output;
     }
     if (typeof value === "string") {
       const structure = embeddedStructure(value);
-      return structure === undefined ? readableText(value) : JSON.stringify(readableStructure(structure), null, 2);
+      const output = structure === undefined ? readableText(value) : JSON.stringify(readableStructure(structure), null, 2);
+      return [diagnostic, output].filter(Boolean).join("\n");
     }
     return value == null ? "" : JSON.stringify(value, null, 2);
   }

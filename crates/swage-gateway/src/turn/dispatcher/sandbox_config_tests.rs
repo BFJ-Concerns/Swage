@@ -5,8 +5,37 @@ use super::*;
 use crate::turn::test_support::{answers_at, location_question};
 use crate::turn::{WorkspacePermissionSummary, append_remembered_write_locations};
 
+#[tokio::test]
+async fn host_shell_advertises_and_uses_the_session_default() {
+    use crate::tool::shell::{ShellEnvironment, ShellTool};
+    let installed = swage_config::ToolConfig::default();
+    let mut base = swage_tool::registry::ToolRegistry::new();
+    base.register_builtin(Arc::new(ShellTool::new(
+        &installed,
+        ShellEnvironment::Constructed,
+    )))
+    .unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.shell_timeout_secs = 1;
+    let registry = scoped_builtin_registry(&base, &installed, &config, None);
+    let shell = registry.get("shell").unwrap();
+    assert!(
+        shell.parameters()["properties"]["timeout_secs"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("1s locally")
+    );
+    let ctx = swage_tool::context::MockToolContext::new("agent", "session");
+    let result = shell
+        .execute(serde_json::json!({"command": "sleep 2"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(result["timed_out"], true);
+    assert_eq!(result["timeout_secs"], 1);
+}
+
 #[test]
-fn sandbox_config_carries_the_session_shell_timeout_and_waits_for_its_reply() {
+fn sandbox_config_carries_the_session_shell_timeout_without_extending_startup() {
     let agent = AgentConfig::new("agent").with_tool_root(
         std::env::current_dir().unwrap(),
         vec![],
@@ -29,10 +58,7 @@ fn sandbox_config_carries_the_session_shell_timeout_and_waits_for_its_reply() {
             Some(seconds),
             "the sandbox child must receive the session's configured timeout"
         );
-        assert!(
-            config.tool_call_timeout > std::time::Duration::from_secs(seconds),
-            "the IPC wait must let the shell report its own timeout"
-        );
+        assert_eq!(config.tool_call_timeout, std::time::Duration::from_secs(30));
     }
 }
 

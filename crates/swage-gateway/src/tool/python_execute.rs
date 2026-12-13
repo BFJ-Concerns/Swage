@@ -78,7 +78,7 @@ impl Tool for PythonExecuteTool {
          that tool's result object, the same fields a direct call gives: \
          `swage.read_file(path)`, `swage.write_file(path, content)`, \
          `swage.edit_files(changes)`, `swage.list_files(path)`, \
-         `swage.search_files(pattern, path)`, `swage.shell(command)`, \
+         `swage.search_files(pattern, path)`, `swage.shell(command, timeout_secs=None)`, \
          `swage.fetch_url(url)` and `swage.web_search(query)`. A tool call that fails raises \
          `swage.ToolError`. Where one tool call is all that is wanted, calling the tool \
          directly is simpler."

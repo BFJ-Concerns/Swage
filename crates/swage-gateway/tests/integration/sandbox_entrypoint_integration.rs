@@ -677,7 +677,7 @@ async fn assert_configured_shell_timeout(
     workspace: &std::path::Path,
     seconds: u64,
 ) {
-    let command = "echo $$ > shell.pid; printf before > marker; sleep 10; printf after >> marker";
+    let command = "echo $$ > shell.pid; printf before > marker; printf partial; printf err >&2; sleep 10; printf after >> marker";
     let mut call = Box::pin(sandbox.execute_tool("shell", json!({"command": command})));
     let pid = tokio::select! {
         result = call.as_mut() => panic!("the shell must start before its deadline: {result:?}"),
@@ -697,21 +697,21 @@ async fn assert_configured_shell_timeout(
     );
     let first = tokio::time::timeout(std::time::Duration::from_secs(seconds + 2), call).await;
     let next = sandbox
-        .execute_tool("shell", json!({"command": "cat marker"}))
+        .execute_tool(
+            "shell",
+            json!({"command": "sleep 1.2; cat marker", "timeout_secs": 4}),
+        )
         .await;
     let stopped = !is_live(pid);
     sandbox.shutdown().await.unwrap();
     let result = first
         .expect("the configured shell deadline must finish the call")
         .expect("a shell timeout must be a tool result, not an IPC wait failure");
-    let error = result
-        .error
-        .expect("the command must time out rather than finish");
-    assert!(
-        error.contains(&format!("timed out after {seconds}.0s"))
-            && error.contains("shell_timeout_secs"),
-        "{error}"
-    );
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(result.output["timed_out"], true);
+    assert_eq!(result.output["timeout_secs"], seconds);
+    assert_eq!(result.output["success"], false);
+    assert_eq!(result.output["output"], "partial\nstderr: err");
     assert!(stopped, "the timed-out shell process must be stopped");
     let next = next.expect("the next independent shell call must return its own result");
     assert!(next.error.is_none(), "{next:?}");

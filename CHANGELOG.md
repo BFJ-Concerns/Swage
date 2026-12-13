@@ -17,6 +17,13 @@ All notable changes to Swage are documented in this file.
   set default surfaces and tags, view sessions or adjust security for the
   default topic.
 
+### Changed
+
+- Shell commands default to five minutes. An explicit `[tools]` setting
+  of `shell_timeout_secs` still sets the default. Agents can now set
+  `timeout_secs` for one command, from 1 to 3,600 seconds. Failed calls
+  show how the command ended and retain output even on timeout.
+
 ## 0.0.6
 
 ### Before upgrading

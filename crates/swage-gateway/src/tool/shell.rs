@@ -1,25 +1,20 @@
 //! Shell execution tool — runs commands in the topic's workspace directory.
 
-use std::collections::VecDeque;
+mod output;
+
 use std::io;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_sandbox::{MAX_SHELL_TIMEOUT_SECS, shell_timeout};
 use swage_tool::context::ToolContext;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
 use super::Tool;
-use super::workspace::{
-    ToolOutputArtifactPath, create_tool_output_artifact, tool_output_artifact_path,
-};
-
-// ---------------------------------------------------------------------------
-// ShellTool
-// ---------------------------------------------------------------------------
+use output::{Capture, report_streams};
 
 /// Executes shell commands in the turn workspace.
 ///
@@ -30,6 +25,16 @@ pub struct ShellTool {
     pub timeout: Duration,
     pub max_output_bytes: usize,
     pub environment: ShellEnvironment,
+}
+
+impl ShellTool {
+    pub fn new(settings: &swage_config::ToolConfig, environment: ShellEnvironment) -> Self {
+        Self {
+            timeout: Duration::from_secs(settings.shell_timeout_secs),
+            max_output_bytes: settings.max_output_bytes,
+            environment,
+        }
+    }
 }
 
 /// What a command's environment is built from.
@@ -49,7 +54,7 @@ pub enum ShellEnvironment {
 fn shell_command<'a>(params: &'a Value, name: &str) -> Result<&'a str, ToolError> {
     params["command"]
         .as_str()
-        .filter(|command| !command.is_empty())
+        .filter(|command| !command.trim().is_empty())
         .ok_or_else(|| ToolError::InvalidParameters {
             name: name.to_owned(),
             message: "Missing or empty 'command' argument".to_owned(),
@@ -73,23 +78,15 @@ impl Tool for ShellTool {
     }
 
     fn description(&self) -> &str {
-        "Run a command line with `sh` in the session's working directory and return what it \
-         printed. `output` holds its standard output, then its standard error after a \
-         `stderr:` label; `exit_code` is its exit status, and `success` is true only when \
-         that is zero, so a command that ran and failed is reported as failed. Each call \
-         starts a new shell: a change of directory or a variable set in one call is gone in \
-         the next. A command still running at the installation's time limit is stopped, \
-         along with every process it started, and the call fails saying so. The two streams \
-         share the installation's output limit. One too long to fit keeps its beginning and \
-         its end: a bracketed line in `output` stands where the middle was left out and says \
-         how many bytes that was, the stream is flagged (`stdout_truncated`, \
-         `stderr_truncated`), and the result gives the path of a file holding the whole of \
-         it (`stdout_artifact_path`, `stderr_artifact_path`), which `file_read` opens. \
-         Unless the operator has \
-         lifted it, the command runs sandboxed: it can change files under the working \
-         directory and little outside it, so a write refused elsewhere is that boundary and \
-         not a fault to retry. The file tools read, write, edit and search files directly; \
-         this tool is for running programs."
+        "Run a non-interactive command with `sh -c` in the session's working directory. \
+         Each call starts a fresh shell. Use the file tools for reading, editing and searching files. \
+         Sandbox permissions can limit writes and network access. \
+         Set `timeout_secs` for a shorter or longer run. At the deadline the shell's process \
+         group is stopped. Changes already made remain. \
+         `output` contains stdout followed by stderr labelled `stderr:`. Check `success`, \
+         `exit_code` and, on failure, `diagnostic`. A timeout includes the output captured so far. \
+         Long streams keep their beginning and end. Use `file_read` on `stdout_artifact_path` \
+         or `stderr_artifact_path` when present to read the omitted middle."
     }
 
     fn execution_outcome(
@@ -109,19 +106,28 @@ impl Tool for ShellTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "The command line, as `sh` reads it: pipes, redirections and several commands joined together all work."
+                    "description": "Shell source for sh. Pipes, redirections and compound commands are supported. Standard input reads EOF unless redirected."
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_SHELL_TIMEOUT_SECS,
+                    "description": format!("Time limit for this call in whole seconds, from 1 to {MAX_SHELL_TIMEOUT_SECS}. Omit for the configured default ({}s locally, device settings apply remotely).", self.timeout.as_secs())
                 }
             },
+            "additionalProperties": false,
             "required": ["command"]
         })
     }
 
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
-        shell_command(params, self.name()).map(|_| ())
+        shell_command(params, self.name())?;
+        shell_timeout(params, self.timeout).map(|_| ())
     }
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let command = shell_command(&params, self.name())?;
+        let timeout = shell_timeout(&params, self.timeout)?;
 
         // Spawn the command under sh -c so standard shell features are available.
         let mut process = Command::new("sh");
@@ -135,15 +141,22 @@ impl Tool for ShellTool {
             .arg("-c")
             .arg(command)
             .current_dir(ctx.working_directory())
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         // Descendants inherit this group, so dropping the executing future
         // can stop the command's whole process tree rather than just `sh`.
         process.as_std_mut().process_group(0);
-        let mut child = process.spawn().map_err(|e| ToolError::ExecutionFailed {
-            name: self.name().to_owned(),
-            message: format!("Failed to spawn command: {e}"),
+        let mut child = process.spawn().map_err(|e| {
+            ToolError::ExecutionFailed {
+                name: self.name().to_owned(),
+                message: format!(
+                    "Could not start sh in {}: {e}",
+                    ctx.working_directory().display()
+                ),
+            }
+            .before_execution()
         })?;
         let mut process_group = match ShellProcessGroup::new(&child) {
             Ok(group) => group,
@@ -161,311 +174,122 @@ impl Tool for ShellTool {
             }
         };
 
-        // Take the piped stdout/stderr handles before starting the wait.
-        let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
-        let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
-
+        let mut stdout = Capture::default();
+        let mut stderr = Capture::default();
+        let out = child.stdout.take().expect("stdout was piped");
+        let err = child.stderr.take().expect("stderr was piped");
         let cap = self.max_output_bytes;
-        let tool_name = self.name().to_owned();
-        let artifact_paths = shell_output_artifact_paths(ctx);
-        // A call that reports no output leaves no file of it behind.
-        let unreported_artifacts = [&artifact_paths.stdout_path, &artifact_paths.stderr_path]
-            .into_iter()
-            .flatten()
-            .map(|path| path.absolute.clone())
-            .collect::<Vec<_>>();
-
-        // Read stdout and stderr concurrently to prevent pipe-buffer deadlocks.
-        // Each stream is bounded at max_output_bytes so a high-throughput command
-        // (e.g. `yes`, `dd if=/dev/urandom`) cannot exhaust memory before the
-        // timeout fires. The pipes are always fully drained to avoid stalling the
-        // child process on a full pipe buffer.
-        let read_fut = async move {
-            let (stdout_res, stderr_res) = tokio::join!(
-                // join! drives both reads concurrently — critical to avoid deadlock.
-                read_bounded(ctx, &mut stdout_pipe, cap, artifact_paths.stdout_path),
-                read_bounded(ctx, &mut stderr_pipe, cap, artifact_paths.stderr_path),
-            );
-
-            // Propagate I/O errors rather than panicking — a panic inside
-            // tokio::spawn is silently swallowed, leaving the turn in
-            // Processing state forever.
-            let stdout = stdout_res.map_err(|e| ToolError::ExecutionFailed {
-                name: tool_name.clone(),
-                message: format!("Failed to read command stdout: {e}"),
-            })?;
-            let stderr = stderr_res.map_err(|e| ToolError::ExecutionFailed {
-                name: tool_name,
-                message: format!("Failed to read command stderr: {e}"),
-            })?;
-
-            Ok::<_, ToolError>((stdout, stderr))
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut incomplete = false;
+        let status = {
+            let mut reads = Box::pin(async {
+                tokio::try_join!(
+                    stdout.read(ctx, out, cap, "stdout.txt"),
+                    stderr.read(ctx, err, cap, "stderr.txt"),
+                )
+            });
+            // Keep the group leader unreaped while the pipes are open. EOF
+            // alone does not imply exit, so both waits share one deadline.
+            match tokio::time::timeout_at(deadline, &mut reads).await {
+                Err(_) => {
+                    kill_child(&mut child, &mut process_group).await;
+                    // Collect buffered bytes, but never wait indefinitely for
+                    // a process outside the group holding a pipe open.
+                    incomplete = !matches!(
+                        tokio::time::timeout(Duration::from_secs(1), reads).await,
+                        Ok(Ok(_))
+                    );
+                    None
+                }
+                Ok(Err(error)) => {
+                    kill_child(&mut child, &mut process_group).await;
+                    return Err(ToolError::ExecutionFailed {
+                        name: self.name().into(),
+                        message: format!(
+                            "Failed to read command output: {error}. Check for partial changes before repeating."
+                        ),
+                    });
+                }
+                Ok(Ok(_)) => match tokio::time::timeout_at(deadline, child.wait()).await {
+                    Err(_) => {
+                        kill_child(&mut child, &mut process_group).await;
+                        None
+                    }
+                    Ok(Err(error)) => {
+                        return Err(ToolError::ExecutionFailed {
+                            name: self.name().into(),
+                            message: format!(
+                                "Failed to wait for command: {error}. Check for partial changes before repeating."
+                            ),
+                        });
+                    }
+                    Ok(Ok(status)) => {
+                        process_group.disarm();
+                        Some(status)
+                    }
+                },
+            }
         };
 
-        // Pipe EOF does not mean the command has exited. Both output collection
-        // and process exit share one deadline; timeout stops the process group.
-        let execution = async {
-            let (stdout, stderr) = read_fut.await?;
-            let exit_status = child.wait().await.map_err(|e| ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: format!("Failed to wait for command: {e}"),
-            })?;
-            Ok::<_, ToolError>((stdout, stderr, exit_status))
-        };
-        let result = Box::pin(tokio::time::timeout(self.timeout, execution)).await;
-
-        match result {
-            Err(_elapsed) => {
-                // Timeout expired — stop the process group to free resources.
-                kill_child(&mut child, &mut process_group).await;
-                remove_artifacts(&unreported_artifacts).await;
-                Err(ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: format!(
-                        "Command timed out after {:.1}s (shell_timeout_secs)",
-                        self.timeout.as_secs_f64()
-                    ),
-                })
-            }
-
-            Ok(Err(e)) => {
-                // Output or process-wait error — stop the group and propagate.
-                kill_child(&mut child, &mut process_group).await;
-                remove_artifacts(&unreported_artifacts).await;
-                Err(e)
-            }
-
-            Ok(Ok((stdout, stderr, exit_status))) => {
-                process_group.disarm();
-
-                // The streams share the limit, so that what `output` holds
-                // of each is either all of it or flagged as cut, with the
-                // whole stream left in its file.
-                let (stdout_kept, stderr_kept) =
-                    share_output_limit(stdout.total_bytes, stderr.total_bytes, cap);
-                let stdout = stdout.kept_to(stdout_kept).await;
-                let stderr = stderr.kept_to(stderr_kept).await;
-
-                let stdout_display = stdout.display("stdout");
-                let stderr_display = stderr.display("stderr");
-
-                // Combine stdout then stderr (prefixed) so the model sees both.
-                let combined = if stderr_display.is_empty() {
-                    stdout_display
-                } else if stdout_display.is_empty() {
-                    format!("stderr: {stderr_display}")
-                } else {
-                    let separator = if !stdout_display.ends_with('\n') {
-                        "\n"
-                    } else {
-                        ""
-                    };
-                    format!("{stdout_display}{separator}stderr: {stderr_display}")
-                };
-
-                let mut output = json!({ "output": combined });
-                output["exit_code"] = json!(exit_status.code());
-                output["success"] = json!(exit_status.success());
-                if stdout.truncated || stderr.truncated {
-                    output["truncated"] = json!(true);
-                    output["total_bytes"] = json!(stdout.total_bytes + stderr.total_bytes);
-                }
-                if stdout.truncated {
-                    output["stdout_truncated"] = json!(true);
-                    output["stdout_total_bytes"] = json!(stdout.total_bytes);
-                    if let Some(path) = stdout.reported_artifact_path {
-                        output["stdout_artifact_path"] = json!(path);
-                        output["stdout_follow_up"] = shell_output_follow_up(&path);
-                    }
-                }
-                if stderr.truncated {
-                    output["stderr_truncated"] = json!(true);
-                    output["stderr_total_bytes"] = json!(stderr.total_bytes);
-                    if let Some(path) = stderr.reported_artifact_path {
-                        output["stderr_artifact_path"] = json!(path);
-                        output["stderr_follow_up"] = shell_output_follow_up(&path);
-                    }
-                }
-                Ok(output)
-            }
+        let mut result =
+            command_result(status, timeout, ctx, stdout.is_empty() && stderr.is_empty());
+        if incomplete {
+            result["output_incomplete"] = json!(true);
         }
+        report_streams(stdout, stderr, cap, &mut result);
+        Ok(result)
     }
 }
 
-/// One stream as it was read: at most the limit's worth of its bytes, how
-/// many it produced, and the file that holds all of them.
-struct BoundedRead {
-    head: Vec<u8>,
-    tail: VecDeque<u8>,
-    total_bytes: usize,
-    artifact_path: Option<ToolOutputArtifactPath>,
-}
-
-/// One stream as the result reports it.
-struct ReportedStream {
-    head: Vec<u8>,
-    tail: Vec<u8>,
-    total_bytes: usize,
-    truncated: bool,
-    reported_artifact_path: Option<String>,
-}
-
-impl BoundedRead {
-    /// Fit the stream to its share of the output limit. A cut stream keeps
-    /// its complete file for follow-up reads.
-    async fn kept_to(mut self, kept: usize) -> ReportedStream {
-        let truncated = self.total_bytes > kept;
-        if truncated {
-            let tail_kept = kept / 2;
-            let missing_tail = tail_kept.saturating_sub(self.tail.len());
-            // A tail smaller than its final share is contiguous with the
-            // captured head. Move its missing bytes before shortening the head.
-            for &byte in self.head.iter().rev().take(missing_tail) {
-                self.tail.push_front(byte);
-            }
-            self.tail.drain(..self.tail.len().saturating_sub(tail_kept));
-            self.head.truncate(kept.div_ceil(2));
-        } else {
-            self.head.extend(self.tail.drain(..));
-            if let Some(path) = self.artifact_path.as_ref() {
-                let _ = tokio::fs::remove_file(&path.absolute).await;
-            }
-        }
-        ReportedStream {
-            head: self.head,
-            tail: self.tail.into(),
-            total_bytes: self.total_bytes,
-            truncated,
-            reported_artifact_path: truncated
-                .then(|| self.artifact_path.map(|path| path.reported))
-                .flatten(),
-        }
-    }
-}
-
-impl ReportedStream {
-    /// The stream's text, with the cut marked where part of it was left
-    /// out so that the reader does not take what it holds for the whole.
-    fn display(&self, stream: &str) -> String {
-        let head = String::from_utf8_lossy(&self.head);
-        if self.truncated {
-            let marker = cut_marker(
-                stream,
-                self.total_bytes - self.head.len() - self.tail.len(),
-                self.total_bytes,
-            );
-            let tail = String::from_utf8_lossy(&self.tail);
-            format!("{head}{marker}{tail}")
-        } else {
-            head.into_owned()
-        }
-    }
-}
-
-/// The line that stands in `output` for the part of a cut stream left out,
-/// at the place it was taken from. It sits on a line of its own, in
-/// brackets and naming its stream, so that it is not read as something the
-/// command printed, and counts what is missing so that the reader knows how
-/// much of the stream it has not seen.
-fn cut_marker(stream: &str, omitted_bytes: usize, total_bytes: usize) -> String {
-    format!("\n[{stream} cut here: {omitted_bytes} of {total_bytes} bytes left out]\n")
-}
-
-/// How many bytes of each stream fit under `cap` together. Both are kept
-/// whole when they fit. Otherwise the smaller is kept whole where it is
-/// within half the limit and the other takes the rest, and two streams
-/// that are both over half take half each.
-fn share_output_limit(stdout: usize, stderr: usize, cap: usize) -> (usize, usize) {
-    if stdout + stderr <= cap {
-        return (stdout, stderr);
-    }
-    let half = cap / 2;
-    if stdout <= half {
-        (stdout, cap - stdout)
-    } else if stderr <= half {
-        (cap - stderr, stderr)
-    } else {
-        (cap - half, half)
-    }
-}
-
-struct ShellOutputArtifactPaths {
-    stdout_path: Option<ToolOutputArtifactPath>,
-    stderr_path: Option<ToolOutputArtifactPath>,
-}
-
-fn shell_output_artifact_paths(ctx: &dyn ToolContext) -> ShellOutputArtifactPaths {
-    ShellOutputArtifactPaths {
-        stdout_path: Some(tool_output_artifact_path(ctx, "stdout.txt")),
-        stderr_path: Some(tool_output_artifact_path(ctx, "stderr.txt")),
-    }
-}
-
-async fn remove_artifacts(paths: &[std::path::PathBuf]) {
-    for path in paths {
-        let _ = tokio::fs::remove_file(path).await;
-    }
-}
-
-fn shell_output_follow_up(path: &str) -> Value {
-    json!({
-        "tool": "file_read",
-        "arguments": {
-            "path": path
-        }
-    })
-}
-
-/// Reads from `reader` until EOF, storing at most `cap` bytes.
-///
-/// Continues draining after the cap so the child process never stalls on a
-/// full pipe buffer.
-async fn read_bounded<R>(
+/// Keep status separate from the program's own text. Callers parse
+/// `output` and a signal or a deadline has no shell exit code.
+fn command_result(
+    status: Option<std::process::ExitStatus>,
+    timeout: Duration,
     ctx: &dyn ToolContext,
-    reader: &mut R,
-    cap: usize,
-    artifact_path: Option<ToolOutputArtifactPath>,
-) -> io::Result<BoundedRead>
-where
-    R: AsyncReadExt + Unpin,
-{
-    let head_limit = cap.div_ceil(2);
-    let tail_limit = cap / 2;
-    let mut head = Vec::with_capacity(head_limit.min(32768));
-    let mut tail = VecDeque::new();
-    let mut tmp = [0u8; 4096];
-    let mut total = 0usize;
-    let mut artifact_writer = match artifact_path.as_ref() {
-        Some(path) => Some(create_tool_output_artifact(ctx, &path.absolute).await?),
-        None => None,
+    silent: bool,
+) -> Value {
+    let mut result = json!({
+        "exit_code": status.and_then(|s| s.code()),
+        "success": status.is_some_and(|s| s.success()),
+    });
+    let mut diagnostic = match status {
+        Some(status) if status.success() => return result,
+        Some(status) => {
+            if let Some(signal) = status.signal() {
+                result["signal"] = json!(signal);
+            }
+            match status.code() {
+                Some(126) => "Exit 126 usually means the command could not be executed. Check its permissions and interpreter.".into(),
+                Some(127) => "Exit 127 usually means a command was not found. Check the program name and PATH in this shell.".into(),
+                Some(code) => format!("Command exited with code {code}."),
+                None => format!("Command ended by {status}."),
+            }
+        }
+        None => {
+            let seconds = timeout.as_secs_f64();
+            result["timed_out"] = json!(true);
+            result["timeout_secs"] = if timeout.subsec_nanos() == 0 {
+                json!(timeout.as_secs())
+            } else {
+                json!(seconds)
+            };
+            let next = if timeout < Duration::from_secs(MAX_SHELL_TIMEOUT_SECS) {
+                format!("For longer work, set timeout_secs up to {MAX_SHELL_TIMEOUT_SECS}.")
+            } else {
+                "Split longer work into smaller steps.".into()
+            };
+            format!(
+                "Command timed out after {seconds}s. Check for partial changes before repeating. {next}"
+            )
+        }
     };
-
-    loop {
-        let n = reader.read(&mut tmp).await?;
-        if n == 0 {
-            break; // EOF
-        }
-        if let Some(writer) = artifact_writer.as_mut() {
-            writer.write_all(&tmp[..n]).await?;
-        }
-        let prefix_bytes = (head_limit - head.len()).min(n);
-        head.extend_from_slice(&tmp[..prefix_bytes]);
-        let rest = &tmp[prefix_bytes..n];
-        let recent = &rest[rest.len().saturating_sub(tail_limit)..];
-        tail.drain(..(tail.len() + recent.len()).saturating_sub(tail_limit));
-        tail.extend(recent);
-        total += n;
+    if silent {
+        diagnostic.push_str(" No output was captured.");
     }
-
-    if let Some(writer) = artifact_writer.as_mut() {
-        writer.flush().await?;
-    }
-    Ok(BoundedRead {
-        head,
-        tail,
-        total_bytes: total,
-        artifact_path,
-    })
+    result["diagnostic"] = Value::String(diagnostic);
+    result["working_directory"] = json!(ctx.working_directory().to_string_lossy());
+    result
 }
 
 /// The shell is its group's leader. A live child keeps its pid reserved until
@@ -550,6 +374,7 @@ async fn kill_child(child: &mut Child, process_group: &mut ShellProcessGroup) {
 mod tests {
     use std::time::Duration;
 
+    use super::output::share_output_limit;
     use super::*;
     use swage_tool::context::MockToolContext;
 
@@ -656,6 +481,57 @@ mod tests {
         let val = result.expect("non-zero exit should still return tool data");
         assert_eq!(val["output"], json!(""));
         assert_eq!(val["exit_code"], json!(1));
+        assert!(val["diagnostic"].as_str().unwrap().contains("No output"));
+    }
+
+    #[tokio::test]
+    async fn signal_and_missing_program_have_distinct_diagnostics() {
+        let shell = tool(5);
+        let killed = shell
+            .execute(json!({"command": "kill -TERM $$"}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(killed["signal"], libc::SIGTERM);
+        assert!(killed["exit_code"].is_null());
+        assert!(killed["diagnostic"].as_str().unwrap().contains("signal"));
+        let missing = shell
+            .execute(json!({"command": "swage_test_missing_program"}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(missing["exit_code"], 127);
+        assert!(
+            missing["output"]
+                .as_str()
+                .unwrap()
+                .contains("swage_test_missing_program")
+        );
+        assert!(missing["diagnostic"].as_str().unwrap().contains("PATH"));
+    }
+
+    #[test]
+    fn timeout_contract_rejects_invalid_overrides_and_unknown_arguments() {
+        let shell = tool(300);
+        let schema = shell.parameters();
+        let validate =
+            |args: Value| swage_tool::validation::validate_tool_schema("shell", &schema, &args);
+        assert!(validate(json!({"command": "true"})).is_ok());
+        for seconds in [1, 3600] {
+            assert!(validate(json!({"command": "true", "timeout_secs": seconds})).is_ok());
+        }
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(3601),
+            json!(1.5),
+            json!("60"),
+            Value::Null,
+        ] {
+            let args = json!({"command": "true", "timeout_secs": bad});
+            assert!(validate(args.clone()).is_err());
+            assert!(shell.validate_call(&args).is_err());
+        }
+        assert!(validate(json!({"command": "true", "timeout_ms": 10})).is_err());
+        assert!(shell.validate_call(&json!({"command": "  "})).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -714,19 +590,80 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn timeout_kills_process_and_returns_error() {
-        let t = ShellTool {
-            // Very short timeout — the sleep is 10s, so this should fire.
-            timeout: Duration::from_millis(200),
-            max_output_bytes: 1024 * 1024,
-            environment: ShellEnvironment::Inherited,
+    async fn timeout_preserves_partial_streams_and_the_truncated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = ctx_in_dir_with_ids(&dir);
+        let shell = ShellTool {
+            timeout: Duration::from_millis(300),
+            max_output_bytes: 10,
+            ..tool(5)
         };
-        let result = t.execute(json!({"command": "sleep 10"}), &ctx()).await;
-        assert!(result.is_err(), "timeout should produce an error");
-        let msg = result.unwrap_err().to_string();
+        let result = shell
+            .execute(
+                json!({"command": "printf 1234567890; printf err >&2; sleep 10"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["timed_out"], true);
+        assert_eq!(result["success"], false);
+        assert!(result["exit_code"].is_null());
         assert!(
-            msg.contains("timed out after 0.2s") && msg.contains("shell_timeout_secs"),
-            "error message should mention timeout: {msg:?}"
+            result["output"]
+                .as_str()
+                .unwrap()
+                .ends_with("890\nstderr: err"),
+            "{result}"
+        );
+        let path = result["stdout_follow_up"]["arguments"]["path"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(path)).unwrap(),
+            "1234567890"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_call_override_can_extend_the_default() {
+        let shell = ShellTool {
+            timeout: Duration::from_millis(10),
+            ..tool(5)
+        };
+        let result = shell
+            .execute(
+                json!({"command": "sleep 0.1; printf finished", "timeout_secs": 2}),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["output"], "finished");
+        assert_eq!(result["success"], true);
+    }
+
+    #[tokio::test]
+    async fn unavailable_artifact_storage_does_not_lose_the_command_result() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".swage"), "occupied").unwrap();
+        let shell = ShellTool {
+            max_output_bytes: 8,
+            ..tool(5)
+        };
+        let result = shell
+            .execute(
+                json!({"command": "printf 123456789; printf err >&2; exit 2"}),
+                &ctx_in_dir_with_ids(&dir),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["exit_code"], 2);
+        assert!(result["stdout_artifact_error"].is_string());
+        assert!(result.get("stdout_artifact_path").is_none());
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .ends_with("89\nstderr: err")
         );
     }
 
@@ -748,11 +685,13 @@ mod tests {
         )
         .await
         .expect("closing output streams must not bypass the shell deadline");
-        let error = result.expect_err("the command must time out before it finishes");
-        let message = error.to_string();
+        let result = result.expect("timeout returns the captured streams");
+        assert_eq!(result["timed_out"], true);
         assert!(
-            message.contains("timed out after 0.2s") && message.contains("shell_timeout_secs"),
-            "{message}"
+            result["diagnostic"]
+                .as_str()
+                .unwrap()
+                .contains("timed out after 0.2s")
         );
         let pid: libc::pid_t = std::fs::read_to_string(workspace.path().join("shell.pid"))
             .expect("the actual shell must record its PID")

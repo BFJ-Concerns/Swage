@@ -594,9 +594,9 @@ runtime_settings! {
     section tools in "automation" as ToolConfig / PartialToolConfig {
         /// Identical failing calls permitted within one unattended turn.
         max_identical_failures: u32 = 3,
-        /// Seconds a shell command may run before it is stopped.
+        /// Default time limit in seconds for shell commands. A call can override it with timeout_secs.
         #[ts(type = "number")]
-        shell_timeout_secs: u64 = 30,
+        shell_timeout_secs: u64 = 300,
         /// Python execution, shared by python-backed features.
         python_execute: PythonExecuteToolConfig = PythonExecuteToolConfig::default(),
         /// Bytes of a tool's result kept before the rest is cut.

@@ -232,6 +232,31 @@ describe("error state (status='error')", () => {
     expect(root!.classList.contains("error")).toBe(true);
   });
 
+  it.each([true, false])("shows the diagnostic before partial output (live %s)", (isLive) => {
+    const diagnostic = "Command timed out after 90s.";
+    const result = { output: "building\n" + "x".repeat(600), diagnostic, exit_code: null, success: false };
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: {
+        toolCall: makeErrorCall({ tool: "shell", result: isLive ? result : JSON.stringify(result) }),
+        isLive,
+      },
+    });
+    expect(document.querySelector(".result-preview")?.textContent).toMatch(/^Command timed out after 90s\.\nbuilding/);
+  });
+
+  it("shows a reason when a shell command failed silently", () => {
+    const diagnostic = "Command exited with code 1. No output was captured.";
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: {
+        toolCall: makeErrorCall({ tool: "shell", result: { output: "", diagnostic, exit_code: 1, success: false } }),
+        isLive: false,
+      },
+    });
+    expect(document.querySelector(".tool-result .result-content")?.textContent).toBe(diagnostic);
+  });
+
   it("shows the error message in the result", () => {
     component = mount(ToolCallDisplay, {
       target: document.body,

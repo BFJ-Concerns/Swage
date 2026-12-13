@@ -1055,9 +1055,14 @@ print([name for name in dir(swage) if name.startswith("memory_")])
         impl NestedToolHost for SlowToolHost {
             async fn dispatch_tool(
                 &self,
-                _name: &str,
-                _arguments: Value,
+                name: &str,
+                arguments: Value,
             ) -> Result<Value, WorkerToolError> {
+                assert_eq!(name, "shell");
+                assert_eq!(
+                    arguments,
+                    serde_json::json!({"command": "echo waiting", "timeout_secs": 600})
+                );
                 tokio::time::sleep(Duration::from_millis(2500)).await;
                 Ok(serde_json::json!({ "output": "answered" }))
             }
@@ -1069,7 +1074,7 @@ print([name for name in dir(swage) if name.startswith("memory_")])
         let execution = runtime
             .execute_python(
                 &mut worker,
-                "print(swage.shell('echo waiting')['output'])",
+                "print(swage.shell('echo waiting', timeout_secs=600)['output'])",
                 directory.path(),
                 &SlowToolHost,
             )

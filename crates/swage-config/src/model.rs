@@ -2192,7 +2192,7 @@ mod tests {
     #[test]
     fn tool_config_defaults() {
         let cfg = ToolConfig::default();
-        assert_eq!(cfg.shell_timeout_secs, 30);
+        assert_eq!(cfg.shell_timeout_secs, 300);
         assert_eq!(cfg.max_output_bytes, 100_000);
         assert_eq!(cfg.search, None);
     }
@@ -2215,7 +2215,7 @@ mod tests {
     #[test]
     fn resolved_config_includes_tool_config() {
         let cfg = ResolvedConfig::default();
-        assert_eq!(cfg.runtime.tools.shell_timeout_secs, 30);
+        assert_eq!(cfg.runtime.tools.shell_timeout_secs, 300);
         assert_eq!(cfg.runtime.tools.max_output_bytes, 100_000);
         assert_eq!(cfg.runtime.tools.search, None);
     }

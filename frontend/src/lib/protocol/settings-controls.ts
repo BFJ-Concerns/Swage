@@ -937,7 +937,7 @@ export const settingsControls = [
         ]
       },
       "shell_timeout_secs": {
-        "description": "Seconds a shell command may run before it is stopped.",
+        "description": "Default time limit in seconds for shell commands. A call can override it with timeout_secs.",
         "format": "uint64",
         "minimum": 0,
         "type": "integer"
