@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use swage_isolate::IsolateLimits;
-use swage_protocol::client::plugin::{PluginReplyControl, PluginSettingsSection};
+use swage_protocol::client::plugin::{
+    PluginReplyControl, PluginSettingSelector, PluginSettingValue, PluginSettingsSection,
+};
 use swage_protocol::client::turn_graph::{
     GraphPlacement, HookMode, HookPoint, StepPosition, TurnSlot,
 };
@@ -542,6 +544,16 @@ impl PluginManifest {
                     section.name
                 )));
             }
+            for (name, field) in &section.fields {
+                if field.selector == Some(PluginSettingSelector::CompletionModel)
+                    && !matches!(&field.default, PluginSettingValue::Text(value) if value.is_empty())
+                {
+                    return Err(ManifestError::Invalid(format!(
+                        "completion model setting '{}.{name}' needs an empty text default",
+                        section.name
+                    )));
+                }
+            }
             validate_named_labels(
                 "settings field",
                 section
@@ -845,6 +857,30 @@ mod tests {
         description = "Echo the text back."
         parameters = { type = "object", properties = { text = { type = "string" } }, required = ["text"] }
     "#;
+
+    #[test]
+    fn completion_model_selectors_default_to_the_conversation_model() {
+        let declaration = r#"
+            [[provides.settings_sections]]
+            name = "writing"
+            label = "Writing"
+            [provides.settings_sections.fields.writer]
+            label = "Writer"
+            selector = "completion_model"
+        "#;
+        let parse = |default: &str| {
+            PluginManifest::parse(&format!("{ECHO}{declaration}default = {default}"))
+        };
+        let manifest = parse(r#""""#).unwrap();
+        assert_eq!(
+            manifest.provides.settings_sections[0].fields["writer"].selector,
+            Some(PluginSettingSelector::CompletionModel)
+        );
+        for default in ["false", "42", r#""some-model""#] {
+            let error = parse(default).unwrap_err();
+            assert!(error.to_string().contains("writing.writer"), "{error}");
+        }
+    }
 
     #[test]
     fn plugin_settings_refuse_an_unknown_dimension() {

@@ -5,6 +5,7 @@
   import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
+  import { offeredModelKeys } from "./offered-models";
   import { providerBaseUrlError } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
   import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
@@ -123,8 +124,7 @@
     }
   }
   const providerIds = $derived(Object.keys(settings.providers).sort());
-  // The models a default can be chosen from: those offered.
-  const modelIds = $derived(Object.keys(settings.models).filter((id) => settings.models[id].offered !== false).sort());
+  const modelIds = $derived(offeredModelKeys(settings.models));
   const defaultModel = $derived(settings.models[settings.default_model] ?? null);
   onMount(() => {
     void loadPluginListing();

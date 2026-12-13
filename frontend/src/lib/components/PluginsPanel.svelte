@@ -8,6 +8,7 @@
 <script lang="ts">
   import DirectoryPicker from "./DirectoryPicker.svelte";
   import "./settings/catalogue.css";
+  import { offeredModelKeys } from "./settings/offered-models";
   import { ApiError } from "../api/error";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
   import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
@@ -22,9 +23,10 @@
   interface Props {
     topicId: string | null;
     models?: SettingsResponse["models"];
+    providers?: SettingsResponse["providers"];
   }
 
-  let { topicId, models = {} }: Props = $props();
+  let { topicId, models = {}, providers = {} }: Props = $props();
   let plugins = $state<PluginSummary[]>([]);
   let selectedName = $state("");
   let loading = $state(false);
@@ -39,6 +41,11 @@
   let bindingError = $state<{ plugin: string; message: string } | null>(null);
   let loadGeneration = 0;
 
+  const modelKeys = $derived(offeredModelKeys(models));
+  const completionModels = $derived(modelKeys.filter((key) => {
+    const provider = providers[models[key].provider_id];
+    return provider && provider.protocol !== "codex";
+  }));
   const selected = $derived(plugins.find((plugin) => plugin.name === selectedName) ?? null);
 
   $effect(() => {
@@ -302,9 +309,9 @@
           {/if}
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
             {#if section.varies_by === "model"}
-              <ScopedPluginSettings plugin={selected.name} {section} keys={Object.keys(models).sort()} />
+              <ScopedPluginSettings plugin={selected.name} {section} {completionModels} keys={modelKeys} />
             {:else}
-              <PluginSettingsSectionForm plugin={selected.name} {section} />
+              <PluginSettingsSectionForm plugin={selected.name} {section} {completionModels} />
             {/if}
           {/each}
 

@@ -679,6 +679,69 @@ describe("PluginsPanel", () => {
     expect(document.querySelector<HTMLInputElement>('form[aria-label="Reply notes"] input')?.value).toBe("journal.md");
     expect(settingsReads).toBe(1);
   });
+  it("chooses a completion model by catalogue key and can return to the conversation model", async () => {
+    const writer = plugin("writer", {
+      grants: ["model"],
+      provides: { tools: [], settings_sections: [{
+        name: "writing", label: "Writing",
+        fields: {
+          writer: { label: "Writer model", default: "", selector: "completion_model" },
+          note: { label: "Note", default: "" },
+        },
+      }] },
+    });
+    const saves: unknown[] = [];
+    let values = { writer: "local/off", note: "keep" };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (input === "/api/plugins") return jsonResponse({ plugins: [writer] });
+      expect(input).toBe("/api/plugins/writer/settings/writing");
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        saves.push(body);
+        values = body.values;
+      }
+      return jsonResponse({ revision: 1, values });
+    });
+    const model = { provider_id: "local", model_id: "upstream", aliases: ["alias"] };
+    component = mount(PluginsPanel, {
+      target: document.body,
+      props: {
+        topicId: null,
+        providers: {
+          local: { protocol: "openai", has_credential: false },
+          app: { protocol: "codex", has_credential: false },
+        },
+        models: {
+          "local/off": { ...model, offered: false },
+          "local/writer": model,
+          "local/other": { ...model, offered: true },
+          "app/turns": { ...model, provider_id: "app" },
+        },
+      },
+    });
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Writing"]')!;
+    await vi.waitFor(() => expect(form()?.querySelector("select")).toBeInstanceOf(HTMLSelectElement));
+    const select = form().querySelector("select")!;
+    expect(select.value).toBe("local/off");
+    expect(select.selectedOptions[0].disabled).toBe(true);
+    expect(select.selectedOptions[0].textContent).toContain("unavailable");
+    expect([...select.options].filter((o) => !o.disabled).map((o) => o.value))
+      .toEqual(["", "local/other", "local/writer"]);
+    expect(form().querySelector('input[type="text"]')).toBeInstanceOf(HTMLInputElement);
+    for (const key of ["local/writer", ""]) {
+      select.value = key;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      await tick();
+      form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+      await vi.waitFor(() => expect(saves.at(-1)).toEqual({
+        revision: 1, values: { writer: key, note: "keep" },
+      }));
+      await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision"));
+      expect(select.value).toBe(key);
+    }
+    expect(select.selectedOptions[0].textContent).toBe("Conversation model");
+  });
+
   it("shows catalogue overrides, updates inherited values and can return a model to the default", async () => {
     const tuned = plugin("tuned", { provides: { tools: [], settings_sections: [{
       name: "editing", label: "Editing", varies_by: "model",

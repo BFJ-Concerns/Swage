@@ -958,7 +958,7 @@ describe("SettingsPage", () => {
     }));
   });
 
-  it("offers a plugin's per-model settings for each saved catalogue key", async () => {
+  it("reads and shows a plugin's per-model settings only for offered catalogue keys", async () => {
     vi.mocked(pluginsApi.listPlugins).mockResolvedValue([{
       ...pluginWithProviders("tuned", []),
       provides: { tools: [], settings_sections: [{
@@ -968,13 +968,20 @@ describe("SettingsPage", () => {
     }]);
     const model = { provider_id: "local", model_id: "upstream", aliases: [] };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue({
-      ...emptySettings(), models: { "quick-route": model, "slow-route": model },
+      ...emptySettings(),
+      models: {
+        "quick-route": model,
+        "slow-route": { ...model, offered: true },
+        "local/disabled": { ...model, model_id: "disabled", offered: false },
+      },
     });
     component = mount(SettingsPage, { target: document.body, props: { tab: "plugins" } });
     await flushUi();
     expect(document.querySelector('form[aria-label="quick-route"]')).not.toBeNull();
     expect(document.querySelector('form[aria-label="slow-route"]')).not.toBeNull();
     expect(pluginsApi.getPluginSettingsSection).toHaveBeenCalledWith("tuned", "editing", "slow-route");
+    expect(pluginsApi.getPluginSettingsSection).not.toHaveBeenCalledWith("tuned", "editing", "local/disabled");
+    expect(document.querySelector('form[aria-label="local/disabled"]')).toBeNull();
   });
 
   it("shows what stands around every provider call, and where it is set, without a control to change it", async () => {

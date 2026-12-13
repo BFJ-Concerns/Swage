@@ -5639,6 +5639,16 @@
         },
         "label": {
           "type": "string"
+        },
+        "selector": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginSettingSelector"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -5646,6 +5656,16 @@
         "default"
       ],
       "type": "object"
+    },
+    "PluginSettingSelector": {
+      "description": "A choice of values for a plugin setting.",
+      "oneOf": [
+        {
+          "const": "completion_model",
+          "description": "An offered completion model's catalogue key, or empty for the conversation model.",
+          "type": "string"
+        }
+      ]
     },
     "PluginSettingValue": {
       "anyOf": [
@@ -5660,7 +5680,7 @@
           "type": "integer"
         }
       ],
-      "description": "The default determines the field's editor and the type accepted on save."
+      "description": "The default determines the type accepted on save."
     },
     "PluginSettingsDimension": {
       "description": "A catalogue whose keys can each have their own section values.",

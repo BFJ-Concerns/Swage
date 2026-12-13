@@ -28,7 +28,7 @@ pub struct PluginReplyControl {
     pub text_label: Option<String>,
 }
 
-/// The default determines the field's editor and the type accepted on save.
+/// The default determines the type accepted on save.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(untagged)]
 pub enum PluginSettingValue {
@@ -47,11 +47,22 @@ impl PluginSettingValue {
     }
 }
 
+/// A choice of values for a plugin setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSettingSelector {
+    /// An offered completion model's catalogue key, or empty for the conversation model.
+    CompletionModel,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
 pub struct PluginSettingField {
     pub label: String,
     pub default: PluginSettingValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<PluginSettingSelector>,
 }
 
 /// A catalogue whose keys can each have their own section values.

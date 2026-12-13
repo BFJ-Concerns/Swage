@@ -1,6 +1,6 @@
 <!--
-  One settings section a plugin declares: each field drawn by the type of its
-  declared default (text, a checkbox, a whole number), read from the gateway
+  One settings section a plugin declares: each field drawn by its selector
+  or the type of its declared default, read from the gateway
   for the revision serving and saved back as the whole section against that
   revision. A save the gateway refuses — a value outside the declaration, or
   a revision that no longer serves — says why and keeps the edits. An edit
@@ -18,13 +18,14 @@
   interface Props {
     plugin: string;
     section: PluginSettingsSection;
+    completionModels?: string[];
     catalogueKey?: string;
     heading?: string;
     refresh?: number;
     onsave?: () => void;
   }
 
-  let { plugin, section, catalogueKey, heading = section.label, refresh = 0, onsave }: Props = $props();
+  let { plugin, section, completionModels = [], catalogueKey, heading = section.label, refresh = 0, onsave }: Props = $props();
   let revision = $state<number | null>(null);
   let storedValues = $state<Record<string, PluginSettingValue>>({});
   let overridden = $state<boolean | undefined>();
@@ -159,7 +160,25 @@
       <p class="meta">{overridden ? "Set for this one" : "Follows the default"}</p>
     {/if}
     {#each fields as [name, field] (name)}
-      {#if typeof field.default === "boolean"}
+      {#if field.selector === "completion_model"}
+        {@const current = String(values[name])}
+        <label class="field">
+          <span class="key">{field.label}</span>
+          <select
+            class="input"
+            value={current}
+            onchange={(event) => setValue(name, event.currentTarget.value)}
+          >
+            <option value="">Conversation model</option>
+            {#if current && !completionModels.includes(current)}
+              <option value={current} disabled>{current} (unavailable)</option>
+            {/if}
+            {#each completionModels as key (key)}
+              <option value={key}>{key}</option>
+            {/each}
+          </select>
+        </label>
+      {:else if typeof field.default === "boolean"}
         <label class="check">
           <input
             type="checkbox"

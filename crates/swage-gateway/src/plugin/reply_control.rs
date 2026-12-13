@@ -1425,6 +1425,7 @@ mod tests {
                 "reply-notes",
                 "notes",
                 None,
+                &swage_config::ResolvedConfig::default(),
                 SavePluginSettingsSection {
                     revision: 1,
                     values: Set(BTreeMap::from([(
@@ -1554,6 +1555,7 @@ mod tests {
                 "reply-notes",
                 "notes",
                 None,
+                &swage_config::ResolvedConfig::default(),
                 SavePluginSettingsSection {
                     revision: 1,
                     values: Set(BTreeMap::from([(
