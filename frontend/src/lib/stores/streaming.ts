@@ -16,7 +16,7 @@ import type { MessageAttachment } from "../protocol/MessageAttachment";
 import type { QuestionSubject } from "../protocol/QuestionSubject";
 import { stopConversationTurn } from "../api/conversations";
 import {
-  appendText, callsOf, endCall, startCall, textOf, withCalls, type MessagePart,
+  appendText, callsOf, endCall, startCall, textOf, withCalls, type MessagePart, type RunEntry,
 } from "../message-parts";
 import type { ConversationDetail, MessageView, ServerEvent, ToolCallView } from "../types";
 import type { ConversationStore } from "./conversations";
@@ -828,8 +828,14 @@ export function createStreamingStore(
           const settleCalls = interrupted || refused || code === "agent_error";
           const failedSend = !interrupted && !refused && stream.pendingRequest && !stream.pendingRequest.queued;
           if (interrupted && !textOf(parts) && options?.conversationStore?.settleUnansweredRequest) {
+            const entries = parts.filter((part): part is RunEntry => part.type !== "text");
             options.conversationStore.settleUnansweredRequest(
-              { turn_state: "interrupted", tool_calls: callsOf(parts), thread_id: stream.threadId }, ownerId,
+              {
+                turn_state: "interrupted",
+                tool_calls: callsOf(parts),
+                ...(entries.some((entry) => entry.type === "reasoning") ? { entries } : {}),
+                thread_id: stream.threadId,
+              }, ownerId,
             );
           } else {
             settleResponse(
@@ -883,6 +889,7 @@ export function createStreamingStore(
             ? withCalls(get(stream.partsStore), settleCancelledCall)
             : get(stream.partsStore);
           const settledCalls = callsOf(settled);
+          const settledEntries = settled.filter((part): part is RunEntry => part.type !== "text");
           stream.runningTurnId = event.turn_id;
           const partial = textOf(settled);
           if (partial) {
@@ -895,6 +902,7 @@ export function createStreamingStore(
               client_id: stream.pendingRequest?.queued ? undefined : stream.pendingRequest?.message.client_id,
               failure_message: explanation,
               tool_calls: settledCalls,
+              ...(settledEntries.some((entry) => entry.type === "reasoning") ? { entries: settledEntries } : {}),
             }, ownerId);
           }
           finishStream(ownerId, stream);

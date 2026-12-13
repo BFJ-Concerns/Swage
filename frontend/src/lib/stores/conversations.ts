@@ -16,7 +16,7 @@ import type { MessageView as WireMessageView } from "../protocol/MessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "../protocol/QueuedMessageView";
 import * as api from "../api/conversations";
 import { isPersonsMessage } from "../message-authorship";
-import { textThenCalls } from "../message-parts";
+import { textThenCalls, type MessagePart, type RunEntry } from "../message-parts";
 
 type RecordRefresh = {
   /** A newer event can retire the read while it is in flight. */
@@ -106,6 +106,8 @@ export interface ConversationStore {
     settlement: {
       turn_state: Extract<MessageView["turn_state"], "completed" | "refused" | "incomplete" | "failed" | "interrupted" | "cancelled">;
       tool_calls: ToolCallView[];
+      /** Reasoning and calls recorded before the unanswered turn ended. */
+      entries?: RunEntry[];
       turn_id?: string;
       thread_id?: string | null;
       /** The client id the request was sent with, while no row names its turn. */
@@ -759,14 +761,21 @@ export function createConversationStore(
         );
       if (index < 0) return;
       const messages = [...activeConversation.messages];
+      const extraParts: MessagePart[] | undefined =
+        settlement.entries && settlement.entries.length > 0
+          ? [
+              ...(messages[index].content ? [{ type: "text" as const, text: messages[index].content }] : []),
+              ...settlement.entries,
+            ]
+          : settlement.tool_calls && settlement.tool_calls.length > 0
+            ? textThenCalls(messages[index].content, settlement.tool_calls)
+            : undefined;
       const settledMessage = {
         ...messages[index],
         turn_state: settlement.turn_state,
         ...(settlement.failure_message ? { failure_message: settlement.failure_message } : {}),
-        // The request was written before any call its turn made.
-        ...(settlement.tool_calls && settlement.tool_calls.length > 0
-          ? { parts: textThenCalls(messages[index].content, settlement.tool_calls) }
-          : {}),
+        // The request was written before any reasoning or call its turn made.
+        ...(extraParts ? { parts: extraParts } : {}),
       };
       messages[index] = settledMessage;
       activeConversationStore.set({ ...activeConversation, messages });

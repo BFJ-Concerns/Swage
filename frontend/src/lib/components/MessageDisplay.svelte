@@ -120,7 +120,7 @@
     type DisplayPreferences,
   } from "../display-preferences";
   import type { MessageView } from "../types";
-  import { callsOf, drawingOf, endingOnPassage, nestCalls, type DrawnPart } from "../message-parts";
+  import { callsOf, drawingOf, endingOnPassage, type DrawnPart } from "../message-parts";
   import { openableByRun, openableResults, type OpenableKind, type OpenableResult } from "../tool-result-links";
   import { stirField } from "../motion/hatching-field";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
@@ -770,11 +770,11 @@
           {/if}
         {/if}
         {#if endedWithoutReply(message)}
-          {@const calls = nestCalls(callsOf(message.parts ?? []))}
-          {#if calls.length > 0}
+          {@const unanswered = drawingOf((message.parts ?? []).filter((part) => part.type !== "text"))}
+          {#if unanswered.length > 0 && unanswered[0].type === "tool_calls"}
             <div class="route unanswered">
-              <ToolCallGroup entries={calls.map((call) => ({ type: "tool_call", call }))} />
-              {@render openable(openableResults(calls))}
+              <ToolCallGroup entries={unanswered[0].entries} />
+              {@render openable(openableResults(callsOf(unanswered[0].entries)))}
             </div>
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}

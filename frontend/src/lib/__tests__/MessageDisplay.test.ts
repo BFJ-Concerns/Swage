@@ -1062,6 +1062,29 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(request.textContent).toContain("Stopped before a reply.");
   });
 
+  it("shows recorded reasoning on an unanswered request after reload", () => {
+    const store = makeConversationStore([
+      {
+        ...makeRequest({ content: "Explain this", turn_state: "cancelled", turn_id: "turn-stopped" }),
+        parts: [
+          { type: "text", text: "Explain this" },
+          { type: "reasoning", text: "Checking the logs before answering." },
+        ],
+      },
+    ]);
+
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+
+    const request = document.body.querySelector('[aria-label="Your message"]')!;
+    openToolRuns(request);
+    expect(request.textContent).toContain("Reasoning");
+    expect(request.textContent).toContain("Checking the logs before answering.");
+    expect(request.textContent).toContain("Stopped before a reply.");
+  });
+
   it("leaves a request whose turn replied without a failure account", () => {
     const store = makeConversationStore([
       makeRequest({ content: "Hi", turn_state: "failed" }),

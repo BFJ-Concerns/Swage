@@ -328,10 +328,9 @@ impl TurnAccounts {
             let turn_id = turn.id;
             if let Some(&last_message) = accounts.last_message.get(&turn_id) {
                 let records = storage.list_tool_calls_by_turn(turn_id).await?;
-                if replies.contains_key(&turn_id) {
-                    accounts
-                        .round_text
-                        .insert(turn_id, recorded_rounds(storage, turn_id).await?);
+                let rounds = recorded_rounds(storage, turn_id).await?;
+                if !rounds.is_empty() {
+                    accounts.round_text.insert(turn_id, rounds);
                 }
                 place_tool_calls(
                     records,
@@ -382,26 +381,56 @@ impl TurnAccounts {
             .get(&message.id)
             .map_or(&[][..], Vec::as_slice);
         let rounds = turn_id
-            .filter(|id| self.last_reply.get(id) == Some(&message.id))
+            .filter(|id| {
+                self.last_reply
+                    .get(id)
+                    .or_else(|| self.last_message.get(id))
+                    == Some(&message.id)
+            })
             .and_then(|id| self.round_text.get(&id));
-        let parts = rounds
-            .and_then(|rounds| parts_in_recorded_order(&message.content, calls, rounds))
-            .unwrap_or_else(|| {
-                let reasoning = rounds
-                    .into_iter()
-                    .flat_map(|rounds| rounds.values())
-                    .flat_map(|round| round.reasoning.iter().flatten())
-                    .map(|passage| MessagePart::Reasoning {
-                        text: passage.text.clone(),
-                    });
-                reasoning
-                    .chain(parts_in_no_recorded_order(
-                        message.role,
-                        &message.content,
-                        calls.iter().map(|call| call.view.clone()).collect(),
-                    ))
-                    .collect()
+        let parts = if message.role == Role::Assistant {
+            rounds
+                .and_then(|rounds| parts_in_recorded_order(&message.content, calls, rounds))
+                .unwrap_or_else(|| {
+                    let reasoning = rounds
+                        .into_iter()
+                        .flat_map(|rounds| rounds.values())
+                        .flat_map(|round| round.reasoning.iter().flatten())
+                        .map(|passage| MessagePart::Reasoning {
+                            text: passage.text.clone(),
+                        });
+                    reasoning
+                        .chain(parts_in_no_recorded_order(
+                            message.role,
+                            &message.content,
+                            calls.iter().map(|call| call.view.clone()).collect(),
+                        ))
+                        .collect()
+                })
+        } else {
+            // An unanswered turn carries its reasoning and tool calls on its
+            // last message after the prompt text that started it.
+            let text = (!message.content.is_empty()).then(|| MessagePart::Text {
+                text: message.content.clone(),
             });
+            let turn_output = rounds
+                .and_then(|rounds| parts_in_recorded_order("", calls, rounds))
+                .unwrap_or_else(|| {
+                    let reasoning = rounds
+                        .into_iter()
+                        .flat_map(|rounds| rounds.values())
+                        .flat_map(|round| round.reasoning.iter().flatten())
+                        .map(|passage| MessagePart::Reasoning {
+                            text: passage.text.clone(),
+                        });
+                    reasoning
+                        .chain(calls.iter().map(|call| MessagePart::ToolCall {
+                            call: Box::new(call.view.clone()),
+                        }))
+                        .collect()
+                });
+            text.into_iter().chain(turn_output).collect()
+        };
         let failure_message = turn_id
             .filter(|_| is_last)
             .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
@@ -2100,6 +2129,113 @@ mod branch_tests {
                 "First passage. Second passage. Third passage."
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unanswered_turn_projects_persisted_reasoning_onto_its_request() {
+        use swage_storage::model::{NewToolCall, NewTurn, ReasoningPassage};
+        use swage_storage::store::{ProviderRoundStore, ToolCallStore, TurnStore};
+
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .unwrap()
+            .root_thread_id;
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: root,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("Explain this".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .create_message(NewMessage {
+                thread_id: root,
+                attachments: vec![],
+                turn_id: Some(turn.id),
+                role: Role::User,
+                origin: swage_storage::MessageOrigin::User,
+                delivered: false,
+                content: "Explain this".into(),
+                position: 0,
+                agent_id: "gateway".into(),
+            })
+            .await
+            .unwrap();
+        storage
+            .record_provider_round_reply(
+                turn.id,
+                0,
+                String::new(),
+                Some(String::new()),
+                vec![ReasoningPassage {
+                    after_bytes: 0,
+                    text: "Checking the logs.".into(),
+                }],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(NewToolCall {
+                turn_id: turn.id,
+                agent_id: "gateway".into(),
+                call_id: "call-1".into(),
+                tool: "shell".into(),
+                arguments: r#"{"cmd":"ls"}"#.into(),
+                result: None,
+                model_result: None,
+                execution: None,
+                status: Some("cancelled".into()),
+                duration_ms: Some(100),
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .record_provider_round_reply(
+                turn.id,
+                1,
+                String::new(),
+                Some(String::new()),
+                vec![ReasoningPassage {
+                    after_bytes: 0,
+                    text: "Still thinking.".into(),
+                }],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Cancelled)
+            .await
+            .unwrap();
+
+        let detail = service.get_conversation(session_id).await.unwrap();
+        assert_eq!(detail.messages.len(), 1);
+        let request = &detail.messages[0];
+        assert_eq!(request.content, "Explain this");
+        assert!(matches!(
+            request.parts.as_slice(),
+            [
+                MessagePart::Text { text: prompt },
+                MessagePart::Reasoning { text: first },
+                MessagePart::ToolCall { call },
+                MessagePart::Reasoning { text: second },
+            ] if prompt == "Explain this"
+                && first == "Checking the logs."
+                && call.call_id == "call-1"
+                && second == "Still thinking."
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
