@@ -152,7 +152,11 @@ describe("ConversationChannel thread controls", () => {
   it("lists the main thread first and names each branch by the message it came from", () => {
     component = mountChannel(
       makeConversationStore(
-        [makeBranch(), makeBranch({ child_thread_id: "branch-2", branched_from_preview: null, state: "abandoned" })],
+        [
+          makeBranch(),
+          makeBranch({ child_thread_id: "branch-2" }),
+          makeBranch({ child_thread_id: "branch-3", branched_from_preview: null, state: "abandoned" }),
+        ],
         null,
       ),
     );
@@ -162,9 +166,10 @@ describe("ConversationChannel thread controls", () => {
     expect(switcher!.value).toBe("");
     const labels = Array.from(switcher!.options, (option) => option.textContent);
     expect(labels[0]).toBe("Main thread");
-    expect(labels[1]).toContain("Branch from “What about the other approach?”");
-    expect(labels[2]).toContain("Branch");
-    expect(labels[2]).toContain("abandoned");
+    expect(labels[1]).toContain("Branch 1 from “What about the other approach?”");
+    expect(labels[2]).toContain("Branch 2 from “What about the other approach?”");
+    expect(labels[3]).toContain("Branch 3");
+    expect(labels[3]).toContain("abandoned");
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
   });
 

@@ -1836,6 +1836,12 @@ mod tests {
             "one pass for each thread with something new"
         );
 
+        let branches = ThreadStore::list_branches_by_session(storage.as_ref(), attended.id)
+            .await
+            .unwrap();
+        assert_eq!(branches.len(), 1, "curation must not create branches");
+        assert_eq!(branches[0].child_thread_id, branch.child_thread_id);
+
         let curator_thread =
             resolve_thread_for_session(storage.as_ref(), passes[0].curator_session_id, None)
                 .await
