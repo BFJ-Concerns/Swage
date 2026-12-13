@@ -590,7 +590,7 @@
     {:else if tab === "memory"}
       <MemoryPanel {topics} page={memoryPage} />
     {:else if tab === "plugins"}
-      <PluginsPanel topicId={scopeTopicId} models={saved?.models} />
+      <PluginsPanel topicId={scopeTopicId} models={saved?.models} providers={saved?.providers} />
     {:else if tab === "turn-graph"}
       <TurnGraphPanel />
     {:else if tab === "channels"}

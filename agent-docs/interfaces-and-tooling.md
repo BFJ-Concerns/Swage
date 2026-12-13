@@ -2927,6 +2927,14 @@ tool share the same validation and save path. The tool's `list` names each
 section's dimension when declared and returns the configured model keys
 in `keys.model`.
 
+A text field with `selector = "completion_model"` requires `default = ""`.
+Its saved value is an exact offered catalogue key for a provider that
+supports plugin completions, or the empty string for the conversation
+model. For the latter, the plugin omits `model` when calling
+`swage.complete`. The tool lists the selector by field in `selectors`
+and its choices in `keys.completion_model`. Reads preserve unavailable
+values so the owner can replace them. Saves check the current catalogue.
+
 SQLite keys settings by plugin, section, dimension and catalogue key.
 A save or reset and its `configuration_change` event commit together.
 The audit entity is `plugin_settings` `{name}/{section}` for defaults or
