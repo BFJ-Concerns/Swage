@@ -5,12 +5,10 @@
 
 use std::sync::Arc;
 
-use swage_core::Role;
 use swage_protocol::client::conversation::CreateConversationBranchRequest;
 use swage_protocol::client::plugin::StartedReply;
 use swage_protocol::plugin::ReplyControlRequest;
 use swage_protocol::plugin::isolate::FreshReply;
-use swage_storage::MessageOrigin;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -38,39 +36,10 @@ async fn request_answered(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(unanswerable)?;
-    let mut submitted = turn
-        .inbound_audit
-        .map(|audit| audit.submitted_inputs)
-        .unwrap_or_default()
-        .into_iter();
-    let mut messages = state
-        .storage
-        .list_messages_by_thread(reply.thread_id)
+    crate::turn::submitted_request(state.storage.as_ref(), &turn)
         .await
-        .map_err(|error| error.to_string())?;
-    messages.sort_by_key(|message| message.position);
-    let mut anchor = None;
-    let mut texts = Vec::new();
-    let mut attachments = Vec::new();
-    for message in messages.into_iter().filter(|message| {
-        message.turn_id == Some(turn_id)
-            && message.role == Role::User
-            && message.origin == MessageOrigin::User
-    }) {
-        anchor.get_or_insert(message.id);
-        texts.push(submitted.next().flatten().unwrap_or(message.content));
-        attachments.extend(
-            crate::turn::message_attachments(&message.attachments)
-                .map_err(|error| error.to_string())?,
-        );
-    }
-    let anchor = anchor.ok_or_else(unanswerable)?;
-    // A batch of queued messages was answered as one, joined as the drain
-    // joined them.
-    Ok((
-        anchor,
-        TurnInput::with_attachments(texts.join("\n\n"), attachments),
-    ))
+        .map_err(|error| error.to_string())?
+        .ok_or_else(unanswerable)
 }
 
 /// Branch just before the request `reply` answered and start a turn there

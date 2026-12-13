@@ -6,7 +6,7 @@
 
 import { fromStore, writable } from "svelte/store";
 
-import type { ConnectionStatus, ServerEvent } from "../types";
+import type { ConnectionStatus, ServerEvent, TurnPrompt } from "../types";
 import type { MessageAttachment } from "../protocol/MessageAttachment";
 import { createWebSocketClient } from "../api/websocket";
 import type { WebSocketClient } from "../api/websocket";
@@ -28,7 +28,7 @@ export interface ConnectionStore {
    */
   sendMessage(
     conversationId: string,
-    content: string,
+    prompt: TurnPrompt,
     selectedModelId?: string | null,
     attachments?: MessageAttachment[],
     threadId?: string | null,
@@ -174,7 +174,7 @@ export function createConnectionStore(
 
     sendMessage(
       conversationId: string,
-      content: string,
+      prompt: TurnPrompt,
       selectedModelId?: string | null,
       attachments?: MessageAttachment[],
       threadId?: string | null,
@@ -182,7 +182,8 @@ export function createConnectionStore(
     ): void {
       clientFor(conversationId).send({
         type: "send_message",
-        content,
+        content: typeof prompt === "string" ? prompt : prompt.content,
+        ...(typeof prompt !== "string" ? { retry_of: prompt.retry_of } : {}),
         ...(clientId ? { client_id: clientId } : {}),
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(threadId ? { thread_id: threadId } : {}),

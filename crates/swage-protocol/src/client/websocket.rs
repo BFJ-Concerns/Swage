@@ -198,6 +198,10 @@ pub enum ClientEvent {
         /// Correlates a queued acknowledgement with this client's send.
         #[serde(skip_serializing_if = "Option::is_none")]
         client_id: Option<Uuid>,
+        /// The failed turn whose request the person is sending again.
+        /// A matching unanswered attempt stays in the transcript only.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_of: Option<Uuid>,
         content: String,
         /// Content parts submitted beside the text, in order; absent means
         /// text only. The same contract as `SubmitTurnRequest.attachments`.

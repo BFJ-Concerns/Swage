@@ -739,6 +739,7 @@ mod tests {
     fn send_message_serialises() {
         let event = ClientEvent::SendMessage {
             client_id: None,
+            retry_of: None,
             content: "hello".to_string(),
             attachments: Vec::new(),
             thread_id: None,

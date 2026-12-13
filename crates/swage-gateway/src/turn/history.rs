@@ -64,6 +64,47 @@ pub(super) async fn rebuild_thread_history_messages_with_retrieval(
     .await
 }
 
+/// Keep every attempt in the transcript. In model history the newest
+/// admitted retry replaces earlier unanswered inputs in its own chain.
+/// A partial reply or a tool round still needs the request it answered.
+async fn omit_retried_inputs(
+    storage: &dyn swage_storage::Storage,
+    turns: &[swage_storage::Turn],
+    messages: &mut Vec<swage_storage::Message>,
+    sent_input: &HashSet<Uuid>,
+    answered: &HashSet<Uuid>,
+) -> Result<(), GatewayError> {
+    let mut retried = HashSet::new();
+    let mut omitted = HashSet::new();
+    for turn in turns.iter().rev() {
+        let original = super::original_request_id(turn);
+        if retried.contains(&original)
+            && turn.state == swage_storage::TurnState::Failed
+            && !answered.contains(&turn.id)
+            && storage.list_tool_calls_by_turn(turn.id).await?.is_empty()
+        {
+            omitted.insert(turn.id);
+        }
+        if turn
+            .inbound_audit
+            .as_ref()
+            .is_some_and(|audit| audit.retry_of.is_some())
+            && sent_input.contains(&turn.id)
+        {
+            retried.insert(original);
+        }
+    }
+    if !omitted.is_empty() {
+        messages.retain(|message| {
+            message.role != Role::User
+                || message.origin != swage_storage::MessageOrigin::User
+                || message.delivered
+                || !message.turn_id.is_some_and(|id| omitted.contains(&id))
+        });
+    }
+    Ok(())
+}
+
 async fn rebuild_thread_history(
     storage: &dyn swage_storage::store::Storage,
     thread_id: Uuid,
@@ -143,6 +184,15 @@ async fn rebuild_thread_history(
         .filter(|message| message.role == Role::Assistant)
         .filter_map(|message| message.turn_id)
         .collect();
+
+    omit_retried_inputs(
+        storage,
+        &turns,
+        &mut stored_history,
+        &turns_sent_input,
+        &turns_with_assistant_message,
+    )
+    .await?;
 
     let mut replay_anchor = HashMap::new();
     for (index, message) in stored_history.iter().enumerate() {

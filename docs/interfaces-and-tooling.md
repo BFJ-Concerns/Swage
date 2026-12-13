@@ -1441,8 +1441,11 @@ about at the end are:
   as the incomplete marker after a reload.
 - **Failed** — an error ended the turn, including a failed step the reply
   depends on. A failed turn keeps its explanation and any tool calls it
-  made, visible in the conversation after a reload. The web UI offers
-  **Retry** on a failed turn.
+  made, visible in the conversation after a reload. **Try again** resends
+  the original request on the same thread. Each attempt stays visible.
+  If the earlier attempt produced no reply or tool call, the model sees
+  the request once. A partial reply or tool call keeps the request that
+  prompted it in the model's history.
 
 A turn you stop is **Cancelled**; one ended by a gateway restart or
 shutdown, or by a question timer under the `interrupt` policy, is
@@ -2224,7 +2227,7 @@ the model sees.
 Editing a request or using **Ask again** starts a turn on a branch cut just
 before that request. The counts follow the copied prefix, including its
 compactions. The old reply and its turn's compaction, along with any later
-turns on the source thread, are outside the prefix. **Retry** on a failed
+turns on the source thread, are outside the prefix. **Try again** on a failed
 turn resends on the same branch, so any stored partial reply stays in the
 count. A reply control sees the position before the turn that wrote its
 target reply, even if later

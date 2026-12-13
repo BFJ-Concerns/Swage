@@ -698,6 +698,7 @@ async fn operator_runs_list_executions_and_keep_a_copied_requests_prefix_in_deta
         .update_inbound_audit(
             turn.id,
             &InboundAudit {
+                retry_of: None,
                 canonical_input: "first canonical\n\nsecond canonical".into(),
                 modified_by_hooks: vec!["rewrite".into()],
                 submitted_inputs: vec![

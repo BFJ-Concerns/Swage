@@ -160,6 +160,68 @@ async fn append_user(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_branch_keeps_the_retry_link_between_its_own_copies() {
+    let (storage, service, session, root) = conversation().await;
+    let request = "read the file";
+    let mut first = None;
+    for _ in 0..2 {
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: root,
+                agent_id: "gateway".into(),
+                user_input: Some(request.into()),
+                state: TurnState::Processing,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        if let Some(original) = first {
+            storage
+                .update_inbound_audit(
+                    turn.id,
+                    &swage_storage::InboundAudit {
+                        retry_of: Some(original),
+                        canonical_input: request.into(),
+                        modified_by_hooks: Vec::new(),
+                        submitted_inputs: vec![None],
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            first = Some(turn.id);
+        }
+        append_user(&storage, root, Some(turn.id), request).await;
+        storage
+            .fail_turn(turn.id, "provider unavailable")
+            .await
+            .unwrap();
+    }
+    let later = append_user(&storage, root, None, "later").await;
+    let branch = branch_from(&service, session, root, later.id)
+        .await
+        .child_thread_id;
+    let rows = storage.list_messages_by_thread(branch).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows[..2] {
+        let local = row.turn_id.unwrap();
+        assert_ne!(Some(local), first);
+        assert_eq!(
+            crate::turn::retry_source(storage.as_ref(), branch, local, request, &[])
+                .await
+                .unwrap(),
+            first
+        );
+    }
+    let history = rebuild_thread_history_messages(storage.as_ref(), branch)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0].text_content().starts_with(request));
+    assert_eq!(history[1].text_content(), "later");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn branching_past_a_replyless_interruption_keeps_its_successful_tool_replay() {
     let (storage, service, session, root) = conversation().await;
     let turn = storage

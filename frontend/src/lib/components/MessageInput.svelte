@@ -10,6 +10,7 @@
   import { randomUuid } from "../random-uuid";
   import { archiveMaterial, createMaterial, listSessionMaterials } from "../api/materials";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
+  import type { TurnPrompt } from "../types";
   import type { RefusedSend, StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
@@ -411,12 +412,12 @@
     const model = offeredOverride || null;
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;
-    return (text: string, attachments?: MessageAttachment[]) => attachments?.length
+    return (text: TurnPrompt, attachments?: MessageAttachment[]) => attachments?.length
       ? store?.startTurn(text, model, agent, effort, attachments)
       : store?.startTurn(text, model, agent, effort);
   }
 
-  export function sendRequest(text: string, attachments?: MessageAttachment[]) {
+  export function sendRequest(text: TurnPrompt, attachments?: MessageAttachment[]) {
     if (!modelUnavailable) return prepareSendRequest()(text, attachments);
   }
 

@@ -782,6 +782,11 @@ swage.provide.hook("message_inbound", (event) =>
   await retry.click();
   await expect(retry).toHaveCount(2);
   expect(await recordedPrompt(failed)).toEqual([`${failed} [rewritten]`, `${failed} [rewritten]`]);
+  await page.reload();
+  await expect(retry).toHaveCount(2);
+  await retry.last().click();
+  await expect(retry).toHaveCount(3);
+  expect(await recordedPrompt(failed)).toEqual(Array(3).fill(`${failed} [rewritten]`));
 });
 
 test("opens a memory citation at its source message", async ({ page }) => {
@@ -1637,6 +1642,8 @@ test("retries the complete failed batch before and after reload", async ({ page 
   await expect(retry).toHaveCount(1);
   await retry.click();
   await expect(page.getByLabel("Your message").last()).toHaveText(/failed batch first\s+failed batch second/);
+  await expect(retry).toHaveCount(2);
+  expect((await providerRequests()).at(-1)?.prompt).toBe(inputs.join("\n\n"));
 });
 
 test("reports the waited child's incomplete reply live and after reload", async ({ page }) => {

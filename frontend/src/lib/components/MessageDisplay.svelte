@@ -119,7 +119,7 @@
     DEFAULT_DISPLAY_PREFERENCES,
     type DisplayPreferences,
   } from "../display-preferences";
-  import type { MessageView } from "../types";
+  import type { MessageView, TurnPrompt } from "../types";
   import { callsOf, drawingOf, endingOnPassage, nestCalls, type DrawnPart } from "../message-parts";
   import { openableByRun, openableResults, type OpenableKind, type OpenableResult } from "../tool-result-links";
   import { stirField } from "../motion/hatching-field";
@@ -160,7 +160,7 @@
     onNavigate?: (path: string) => void;
     sendBlockedReason?: () => string | null | undefined;
     refreshSendModels?: () => Promise<void>;
-    sendRequest?: (content: string, attachments?: MessageAttachment[]) => void | Promise<string | null>;
+    sendRequest?: (content: TurnPrompt, attachments?: MessageAttachment[]) => void | Promise<string | null>;
     prepareSendRequest?: () => Props["sendRequest"];
   }
 
@@ -577,19 +577,26 @@
   // What Retry resends for a failed turn, shown on the message holding the
   // turn's account: the request itself when no reply came, or — under a
   // partial reply — the request that partial reply answered.
-  function retryRequest(message: (typeof messages)[number]): ReturnType<typeof turnRequest> {
+  type Resubmission = NonNullable<ReturnType<typeof turnRequest>> & { retryOf?: string };
+
+  function retryRequest(message: (typeof messages)[number]): Resubmission | null {
     if (threadAbandoned || message.turn_state !== "failed" || !isLastTurnMessage(message)) return null;
     if (endedWithoutReply(message) && !message.turn_id) return message;
-    return turnRequest(message);
+    const input = turnRequest(message);
+    return input && message.turn_id ? { ...input, retryOf: message.turn_id } : input;
   }
 
-  // Retry resends the request through the ordinary send path.
-  function retry(request: NonNullable<ReturnType<typeof turnRequest>>) {
-    if (sendRequest) return sendRequest(request.content, request.attachments);
+  // A retry names its failed attempt. Edits and Ask again already have a
+  // branch ending before the request, so they send ordinary input.
+  function retry(request: Resubmission) {
+    const prompt = request.retryOf
+      ? { content: request.content, retry_of: request.retryOf }
+      : request.content;
+    if (sendRequest) return sendRequest(prompt, request.attachments);
     if (request.attachments?.length) {
-      streamingStore?.startTurn(request.content, undefined, undefined, undefined, request.attachments);
+      streamingStore?.startTurn(prompt, undefined, undefined, undefined, request.attachments);
     } else {
-      streamingStore?.startTurn(request.content);
+      streamingStore?.startTurn(prompt);
     }
   }
 
@@ -965,7 +972,7 @@
   {/each}
 {/snippet}
 
-{#snippet failureNotice(detail: string, model: string | null | undefined, request: ReturnType<typeof turnRequest>, interrupted = false)}
+{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false)}
   <div class="turn-error" role="alert">
     <span class="error-icon" aria-hidden="true"><Icon name="alert" /></span>
     <div class="error-message">
