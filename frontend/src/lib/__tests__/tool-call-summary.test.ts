@@ -72,7 +72,15 @@ describe("tool run summary", () => {
       problems: [],
       durationMs: 0,
     });
-    expect(toolRunWords(summary)).toBe("Ran read_file once; running search");
+    expect(toolRunWords(summary)).toBe("Running search; Ran read_file once");
+  });
+
+  it("names the active nested tool without counting it as a separate top-level call", () => {
+    const child = makeCall({ call_id: "child", tool: "search", status: null });
+    const parent = makeCall({ call_id: "parent", status: null, sub_calls: [child] });
+    expect(toolRunWords(summariseToolRun([parent], true))).toBe("Running search");
+    child.status = "success";
+    expect(toolRunWords(summariseToolRun([parent], true))).toBe("Running read_file");
   });
 
   it("summarises a settled call from the turn's frames while the run awaits its record", () => {
@@ -90,7 +98,7 @@ describe("tool run summary", () => {
     const liveSummary = summariseToolRun([call], true);
     const endedSummary = summariseToolRun([call], false);
 
-    expect(toolRunWords(liveSummary)).toBe("running read_file");
+    expect(toolRunWords(liveSummary)).toBe("Running read_file");
     expect(endedSummary).toEqual({
       ran: [],
       settled: 0,

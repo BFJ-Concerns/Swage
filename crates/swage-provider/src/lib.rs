@@ -19,6 +19,27 @@ pub mod translated;
 pub mod voice;
 pub mod withdrawal;
 
+/// Readable reasoning from a round that kept only the native replay record.
+/// Never render a signature, encrypted item or signed piece of answer text.
+pub fn recorded_reasoning(kept: &swage_core::NativeReasoning) -> String {
+    use swage_core::NativeReasoningFormat;
+    let item = &kept.item;
+    match kept.format {
+        NativeReasoningFormat::ChatCompletions => openai::recorded_reasoning(item),
+        NativeReasoningFormat::AnthropicMessages if item["type"] == "thinking" => {
+            item["thinking"].as_str().unwrap_or_default().to_owned()
+        }
+        NativeReasoningFormat::OpenaiResponses if item["type"] == "reasoning" => item["summary"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "summary_text")
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        _ => String::new(),
+    }
+}
+
 // Reliability decorators
 pub mod builder;
 pub mod circuit_breaker;

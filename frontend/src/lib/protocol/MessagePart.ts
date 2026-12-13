@@ -2,8 +2,7 @@
 import type { ToolCallView } from "./ToolCallView";
 
 /**
- * One piece of a message as it is drawn: a passage of its text, or a tool
- * call it carries.
+ * One piece of a message as it is drawn, in arrival order.
  *
  * A message's parts are in the order they happened, which is the order a
  * view saw them arrive while the turn ran ([`super::websocket`]): a
@@ -23,4 +22,4 @@ import type { ToolCallView } from "./ToolCallView";
  *
  * A new kind of thing a message shows in its place is a new variant.
  */
-export type MessagePart = { "type": "text", text: string, } | { "type": "tool_call", call: ToolCallView, };
+export type MessagePart = { "type": "text", text: string, } | { "type": "reasoning", text: string, } | { "type": "tool_call", call: ToolCallView, };

@@ -29,6 +29,10 @@ pub enum AgentEvent {
     /// A streaming token arrived from the LLM.
     Token { content: String },
 
+    /// Readable provider reasoning for the conversation, in arrival order.
+    /// Replay metadata and signatures stay in the provider record.
+    Reasoning { content: String },
+
     /// The provider retry decorator is waiting before the next stream attempt.
     ProviderRetryStarted {
         turn_id: Uuid,
@@ -98,6 +102,13 @@ pub enum AgentEvent {
         round: usize,
         content: String,
         details: Option<serde_json::Value>,
+    },
+
+    /// A provider has named a call but has yet to complete the request.
+    ToolPreparing {
+        index: u32,
+        name: Option<String>,
+        arguments: String,
     },
 
     /// A tool call has started; consumers can show a "running…" indicator.

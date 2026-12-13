@@ -826,7 +826,7 @@
           "type": "object"
         },
         {
-          "description": "Subscribe to one or more observability channels by name.\n\nRecognised names are `\"context\"`, `\"tools\"` and `\"retry\"`. The gateway\nignores unknown names and acknowledges each request with `Subscribed`.\nThe channels carry what is sent after that acknowledgement; a view\nthat wants them from its first frame names them at the upgrade\n([`ConversationSocketQuery`]).",
+          "description": "Subscribe to one or more observability channels by name.\n\nRecognised names are `\"context\"`, `\"tools\"`, `\"tool_arguments\"` and `\"retry\"`. The gateway\nignores unknown names and acknowledges each request with `Subscribed`.\nThe channels carry what is sent after that acknowledgement; a view\nthat wants them from its first frame names them at the upgrade\n([`ConversationSocketQuery`]).",
           "properties": {
             "channels": {
               "items": {
@@ -4245,7 +4245,7 @@
       ]
     },
     "MessagePart": {
-      "description": "One piece of a message as it is drawn: a passage of its text, or a tool\ncall it carries.\n\nA message's parts are in the order they happened, which is the order a\nview saw them arrive while the turn ran ([`super::websocket`]): a\npassage the model wrote, the calls it then made, the passage that\nfollowed them. Between them the parts hold the message's whole text and\nevery call it carries, each once:\n\n- The text parts, joined in order, are the message's `content`. No text\n  part is empty, so a message without text has none.\n- A call made by another call (`parent_call_id`) follows the call that\n  made it.\n\nThe record does not always hold where a reply's text fell among its\ncalls. Such a reply carries its calls first and then its whole text as\none part. A message that is not a reply was written before any call it\ncarries, so its text comes first.\n\nA new kind of thing a message shows in its place is a new variant.",
+      "description": "One piece of a message as it is drawn, in arrival order.\n\nA message's parts are in the order they happened, which is the order a\nview saw them arrive while the turn ran ([`super::websocket`]): a\npassage the model wrote, the calls it then made, the passage that\nfollowed them. Between them the parts hold the message's whole text and\nevery call it carries, each once:\n\n- The text parts, joined in order, are the message's `content`. No text\n  part is empty, so a message without text has none.\n- A call made by another call (`parent_call_id`) follows the call that\n  made it.\n\nThe record does not always hold where a reply's text fell among its\ncalls. Such a reply carries its calls first and then its whole text as\none part. A message that is not a reply was written before any call it\ncarries, so its text comes first.\n\nA new kind of thing a message shows in its place is a new variant.",
       "oneOf": [
         {
           "description": "A passage of the message's text.",
@@ -4255,6 +4255,23 @@
             },
             "type": {
               "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Readable reasoning supplied by the provider. Never part of `content`.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "reasoning",
               "type": "string"
             }
           },
@@ -8784,6 +8801,103 @@
           "required": [
             "type",
             "content"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A fragment of the model's readable reasoning, separate from the reply.",
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "type": {
+              "const": "reasoning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Preparation of a shorter conversation history has begun or ended.",
+          "properties": {
+            "active": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "context_compaction",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "active"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A proposed call, indexed within this provider attempt. Only\n`tool_start` means execution has begun.",
+          "properties": {
+            "index": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_preparing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "index",
+            "tool"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Unfinished JSON for the indexed proposal. A subscription starts\nwith a snapshot, then sends fragments to append. Display only.",
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "index": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "replace": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "tool_arguments",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "index",
+            "content",
+            "replace"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Discard all proposals when the attempt ends, even on retry.",
+          "properties": {
+            "type": {
+              "const": "tool_preparation_ended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
           ],
           "type": "object"
         },

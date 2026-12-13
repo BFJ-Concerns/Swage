@@ -26,7 +26,7 @@ const end = (call_id: string, parent_call_id?: string): ToolEnd => ({
 
 /** The parts as a reader would list them: passages, and calls by id and status. */
 function listed(parts: readonly MessagePart[]): string[] {
-  return parts.map((part) => part.type === "text" ? part.text : `${part.call.call_id}:${part.call.status ?? "running"}`);
+  return parts.map((part) => part.type !== "tool_call" ? part.text : `${part.call.call_id}:${part.call.status ?? "running"}`);
 }
 
 const call = (call_id: string, parent_call_id: string | null = null): ToolCallView => ({
@@ -126,7 +126,7 @@ describe("what a view draws for the parts", () => {
   /** The drawing as a reader would list it: passages, and runs of call ids. */
   function shown(parts: MessagePart[]): (string | string[])[] {
     return drawingOf(parts).map((part) =>
-      part.type === "text" ? part.text : part.calls.map((drawn) => drawn.call_id));
+      part.type !== "tool_calls" ? part.text : callsOf(part.entries).map((drawn) => drawn.call_id));
   }
 
   it("draws each passage and each run of consecutive calls, top to bottom", () => {
@@ -139,10 +139,22 @@ describe("what a view draws for the parts", () => {
       .toEqual([["a", "b"], "End."]);
   });
 
+  it("holds reasoning in place among calls while nesting their children", () => {
+    const thought = { type: "reasoning" as const, text: "Check one more thing." };
+    const run = drawingOf([thought, made("outer"), made("inner", "outer"), thought, made("after"), text("Answer.")]);
+    expect(run).toEqual([
+      { type: "tool_calls", entries: [
+        thought, { type: "tool_call", call: { ...call("outer"), sub_calls: [call("inner", "outer")] } },
+        thought, made("after"),
+      ] },
+      text("Answer."),
+    ]);
+  });
+
   it("nests a recorded call under the call that made it", () => {
     const [run] = drawingOf([made("outer"), made("inner", "outer"), made("after")]);
 
-    expect(run.type === "tool_calls" && run.calls.map((drawn) =>
+    expect(run.type === "tool_calls" && callsOf(run.entries).map((drawn) =>
       [drawn.call_id, drawn.sub_calls?.map((sub) => sub.call_id)])).toEqual([
       ["outer", ["inner"]],
       ["after", undefined],
@@ -189,7 +201,7 @@ describe("what a view draws for the parts", () => {
     const ended = drawingOf(parts);
 
     expect(ended[0]).not.toBe(running[0]);
-    expect(ended).toEqual([{ type: "tool_calls", calls: callsOf(parts) }]);
+    expect(ended).toEqual([{ type: "tool_calls", entries: parts }]);
   });
 
   it("ends a drawing on a passage, adding an empty one only where it ends on calls or holds nothing", () => {

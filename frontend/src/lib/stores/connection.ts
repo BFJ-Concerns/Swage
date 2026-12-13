@@ -19,6 +19,8 @@ export interface ConnectionStore {
   hasLocalStream(conversationId: string): boolean;
   /** Mark whether a conversation needs its client retained off-screen. */
   setStreamActive?(conversationId: string, active: boolean): void;
+  /** Follow incomplete arguments only while the reader has the preview open. */
+  watchToolArguments?(conversationId: string, active: boolean): void;
   /** Release the selected client if it is not retained by an active stream. */
   deselect?(): void;
   disconnect(): void;
@@ -68,6 +70,7 @@ export function createConnectionStore(
   const clients = new Map<string, WebSocketClient>();
   const statuses = new Map<string, ConnectionStatus>();
   const needsRecovery = new Set<string>();
+  const argumentWatchers = new Set<string>();
   const streamingConversations = new Set<string>();
   let selectedConversationId: string | null = null;
 
@@ -79,6 +82,7 @@ export function createConnectionStore(
       client.disconnect();
       clients.delete(conversationId);
       statuses.delete(conversationId);
+      argumentWatchers.delete(conversationId);
     }
   }
 
@@ -94,7 +98,12 @@ export function createConnectionStore(
       if (clients.get(conversationId) !== client) return;
       if (newStatus === "reconnecting" || newStatus === "error") needsRecovery.add(conversationId);
       statuses.set(conversationId, newStatus);
-      if (newStatus === "connected") options?.onConnected?.(conversationId);
+      if (newStatus === "connected") {
+        if (argumentWatchers.has(conversationId)) {
+          client.send({ type: "subscribe", channels: ["tool_arguments"] });
+        }
+        options?.onConnected?.(conversationId);
+      }
       if (newStatus === "connected" && needsRecovery.delete(conversationId)) {
         options?.onReconnect?.(conversationId, sentPendingMessages ?? false);
       }
@@ -154,6 +163,17 @@ export function createConnectionStore(
       releaseInactiveClients();
     },
 
+    watchToolArguments(conversationId: string, active: boolean): void {
+      if (argumentWatchers.has(conversationId) === active) return;
+      if (active) argumentWatchers.add(conversationId);
+      else argumentWatchers.delete(conversationId);
+      if (statuses.get(conversationId) === "connected") {
+        clients.get(conversationId)?.send({
+          type: active ? "subscribe" : "unsubscribe", channels: ["tool_arguments"],
+        });
+      }
+    },
+
     deselect(): void {
       selectedConversationId = null;
       errorMessageStore.set(null);
@@ -167,6 +187,7 @@ export function createConnectionStore(
       statuses.clear();
       needsRecovery.clear();
       streamingConversations.clear();
+      argumentWatchers.clear();
       selectedConversationId = null;
       errorMessageStore.set(null);
       statusStore.set("disconnected");

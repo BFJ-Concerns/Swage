@@ -26,7 +26,8 @@ function renderGroup(
   { live = false, context }: { live?: boolean; context?: Map<symbol, unknown> } = {},
 ): HTMLButtonElement {
   if (component) void unmount(component);
-  component = mount(ToolCallGroup, { target: document.body, props: { calls, live }, context });
+  const entries = calls.map((call) => ({ type: "tool_call" as const, call }));
+  component = mount(ToolCallGroup, { target: document.body, props: { entries, live }, context });
   const header = document.querySelector<HTMLButtonElement>("button[aria-expanded][aria-controls]");
   if (!header) throw new Error("Tool call group header is missing");
   return header;
@@ -124,13 +125,13 @@ describe("ToolCallGroup", () => {
     ], { live: true });
     flushSync();
 
-    expect(header).toHaveTextContent(/Ran read_file.*running search.*0s/);
-    expect(header).toHaveAccessibleName(/running search/);
+    expect(header).toHaveTextContent(/Running search.*Ran read_file.*0s/);
+    expect(header).toHaveAccessibleName(/Running search/);
     expect(header).not.toHaveTextContent(/went wrong/);
 
     flushSync(() => vi.advanceTimersByTime(2_000));
 
-    expect(header).toHaveTextContent(/running search.*2s/);
+    expect(header).toHaveTextContent(/Running search.*2s/);
   });
 
   it("names the failed tool while folded even though another call succeeded", () => {

@@ -104,17 +104,9 @@ struct PlacedCall {
     view: ToolCallView,
 }
 
-/// The parts of a reply in the order they happened, where the record holds
-/// it. Each recorded round carries `emitted_text`: the reply text views were
-/// sent since the previous recorded round, in the form views received it
-/// (empty when held back until a later round or the turn's end; `None` when
-/// carried from a release that did not record delivery order). Where every
-/// call's round has a recorded `emitted_text` and the reply opens with those
-/// emitted passages in order, each round's emitted text comes before that
-/// round's calls and the rest of the reply after the last. `None` where the
-/// record does not say: a round with `emitted_text: None`, a missing round, or
-/// a reply rewritten after its rounds leaves no way to tell where the calls
-/// fell.
+/// Walk the recorded passages and calls together, splitting the reply at
+/// each reasoning passage and tool boundary. Only the final reply supplies
+/// answer text. A rewrite or an unknown boundary makes the order uncertain.
 fn parts_in_recorded_order(
     content: &str,
     calls: &[PlacedCall],
@@ -122,42 +114,84 @@ fn parts_in_recorded_order(
 ) -> Option<Vec<MessagePart>> {
     let mut parts = Vec::new();
     let mut read = 0;
-    let mut next_round = i32::MIN;
-    let mut current_round = None;
-    for call in calls {
-        if current_round != Some(call.round) {
-            if current_round.is_some_and(|earlier| earlier > call.round) {
+    let mut written = 0;
+    let mut calls = calls.iter().peekable();
+    let mut passage = |parts: &mut Vec<MessagePart>, end: usize| -> Option<()> {
+        let text = content.get(written..end)?;
+        if !text.is_empty() {
+            parts.push(MessagePart::Text {
+                text: text.to_owned(),
+            });
+        }
+        written = end;
+        Some(())
+    };
+    for (&round, kept) in round_text {
+        let emitted = kept.emitted_text.as_deref()?;
+        if !content[read..].starts_with(emitted) {
+            return None;
+        }
+        for reasoning in kept.reasoning.iter().flatten() {
+            if reasoning.after_bytes > emitted.len() {
                 return None;
             }
-            current_round = Some(call.round);
-            if !round_text.contains_key(&call.round) {
-                return None;
-            }
-            let passage_start = read;
-            for (&round, kept) in round_text.range(next_round..=call.round) {
-                let emitted = kept.emitted_text.as_deref()?;
-                if !content[read..].starts_with(emitted) {
-                    return None;
-                }
-                read += emitted.len();
-                next_round = round.saturating_add(1);
-            }
-            if read > passage_start {
-                parts.push(MessagePart::Text {
-                    text: content[passage_start..read].to_owned(),
-                });
+            passage(&mut parts, read + reasoning.after_bytes)?;
+            parts.push(MessagePart::Reasoning {
+                text: reasoning.text.clone(),
+            });
+        }
+        read += emitted.len();
+        while let Some(call) = calls.next_if(|call| call.round == round) {
+            passage(&mut parts, read)?;
+            parts.push(MessagePart::ToolCall {
+                call: Box::new(call.view.clone()),
+            });
+        }
+    }
+    if calls.next().is_some() {
+        return None;
+    }
+    passage(&mut parts, content.len())?;
+    Some(parts)
+}
+
+/// A native replay record can supply readable reasoning for a round whose
+/// delivery record has no separate passages. Its position within the round
+/// is unknown, so show it before the round's answer.
+async fn recorded_rounds(
+    storage: &dyn Storage,
+    turn_id: Uuid,
+) -> Result<BTreeMap<i32, ProviderRoundText>, GatewayError> {
+    let mut rounds: BTreeMap<_, _> = storage
+        .list_provider_round_text(turn_id)
+        .await?
+        .into_iter()
+        .filter_map(|kept| Some((i32::try_from(kept.round).ok()?, kept)))
+        .collect();
+    let missing: std::collections::HashSet<_> = rounds
+        .iter()
+        .filter_map(|(&round, kept)| kept.reasoning.is_none().then_some(round))
+        .collect();
+    if !missing.is_empty() {
+        for record in storage.list_provider_round_reasoning(turn_id).await? {
+            let Ok(round) = i32::try_from(record.round) else {
+                continue;
+            };
+            let Some(kept) = rounds.get_mut(&round).filter(|_| missing.contains(&round)) else {
+                continue;
+            };
+            let text = swage_provider::recorded_reasoning(&record.reasoning);
+            if !text.is_empty() {
+                kept.reasoning.get_or_insert_default().push(
+                    swage_storage::model::ReasoningPassage {
+                        after_bytes: 0,
+                        text,
+                    },
+                );
             }
         }
-        parts.push(MessagePart::ToolCall {
-            call: Box::new(call.view.clone()),
-        });
     }
-    if read < content.len() {
-        parts.push(MessagePart::Text {
-            text: content[read..].to_owned(),
-        });
-    }
-    Some(parts)
+    Ok(rounds)
 }
 
 /// Project a recorded row with the same turn account the conversation loads.
@@ -294,15 +328,10 @@ impl TurnAccounts {
             let turn_id = turn.id;
             if let Some(&last_message) = accounts.last_message.get(&turn_id) {
                 let records = storage.list_tool_calls_by_turn(turn_id).await?;
-                if !records.is_empty() {
-                    let texts = storage.list_provider_round_text(turn_id).await?;
-                    accounts.round_text.insert(
-                        turn_id,
-                        texts
-                            .into_iter()
-                            .filter_map(|kept| Some((i32::try_from(kept.round).ok()?, kept)))
-                            .collect(),
-                    );
+                if replies.contains_key(&turn_id) {
+                    accounts
+                        .round_text
+                        .insert(turn_id, recorded_rounds(storage, turn_id).await?);
                 }
                 place_tool_calls(
                     records,
@@ -352,17 +381,27 @@ impl TurnAccounts {
             .tool_calls_by_message
             .get(&message.id)
             .map_or(&[][..], Vec::as_slice);
-        let recorded_order = turn_id
-            .filter(|_| message.role == Role::Assistant && !calls.is_empty())
-            .and_then(|turn_id| self.round_text.get(&turn_id))
-            .and_then(|round_text| parts_in_recorded_order(&message.content, calls, round_text));
-        let parts = recorded_order.unwrap_or_else(|| {
-            parts_in_no_recorded_order(
-                message.role,
-                &message.content,
-                calls.iter().map(|call| call.view.clone()).collect(),
-            )
-        });
+        let rounds = turn_id
+            .filter(|id| self.last_reply.get(id) == Some(&message.id))
+            .and_then(|id| self.round_text.get(&id));
+        let parts = rounds
+            .and_then(|rounds| parts_in_recorded_order(&message.content, calls, rounds))
+            .unwrap_or_else(|| {
+                let reasoning = rounds
+                    .into_iter()
+                    .flat_map(|rounds| rounds.values())
+                    .flat_map(|round| round.reasoning.iter().flatten())
+                    .map(|passage| MessagePart::Reasoning {
+                        text: passage.text.clone(),
+                    });
+                reasoning
+                    .chain(parts_in_no_recorded_order(
+                        message.role,
+                        &message.content,
+                        calls.iter().map(|call| call.view.clone()).collect(),
+                    ))
+                    .collect()
+            });
         let failure_message = turn_id
             .filter(|_| is_last)
             .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
@@ -1234,7 +1273,7 @@ mod message_part_tests {
         parts
             .iter()
             .map(|part| match part {
-                MessagePart::Text { text } => text.as_str(),
+                MessagePart::Text { text } | MessagePart::Reasoning { text } => text.as_str(),
                 MessagePart::ToolCall { call } => call.call_id.as_str(),
             })
             .collect()
@@ -1293,10 +1332,34 @@ mod message_part_tests {
                         round: i64::from(*round),
                         text: (*text).to_owned(),
                         emitted_text: Some(emitted),
+                        reasoning: None,
                     },
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn reasoning_keeps_its_place_within_text_and_between_calls() {
+        use swage_storage::model::ReasoningPassage;
+        let mut kept = rounds(&[(1, "Café. "), (2, "Done.")]);
+        kept.get_mut(&1).unwrap().reasoning = Some(vec![ReasoningPassage {
+            after_bytes: "Café".len(),
+            text: "Check.".into(),
+        }]);
+        kept.get_mut(&2).unwrap().reasoning = Some(vec![ReasoningPassage {
+            after_bytes: 0,
+            text: "Compare.".into(),
+        }]);
+        let parts = parts_in_recorded_order("Café. Done.", &[placed(1, "call")], &kept).unwrap();
+        assert_eq!(
+            drawn(&parts),
+            ["Café", "Check.", ". ", "call", "Compare.", "Done."]
+        );
+        assert!(matches!(&parts[1], MessagePart::Reasoning { .. }));
+        assert!(matches!(&parts[4], MessagePart::Reasoning { .. }));
+        kept.get_mut(&1).unwrap().reasoning.as_mut().unwrap()[0].after_bytes = 4;
+        assert!(parts_in_recorded_order("Café. Done.", &[placed(1, "call")], &kept).is_none());
     }
 
     #[test]
@@ -1444,6 +1507,7 @@ mod message_part_tests {
                 round: 0,
                 text: "Look h".into(),
                 emitted_text: Some("Look ".into()),
+                reasoning: None,
             },
         );
         let parts = parts_in_recorded_order("Look here.", &[placed(0, "call-1")], &map)
@@ -1461,6 +1525,7 @@ mod message_part_tests {
                 round: 0,
                 text: "First passage. ".into(),
                 emitted_text: None,
+                reasoning: None,
             },
         );
         let order = parts_in_recorded_order(
@@ -1481,6 +1546,7 @@ mod message_part_tests {
                 round: 0,
                 text: "Checking.".into(),
                 emitted_text: Some("Checking.".into()),
+                reasoning: None,
             },
         );
         // Round 1 wrote only "\n" with no tool calls (e.g., before closing_account_due),
@@ -1491,6 +1557,7 @@ mod message_part_tests {
                 round: 2,
                 text: "Verifying.".into(),
                 emitted_text: Some("\nVerifying.".into()),
+                reasoning: None,
             },
         );
         let parts = parts_in_recorded_order(
@@ -1956,6 +2023,7 @@ mod branch_tests {
                     text.into(),
                     Some(emitted.into()),
                     Vec::new(),
+                    Vec::new(),
                 )
                 .await
                 .unwrap();
@@ -1992,7 +2060,7 @@ mod branch_tests {
             .parts
             .iter()
             .map(|part| match part {
-                MessagePart::Text { text } => text.clone(),
+                MessagePart::Text { text } | MessagePart::Reasoning { text } => text.clone(),
                 MessagePart::ToolCall { call } => call.call_id.clone(),
             })
             .collect()

@@ -25,6 +25,8 @@ pub enum ObservabilityChannel {
     Context,
     /// Tool execution start and end events.
     Tools,
+    /// Partial tool arguments, requested only by an expanded preview.
+    ToolArguments,
     /// Provider retry progress events.
     Retry,
 }
@@ -36,6 +38,7 @@ impl FromStr for ObservabilityChannel {
         match s {
             "context" => Ok(Self::Context),
             "tools" => Ok(Self::Tools),
+            "tool_arguments" => Ok(Self::ToolArguments),
             "retry" => Ok(Self::Retry),
             // Unknown channel names are intentionally rejected here so callers
             // can silently ignore them rather than surfacing errors to clients.
@@ -137,7 +140,8 @@ impl SubscriptionState {
     /// |-------|-----------|
     /// | `ContextAssembled` | Requires `Context` subscription. Exception: if the
     /// |   | report contains errors, always delivered (client must surface failures). |
-    /// | `ToolStart` / `ToolEnd` | Requires `Tools` subscription. |
+    /// | Tool preparation and execution | Requires `Tools` subscription. |
+    /// | `ToolArguments` | Requires `ToolArguments` subscription. |
     /// | `OutputSchemaRetry` | Requires `Context` subscription (observability noise). |
     /// | `TurnComplete` | Always delivered. Usage fields (input_tokens, etc.)
     /// |   | are visible with a `Context` subscription. |
@@ -153,9 +157,13 @@ impl SubscriptionState {
                 has_errors || self.is_subscribed(ObservabilityChannel::Context)
             }
 
-            ServerEvent::ToolStart { .. } | ServerEvent::ToolEnd { .. } => {
-                self.is_subscribed(ObservabilityChannel::Tools)
+            ServerEvent::ToolArguments { .. } => {
+                self.is_subscribed(ObservabilityChannel::ToolArguments)
             }
+            ServerEvent::ToolPreparationEnded
+            | ServerEvent::ToolPreparing { .. }
+            | ServerEvent::ToolStart { .. }
+            | ServerEvent::ToolEnd { .. } => self.is_subscribed(ObservabilityChannel::Tools),
 
             // A recorded message joining the conversation is primary UI,
             // never observability: always delivered.
@@ -216,6 +224,8 @@ impl SubscriptionState {
             | ServerEvent::Heartbeat
             | ServerEvent::Subscribed { .. }
             | ServerEvent::Token { .. }
+            | ServerEvent::Reasoning { .. }
+            | ServerEvent::ContextCompaction { .. }
             | ServerEvent::Error { .. }
             | ServerEvent::MessageRefused { .. }
             | ServerEvent::TurnFailed { .. }
@@ -479,6 +489,26 @@ mod tests {
     }
 
     // ToolStart / ToolEnd gating
+
+    #[test]
+    fn tools_show_progress_but_only_expanded_previews_receive_arguments() {
+        let mut view = subscribed_to(&["tools"]);
+        let argument = ServerEvent::ToolArguments {
+            index: 1,
+            content: "{".into(),
+            replace: false,
+        };
+        assert!(view.should_deliver(&ServerEvent::ToolPreparing {
+            index: 1,
+            tool: "file_list".into(),
+        }));
+        assert!(!view.should_deliver(&argument));
+        view.subscribe(&["tool_arguments".into()]);
+        assert!(view.should_deliver(&argument));
+        view.unsubscribe(&["tool_arguments".into()]);
+        assert!(!view.should_deliver(&argument));
+        assert!(view.should_deliver(&ServerEvent::ToolPreparationEnded));
+    }
 
     #[test]
     fn tool_start_gated_without_tools_subscription() {

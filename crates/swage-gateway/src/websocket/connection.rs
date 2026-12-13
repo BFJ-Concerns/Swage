@@ -336,7 +336,7 @@ async fn forward_events<S>(
 ) where
     S: futures::Sink<Message> + Unpin,
 {
-    let mut streamed = swage_core::secret_masking::StreamMasking::default();
+    let mut streamed = ViewText::default();
 
     // Deliver the opening frame (`attached`) before polling broadcasts so a
     // ready broadcast can never precede `attached` on the wire.
@@ -441,7 +441,7 @@ async fn deliver_view_frame<S>(
     ws_sink: &mut S,
     item: ViewFrame,
     subscription: &mut SubscriptionState,
-    streamed: &mut swage_core::secret_masking::StreamMasking,
+    streamed: &mut ViewText,
     store: &dyn SecretStore,
 ) -> bool
 where
@@ -482,6 +482,42 @@ where
     disconnected || is_shutdown
 }
 
+/// A held suffix belongs to the passage which produced it. Switching from
+/// reasoning to answer text (or back) ends that passage.
+#[derive(Default)]
+struct ViewText {
+    masking: swage_core::secret_masking::StreamMasking,
+    reasoning: bool,
+}
+
+impl ViewText {
+    fn frame(&self, content: String) -> ServerEvent {
+        if self.reasoning {
+            ServerEvent::Reasoning { content }
+        } else {
+            ServerEvent::Token { content }
+        }
+    }
+
+    fn push(&mut self, reasoning: bool, content: &str, values: &[String]) -> Vec<ServerEvent> {
+        let mut frames = Vec::new();
+        if self.reasoning != reasoning {
+            frames.extend(self.finish(values));
+            self.reasoning = reasoning;
+        }
+        let content = self.masking.push(content, values);
+        if !content.is_empty() {
+            frames.push(self.frame(content));
+        }
+        frames
+    }
+
+    fn finish(&mut self, values: &[String]) -> Option<ServerEvent> {
+        let tail = self.masking.finish(values);
+        (!tail.is_empty()).then(|| self.frame(tail))
+    }
+}
+
 /// The events to send for one event of the session's stream. Streamed text
 /// is held back while its end could be the start of a registered value, so a
 /// value split across two tokens is masked whole. An event of the turn first
@@ -491,7 +527,7 @@ where
 /// leaves the text held. The end of a replay is such a frame: the text it
 /// follows may be the start of a value whose rest arrives live.
 fn held_back_stream(
-    streamed: &mut swage_core::secret_masking::StreamMasking,
+    streamed: &mut ViewText,
     event: ServerEvent,
     secret_values: &swage_core::RegisteredSecretValues,
 ) -> Vec<ServerEvent> {
@@ -503,25 +539,19 @@ fn held_back_stream(
         | ServerEvent::Heartbeat
         | ServerEvent::Subscribed { .. }
         | ServerEvent::SkillActivated { .. }
+        | ServerEvent::ToolPreparing { .. }
+        | ServerEvent::ToolArguments { .. }
+        | ServerEvent::ToolPreparationEnded
         | ServerEvent::SkillAlreadyActive { .. }
         | ServerEvent::SkillDeactivated { .. }
         | ServerEvent::ApprovalDecisionError { .. } => vec![event],
-        ServerEvent::Token { content } => {
-            let content = streamed.push(&content, &values);
-            if content.is_empty() {
-                Vec::new()
-            } else {
-                vec![ServerEvent::Token { content }]
-            }
-        }
-        event => {
-            let content = streamed.finish(&values);
-            if content.is_empty() {
-                vec![event]
-            } else {
-                vec![ServerEvent::Token { content }, event]
-            }
-        }
+        ServerEvent::Token { content } => streamed.push(false, &content, &values),
+        ServerEvent::Reasoning { content } => streamed.push(true, &content, &values),
+        event => streamed
+            .finish(&values)
+            .into_iter()
+            .chain([event])
+            .collect(),
     }
 }
 
@@ -736,6 +766,34 @@ mod tests {
             frames
                 .iter()
                 .all(|event| !event.to_string().contains("verifier-canary"))
+        );
+    }
+
+    #[test]
+    fn reasoning_and_answer_keep_their_own_masked_text_across_replay() {
+        let store = store_masking(&["test-value"]);
+        let secret_values = store.registered_secret_values();
+        let mut streamed = ViewText::default();
+        let mut deliver = |event| held_back_stream(&mut streamed, event, &secret_values);
+        let reasoning = |text: &str| ServerEvent::Reasoning {
+            content: text.to_owned(),
+        };
+        let frames = deliver(reasoning("Check test-"));
+        assert!(
+            matches!(frames.as_slice(), [ServerEvent::Reasoning { content }] if content == "Check ")
+        );
+        deliver(ServerEvent::TurnReplayEnded {
+            turn_id: Uuid::new_v4(),
+        });
+        let frames = deliver(reasoning("value then test"));
+        assert!(
+            matches!(frames.as_slice(), [ServerEvent::Reasoning { content }] if content == "[REDACTED_SECRET] then ")
+        );
+        let frames = deliver(ServerEvent::Token {
+            content: "Answer".to_owned(),
+        });
+        assert!(
+            matches!(frames.as_slice(), [ServerEvent::Reasoning { content: tail }, ServerEvent::Token { content }] if tail == "test" && content == "Answer")
         );
     }
 

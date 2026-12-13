@@ -1419,10 +1419,9 @@ describe("a reply drawn in the order it happened", () => {
     mountWith([], makeStreamingStore([], true, null, "", parts));
 
     const bubble = document.querySelector(".message.streaming");
-    expect(drawn(bubble)).toEqual(["Looking at the first file.", ["file_read", "file_list"], ""]);
-    // The cursor stands after everything the reply has drawn.
-    expect(bubble!.querySelector(":scope > .body")!.lastElementChild!.querySelector(".cursor")).not.toBeNull();
-    expect(bubble!.querySelectorAll(".cursor")).toHaveLength(1);
+    expect(bubble!.querySelector(".run-line")?.textContent?.trim()).toMatch(/^Running file_list/);
+    expect(drawn(bubble)).toEqual(["Looking at the first file.", ["file_read", "file_list"]]);
+    expect(bubble!.querySelectorAll(".cursor")).toHaveLength(0);
     // Nothing of the running reply is drawn outside its own message.
     expect(document.querySelectorAll(".tool-run")).toHaveLength(1);
     expect(bubble!.querySelector(".tool-run")).not.toBeNull();

@@ -356,6 +356,7 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
             1,
             "Looking.".into(),
             Some("Looking.".into()),
+            Vec::new(),
             vec![native_reasoning()],
         )
         .await
@@ -402,6 +403,7 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
             2,
             "After.".into(),
             Some("After.".into()),
+            Vec::new(),
             vec![native_reasoning()],
         )
         .await

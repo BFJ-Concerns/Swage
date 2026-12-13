@@ -3030,6 +3030,7 @@ impl Agent {
         // Plain reasoning deltas arrive token-by-token from streaming providers;
         // coalesce them into one event per round (or attempt) so downstream
         // snapshot persistence does not rewrite the context record per token.
+        let mut passages = Vec::<swage_storage::model::ReasoningPassage>::new();
         let mut pending_reasoning = String::new();
         let flush_reasoning = |pending: &mut String| {
             if !pending.is_empty() {
@@ -3148,6 +3149,20 @@ impl Agent {
                         // for a Stop.
                         Some(StreamChunk::HeldReplyText { .. }) => {}
                         Some(StreamChunk::Reasoning { content, details }) => {
+                            if !content.is_empty() {
+                                let after_bytes = reply_events.emitted_since_record.len();
+                                if let Some(last) = passages.last_mut()
+                                    && last.after_bytes == after_bytes
+                                {
+                                    last.text.push_str(&content);
+                                } else {
+                                    passages.push(swage_storage::model::ReasoningPassage {
+                                        after_bytes,
+                                        text: content.clone(),
+                                    });
+                                }
+                                let _ = event_tx.send(AgentEvent::Reasoning { content: content.clone() });
+                            }
                             if details.is_none() {
                                 pending_reasoning.push_str(&content);
                             } else {
@@ -3311,6 +3326,11 @@ impl Agent {
                             let _ = event_tx.send(failed);
                             return Err(failure);
                         }
+                        Some(StreamChunk::ToolPreparing { index, name, arguments }) => {
+                            if collect_tool_calls {
+                                let _ = event_tx.send(AgentEvent::ToolPreparing { index, name, arguments });
+                            }
+                        }
                         Some(StreamChunk::ToolUse { call_id, name, arguments }) if collect_tool_calls => {
                             tool_calls.push(ToolCall { call_id, name, arguments });
                         }
@@ -3378,13 +3398,14 @@ impl Agent {
         // settled on wherever it kept reasoning or called tools, so a later
         // turn's history sends each tool round back with its own text and
         // reasoning, as this turn's tool rounds do.
-        if !native_reasoning.is_empty() || !tool_calls.is_empty() {
+        if !passages.is_empty() || !native_reasoning.is_empty() || !tool_calls.is_empty() {
             self.storage
                 .record_provider_round_reply(
                     execution.turn_id,
                     round as i64,
                     text.clone(),
                     Some(reply_events.take_emitted()),
+                    passages,
                     native_reasoning.clone(),
                 )
                 .await?;

@@ -166,8 +166,8 @@ fn copy_round_reasoning_for_branch(
         params![source_turn_id, child_turn_id, through],
     )?;
     conn.execute(
-        "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, emitted_text)
-         SELECT ?2, round, text, recorded_at, emitted_text FROM provider_round_text
+        "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, emitted_text, reasoning_passages)
+         SELECT ?2, round, text, recorded_at, emitted_text, reasoning_passages FROM provider_round_text
          WHERE turn_id = ?1 AND (?3 IS NULL OR recorded_at <= ?3)",
         params![source_turn_id, child_turn_id, through],
     )?;
@@ -2127,6 +2127,7 @@ mod tests {
                 0,
                 "early round".into(),
                 Some("early round".into()),
+                Vec::new(),
                 vec![reasoning.clone()],
             )
             .await
@@ -2171,6 +2172,7 @@ mod tests {
                 2,
                 "late round".into(),
                 Some("late round".into()),
+                Vec::new(),
                 vec![reasoning],
             )
             .await
@@ -2366,6 +2368,7 @@ mod tests {
             2,
             "Looking.".into(),
             Some("".into()),
+            Vec::new(),
             vec![reasoning.clone()],
         )
         .await

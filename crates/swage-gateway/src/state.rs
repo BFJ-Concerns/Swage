@@ -125,7 +125,7 @@ pub(crate) struct SessionListeners {
     running_turn: Option<RunningTurn>,
 }
 
-const DEFAULT_MAX_REPLAY_TOOL_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_REPLAY_TOOL_BYTES: usize = 16 * 1024 * 1024;
 const REPLAY_TRUNCATED_NOTICE: &str =
     "[Output omitted from live replay due to size; reload after turn completes for full result]";
 
@@ -163,6 +163,9 @@ impl TokenEncodingFlags {
 struct RunningTurn {
     turn_id: Uuid,
     frames: Vec<ServerEvent>,
+    // Only unfinished calls have previews. Keep a prefix for a view which
+    // expands part-way through the call, never the history of its deltas.
+    argument_previews: HashMap<u32, String>,
     retained_tool_bytes: usize,
     max_tool_bytes: usize,
     last_token_encoding: TokenEncodingFlags,
@@ -177,15 +180,42 @@ impl RunningTurn {
         Self {
             turn_id,
             frames: Vec::new(),
+            argument_previews: HashMap::new(),
             retained_tool_bytes: 0,
             max_tool_bytes,
             last_token_encoding: TokenEncodingFlags::default(),
         }
     }
 
+    fn previews(&self) -> impl Iterator<Item = ServerEvent> + '_ {
+        self.argument_previews
+            .iter()
+            .map(|(&index, content)| ServerEvent::ToolArguments {
+                index,
+                content: content.clone(),
+                replace: true,
+            })
+    }
+
     fn keep(&mut self, event: &ServerEvent, secrets: &[String]) {
-        if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content }) =
-            (self.frames.last_mut(), event)
+        match event {
+            ServerEvent::ToolPreparing { index, .. } => {
+                self.argument_previews.insert(*index, String::new());
+            }
+            ServerEvent::ToolArguments { index, content, .. } => {
+                if let Some(preview) = self.argument_previews.get_mut(index) {
+                    preview.push_str(content);
+                }
+                return;
+            }
+            ServerEvent::ToolPreparationEnded => self.argument_previews.clear(),
+            _ => {}
+        }
+        if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content })
+        | (
+            Some(ServerEvent::Reasoning { content: kept }),
+            ServerEvent::Reasoning { content },
+        ) = (self.frames.last_mut(), event)
         {
             let prev_len = kept.len();
             kept.push_str(content);
@@ -231,7 +261,9 @@ impl RunningTurn {
             self.retained_tool_bytes = self.retained_tool_bytes.saturating_add(incoming_bytes);
         }
         self.last_token_encoding = match &kept_event {
-            ServerEvent::Token { content } => TokenEncodingFlags::from_text(content),
+            ServerEvent::Token { content } | ServerEvent::Reasoning { content } => {
+                TokenEncodingFlags::from_text(content)
+            }
             _ => TokenEncodingFlags::default(),
         };
         self.frames.push(kept_event);
@@ -868,6 +900,29 @@ impl AppState {
             .await;
     }
 
+    /// Queue the acknowledgement and the current argument prefixes under
+    /// the same lock as live delivery. A fragment is either in the snapshot
+    /// or queued after it, even while a provider is writing continuously.
+    pub(crate) async fn subscribe_view(
+        &self,
+        session_id: Uuid,
+        sender: &mpsc::UnboundedSender<ViewFrame>,
+        channels: Vec<String>,
+    ) {
+        let previews = channels.iter().any(|name| name == "tool_arguments");
+        let listeners = self.session_listeners.lock().await;
+        let _ = sender.send(ViewFrame::Subscribe(channels));
+        if previews
+            && let Some(turn) = listeners
+                .get(&session_id)
+                .and_then(|s| s.running_turn.as_ref())
+        {
+            for preview in turn.previews() {
+                let _ = sender.send(ViewFrame::event(preview));
+            }
+        }
+    }
+
     async fn attach_session_sender(
         &self,
         session_id: Uuid,
@@ -888,6 +943,9 @@ impl AppState {
             let _ = sender.send(ServerEvent::TurnReplayStarted { turn_id });
             for frame in &turn.frames {
                 let _ = sender.send(frame.clone());
+            }
+            for preview in turn.previews() {
+                let _ = sender.send(preview);
             }
             let _ = sender.send(ServerEvent::TurnReplayEnded { turn_id });
         }
@@ -1368,6 +1426,35 @@ mod tests {
             None,
         );
         assert!(state.approval_channels.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn argument_snapshots_keep_interleaved_calls_apart_and_end_with_the_attempt() {
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        for index in [0, 1] {
+            turn.keep(
+                &ServerEvent::ToolPreparing {
+                    index,
+                    tool: "file_read".into(),
+                },
+                &[],
+            );
+        }
+        for (index, piece) in [(0, "a"), (1, "b"), (0, "c")] {
+            turn.keep(
+                &ServerEvent::ToolArguments {
+                    index,
+                    content: piece.into(),
+                    replace: false,
+                },
+                &[],
+            );
+        }
+        assert_eq!(turn.frames.len(), 2);
+        assert_eq!(turn.previews().count(), 2);
+        assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
+        turn.keep(&ServerEvent::ToolPreparationEnded, &[]);
+        assert_eq!(turn.previews().count(), 0);
     }
 
     #[test]

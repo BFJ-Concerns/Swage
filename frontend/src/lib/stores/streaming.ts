@@ -4,8 +4,7 @@
 // (a passage of text, the calls that followed it, the next passage), tracks
 // whether the agent is generating, and controls the send/stop toggle state.
 // A socket that attaches while a turn runs is sent that turn again from its
-// start: the output held is dropped at `turn_replay_started` and built again
-// from the frames that follow.
+// start. Build that replay separately and publish it when complete.
 
 import { derived, fromStore, get, writable, type Writable } from "svelte/store";
 
@@ -75,12 +74,21 @@ export interface ProviderRetryState {
   status: "waiting" | "resuming" | "failed";
 }
 
+export interface ToolPreview {
+  index: number;
+  tool: string;
+  arguments: string;
+}
+
 /** Live turn state for one conversation. The conversation id is deliberately
  * outside this projection so callers can select the state for the surface
  * they are rendering. */
 export interface ConversationStreamState {
   /** Destination of the live reply; null denotes the root thread. */
   readonly threadId: string | null;
+  readonly compacting?: boolean;
+  readonly preparingTools?: readonly ToolPreview[];
+  watchToolArguments?(active: boolean): void;
   readonly isStreaming: boolean;
   /** The gateway accepted Stop for the turn whose ending is still pending. */
   readonly stopRequested: boolean;
@@ -190,12 +198,12 @@ const endsReplay: ReadonlySet<ServerEvent["type"]> = new Set([
 
 /** The passages among the parts, without the calls between them. */
 function textAlone(parts: MessagePart[]): MessagePart[] {
-  return parts.filter((part) => part.type === "text");
+  return parts.filter((part) => part.type !== "tool_call");
 }
 
 /** The calls among the parts, without the passages between them. */
 function withoutText(parts: MessagePart[]): MessagePart[] {
-  return parts.filter((part) => part.type !== "text");
+  return parts.filter((part) => part.type === "tool_call");
 }
 
 function settleCancelledCall(call: ToolCallView): ToolCallView {
@@ -257,6 +265,7 @@ export interface StreamingStoreOptions {
   stopTurn?: (conversationId: string) => Promise<void>;
   /** Sends WebSocket events for outgoing user messages. */
   connectionStore?: {
+    watchToolArguments?(conversationId: string, active: boolean): void;
     sendMessage(
       conversationId: string,
       content: string,
@@ -283,6 +292,10 @@ export function createStreamingStore(
 } {
   interface InternalStreamState {
     isStreamingStore: Writable<boolean>;
+    preparingToolsStore: Writable<ToolPreview[]>;
+    preparingToolsState: { current: ToolPreview[] };
+    compactingStore: Writable<boolean>;
+    compactingState: { current: boolean };
     stopRequestedStore: Writable<boolean>;
     stopRequestedState: { current: boolean };
     /** The running turn's output, in the order it arrived. */
@@ -314,7 +327,7 @@ export function createStreamingStore(
      * its start: built here, beside what is drawn, and drawn in its place
      * once it is whole. Null outside a replay.
      */
-    replay: { turnId: string; parts: MessagePart[] } | null;
+    replay: { turnId: string; parts: MessagePart[]; preparingTools?: ToolPreview[] } | null;
     pendingRequest?: {
       message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0] & { client_id: string };
       queued?: boolean;
@@ -345,6 +358,8 @@ export function createStreamingStore(
     const threadIdStore = writable<string | null>(null);
     const threadIdState = fromStore(threadIdStore);
     const isStreamingStore = writable(false);
+    const compactingStore = writable(false);
+    const preparingToolsStore = writable<ToolPreview[]>([]);
     const stopRequestedStore = writable(false);
     const partsStore = writable<MessagePart[]>([]);
     const turnErrorStore = writable<{ code: string; message: string } | null>(null);
@@ -355,6 +370,10 @@ export function createStreamingStore(
     const refusedSendsStore = writable<RefusedSend[]>([]);
     return {
       isStreamingStore,
+      compactingStore,
+      preparingToolsStore,
+      preparingToolsState: fromStore(preparingToolsStore),
+      compactingState: fromStore(compactingStore),
       stopRequestedStore,
       stopRequestedState: fromStore(stopRequestedStore),
       partsStore,
@@ -418,6 +437,11 @@ export function createStreamingStore(
     if (!stream) return emptyStream;
     return {
       get threadId() { return stream.threadId; },
+      get preparingTools() { return stream.preparingToolsState.current; },
+      watchToolArguments(active) {
+        if (conversationId) options?.connectionStore?.watchToolArguments?.(conversationId, active);
+      },
+      get compacting() { return stream.compactingState.current; },
       get isStreaming() { return stream.isStreamingState.current || hasProcessingRequest(conversationId); },
       get stopRequested() { return stream.stopRequestedState.current; },
       get activeTurnGeneration() { return stream.activeTurnGeneration; },
@@ -444,6 +468,8 @@ export function createStreamingStore(
 
   function setStreamActive(conversationId: string | null, stream: InternalStreamState, active: boolean): void {
     if (!active) {
+      stream.compactingStore.set(false);
+      stream.preparingToolsStore.set([]);
       stream.stopRequestedStore.set(false);
       stream.runningTurnId = null;
       stream.pendingRequest = undefined;
@@ -467,6 +493,8 @@ export function createStreamingStore(
   function clearLiveOutput(stream: InternalStreamState): void {
     stream.stopRequestedStore.set(false);
     stream.partsStore.set([]);
+    stream.compactingStore.set(false);
+    stream.preparingToolsStore.set([]);
     if (stream.replay) stream.replay = { turnId: stream.replay.turnId, parts: [] };
     stream.turnStartedAtStore.set(null);
     stream.providerRetryStore.set(null);
@@ -475,8 +503,13 @@ export function createStreamingStore(
 
   // A turn's output goes to what is drawn, or, while the gateway sends the
   // turn again from its start, to the copy that will be drawn in its place.
+  function writePreviews(stream: InternalStreamState, change: (tools: ToolPreview[]) => ToolPreview[]): void {
+    if (stream.replay) stream.replay.preparingTools = change(stream.replay.preparingTools ?? []);
+    else stream.preparingToolsStore.update(change);
+  }
+
   function writeOutput(stream: InternalStreamState, change: (parts: MessagePart[]) => MessagePart[]): void {
-    if (stream.replay) stream.replay = { turnId: stream.replay.turnId, parts: change(stream.replay.parts) };
+    if (stream.replay) stream.replay.parts = change(stream.replay.parts);
     else stream.partsStore.update(change);
   }
 
@@ -528,7 +561,7 @@ export function createStreamingStore(
       turn_state,
       ...(threadId === undefined ? {} : { thread_id: threadId }),
       ...(turn_id === undefined ? {} : { turn_id }),
-      ...(callsOf(parts).length === 0 ? {} : { parts }),
+      ...(parts.some((part) => part.type !== "text") ? { parts } : {}),
       ...(failure_message === undefined ? {} : { failure_message }),
     }, conversationId);
   }
@@ -648,16 +681,41 @@ export function createStreamingStore(
       // Tokens and tool frames carry no turn ID. Once HTTP settles the
       // turn, wait for the socket to announce a new one before showing output.
       if (stream.recoveredTurnId &&
-          (event.type === "token" || event.type === "tool_start" || event.type === "tool_end")) return;
+          (event.type === "token" || event.type === "reasoning" || event.type === "context_compaction" ||
+           event.type === "tool_preparing" || event.type === "tool_arguments" ||
+           event.type === "tool_preparation_ended" || event.type === "tool_start" || event.type === "tool_end")) return;
       // A replay is whole at its closing frame, or at the frame that ends
       // its turn where the turn ended first: the output it built is drawn.
       if (stream.replay && endsReplay.has(event.type)) {
         stream.partsStore.set(stream.replay.parts);
+        stream.preparingToolsStore.set(stream.replay.preparingTools ?? []);
         stream.replay = null;
       }
       switch (event.type) {
+        case "tool_preparing":
+          writePreviews(stream, (tools) => [
+            ...tools.filter((tool) => tool.index !== event.index),
+            { index: event.index, tool: event.tool, arguments: "" },
+          ]);
+          break;
+
+        case "tool_arguments":
+          writePreviews(stream, (tools) => tools.map((tool) => tool.index === event.index
+            ? { ...tool, arguments: event.replace ? event.content : tool.arguments + event.content }
+            : tool));
+          break;
+
+        case "tool_preparation_ended":
+          writePreviews(stream, () => []);
+          break;
+
+        case "context_compaction":
+          stream.compactingStore.set(event.active);
+          break;
+
+        case "reasoning":
         case "token":
-          writeOutput(stream, (parts) => appendText(parts, event.content));
+          writeOutput(stream, (parts) => appendText(parts, event.content, event.type === "reasoning" ? "reasoning" : "text"));
           break;
 
         case "tool_start":
