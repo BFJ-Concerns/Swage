@@ -417,6 +417,8 @@ Concurrent host calls can complete in any order. The original run's
 `completed_order` column records the interleaving. On replay, completed
 entries wait in `await_replay_release` until a rank counter reaches their
 rank, preserving the original interleaving for deterministic scripts.
+`failed` entries return their recorded error at once and take no part in
+the release order.
 
 ### Journal entry kinds
 
@@ -854,7 +856,11 @@ Its watchdog checks the same token to stop running JavaScript, including a
 loop that never yields. The engine returns `WorkflowEngineError::Cancelled`.
 
 Send `POST /api/workflow-runs/{id}/cancel` with no body. It returns
-a `WorkflowRun`; refetch the run to observe active cancellation settle.
+a `WorkflowRun`: a run already in a terminal state as it stands, a
+`parked` or `interrupted` run as `cancelled`, and a running run as
+`running`; refetch that one to observe the cancellation settle. A run
+recorded as `running` with no engine generation installed is read again
+up to 20 times, 25 ms apart, then answers HTTP 409.
 The request runs detached from its caller (`cancellation::cancel_workflow_run`),
 so a dropped connection cannot leave a cancellation half-written.
 

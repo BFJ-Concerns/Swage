@@ -279,9 +279,12 @@ the recorded kind. Keep those calls in the same positions on replay.
 ### Completion-order preservation
 
 Concurrent host calls (agent calls, workflow calls, gate evaluations) can
-complete in any order. Replay hands their results to the script in the
-order they completed on the original run, so a script that branches on
-which call finished first takes the same branch on replay.
+complete in any order. Replay hands the results of calls that succeeded to
+the script in the order they completed on the original run, so a script
+that branches on which call finished first takes the same branch on replay.
+A call recorded as failed is not held to that order: replay returns its
+error as soon as the script reaches it, so a script that branches on the
+moment a call failed can take a different branch on replay.
 
 ### Timer journal entries
 
@@ -330,8 +333,9 @@ which also carries `source`) or a saved script
 }
 ```
 
-Every field may be left out. With no `max_total_tokens` the run has no
-token ceiling; with no `max_agent_calls` it has no cap on the number of
+Every field may be left out. With no top-level `max_total_tokens`, calls
+on routes without a `per_route` entry have no token ceiling, while a route
+with one keeps its own; with no `max_agent_calls` it has no cap on the number of
 agent calls; `max_concurrent_agent_calls` defaults to 4. A closing reserve
 needs a ceiling beside it and may not exceed it, or the start is refused.
 `per_route` keys name provider entries, as the next section describes.
@@ -596,12 +600,20 @@ whose parent has been stopped, has ended, or has reached an ending not yet
 written is ended rather than woken or resumed.
 
 To cancel a run, use **Cancel the run** on its row under *Running* on the
-**Activity** page, or send `POST /api/workflow-runs/{id}/cancel` with no body. The request
-returns the run as it stood when the cancellation was accepted; a running
-run settles a moment later. To confirm, open the run's page (Activity
-links it as *Read what it did*) or fetch
-`GET /api/workflow-runs/{id}` until its state reads `cancelled`. Cancelling
-an interrupted run returns HTTP 409.
+**Activity** page, or send `POST /api/workflow-runs/{id}/cancel` with no body. What
+the request returns depends on the run:
+
+- A parked or interrupted run comes back already `cancelled`.
+- A running run comes back as it stood when the cancellation was accepted,
+  still `running`, and settles a moment later. To confirm, open the run's
+  page (Activity links it as *Read what it did*) or fetch
+  `GET /api/workflow-runs/{id}` until its state reads `cancelled`.
+- A run that has already ended comes back as it ended, unchanged.
+
+The request returns HTTP 409 and changes nothing when a parked or
+interrupted run was woken or resumed before the cancellation could claim
+it, or when a run recorded as running has no engine to stop for as long as
+the gateway waits for one.
 
 ## Failure attribution and handover records
 
