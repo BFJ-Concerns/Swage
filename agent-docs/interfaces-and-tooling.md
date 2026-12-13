@@ -739,6 +739,18 @@ against the session's scope (`conversation_model_config`,
   refusal meets an attachment and a reply control. Choosing a model for
   the conversation clears it.
 
+`SubmitTurnRequest.model` (`POST /api/turns`, the follow stream's `submit`,
+`swage run --model`) runs that one request on another model and leaves
+`selected_model_id` as it is; a conversation with no key does not take the
+default from it. The name is resolved to its catalogue key once, at
+submission (`resolve_requested_turn_model`), and a queued request runs on
+that key. The checks above do not apply to it; the submission is refused
+instead with 422 where the name is a key switched off in Settings
+("unknown model '<name>': it is switched off in Settings. Choose an
+offered model."), an alias several entries share ("ambiguous model alias
+'<name>'; choose a catalogue key"), or names nothing ("unknown model
+'<name>'; available models: …"), and where the scope offers no model.
+
 For file configuration, register a governed secret first (below), then use
 the returned `reference` verbatim. The IDs below are placeholders:
 
@@ -1737,7 +1749,8 @@ pairs that supplied its reply or part of it, in order of first
 contribution, read from the turn's snapshot (`handlers::turns`): each
 provider attempt that succeeded or contributed output, then the models a
 runtime that owns its own calls (Codex) reported. `[]` means the record
-holds no such evidence; the field is absent while the turn runs, and where
+holds no such evidence; the field is absent while the turn runs, on a
+`queued` or `discarded` submission, which never became a turn, and where
 the snapshot could not be read.
 
 ### Follow one submission
@@ -1751,21 +1764,41 @@ views the same conversation. The client contract defines
 2. Read `ready` and keep its `turn_id`. Send one JSON text frame with
    `type: "submit"` and a `request` in the shape of `SubmitTurnRequest`.
    The submission uses the same unattended policy as `POST /api/turns`.
+   A text frame that does not parse as a submission, or a binary frame,
+   is answered with `not_accepted` and the stream closes.
 3. Read `accepted` with the thread and submission state, or `not_accepted`
    with the API error. After acceptance, `started` marks execution and
    `requeued` reports a return to the queue during admission. A submission
-   discarded before execution receives no `started` frame.
-4. Read masked `token` frames and any `incomplete` reason. The stream ends
-   with `ended` and its settled `TurnPollResponse`, or `record_lost` and
-   an audit error.
+   discarded before execution receives no `started` frame; it ends with
+   `ended` whose outcome has `state: "discarded"`.
+4. Read masked `token` frames, any `incomplete` reason, and
+   `approval_required` (`approval`: the `ApprovalSummary` that
+   `GET /api/approvals` lists) and `approval_settled` (`approval_id`,
+   `decision`, absent where nobody answered) for questions this turn
+   raised. The stream answers no question. The stream ends with `ended`
+   and its settled `TurnPollResponse`, or `record_lost` and an audit
+   error; a question still open at that point is first settled with no
+   decision.
 
-If the stream drops before its terminal frame, poll
-`GET /api/turns/{turn_id}` using the ID from `ready`. Closing the stream
-leaves any accepted submission queued or running.
+After `submit`, send nothing but WebSocket ping and pong frames: any other
+frame from the client closes the stream. The stream also closes without a
+terminal frame when the gateway shuts down or when the client falls 256
+notices behind.
+
+If the stream drops after `ready` and before its terminal frame, poll
+`GET /api/turns/{turn_id}` using the ID from `ready`. A 404 there means
+the gateway holds no submission under that ID: none was sent, or it was
+not accepted. A stream that drops before `ready` has submitted nothing and
+has no ID to poll. Closing the stream leaves any accepted submission queued
+or running.
 
 `swage run` uses this stream. A known slash command at the start of the
 prompt activates its skill. On an incomplete reply, the command keeps the
-partial reply on stdout and reports the failure on stderr.
+partial reply on stdout and reports the failure on stderr. Where the turn
+raises a question still open, the command exits non-zero with the question
+and the conversation's address to answer it in. Every ending but
+`completed` exits non-zero; a `completed` turn with `--audio-output` exits
+non-zero where the speech cannot be synthesised or written.
 
 ## Build and test commands
 

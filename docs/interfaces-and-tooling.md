@@ -114,9 +114,12 @@ waiting for someone to answer. If the provider cuts a reply short, the command
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
 
 Programmatic clients can open the same WebSocket at `/api/turns/follow`.
-Read the submission ID in `ready` before sending a `submit` frame. If the
-connection drops, poll `GET /api/turns/{turn_id}` with that ID to recover the
-outcome. Closing the connection leaves the accepted turn running or queued.
+Read the submission ID in `ready` before sending a `submit` frame, and send
+nothing after it: a further text or binary frame closes the stream. If the
+connection drops after `ready`, poll `GET /api/turns/{turn_id}` with that ID
+to recover the outcome; a 404 means the gateway never accepted the
+submission. Closing the connection leaves the accepted turn running or
+queued.
 
 The gate is one setting for the whole install, `[server] access`, set under
 **Settings → Security**:
