@@ -54,11 +54,12 @@ with the scope that relaxed it. A save that changes the scope's overrides writes
 the readings before and after, and whose summary names how each check
 moved: `relaxed`, `relaxed further`, `relaxed differently`, `partly
 restored`, `restored`, or, for the approval list, `tightened`. A save that
-changes nothing records nothing. An edit made by hand is recorded by the
-first turn that runs under it, as described under *Sandbox configuration*
-in [agents-and-permissions](agents-and-permissions.md). The general
-settings save, the security save and that per-turn comparison hold
-`AppState::config_updates` for their read-modify-write.
+changes nothing records nothing. A hand edit of the install's
+`config.toml` is recorded when the gateway next starts; a hand edit of a
+topic's or agent's file is recorded when the first turn or reply action
+builds its tools under it (`action` `read_security_settings_file`), as
+described under *Sandbox configuration* in
+[agents-and-permissions](agents-and-permissions.md).
 
 ## Requests from another site's page
 
@@ -1594,19 +1595,11 @@ independent fact. Codes serialise as `snake_case` strings via serde.
 
 ### Coverage
 
-`GatewayError` maps exhaustively to an `ErrorCode` — a new variant must
-choose one. The gateway's own `Json` extractor answers body-parsing
-rejections (malformed JSON, unsupported media type, `deny_unknown_fields`
-violations naming the rejected field) in the same `ApiErrorBody` shape.
-Handlers construct refusals through `ApiError` rather than hand-built bodies.
-
-### Client consumers
-
-- **Rust client** — `ClientError::Gateway` variant parses the body into a
-  typed error.
-- **Frontend** — `ApiError` class (`frontend/src/lib/api/error.ts`) reads
-  the `code` field. The generated TypeScript client's request helper raises
-  `ApiError` on non-ok responses.
+Every gateway error carries one `ErrorCode`. Body-parsing rejections
+(malformed JSON, unsupported media type, an unknown field, which the
+message names) come in the same `ApiErrorBody` shape, apart from the
+exceptions listed above. The Rust client (`swage-client`) parses the body
+into `ClientError::Gateway`.
 
 ## API reference
 
@@ -2388,7 +2381,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list`; `install` with `source_path`; `enable` or `disable` with `plugin`; each change takes `scope` (`topic`, `install`, or `none` for an install that enables nothing) and `topic_id`, and with no `scope` applies to the session's topic, or the install for a session in the general scope. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable` or `disable` with `plugin`. Optional on each change: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). No `scope`: the session's topic, or the install for a session in the general scope. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 

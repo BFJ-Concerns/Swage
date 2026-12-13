@@ -107,20 +107,6 @@ in its own data root (`SWAGE_HOME`, by default `~/.swage`), the desktop app
 in `gateway-pairings.json` in its profile directory, and the browser as its
 cookie. Nothing is asked again.
 
-`swage run` streams its own reply while a browser can view the conversation.
-A prompt beginning with a known skill's slash command activates that skill.
-The run is unattended, so a tool call that needs a new approval fails without
-waiting for someone to answer. If the provider cuts a reply short, the command
-keeps the partial reply on stdout and reports the incomplete turn on stderr.
-
-Programmatic clients can open the same WebSocket at `/api/turns/follow`.
-Read the submission ID in `ready` before sending a `submit` frame, and send
-nothing after it: a further text or binary frame closes the stream. If the
-connection drops after `ready`, poll `GET /api/turns/{turn_id}` with that ID
-to recover the outcome; a 404 means the gateway never accepted the
-submission. Closing the connection leaves the accepted turn running or
-queued.
-
 The gate is one setting for the whole install, `[server] access`, set under
 **Settings → Security**:
 
@@ -140,6 +126,36 @@ trusted private network, such as a LAN segment or a tailnet.
 The host machine's own firewall must also permit inbound connections on the
 chosen port — a correctly bound gateway is unreachable from the LAN if the
 firewall drops the traffic.
+
+## Run a prompt from the command line
+
+`swage run` sends one prompt to the gateway in a new conversation and
+streams the reply to stdout:
+
+```bash
+swage run "Summarise what changed in this repository this week."
+```
+
+Without a prompt argument it reads one line from stdin. `--model` names a
+configured model key for the conversation, and `--url` names a gateway
+other than the running one this machine knows of (the default is the one
+in its runtime metadata, or `http://127.0.0.1:3000`). A browser can view the
+same conversation while the command runs.
+
+A prompt beginning with a known skill's slash command activates that skill.
+The run is unattended, so a tool call that needs a new approval fails without
+waiting for someone to answer. If the provider cuts a reply short, the command
+keeps the partial reply on stdout and reports the incomplete turn on stderr.
+Any ending but a completed reply exits non-zero.
+
+Programmatic clients can follow their own submission the same way, on a
+WebSocket at `/api/turns/follow`. Read the submission ID in `ready` before
+sending a `submit` frame, and send nothing after it: a further text or
+binary frame closes the stream. If the
+connection drops after `ready`, poll `GET /api/turns/{turn_id}` with that ID
+to recover the outcome; a 404 means the gateway never accepted the
+submission. Closing the connection leaves the accepted turn running or
+queued.
 
 ## Outbound connections
 
