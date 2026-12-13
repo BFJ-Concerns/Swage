@@ -227,17 +227,7 @@ impl SandboxPolicyBuilder {
             host_network: self.host_network,
             environment: std::collections::BTreeMap::new(),
             shutdown_grace_period: self.shutdown_grace_period,
-            // The shell owns its deadline. Allow its process cleanup and reply
-            // to finish before treating silence as a broken IPC connection.
-            tool_call_timeout: self.tool_runtime.as_ref().map_or(
-                self.tool_call_timeout,
-                |settings| {
-                    self.tool_call_timeout.max(
-                        Duration::from_secs(settings.shell_timeout_secs)
-                            .saturating_add(self.shutdown_grace_period),
-                    )
-                },
-            ),
+            tool_call_timeout: self.tool_call_timeout,
             tool_runtime: self.tool_runtime,
         })
     }

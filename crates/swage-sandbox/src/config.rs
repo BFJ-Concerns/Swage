@@ -5,6 +5,48 @@ pub use swage_protocol::hosting::sandbox::{
 };
 pub use swage_protocol::sandbox::SandboxPolicy as SandboxConfig;
 
+use serde_json::Value;
+use std::time::Duration;
+use swage_core::ToolError;
+
+/// Bound an agent's override independently of the operator's default.
+pub const MAX_SHELL_TIMEOUT_SECS: u64 = 3600;
+
+/// The command and the sandbox waiting for its reply must agree on the deadline.
+pub fn shell_timeout(params: &Value, default: Duration) -> Result<Duration, ToolError> {
+    let Some(value) = params.get("timeout_secs") else {
+        return Ok(default);
+    };
+    value
+        .as_u64()
+        .filter(|seconds| (1..=MAX_SHELL_TIMEOUT_SECS).contains(seconds))
+        .map(Duration::from_secs)
+        .ok_or_else(|| ToolError::InvalidParameters {
+            name: "shell".into(),
+            message: format!(
+                "timeout_secs must be a whole number from 1 to {MAX_SHELL_TIMEOUT_SECS}"
+            ),
+        })
+}
+
+/// Leave room for group cleanup and the reply only on the exchange that
+/// runs the command. Startup and unrelated calls keep their own deadlines.
+pub(crate) fn reply_timeout(config: &SandboxConfig, name: &str, params: &Value) -> Duration {
+    if name != "shell" {
+        return config.tool_call_timeout;
+    }
+    let seconds = config.tool_runtime.as_ref().map_or_else(
+        || swage_protocol::client::settings::ToolConfig::default().shell_timeout_secs,
+        |settings| settings.shell_timeout_secs,
+    );
+    match shell_timeout(params, Duration::from_secs(seconds)) {
+        Ok(limit) => config
+            .tool_call_timeout
+            .max(limit.saturating_add(config.shutdown_grace_period)),
+        Err(_) => config.tool_call_timeout, // The child refuses invalid arguments immediately.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -52,6 +94,40 @@ mod tests {
 
         assert_eq!(config.shutdown_grace_period, Duration::from_secs(5));
         assert_eq!(config.tool_call_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn only_the_shell_exchange_waits_for_its_effective_deadline_and_cleanup() {
+        let mut config = SandboxConfig::builder()
+            .working_directory("/work")
+            .build()
+            .unwrap();
+        let params = serde_json::json!({"timeout_secs": 600});
+        let omitted = serde_json::json!({});
+        assert_eq!(
+            reply_timeout(&config, "shell", &omitted),
+            Duration::from_secs(305)
+        );
+        config.tool_runtime = Some(swage_protocol::client::settings::ToolConfig {
+            shell_timeout_secs: 75,
+            ..Default::default()
+        });
+        assert_eq!(
+            reply_timeout(&config, "shell", &omitted),
+            Duration::from_secs(80)
+        );
+        assert_eq!(
+            reply_timeout(&config, "shell", &params),
+            Duration::from_secs(605)
+        );
+        assert_eq!(
+            reply_timeout(&config, "shell", &serde_json::json!({"timeout_secs": 1})),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            reply_timeout(&config, "echo", &params),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]

@@ -220,7 +220,7 @@ impl Sandbox for FallbackSandbox {
     ) -> Result<ToolCallResult, SandboxError> {
         host::execute_tool(
             &self.transport,
-            self.config.tool_call_timeout,
+            crate::config::reply_timeout(&self.config, tool_name, &params),
             tool_name,
             params,
             stop,

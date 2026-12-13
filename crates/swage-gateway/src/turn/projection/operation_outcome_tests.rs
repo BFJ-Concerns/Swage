@@ -571,3 +571,49 @@ async fn settlement_unattended_approval_bypass_keeps_shell_outcomes() {
         "unattended execution must not ask for approval"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_timeout_reaches_the_provider_with_partial_output_and_a_recovery_hint() {
+    let (storage, turn, events, requests) = operation_outcome_turn(vec![(
+        "slow",
+        "shell",
+        serde_json::json!({
+            "command": "printf started; printf waiting >&2; sleep 2; printf finished",
+            "timeout_secs": 1
+        }),
+    )])
+    .await;
+    let definition = requests[0]
+        .tool_definitions
+        .iter()
+        .find(|tool| tool["name"] == "shell")
+        .expect("provider is offered the shell");
+    let schema = &definition["parameters"];
+    assert_eq!(schema["required"], serde_json::json!(["command"]));
+    assert_eq!(schema["properties"]["timeout_secs"]["maximum"], 3600);
+    let calls = storage.list_tool_calls_by_turn(turn).await.unwrap();
+    let result: serde_json::Value =
+        serde_json::from_str(calls[0].result.as_deref().unwrap()).unwrap();
+    assert_eq!(result["timed_out"], true, "{result}");
+    assert_eq!(result["timeout_secs"], 1);
+    assert_eq!(result["success"], false);
+    assert!(result["exit_code"].is_null());
+    assert_eq!(result["output"], "started\nstderr: waiting");
+    assert!(
+        result["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("timeout_secs")
+    );
+    assert_eq!(
+        calls[0].execution,
+        Some(swage_protocol::client::conversation::ToolExecution::failed())
+    );
+    assert!(events.iter().any(|event| matches!(event,
+        ServerEvent::ToolEnd { call_id, status, .. } if call_id == "slow" && status == "error")));
+    assert!(requests[1].messages.iter()
+        .flat_map(|message| message.tool_replay().unwrap_or_default())
+        .any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, is_error: true, .. }
+            if call_id == "slow" && content.contains("started") && content.contains("waiting")
+                && content.contains("timeout_secs") && content.contains("timed out"))));
+}

@@ -1228,15 +1228,10 @@ pub fn workspace_tools(
         file_edit::FileEditTool, file_list::FileListTool, file_read::FileReadTool,
         file_search::FileSearchTool, file_write::FileWriteTool, shell::ShellTool,
     };
-    use std::time::Duration;
 
     let max_output = config.runtime.tools.max_output_bytes;
     vec![
-        Arc::new(ShellTool {
-            timeout: Duration::from_secs(config.runtime.tools.shell_timeout_secs),
-            max_output_bytes: max_output,
-            environment: shell_environment,
-        }),
+        Arc::new(ShellTool::new(&config.runtime.tools, shell_environment)),
         Arc::new(FileReadTool {
             max_output_bytes: max_output,
         }),

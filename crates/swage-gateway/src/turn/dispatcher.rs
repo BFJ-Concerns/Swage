@@ -134,8 +134,10 @@ pub(super) async fn session_tool_surface(
     browser: Option<Arc<crate::browser::BrowserTurn>>,
 ) -> SessionToolSurface {
     let device = crate::device::resolve_device(state, session_metadata).await;
+    let active = state.active_config();
     let base_registry = Arc::new(scoped_builtin_registry(
         state.active_tool_dispatcher().registry(),
+        &active.runtime.tools,
         config,
         browser,
     ));
@@ -145,12 +147,7 @@ pub(super) async fn session_tool_surface(
         .as_ref()
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
     {
-        let permissions = build_permission_config(
-            config,
-            &state.active_config(),
-            remembered_answers,
-            &registry,
-        );
+        let permissions = build_permission_config(config, &active, remembered_answers, &registry);
         let protocol = config.default_provider_protocol();
         state
             .plugins
@@ -1477,6 +1474,7 @@ fn degraded_reason(reason: String, masked_paths: &[PathBuf]) -> String {
 /// selecting plugin tools for the recorded session.
 fn scoped_builtin_registry(
     base: &swage_tool::registry::ToolRegistry,
+    installed: &swage_config::ToolConfig,
     config: &swage_config::ResolvedConfig,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
 ) -> swage_tool::registry::ToolRegistry {
@@ -1485,6 +1483,18 @@ fn scoped_builtin_registry(
     let mut replacements: Vec<Arc<dyn swage_tool::tool::Tool>> = browser
         .map(|browser| crate::tool::browser::browser_tools(Some(browser)))
         .unwrap_or_default();
+    // The advertised deadline and the host executor follow the same
+    // session settings as the sandbox child.
+    let settings = &config.runtime.tools;
+    if settings.shell_timeout_secs != installed.shell_timeout_secs
+        || settings.max_output_bytes != installed.max_output_bytes
+    {
+        use crate::tool::shell::{ShellEnvironment, ShellTool};
+        replacements.push(Arc::new(ShellTool::new(
+            settings,
+            ShellEnvironment::Constructed,
+        )));
+    }
     if base.get("web_search").is_some() {
         replacements.push(Arc::new(WebSearchTool {
             provider_config: config.runtime.tools.search.clone(),

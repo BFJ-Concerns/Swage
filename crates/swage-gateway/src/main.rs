@@ -80,22 +80,15 @@ impl Tool for EnvReadTool {
 
 fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> Vec<Box<dyn Tool>> {
     let defaults = swage_config::ToolConfig::default();
-    let runtime = config.and_then(|config| config.tool_runtime.as_ref());
-    let shell_timeout_secs = runtime.map_or(defaults.shell_timeout_secs, |settings| {
-        settings.shell_timeout_secs
-    });
-    let max_output_bytes = runtime.map_or(defaults.max_output_bytes, |settings| {
-        settings.max_output_bytes
-    });
+    let settings = config
+        .and_then(|config| config.tool_runtime.as_ref())
+        .unwrap_or(&defaults);
+    let max_output_bytes = settings.max_output_bytes;
 
     vec![
         Box::new(EchoTool),
         Box::new(EnvReadTool),
-        Box::new(ShellTool {
-            timeout: std::time::Duration::from_secs(shell_timeout_secs),
-            max_output_bytes,
-            environment: ShellEnvironment::Inherited,
-        }),
+        Box::new(ShellTool::new(settings, ShellEnvironment::Inherited)),
         Box::new(FileReadTool { max_output_bytes }),
         Box::new(FileEditTool),
         Box::new(FileWriteTool),

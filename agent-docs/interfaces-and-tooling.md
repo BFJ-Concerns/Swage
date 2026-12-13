@@ -2425,6 +2425,22 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   `estimated_tokens`, which also counts a quarter of the length of each
   message's text, tool calls (name and arguments) and tool results.
 
+### Shell commands
+
+`shell` takes `command` and an optional `timeout_secs` (1–3,600 whole
+seconds). The latter overrides `[tools].shell_timeout_secs` (default 300)
+for one call. Python exposes `swage.shell(command, timeout_secs=None)`.
+Each call runs a fresh non-interactive `sh -c` in the working directory.
+
+`output` holds stdout followed by labelled stderr. On failure, check
+`diagnostic` and `working_directory`. A non-zero `exit_code` is a command
+failure. A signal or timeout leaves `exit_code` null and supplies `signal`
+or `timed_out` and `timeout_secs`. A timeout stops the process group,
+preserves captured output and leaves prior changes in place. Check state
+before repeating. A truncated stream has a `file_read` follow-up when
+saved, otherwise `stdout_artifact_error` or `stderr_artifact_error` says
+why it is unavailable.
+
 ### Workspace tool output
 
 Local gateway sessions store tool artefacts in managed session scratch,

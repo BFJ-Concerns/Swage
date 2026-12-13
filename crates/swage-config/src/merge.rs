@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn tool_config_absent_resolves_to_defaults() {
         let resolved = resolve(PartialConfig::default());
-        assert_eq!(resolved.runtime.tools.shell_timeout_secs, 30);
+        assert_eq!(resolved.runtime.tools.shell_timeout_secs, 300);
         assert_eq!(resolved.runtime.tools.max_output_bytes, 100_000);
         assert_eq!(resolved.runtime.tools.search, None);
     }

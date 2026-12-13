@@ -1797,6 +1797,19 @@ it has any.
 **Documentation** — `docs_read` lists or reads the gateway's hosted
 documentation (see [Hosted documentation](#hosted-documentation)).
 
+### Shell commands
+
+The agent can run a non-interactive command in a fresh `sh` shell in the
+session’s working directory. Commands have five minutes by default. Set
+`shell_timeout_secs` under `[tools]` to change the default. An agent can
+shorten or extend one command by passing `timeout_secs` in whole seconds
+from 1 to 3,600.
+
+Open a failed call to see how the command ended and what it printed.
+At the deadline Swage stops the command’s process group and keeps the
+output captured so far. Check for changes on disk before repeating the
+command. Stopping a command does not undo work it already did.
+
 ### Workspace tool output
 
 Several tools produce file artefacts as a side effect of their work. Local gateway
