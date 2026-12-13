@@ -541,14 +541,18 @@ current `deny` list. Changes saved in Settings apply to new turns.
 1. **Deny wins.** A tool name or glob pattern matching the tool returns
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
-   `"*"` wildcard, or bundle expansion. No match → `PermissionDenied(NotAllowed)`.
+   `"*"` wildcard, or bundle expansion. `"*"` never matches
+   `security_settings` (`EXPLICIT_GRANT_TOOLS`), which needs a direct or
+   bundle grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` with optional
    per-entry `timeout_secs` and `timeout_policy` overrides. An attended turn
    pauses for the operator's decision. Turns with
    `approval_prompts_enabled = false` pass tool and hook review automatically.
-   Out-of-grant location requests go to the request judge and are refused if
-   no judge is configured.
+   An out-of-grant location request in an unattended turn goes to the
+   request judge and is refused without its clear yes, or with no judge
+   configured; an attended turn asks the person unless the judge is
+   confident.
 4. **Allow.** Return `Allowed`.
 
 `require_approval` entries never grant access — they only gate tools already
@@ -560,7 +564,7 @@ The file-config default (`ToolPermissionConfig::default()`, declared in
 `swage-protocol/src/client/runtime_settings/tool_settings.rs` and
 re-exported by `swage-config/src/model.rs`) is:
 
-- `allow: ["*"]` — all tools permitted
+- `allow: ["*"]` — all tools permitted but `security_settings`
 - `deny: []`
 - `require_approval: []` — nothing asks by default; the sandbox and the
   session's preset decide what runs inside the workspace. A
@@ -1560,11 +1564,12 @@ with the scope that relaxed it. A save that changes the scope's overrides writes
 the readings before and after, and whose summary names how each check
 moved: `relaxed`, `relaxed further`, `relaxed differently`, `partly
 restored`, `restored`, or, for the approval list, `tightened`. A save that
-changes nothing records nothing. An edit made by hand is recorded by the
-first turn that runs under it, as described under *Sandbox configuration*
-in [agents-and-permissions](agents-and-permissions.md). The general
-settings save, the security save and that per-turn comparison hold
-`AppState::config_updates` for their read-modify-write.
+changes nothing records nothing. A hand edit of the install's
+`config.toml` is recorded when the gateway next starts; a hand edit of a
+topic's or agent's file is recorded when the first turn or reply action
+builds its tools under it (`action` `read_security_settings_file`), as
+described under *Sandbox configuration* in
+[agents-and-permissions](agents-and-permissions.md).
 
 ## Requests from another site's page
 
@@ -3100,19 +3105,11 @@ independent fact. Codes serialise as `snake_case` strings via serde.
 
 ### Coverage
 
-`GatewayError` maps exhaustively to an `ErrorCode` — a new variant must
-choose one. The gateway's own `Json` extractor answers body-parsing
-rejections (malformed JSON, unsupported media type, `deny_unknown_fields`
-violations naming the rejected field) in the same `ApiErrorBody` shape.
-Handlers construct refusals through `ApiError` rather than hand-built bodies.
-
-### Client consumers
-
-- **Rust client** — `ClientError::Gateway` variant parses the body into a
-  typed error.
-- **Frontend** — `ApiError` class (`frontend/src/lib/api/error.ts`) reads
-  the `code` field. The generated TypeScript client's request helper raises
-  `ApiError` on non-ok responses.
+Every gateway error carries one `ErrorCode`. Body-parsing rejections
+(malformed JSON, unsupported media type, an unknown field, which the
+message names) come in the same `ApiErrorBody` shape, apart from the
+exceptions listed above. The Rust client (`swage-client`) parses the body
+into `ClientError::Gateway`.
 
 ## API reference
 
@@ -3894,7 +3891,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list`; `install` with `source_path`; `enable` or `disable` with `plugin`; each change takes `scope` (`topic`, `install`, or `none` for an install that enables nothing) and `topic_id`, and with no `scope` applies to the session's topic, or the install for a session in the general scope. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable` or `disable` with `plugin`. Optional on each change: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). No `scope`: the session's topic, or the install for a session in the general scope. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 
@@ -4151,8 +4148,9 @@ with none, or with no topic ID, the install's answer applies.
 answer (an unknown ID is refused) and with none sets the install's. A
 session in the general scope carries the general scope's stored topic ID
 (`TopicStore::general_scope`), so an answer set under that ID governs it
-and the install's answer governs it otherwise. The topic list never shows
-that ID, and a general-scope session carries no `topic_id` on the wire.
+and the install's answer governs it otherwise. `GET /api/topics` gives
+that ID as `general.id` (`TopicListResponse.general`), apart from
+`topics`; a general-scope session carries no `topic_id` on the wire.
 
 A script plugin loads in a V8 isolate during installation. A process plugin
 initialises a broker and starts its process on each session's first call. A
@@ -4333,9 +4331,10 @@ entry. Handlers get the `plugin-provider-call` schema's
 `ProviderCallRequest` and `ProviderCallReply` (head, body parts, then
 `end`, or `unfinished` for a call that ended any other way, under one
 `call_id`; `unfinished` goes only to readers still open, from
-`WrappedCallState`'s drop through `tell_unfinished`, and not to one that
-stopped the reply, whose program has ended, or once the gateway is
-shutting down) and answer `continue`, `rewrite` or `veto`; bytes are
+`WrappedCallState`'s drop through `tell_unfinished`: a reader that vetoed
+at the head or a body part is still open and is handed it, one that
+vetoed at `end` is not, and nor is one whose program has ended, or any
+once the gateway is shutting down) and answer `continue`, `rewrite` or `veto`; bytes are
 `{ text }` or `{ base64 }`; `provider` is the configured id; a repeated
 header's values are joined with `, `. The URL carries the endpoint origin
 alone. Credential headers and sensitive values are withheld. Other
@@ -4615,13 +4614,6 @@ ends the action as `interrupted`.
 Each workflow run evaluates its script in a separate V8 isolate
 (`swage-isolate`). The gateway journals calls to the host so an interrupted
 or parked run can replay them.
-
-Primary sources are `crates/swage-isolate/src/lib.rs` (the JS sandbox),
-`crates/swage-workflow/src/engine.rs` (the workflow API shim),
-`crates/swage-workflow/src/host_calls.rs` (host bindings),
-`crates/swage-workflow/src/host.rs` (the `WorkflowHost` trait) and
-`crates/swage-gateway/src/workflow/` (journalling, parking, budget,
-handover, wake loop).
 
 ## Run lifecycle
 
@@ -4946,8 +4938,10 @@ configured route ledger.
 allowance is never added into it and is read from that route's entry in
 `per_route`.
 
-Both readings follow the fallback ledger's wind-down and no other. They
-count down to the top-level `max_total_tokens` until that ledger winds down
+`budget.remaining()` and `budgetSnapshot().remaining` follow the fallback
+ledger's wind-down and no other (`budget.spent()` only grows, and includes
+every route). They count down to the top-level `max_total_tokens` until
+that ledger winds down
 and to its closing limit from then on. The reading that begins the wind-down
 is already on the closing side: a `budgetSnapshot()` that begins one returns
 the closing allowance in `remaining` and in `closing_remaining`, with

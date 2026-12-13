@@ -8,13 +8,6 @@ Each workflow run evaluates its script in a separate V8 isolate
 (`swage-isolate`). The gateway journals calls to the host so an interrupted
 or parked run can replay them.
 
-Primary sources are `crates/swage-isolate/src/lib.rs` (the JS sandbox),
-`crates/swage-workflow/src/engine.rs` (the workflow API shim),
-`crates/swage-workflow/src/host_calls.rs` (host bindings),
-`crates/swage-workflow/src/host.rs` (the `WorkflowHost` trait) and
-`crates/swage-gateway/src/workflow/` (journalling, parking, budget,
-handover, wake loop).
-
 ## Run lifecycle
 
 States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
@@ -338,8 +331,10 @@ configured route ledger.
 allowance is never added into it and is read from that route's entry in
 `per_route`.
 
-Both readings follow the fallback ledger's wind-down and no other. They
-count down to the top-level `max_total_tokens` until that ledger winds down
+`budget.remaining()` and `budgetSnapshot().remaining` follow the fallback
+ledger's wind-down and no other (`budget.spent()` only grows, and includes
+every route). They count down to the top-level `max_total_tokens` until
+that ledger winds down
 and to its closing limit from then on. The reading that begins the wind-down
 is already on the closing side: a `budgetSnapshot()` that begins one returns
 the closing allowance in `remaining` and in `closing_remaining`, with
