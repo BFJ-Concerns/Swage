@@ -1224,23 +1224,41 @@ pub fn workspace_tools(
     config: &swage_config::ResolvedConfig,
     shell_environment: crate::tool::shell::ShellEnvironment,
 ) -> Vec<Arc<dyn crate::tool::Tool>> {
-    use crate::tool::{
-        file_edit::FileEditTool, file_list::FileListTool, file_read::FileReadTool,
-        file_search::FileSearchTool, file_write::FileWriteTool, shell::ShellTool,
-    };
+    use crate::tool::{file_edit::FileEditTool, file_write::FileWriteTool, shell::ShellTool};
 
-    let max_output = config.runtime.tools.max_output_bytes;
-    vec![
+    let mut tools: Vec<Arc<dyn crate::tool::Tool>> = vec![
         Arc::new(ShellTool::new(&config.runtime.tools, shell_environment)),
-        Arc::new(FileReadTool {
-            max_output_bytes: max_output,
-        }),
         Arc::new(FileEditTool),
         Arc::new(FileWriteTool),
-        Arc::new(FileSearchTool {
-            max_output_bytes: max_output,
+    ];
+    tools.extend(file_readers(config.runtime.tools.max_output_bytes));
+    tools
+}
+
+pub(crate) fn file_readers(max_output_bytes: usize) -> Vec<Arc<dyn crate::tool::Tool>> {
+    use crate::tool::{
+        file_list::FileListTool, file_read::FileReadTool, file_search::FileSearchTool,
+    };
+    vec![
+        Arc::new(FileReadTool { max_output_bytes }),
+        Arc::new(FileSearchTool { max_output_bytes }),
+        Arc::new(FileListTool { max_output_bytes }),
+    ]
+}
+
+pub(crate) fn gateway_readers(max_output_bytes: usize) -> Vec<Arc<dyn crate::tool::Tool>> {
+    use crate::tool::{
+        docs_read::DocsReadTool, material::MaterialReadTool, tool_result_read::ToolResultReadTool,
+        url_fetch::UrlFetchTool,
+    };
+    vec![
+        Arc::new(UrlFetchTool {
+            max_output_bytes,
+            ..UrlFetchTool::default()
         }),
-        Arc::new(FileListTool),
+        Arc::new(ToolResultReadTool { max_output_bytes }),
+        Arc::new(DocsReadTool { max_output_bytes }),
+        Arc::new(MaterialReadTool { max_output_bytes }),
     ]
 }
 
@@ -1259,36 +1277,25 @@ pub(crate) fn build_tool_dispatcher_with_browser(
 ) -> crate::tool::ToolDispatcher {
     use crate::tool::{
         Tool, agent_definition::AgentDefinitionTool, browser::browser_tools,
-        docs_read::DocsReadTool, hold::WorkflowHoldTool, knowledge::KnowledgeCiteTool,
+        hold::WorkflowHoldTool, knowledge::KnowledgeCiteTool,
         knowledge::KnowledgeCurateOrientationTool, knowledge::KnowledgeCurateTool,
         knowledge::KnowledgeOrientTool, knowledge::KnowledgeRecordTool,
-        knowledge::KnowledgeSearchTool, material::MaterialReadTool, memory::MemoryReadTool,
-        memory::MemoryWriteTool, run_event::RunEventPostTool, schedule::ScheduleTool,
-        schedule::WakeMeLaterTool, session_variable::SessionVariableTool,
-        surface::SurfaceLibraryTool, surface::SurfaceReadTool, surface::SurfaceWriteTool,
-        task_definition::TaskDefinitionTool, tool_result_read::ToolResultReadTool,
-        url_fetch::UrlFetchTool, web_search::WebSearchTool,
+        knowledge::KnowledgeSearchTool, memory::MemoryReadTool, memory::MemoryWriteTool,
+        run_event::RunEventPostTool, schedule::ScheduleTool, schedule::WakeMeLaterTool,
+        session_variable::SessionVariableTool, surface::SurfaceLibraryTool,
+        surface::SurfaceReadTool, surface::SurfaceWriteTool, task_definition::TaskDefinitionTool,
+        web_search::WebSearchTool,
     };
 
     let max_output = config.runtime.tools.max_output_bytes;
 
     let mut base_tools: Vec<Arc<dyn Tool>> =
         workspace_tools(config, crate::tool::shell::ShellEnvironment::Constructed);
+    base_tools.extend(gateway_readers(max_output));
     base_tools.extend::<Vec<Arc<dyn Tool>>>(vec![
         Arc::new(WebSearchTool {
+            max_output_bytes: max_output,
             provider_config: config.runtime.tools.search.clone(),
-        }),
-        Arc::new(UrlFetchTool {
-            max_output_bytes: max_output,
-            ..UrlFetchTool::default()
-        }),
-        Arc::new(ToolResultReadTool {
-            max_output_bytes: max_output,
-        }),
-        // The platform's own documentation, read from the gateway's
-        // compiled-in set; host-only, it touches no workspace.
-        Arc::new(DocsReadTool {
-            max_output_bytes: max_output,
         }),
         Arc::new(swage_tool::delegate::DelegateTool),
         Arc::new(SurfaceReadTool),
@@ -1331,9 +1338,6 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(KnowledgeCiteTool),
         Arc::new(KnowledgeOrientTool),
         Arc::new(KnowledgeCurateOrientationTool),
-        Arc::new(MaterialReadTool {
-            max_output_bytes: max_output,
-        }),
     ]);
 
     let base_tools = if include_browser {

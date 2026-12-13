@@ -22,7 +22,7 @@ use crate::rate_limit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use crate::registry::ToolRegistry;
 use crate::session_policy::TurnCallPolicy;
 use crate::tool::Tool;
-use crate::validation::validate_action_tool_schema;
+use crate::validation::ValidatorCache;
 
 type ToolAdvertisementFilter = dyn Fn(&dyn Tool) -> bool + Send + Sync;
 
@@ -159,11 +159,12 @@ impl ToolExecutionStrategy for DefaultExecutionStrategy {
 ///    execution (`crate::admission`), then the tool runs; wall-clock time is
 ///    measured by the framework (not the tool itself).
 /// 6. **Leak detection** — the raw output is serialised to JSON, scanned,
-///    and parsed back. If scanning breaks the JSON structure, the scanned
+///    and parsed back if changed. If scanning breaks the JSON structure, the scanned
 ///    text is wrapped as a string value so output is never silently lost.
 /// 7. **ToolOutput assembly** — duration is always set; `raw` is populated
 ///    only when `debug_mode` is enabled.
 pub struct ToolDispatcher {
+    validators: ValidatorCache,
     registry: Arc<ToolRegistry>,
     permissions: PermissionConfig,
     rate_limiter: Arc<RateLimiter>,
@@ -284,6 +285,7 @@ impl ToolDispatcher {
             rate_config,
             leak_detector,
             debug_mode,
+            validators: ValidatorCache::default(),
             execution_strategy: None,
             call_hook: None,
             advertisement_filter: None,
@@ -315,6 +317,7 @@ impl ToolDispatcher {
             rate_config: RateLimitConfig::default(),
             leak_detector: Arc::new(LeakDetector::default()),
             debug_mode: false,
+            validators: ValidatorCache::default(),
             execution_strategy: None,
             call_hook: None,
             advertisement_filter: None,
@@ -659,7 +662,8 @@ impl ToolDispatcher {
 
         // Step 4: Schema validation — invalid params never reach execute().
         let schema = tool.parameters();
-        validate_action_tool_schema(tool_name, &schema, &params, tool.approval_action_argument())?;
+        self.validators
+            .validate(tool_name, &schema, &params, tool.approval_action_argument())?;
         tool.validate_call(&params)?;
 
         // The call has passed every gate. Its admission is handed what goes
@@ -686,15 +690,18 @@ impl ToolDispatcher {
         let execution = tool.execution_outcome(&raw_output);
         let duration = start.elapsed();
 
-        // Step 6: Leak detection — serialise, scan, parse back.
-        let raw_str = serde_json::to_string(&raw_output).unwrap_or_default();
+        // Step 6: Scan every result. Reuse the original JSON when the
+        // scanner left it intact, especially for large file results.
+        let raw_str = serde_json::to_string(&raw_output).expect("JSON value serialises");
         let scanned_str = self.leak_detector.scan(&raw_str);
-        let result: Value = serde_json::from_str(&scanned_str).unwrap_or({
-            // Redaction altered the JSON structure (rare but possible if a
-            // credential spans a structural token). Preserve as a string
-            // rather than silently returning empty output.
-            Value::String(scanned_str)
-        });
+        let (result, raw) = if scanned_str == raw_str {
+            let raw = self.debug_mode.then(|| raw_output.clone());
+            (raw_output, raw)
+        } else {
+            // Redaction can span a structural token. Preserve the scanned text in that case.
+            let result = serde_json::from_str(&scanned_str).unwrap_or(Value::String(scanned_str));
+            (result, self.debug_mode.then_some(raw_output))
+        };
 
         // Step 7: Assemble ToolOutput.
         let output = ToolOutput {
@@ -703,11 +710,7 @@ impl ToolDispatcher {
             cost: None,
             duration,
             // Raw output preserved only in debug mode for post-hoc inspection.
-            raw: if self.debug_mode {
-                Some(raw_output)
-            } else {
-                None
-            },
+            raw,
         };
         Ok(self.after_run(tool_name, output, ctx).await)
     }

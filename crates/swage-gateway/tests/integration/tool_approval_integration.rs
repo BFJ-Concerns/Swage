@@ -1477,7 +1477,9 @@ fn native_file_tools() -> Vec<Arc<dyn swage_tool::tool::Tool>> {
             max_output_bytes: 65536,
         }),
         Arc::new(swage_gateway::tool::file_write::FileWriteTool),
-        Arc::new(swage_gateway::tool::file_list::FileListTool),
+        Arc::new(swage_gateway::tool::file_list::FileListTool {
+            max_output_bytes: 100_000,
+        }),
         Arc::new(swage_gateway::tool::file_search::FileSearchTool {
             max_output_bytes: 65536,
         }),

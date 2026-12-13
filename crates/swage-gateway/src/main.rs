@@ -93,7 +93,7 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
         Box::new(FileEditTool),
         Box::new(FileWriteTool),
         Box::new(FileSearchTool { max_output_bytes }),
-        Box::new(FileListTool),
+        Box::new(FileListTool { max_output_bytes }),
     ]
 }
 

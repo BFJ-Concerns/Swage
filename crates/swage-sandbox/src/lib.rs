@@ -79,7 +79,8 @@ pub fn governed_command(
 pub use bubblewrap::BubblewrapSandbox;
 pub use bubblewrap::{build_bwrap_command_for, find_bwrap, policy_command, probe_host};
 pub use config::{
-    MAX_SHELL_TIMEOUT_SECS, SandboxConfig, SandboxConfigError, SubstitutedFile, shell_timeout,
+    DISCOVERY_TIMEOUT, MAX_SHELL_TIMEOUT_SECS, MAX_TOOL_TIMEOUT_SECS, SandboxConfig,
+    SandboxConfigError, SubstitutedFile, shell_timeout, tool_timeout,
 };
 pub use egress::{
     EgressConnection, EgressPolicy, EgressRecorder, EgressRequest, EgressSetup, EgressVerdict,

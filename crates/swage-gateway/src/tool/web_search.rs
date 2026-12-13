@@ -4,6 +4,7 @@
 //! type and endpoint come from the resolved config's
 //! `[tools.search]` section. Returns structured results as plain text.
 
+use super::call_limits;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,8 +30,12 @@ struct SearchResult {
 /// tool's execute path.
 #[async_trait]
 trait SearchProvider: Send + Sync {
-    async fn search(&self, query: &str, max_results: usize)
-    -> Result<Vec<SearchResult>, ToolError>;
+    async fn search(
+        &self,
+        query: &str,
+        max_results: usize,
+        page: u64,
+    ) -> Result<Vec<SearchResult>, ToolError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -40,6 +45,7 @@ trait SearchProvider: Send + Sync {
 struct SearxNgProvider {
     base_url: String,
     client: reqwest::Client,
+    timeout: std::time::Duration,
 }
 
 /// Wire format returned by the SearxNG JSON API.
@@ -53,7 +59,7 @@ struct SearxNgResult {
     title: String,
     url: String,
     #[serde(default)]
-    content: String,
+    content: Option<String>,
 }
 
 #[async_trait]
@@ -62,13 +68,19 @@ impl SearchProvider for SearxNgProvider {
         &self,
         query: &str,
         max_results: usize,
+        page: u64,
     ) -> Result<Vec<SearchResult>, ToolError> {
         let url = format!("{}/search", self.base_url.trim_end_matches('/'));
 
         let response = self
             .client
             .get(&url)
-            .query(&[("q", query), ("format", "json"), ("pageno", "1")])
+            .query(&[
+                ("q", query),
+                ("format", "json"),
+                ("pageno", page.to_string().as_str()),
+            ])
+            .timeout(self.timeout)
             .send()
             .await
             .map_err(|e| search_failure(format!("Failed to reach search provider: {e}")))?;
@@ -81,10 +93,9 @@ impl SearchProvider for SearxNgProvider {
             .after_execution());
         }
 
-        let data: SearxNgResponse = response
-            .json()
-            .await
-            .map_err(|e| search_failure(format!("Failed to parse search response: {e}")))?;
+        let data: SearxNgResponse = response.json().await.map_err(|e| {
+            search_failure(format!("Failed to parse search response: {e}")).after_execution()
+        })?;
 
         let results = data
             .results
@@ -93,7 +104,7 @@ impl SearchProvider for SearxNgProvider {
             .map(|r| SearchResult {
                 title: r.title,
                 url: r.url,
-                snippet: r.content,
+                snippet: r.content.unwrap_or_default(),
             })
             .collect();
 
@@ -113,6 +124,7 @@ fn search_failure(message: String) -> ToolError {
 }
 
 pub struct WebSearchTool {
+    pub max_output_bytes: usize,
     /// None means web search is not configured — the tool returns an error.
     pub provider_config: Option<SearchProviderConfig>,
 }
@@ -138,30 +150,60 @@ impl Tool for WebSearchTool {
          address and a short excerpt. The results come from the search service the operator \
          has configured, and where none is configured the call fails saying so. An excerpt \
          is the search service's own and seldom the whole of what a page says; `url_fetch` \
-         reads a result's page. A search that finds nothing is a result that says so, not a \
-         failure."
+         reads a result's page. Request a later page with `page`. For a cut page, `follow_up` \
+         repeats the request to read the next part."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
+                "max_output_bytes": call_limits::page_schema(),
+                "timeout_secs": call_limits::timeout_schema(Some(call_limits::WEB_TIMEOUT)),
                 "query": {
                     "type": "string",
                     "description": "What to search for, worded as for a search engine."
                 },
+                "offset_bytes":{"type":"integer","minimum":0,"description":"Continue a cut results page using next_offset_bytes. The same query and page are requested again."},
+                "page": {
+                    "type": "integer", "minimum":1,
+                    "description": "Search service results page, starting at 1. Omit for the first page."
+                },
                 "max_results": {
+                    "minimum":1,
                     "type": "integer",
-                    "description": "The most results to return. Ten when omitted.",
+                    "description": "The most results from this page. Defaults to ten.",
                     "default": 10
                 }
             },
-            "required": ["query"]
+            "required": ["query"], "additionalProperties":false
         })
     }
 
     fn requires_device_execution(&self) -> bool {
         true
+    }
+
+    fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
+        call_limits::page_size(params, self.name(), self.max_output_bytes)?;
+        call_limits::timeout(params, self.name(), call_limits::WEB_TIMEOUT)?;
+        super::output_window::optional_offset_bytes(params, self.name())?;
+        let invalid = |message: String| ToolError::InvalidParameters {
+            name: self.name().into(),
+            message,
+        };
+        if params["query"].as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err(invalid("Provide a non-empty query".into()));
+        }
+        for key in ["max_results", "page"] {
+            if params
+                .get(key)
+                .is_some_and(|v| v.as_u64().is_none_or(|n| n == 0))
+            {
+                return Err(invalid(format!("{key} must be a positive integer")));
+            }
+        }
+        Ok(())
     }
 
     async fn execute(&self, params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -175,20 +217,16 @@ impl Tool for WebSearchTool {
             .before_execution()
         })?;
 
-        let query = params["query"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidParameters {
-                name: self.name().to_owned(),
-                message: "Missing required argument: query".to_owned(),
-            })?
-            .to_string();
-
+        self.validate_call(&params)?;
+        let query = params["query"].as_str().expect("validated query");
         let max_results = params["max_results"].as_u64().unwrap_or(10) as usize;
+        let page = params["page"].as_u64().unwrap_or(1);
 
         // Build a provider from config. Only SearxNG is supported for now.
         let provider: Box<dyn SearchProvider> = match config.provider_type {
             SearchBackend::SearxNg => Box::new(SearxNgProvider {
                 base_url: config.base_url.clone(),
+                timeout: call_limits::timeout(&params, self.name(), call_limits::WEB_TIMEOUT)?,
                 client: swage_provider::http::build_client_for(
                     &config.base_url,
                     reqwest::Client::builder,
@@ -200,20 +238,19 @@ impl Tool for WebSearchTool {
             }),
         };
 
-        let results = provider.search(&query, max_results).await?;
+        let results = provider.search(query, max_results, page).await?;
 
-        if results.is_empty() {
-            return Ok(json!({"output": format!("No results found for: {query}")}));
+        let empty = format!("No results on page {page} for: {query}");
+        let mut window = super::output_window::OutputWindow::new(
+            super::output_window::optional_offset_bytes(&params, self.name())?,
+            call_limits::page_size(&params, self.name(), self.max_output_bytes)?,
+        );
+        for result in results {
+            window.entry(&format!("## {}\n{}\n", result.title, result.url));
+            window.push(&result.snippet);
+            window.push("\n");
         }
-
-        // Format results as structured plain text.
-        let content = results
-            .iter()
-            .map(|r| format!("## {}\n{}\n{}\n", r.title, r.url, r.snippet))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        Ok(json!({"output": content}))
+        window.result(self.name(), params, empty)
     }
 }
 
@@ -228,12 +265,14 @@ mod tests {
 
     fn unconfigured_tool() -> WebSearchTool {
         WebSearchTool {
+            max_output_bytes: 100_000,
             provider_config: None,
         }
     }
 
     fn configured_tool() -> WebSearchTool {
         WebSearchTool {
+            max_output_bytes: 100_000,
             provider_config: Some(SearchProviderConfig {
                 provider_type: SearchBackend::SearxNg,
                 base_url: "http://localhost:8080".to_string(),
@@ -253,11 +292,14 @@ mod tests {
         };
         let requests = Arc::new(AtomicUsize::new(0));
         let seen = requests.clone();
-        let app = axum::Router::new().route("/search", axum::routing::get(move || {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+        let app = axum::Router::new().route("/search", axum::routing::get(move |Query(args): Query<HashMap<String, String>>| {
             let seen = seen.clone();
             async move {
+                assert_eq!(args["pageno"], "2");
                 seen.fetch_add(1, Ordering::SeqCst);
-                axum::Json(json!({"results": [{"title": "Backend result", "url": "https://result.invalid", "content": "Search response"}]}))
+                axum::Json(json!({"results": [{"title": "Backend result", "url": "https://result.invalid", "content": null}]}))
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -274,12 +316,27 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 0);
 
         let tool = WebSearchTool {
+            max_output_bytes: 100_000,
             provider_config: Some(SearchProviderConfig {
                 provider_type: SearchBackend::SearxNg,
                 base_url,
             }),
         };
-        let result = tool.execute(json!({"query": "test"}), &ctx()).await;
+        let result = tool
+            .execute(json!({"query": "test","page":2}), &ctx())
+            .await;
+        let first = tool
+            .execute(
+                json!({"query":"test","page":2,"max_output_bytes":9}),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        let args = first["follow_up"]["arguments"].clone();
+        assert_eq!(args["page"], 2);
+        let second = tool.execute(args, &ctx()).await.unwrap();
+        assert_eq!(first["output"], "## Backen");
+        assert_eq!(second["output"], "d result\n");
         server.abort();
         assert!(
             result.unwrap()["output"]
@@ -287,7 +344,7 @@ mod tests {
                 .unwrap()
                 .contains("Backend result")
         );
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -317,6 +374,13 @@ mod tests {
     async fn tool_metadata() {
         let tool = configured_tool();
         assert_eq!(tool.name(), "web_search");
+        for args in [
+            json!({"query":" "}),
+            json!({"query":"x","page":0}),
+            json!({"query":"x","max_results":-1}),
+        ] {
+            assert!(tool.validate_call(&args).is_err());
+        }
         assert!(tool.description().contains("web"));
         let params = tool.parameters();
         assert!(params["properties"]["query"].is_object());
@@ -353,6 +417,7 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tool = WebSearchTool {
+            max_output_bytes: 100_000,
             provider_config: Some(SearchProviderConfig {
                 provider_type: SearchBackend::SearxNg,
                 base_url: format!("http://{}", listener.local_addr().unwrap()),
@@ -376,6 +441,7 @@ mod tests {
     #[tokio::test]
     async fn gracefully_fails_when_provider_unreachable() {
         let tool = WebSearchTool {
+            max_output_bytes: 100_000,
             provider_config: Some(SearchProviderConfig {
                 provider_type: SearchBackend::SearxNg,
                 base_url: "http://127.0.0.1:19999".to_string(),

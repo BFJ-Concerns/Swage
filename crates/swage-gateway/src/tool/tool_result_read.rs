@@ -10,7 +10,7 @@ use swage_core::{ToolError, parse_tool_result_reference};
 use swage_tool::context::ToolContext;
 
 use crate::tool::Tool;
-use crate::tool::workspace::continuable_output_value;
+use crate::tool::output_window::text_page;
 
 pub(crate) const TOOL_RESULT_READ_TOOL: &str = "tool_result_read";
 
@@ -33,7 +33,8 @@ impl Tool for ToolResultReadTool {
          shortened. A result longer than its preview appears in history as its opening \
          characters with a `full_result_ref`; pass that as `reference` to get the result as \
          the tool returned it, with the tool's name, the call's status and the result's size \
-         in bytes. A result too long for one reply comes back in parts: each part gives the \
+         in bytes. Use `max_output_bytes` to request a smaller part. A long result comes \
+         back in parts. Each part gives the \
          `offset_bytes` it starts at, and its `follow_up` is the call that reads the next part, \
          until the last part has none. Only this conversation's results can be read: a \
          reference that is malformed is refused, one from another conversation or naming no \
@@ -45,6 +46,7 @@ impl Tool for ToolResultReadTool {
         json!({
             "type": "object",
             "properties": {
+                "max_output_bytes": super::call_limits::page_schema(),
                 "reference": {
                     "type": "string",
                     "description": "The `full_result_ref` shown with the shortened result, copied exactly. It has the form tool_call:<turn>:<call>:result, and every segment is needed."
@@ -76,19 +78,6 @@ impl Tool for ToolResultReadTool {
                 }
                 .before_execution()
             })?;
-        let offset_bytes = match params.get("offset_bytes") {
-            None | Some(Value::Null) => 0,
-            Some(value) => value
-                .as_u64()
-                .and_then(|offset| usize::try_from(offset).ok())
-                .ok_or_else(|| {
-                    ToolError::InvalidParameters {
-                        name: self.name().to_owned(),
-                        message: "offset_bytes must be a non-negative integer".to_owned(),
-                    }
-                    .before_execution()
-                })?,
-        };
         let call = stored_tool_call_in_current_thread(ctx, self.name(), reference).await?;
         let mut result = call
             .result
@@ -120,25 +109,16 @@ impl Tool for ToolResultReadTool {
         swage_core::secret_masking::mask_record_text(&mut result, &secret_values);
         let result = result.as_str();
 
-        let mut follow_up_arguments = serde_json::Map::new();
-        follow_up_arguments.insert("reference".to_string(), json!(reference));
-        let mut value = continuable_output_value(
+        let mut value = text_page(
             result,
             self.max_output_bytes,
-            offset_bytes,
             self.name(),
-            follow_up_arguments,
-        )
-        .map_err(|message| {
-            ToolError::InvalidParameters {
-                name: self.name().to_owned(),
-                message,
-            }
-            .after_execution()
-        })?;
+            &params,
+            json!({"reference":reference}),
+        )?;
         let object = value
             .as_object_mut()
-            .expect("continuable_output_value always returns an object");
+            .expect("text_page always returns an object");
         // A delivered result read back is the same material its replay
         // framed, so the part read carries the session's frame, whole.
         if replays_as_delivered_material(&call)

@@ -1495,8 +1495,13 @@ fn scoped_builtin_registry(
             ShellEnvironment::Constructed,
         )));
     }
+    if settings.max_output_bytes != installed.max_output_bytes {
+        replacements.extend(crate::startup::file_readers(settings.max_output_bytes));
+        replacements.extend(crate::startup::gateway_readers(settings.max_output_bytes));
+    }
     if base.get("web_search").is_some() {
         replacements.push(Arc::new(WebSearchTool {
+            max_output_bytes: settings.max_output_bytes,
             provider_config: config.runtime.tools.search.clone(),
         }));
     }
@@ -1871,7 +1876,10 @@ impl DispatcherEnvironment {
                 Some(hook) => nested_dispatcher.with_call_hook(hook),
                 None => nested_dispatcher,
             };
+            let tools = &self.plugin_completion_config.runtime.tools;
             crate::tool_executor::PythonExecution {
+                timeout: std::time::Duration::from_secs(tools.python_execute.timeout_secs),
+                max_output_bytes: tools.max_output_bytes,
                 boundary: self.python_boundary.clone(),
                 egress: self.python_egress.clone(),
                 dispatcher: Arc::new(nested_dispatcher),
@@ -2332,7 +2340,7 @@ mod tests {
         std::fs::create_dir_all(&topic_path).unwrap();
         std::fs::write(
             topic_path.join("config.toml"),
-            format!("[tools]\ndeny = []\n[tools.search]\nbase_url = \"{endpoint}/topic\"\n[tools.python_execute]\nenabled = false\n"),
+            format!("[tools]\nmax_output_bytes = 24\ndeny = []\n[tools.search]\nbase_url = \"{endpoint}/topic\"\n[tools.python_execute]\nenabled = false\n"),
         )
         .unwrap();
         let effective = super::super::load_session_config(&state, &scope, "gateway").unwrap();
@@ -2359,7 +2367,29 @@ mod tests {
         )
         .await
         .unwrap();
-        let ctx = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
+        let mut ctx = swage_tool::context::MockToolContext::new("gateway", session_id.to_string());
+        ctx.working_directory = root.path().to_owned();
+        std::fs::write(
+            root.path().join("long-filename-for-a-topic.txt"),
+            "match ".repeat(20),
+        )
+        .unwrap();
+        for (name, args) in [
+            ("file_list", json!({"path":"."})),
+            (
+                "file_search",
+                json!({"pattern":"match","path":"long-filename-for-a-topic.txt"}),
+            ),
+            ("file_read", json!({"path":"long-filename-for-a-topic.txt"})),
+        ] {
+            let page = build
+                .dispatcher
+                .dispatch(name, args, &ctx, "gateway")
+                .await
+                .unwrap()
+                .result;
+            assert_eq!(page["next_offset_bytes"], 24, "{name} {page}");
+        }
         let result = build
             .dispatcher
             .dispatch("web_search", json!({"query": "scope"}), &ctx, "gateway")

@@ -126,8 +126,9 @@ impl Tool for FileEditTool {
             require_workspace_write_access(ctx, &change.resolved_path, self.name()).await?;
             let bytes = match read_file_content(&change.resolved_path)
                 .await
-                .map_err(|error| read_error(self.name(), &change.requested_path, error))?
-            {
+                .map_err(|error| {
+                    read_error(self.name(), &change.requested_path, error).after_execution()
+                })? {
                 FileContent::Text(bytes) => bytes,
                 FileContent::Binary { len } => {
                     return Err(ToolError::ExecutionFailed {
@@ -137,22 +138,42 @@ impl Tool for FileEditTool {
                             binary_size_description(len),
                             change.requested_path
                         ),
-                    });
+                    }
+                    .after_execution());
                 }
             };
-            let original = String::from_utf8(bytes).map_err(|_| ToolError::ExecutionFailed {
-                name: self.name().to_string(),
-                message: format!("File is not valid UTF-8: {}", change.requested_path),
+            let original = String::from_utf8(bytes).map_err(|_| {
+                ToolError::ExecutionFailed {
+                    name: self.name().to_string(),
+                    message: format!("File is not valid UTF-8: {}", change.requested_path),
+                }
+                .after_execution()
             })?;
 
-            let mut content = original.clone();
+            let original_byte_count = original.len();
+            let mut content = original;
             let mut replacements = 0usize;
-            for edit in &change.edits {
-                let applied = apply_edit(&content, edit, self.name())?;
+            for (index, edit) in change.edits.iter().enumerate() {
+                let applied =
+                    apply_edit(&content, edit, self.name()).map_err(|error| match error {
+                        ToolError::ExecutionFailed { name, message } => {
+                            ToolError::ExecutionFailed {
+                                name,
+                                message: format!(
+                                    "{} (edit {}): {message} No files were changed.",
+                                    change.requested_path,
+                                    index + 1
+                                ),
+                            }
+                            .after_execution()
+                        }
+                        other => other,
+                    })?;
                 replacements += applied.replacements;
                 content = applied.content;
             }
 
+            let new_byte_count = content.len();
             prepared.push(PreparedFileEdit {
                 requested_path: change.requested_path.clone(),
                 root: change.root.clone(),
@@ -160,14 +181,17 @@ impl Tool for FileEditTool {
                 content,
                 edit_count: change.edits.len(),
                 replacement_count: replacements,
-                original_byte_count: original.len(),
+                original_byte_count,
+                new_byte_count,
             });
         }
 
         // Every file is opened and checked before any is changed; then all
         // are written together, which a Stop does not cut short.
         let mut writes = Vec::with_capacity(prepared.len());
-        for file in &prepared {
+        #[cfg(unix)]
+        let mut targets = HashSet::new();
+        for file in &mut prepared {
             let failed = |error| write_error(self.name(), &file.requested_path, error);
             let (root, path) = (file.root.clone(), file.resolved_path.clone());
             let opened = tokio::task::spawn_blocking(move || {
@@ -177,14 +201,25 @@ impl Tool for FileEditTool {
             .unwrap_or_else(|error| Err(std::io::Error::other(error)))
             .map_err(failed)?;
             #[cfg(unix)]
-            super::workspace::require_open_file_not_placement(
-                ctx,
-                &opened.metadata().map_err(failed)?,
-            )
-            .map_err(failed)?;
+            {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = opened.metadata().map_err(failed)?;
+                super::workspace::require_open_file_not_placement(ctx, &metadata)
+                    .map_err(failed)?;
+                if !targets.insert((metadata.dev(), metadata.ino())) {
+                    return Err(invalid(
+                        self.name(),
+                        format!(
+                            "{} names a file already in this call. Combine its edits under one path. No files were changed.",
+                            file.requested_path
+                        ),
+                    )
+                    .after_execution());
+                }
+            }
             writes.push(WholeWrite {
                 file: opened,
-                contents: file.content.as_bytes().to_vec(),
+                contents: std::mem::take(&mut file.content).into_bytes(),
                 replace: true,
             });
         }
@@ -200,7 +235,7 @@ impl Tool for FileEditTool {
                     "edits": file.edit_count,
                     "replacements": file.replacement_count,
                     "old_bytes": file.original_byte_count,
-                    "new_bytes": file.content.len(),
+                    "new_bytes": file.new_byte_count,
                 })
             })
             .collect::<Vec<_>>();
@@ -256,6 +291,7 @@ struct PreparedFileEdit {
     edit_count: usize,
     replacement_count: usize,
     original_byte_count: usize,
+    new_byte_count: usize,
 }
 
 struct AppliedEdit {
@@ -744,6 +780,28 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_names_for_the_same_file_cannot_overwrite_each_others_edits() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a"), "old").unwrap();
+        std::fs::hard_link(dir.path().join("a"), dir.path().join("b")).unwrap();
+        let changes = ["a", "b"].map(|path| {
+            json!({
+                "path": path, "edits": [{"type": "replace","old_text": "old","new_text": path}]
+            })
+        });
+        let err = tool()
+            .execute(json!({"changes":changes}), &ctx(&dir))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Combine its edits"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a")).unwrap(),
+            "old"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn replaces_unique_text() {
         let dir = TempDir::new().unwrap();
@@ -1046,6 +1104,12 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("did not match"), "got: {err}");
+        assert!(err.to_string().contains("b.txt (edit 1)"));
+        assert!(err.to_string().contains("No files were changed"));
+        assert_eq!(
+            err.execution(),
+            swage_protocol::client::conversation::ToolExecution::failed()
+        );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "old a"

@@ -328,7 +328,9 @@ pub(crate) async fn make_state_offering_memory_read(
             Arc::new(crate::tool::file_read::FileReadTool {
                 max_output_bytes: 64 * 1024,
             }),
-            Arc::new(crate::tool::file_list::FileListTool),
+            Arc::new(crate::tool::file_list::FileListTool {
+                max_output_bytes: 100_000,
+            }),
             Arc::new(crate::tool::file_write::FileWriteTool),
             Arc::new(crate::tool::file_edit::FileEditTool),
         ]),

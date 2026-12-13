@@ -1,0 +1,166 @@
+//! UTF-8 byte windows for streamed tool output and continuation calls.
+use serde_json::{Value, json};
+use swage_core::ToolError;
+
+pub(super) fn optional_offset_bytes(params: &Value, tool_name: &str) -> Result<usize, ToolError> {
+    match params.get("offset_bytes") {
+        Some(Value::Number(number)) => {
+            let offset = number
+                .as_u64()
+                .ok_or_else(|| ToolError::InvalidParameters {
+                    name: tool_name.to_owned(),
+                    message: "offset_bytes must be a non-negative integer".to_owned(),
+                })?;
+            usize::try_from(offset).map_err(|_| ToolError::InvalidParameters {
+                name: tool_name.to_owned(),
+                message: "offset_bytes is too large for this platform".to_owned(),
+            })
+        }
+        Some(Value::Null) | None => Ok(0),
+        Some(_) => Err(ToolError::InvalidParameters {
+            name: tool_name.to_owned(),
+            message: "offset_bytes must be a non-negative integer".to_owned(),
+        }),
+    }
+}
+
+/// A bounded slice of the result stream, with counts independent of retention.
+pub(super) struct OutputWindow {
+    pub(super) output: String,
+    pub(super) total_bytes: usize,
+    pub(super) matches: usize,
+    pub(super) offset: usize,
+    pub(super) limit: usize,
+    pub(super) boundary: bool,
+}
+
+impl OutputWindow {
+    pub(super) fn new(offset: usize, limit: usize) -> Self {
+        Self {
+            output: String::new(),
+            total_bytes: 0,
+            matches: 0,
+            offset,
+            limit,
+            boundary: offset == 0,
+        }
+    }
+
+    /// A line retains only its own slice; earlier results never need copying.
+    pub(super) fn commit_line(&mut self, line: &Self) {
+        self.output.push_str(&line.output);
+        self.total_bytes = line.total_bytes;
+        self.boundary = line.boundary;
+        self.matches += 1;
+    }
+
+    pub(super) fn push(&mut self, text: &str) {
+        let before = self.total_bytes;
+        self.total_bytes += text.len();
+        let start = self.offset.saturating_sub(before);
+        if before <= self.offset && text.is_char_boundary(start) {
+            self.boundary = true;
+        }
+        let end = self
+            .offset
+            .saturating_add(self.limit)
+            .saturating_sub(before);
+        if start >= text.len() || end <= start || !self.boundary {
+            return;
+        }
+        let mut end = text.floor_char_boundary(end);
+        if end == start && before + start == self.offset {
+            end = text.ceil_char_boundary(start + 1);
+        }
+        self.output.push_str(&text[start..end]);
+    }
+
+    pub(super) fn entry(&mut self, text: &str) {
+        if self.matches > 0 {
+            self.push("\n");
+        }
+        self.push(text);
+        self.matches += 1;
+    }
+
+    pub(super) fn result(
+        self,
+        tool: &str,
+        mut args: Value,
+        empty: String,
+    ) -> Result<Value, ToolError> {
+        if self.limit == 0 {
+            return Err(ToolError::InvalidParameters {
+                name: tool.into(),
+                message: "max_output_bytes must be positive".into(),
+            });
+        }
+        if !self.boundary || self.offset > self.total_bytes {
+            return Err(ToolError::InvalidParameters {
+                name: tool.into(),
+                message: "offset_bytes must be a valid UTF-8 byte boundary within the result"
+                    .into(),
+            }
+            .after_execution());
+        }
+        if self.total_bytes == 0 {
+            return Ok(json!({"output":empty}));
+        }
+        let next = self.offset + self.output.len();
+        let mut result = json!({"output": self.output});
+        if self.offset > 0 || next < self.total_bytes {
+            result["offset_bytes"] = json!(self.offset);
+            result["total_bytes"] = json!(self.total_bytes);
+        }
+        if next < self.total_bytes {
+            args.as_object_mut()
+                .expect("tool arguments")
+                .remove("justification");
+            args["offset_bytes"] = json!(next);
+            result["truncated"] = json!(true);
+            result["next_offset_bytes"] = json!(next);
+            result["follow_up"] = json!({"tool": tool, "arguments": args});
+        }
+        Ok(result)
+    }
+}
+
+/// Page an already decoded text with the same boundaries as streamed output.
+/// Only the identifying arguments and the page request travel to the next call.
+pub(super) fn text_page(
+    content: &str,
+    limit: usize,
+    tool: &str,
+    params: &Value,
+    mut arguments: Value,
+) -> Result<Value, ToolError> {
+    let offset = optional_offset_bytes(params, tool)?;
+    let size = super::call_limits::page_size(params, tool, limit)?;
+    if let Some(requested) = params.get("max_output_bytes") {
+        arguments["max_output_bytes"] = requested.clone();
+    }
+    let mut window = OutputWindow::new(offset, size);
+    window.push(content);
+    window.result(tool, arguments, String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_pages_preserve_a_small_request_and_always_advance() {
+        let page = text_page(
+            "😀x",
+            10,
+            "docs_read",
+            &json!({"max_output_bytes":1}),
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(page["output"], "😀");
+        assert_eq!(page["next_offset_bytes"], 4);
+        assert_eq!(page["follow_up"]["arguments"]["max_output_bytes"], 1);
+        assert!(text_page("abcdef", 0, "docs_read", &json!({}), json!({})).is_err());
+    }
+}

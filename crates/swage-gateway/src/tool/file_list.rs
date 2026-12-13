@@ -3,6 +3,7 @@
 //! Returns entries sorted with directories first, then files, each
 //! alphabetically. Validates the target path stays within the workspace root.
 
+use super::call_limits;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
@@ -16,7 +17,15 @@ use crate::tool::workspace::{location_approval_error, resolve_context_path};
 // Implementation
 // ---------------------------------------------------------------------------
 
-pub struct FileListTool;
+use super::{
+    file_discovery::{GLOB_DESCRIPTION, SearchControl, file_glob, run_search, walk_files},
+    output_window::{OutputWindow, optional_offset_bytes},
+    workspace::closed_places,
+};
+
+pub struct FileListTool {
+    pub max_output_bytes: usize,
+}
 
 #[async_trait]
 impl Tool for FileListTool {
@@ -35,27 +44,30 @@ impl Tool for FileListTool {
     }
 
     fn description(&self) -> &str {
-        "List what one directory holds, an entry to a line: its subdirectories first, then \
-         its files, each with its size in bytes, and its symbolic links, each group in name \
-         order. Only that directory is listed, not what lies below it; `file_search` finds \
-         text across a whole tree. A path that does not exist, or is not a directory, fails \
-         saying which. Listing changes nothing."
+        "List one directory, with subdirectories first, file sizes in bytes and links labelled. \
+         With `glob`, return matching file paths recursively, skipping hidden, dependency and \
+         build directories as `file_search` does. Use `file_search` to match contents. \
+         A cut listing gives a `follow_up` call for the next part."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
+                "max_output_bytes": call_limits::page_schema(),
+                "timeout_secs": call_limits::timeout_schema(Some(call_limits::DISCOVERY_TIMEOUT)),
                 "justification": {
                     "type": "string",
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
                 },
+                "glob": {"type":"string", "description": GLOB_DESCRIPTION},
+                "offset_bytes": {"type":"integer", "minimum":0, "description":"Use the previous listing’s next_offset_bytes with the same path and glob. Omit to start at the beginning."},
                 "path": {
                     "type": "string",
-                    "description": "The directory to list: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach. `.` is the working directory itself."
+                    "description": "The directory to list: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach. Defaults to the working directory."
                 }
             },
-            "required": ["path"]
+            "additionalProperties": false
         })
     }
 
@@ -63,97 +75,110 @@ impl Tool for FileListTool {
         true
     }
 
+    fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
+        call_limits::page_size(params, self.name(), self.max_output_bytes)?;
+        call_limits::timeout(params, self.name(), call_limits::DISCOVERY_TIMEOUT)?;
+        file_glob(params, self.name())?;
+        optional_offset_bytes(params, self.name())?;
+        Ok(())
+    }
+
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-        let path_str = params["path"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidParameters {
-                name: self.name().to_owned(),
-                message: "Missing required argument: path".to_owned(),
-            })?
-            .to_string();
-
-        let resolved = resolve_context_path(ctx, &path_str).map_err(|_| {
-            location_approval_error(self.name(), ctx, &path_str, LocationAccess::Read, true)
+        let path = params["path"].as_str().unwrap_or(".");
+        let glob = file_glob(&params, self.name())?;
+        let offset = optional_offset_bytes(&params, self.name())?;
+        let resolved = resolve_context_path(ctx, path).map_err(|_| {
+            location_approval_error(self.name(), ctx, path, LocationAccess::Read, true)
         })?;
-
-        // Verify the resolved path is a directory.
-        match tokio::fs::metadata(&resolved.path).await {
-            Ok(meta) if !meta.is_dir() => {
-                return Err(ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: format!("Not a directory: {path_str}"),
-                });
-            }
-            Err(e) => {
-                let message = match e.kind() {
-                    std::io::ErrorKind::NotFound => {
-                        format!("Directory not found: {path_str}")
-                    }
-                    std::io::ErrorKind::PermissionDenied => {
-                        format!("Permission denied: {path_str}")
-                    }
-                    _ => format!("Failed to access {path_str}: {e}"),
-                };
-                return Err(ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message,
-                });
-            }
-            Ok(_) => {} // is a directory — continue
-        }
-
-        // Read directory entries.
-        let mut read_dir =
-            tokio::fs::read_dir(&resolved.path)
-                .await
-                .map_err(|e| ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: format!("Permission denied: {path_str}: {e}"),
-                })?;
-
-        let mut dirs: Vec<String> = Vec::new();
-        let mut files: Vec<String> = Vec::new();
-
-        while let Ok(Some(entry)) = read_dir.next_entry().await {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let file_type = match entry.file_type().await {
-                Ok(ft) => ft,
-                Err(_) => continue,
-            };
-
-            if file_type.is_dir() {
-                dirs.push(format!("dir/  {name}"));
-            } else if file_type.is_symlink() {
-                // Show symlinks with a size of zero — resolving them would add
-                // complexity and risk escaping the workspace check.
-                files.push(format!("link  {name}"));
-            } else {
-                // For regular files, include the byte size.
-                let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
-                files.push(format!("file  {name}  ({size} bytes)"));
-            }
-        }
-
-        // Directories first, then files — each group sorted alphabetically.
-        dirs.sort();
-        files.sort();
-
-        let mut lines = dirs;
-        lines.extend(files);
-
-        let content = if lines.is_empty() {
-            format!("(empty directory: {path_str})")
+        let working_directory = ctx.working_directory().to_owned();
+        let closed = closed_places(ctx, &resolved.root);
+        let empty = if glob.is_some() {
+            format!("No matching files under {path}")
         } else {
-            lines.join("\n")
+            format!("(empty directory: {path})")
         };
-
-        Ok(json!({"output": content}))
+        let mut window = OutputWindow::new(
+            offset,
+            call_limits::page_size(&params, self.name(), self.max_output_bytes)?,
+        );
+        let timeout = call_limits::timeout(&params, self.name(), call_limits::DISCOVERY_TIMEOUT)?;
+        let requested = path.to_owned();
+        let window = run_search(timeout, move |control| {
+            if let Some(glob) = glob {
+                walk_files(
+                    &resolved.path,
+                    &resolved.root,
+                    &closed,
+                    Some(&glob),
+                    &control,
+                    |path, _| {
+                        window.entry(
+                            &path
+                                .strip_prefix(&working_directory)
+                                .unwrap_or(path)
+                                .to_string_lossy(),
+                        );
+                        Ok(())
+                    },
+                )?;
+            } else {
+                list_directory(&resolved.path, &requested, &control, &mut window)?;
+            }
+            Ok(window)
+        })
+        .await
+        .map_err(|message| {
+            ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message,
+            }
+            .after_execution()
+        })?;
+        window.result(self.name(), params, empty)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+fn list_directory(
+    path: &std::path::Path,
+    requested: &str,
+    control: &SearchControl,
+    window: &mut OutputWindow,
+) -> Result<(), String> {
+    let failed = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("Directory not found: {requested}"),
+        std::io::ErrorKind::NotADirectory => format!("Not a directory: {requested}"),
+        _ => format!("Cannot list {requested}: {e}"),
+    };
+    let mut lines = Vec::new();
+    for entry in std::fs::read_dir(path).map_err(failed)? {
+        control.check()?;
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Cannot inspect {}: {error}",
+                    entry.path().display()
+                ));
+            }
+        };
+        lines.push(if metadata.is_dir() {
+            format!("dir/  {name}")
+        } else if metadata.is_symlink() {
+            format!("link  {name}")
+        } else {
+            format!("file  {name}  ({} bytes)", metadata.len())
+        });
+    }
+    lines.sort_unstable();
+    for line in lines {
+        window.entry(&line);
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -163,7 +188,9 @@ mod tests {
 
     fn tool(dir: &TempDir) -> FileListTool {
         let _ = dir;
-        FileListTool
+        FileListTool {
+            max_output_bytes: 100_000,
+        }
     }
 
     fn ctx(dir: &TempDir) -> MockToolContext {

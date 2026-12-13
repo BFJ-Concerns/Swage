@@ -13,7 +13,7 @@ use swage_storage::{AttachmentScopeKind, MaterialStatus};
 use swage_tool::context::ToolContext;
 use uuid::Uuid;
 
-use super::workspace::continuable_output_value;
+use super::output_window::text_page;
 use crate::state::AppState;
 use crate::tool::Tool;
 
@@ -60,6 +60,7 @@ impl Tool for MaterialReadTool {
         json!({
             "type": "object",
             "properties": {
+                "max_output_bytes": super::call_limits::page_schema(),
                 "id": {
                     "type": "string",
                     "description": "The material's id, as listed under Reference material."
@@ -98,13 +99,6 @@ impl Tool for MaterialReadTool {
             .ok_or_else(|| invalid("'id' is required"))?
             .parse::<Uuid>()
             .map_err(|_| invalid("'id' must be a material id from the Reference material list"))?;
-        let offset = match params.get("offset_bytes") {
-            None | Some(Value::Null) => 0,
-            Some(value) => value
-                .as_u64()
-                .and_then(|offset| usize::try_from(offset).ok())
-                .ok_or_else(|| invalid("'offset_bytes' must be a non-negative integer"))?,
-        };
         let session_id = ctx
             .session_id()
             .parse::<Uuid>()
@@ -130,21 +124,13 @@ impl Tool for MaterialReadTool {
                     "no active material {id} is attached to this session or its topic"
                 ))
             })?;
-        let text = &material.content_text;
-        if offset > text.len() || !text.is_char_boundary(offset) {
-            return Err(invalid(
-                "'offset_bytes' must be a `next_offset_bytes` from an earlier read of this material",
-            ));
-        }
-        let arguments = serde_json::Map::from_iter([("id".to_owned(), json!(material.id))]);
-        let mut result = continuable_output_value(
-            text,
+        let mut result = text_page(
+            &material.content_text,
             self.max_output_bytes,
-            offset,
-            MATERIAL_READ_TOOL,
-            arguments,
-        )
-        .map_err(failed)?;
+            self.name(),
+            &params,
+            json!({"id":material.id}),
+        )?;
         result["id"] = json!(material.id);
         result["title"] = json!(material.title);
         result["mime_type"] = json!(material.mime_type);

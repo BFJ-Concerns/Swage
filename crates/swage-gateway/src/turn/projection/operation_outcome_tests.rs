@@ -102,6 +102,12 @@ async fn operation_outcome_turn_with_config(
                 environment: crate::tool::shell::ShellEnvironment::Inherited,
             }) as Arc<dyn crate::tool::Tool>,
             Arc::new(crate::tool::workflow_run::WorkflowRunTool),
+            Arc::new(crate::tool::file_search::FileSearchTool {
+                max_output_bytes: 4096,
+            }),
+            Arc::new(crate::tool::file_list::FileListTool {
+                max_output_bytes: 4096,
+            }),
             Arc::new(crate::tool::file_read::FileReadTool {
                 max_output_bytes: 4096,
             }),
@@ -616,4 +622,67 @@ async fn shell_timeout_reaches_the_provider_with_partial_output_and_a_recovery_h
         .any(|part| matches!(part, ToolReplayPart::ToolResult { call_id, content, is_error: true, .. }
             if call_id == "slow" && content.contains("started") && content.contains("waiting")
                 && content.contains("timeout_secs") && content.contains("timed out"))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_pages_and_continuations_reach_the_provider_before_replay_compaction() {
+    use serde_json::json;
+    let (storage, turn, _, requests) = operation_outcome_turn(vec![
+        (
+            "prepare",
+            "shell",
+            json!({"command":"mkdir notes && printf '%3000smarker\\nsecond marker\\n' ' ' > notes/example.txt"}),
+        ),
+        ("names", "file_list", json!({"glob":"notes/*.txt","max_output_bytes":5})),
+        (
+            "hits",
+            "file_search",
+            json!({"pattern":"marker","glob":"notes/*.txt","max_output_bytes":3030,"timeout_secs":90}),
+        ),
+        (
+            "read",
+            "file_read",
+            json!({"path":"notes/example.txt","start_line":2,"line_count":1}),
+        ),
+    ])
+    .await;
+    let calls = storage.list_tool_calls_by_turn(turn).await.unwrap();
+    for (id, tool, field) in [
+        ("names", "file_list", "glob"),
+        ("hits", "file_search", "files_only"),
+        ("read", "file_read", "line_count"),
+    ] {
+        let definition = requests[0]
+            .tool_definitions
+            .iter()
+            .find(|def| def["name"] == tool)
+            .unwrap();
+        assert!(definition["parameters"]["properties"][field].is_object());
+        let record = calls.iter().find(|call| call.call_id == id).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(record.result.as_deref().unwrap()).unwrap();
+        if id == "read" {
+            assert_eq!(value["output"], "second marker\n");
+        } else {
+            let expected = if id == "hits" { 3030 } else { 5 };
+            assert_eq!(value["next_offset_bytes"], expected, "{value}");
+            assert_eq!(value["follow_up"]["arguments"]["glob"], "notes/*.txt");
+            assert_eq!(
+                value["follow_up"]["arguments"]["max_output_bytes"],
+                expected
+            );
+        }
+        let stored = record.result.as_deref().unwrap();
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .flat_map(|message| message.tool_replay().unwrap_or_default())
+                .any(|part| matches!(part,
+                    ToolReplayPart::ToolResult { call_id, content, is_error: false, .. }
+                        if call_id == id && content.contains(stored)
+                )),
+            "missing result for {id}"
+        );
+    }
 }
