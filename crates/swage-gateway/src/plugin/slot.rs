@@ -38,7 +38,7 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 use super::completion::{self, CompletionCaller, SUMMARY_CAPTURE};
-use super::invocation::InvocationLifetime;
+use super::invocation::{InvocationLifetime, TurnStop};
 
 /// A slot's host that keeps each completion it answers, for the step to
 /// record as its own calls.
@@ -290,7 +290,7 @@ struct TurnScope {
     turn_id: Option<Uuid>,
     config: Arc<swage_config::ResolvedConfig>,
     graph_revision: u32,
-    stop: Option<tokio_util::sync::CancellationToken>,
+    stop: Option<TurnStop>,
 }
 
 #[derive(Clone)]
@@ -314,7 +314,13 @@ pub(crate) struct ServingTurn {
     pub topic_id: Uuid,
     pub graph_revision: u32,
     pub config: Arc<swage_config::ResolvedConfig>,
-    pub stop: Option<tokio_util::sync::CancellationToken>,
+    pub stop: Option<TurnStop>,
+}
+
+impl ServingTurn {
+    pub(crate) fn cancellation(&self) -> Option<&tokio_util::sync::CancellationToken> {
+        self.stop.as_ref().map(|stop| &stop.execution)
+    }
 }
 
 /// What a hook decided about an event.
@@ -825,7 +831,8 @@ impl PluginSlot {
                 let stop = self
                     .turn_scope
                     .as_ref()
-                    .and_then(|scope| scope.stop.as_ref());
+                    .and_then(|scope| scope.stop.as_ref())
+                    .map(|stop| &stop.execution);
                 // A hook on a turn already stopped is not run, so it is not
                 // admitted either.
                 if stop.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
@@ -1426,7 +1433,7 @@ pub(crate) struct HookTurn<'a> {
     pub config: &'a swage_config::ResolvedConfig,
     pub turn_id: Option<Uuid>,
     pub provider: &'a Arc<dyn LlmProvider>,
-    pub stop: Option<&'a tokio_util::sync::CancellationToken>,
+    pub stop: Option<&'a TurnStop>,
 }
 
 /// The graph's hooks at this point, in attachment order.

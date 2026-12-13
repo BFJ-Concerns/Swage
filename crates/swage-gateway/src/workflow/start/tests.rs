@@ -1021,7 +1021,7 @@ async fn stopping_the_turn_cancels_a_workflow_step_s_run() {
             turn_id: uuid::Uuid::new_v4(),
             graph_revision: 1,
             provider: &provider,
-            stop: Some(&stop),
+            stop: Some(&crate::plugin::invocation::TurnStop::current(&stop)),
             failures: None,
         },
     );
