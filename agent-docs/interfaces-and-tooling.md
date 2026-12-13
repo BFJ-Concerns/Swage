@@ -1478,39 +1478,72 @@ write can leave a gap.
 `swage gateway status` reports the running gateway's state: PID, discovery
 address, uptime, and health. When no runtime metadata file exists and no
 running gateway can be recovered at the recovery address, it prints
-"Gateway is not running" and exits successfully (exit 0). When stale
-metadata points to a dead PID, it removes the stale file and exits with
-an error (non-zero).
+"Gateway is not running" and exits successfully (exit 0). When the metadata
+names a PID that is no longer running, it prints "Gateway is not running
+(stale runtime metadata)", leaves the file in place and exits non-zero
+(`ClientError::GatewayNotRunning`). The next successful start publishes
+fresh metadata.
 
 ### Start recovery
 
-`swage gateway start` checks for an existing gateway before spawning. If
-runtime metadata names a PID that has terminated (even if the parent
-process has not yet reaped it), it cleans up the stale metadata file and
-proceeds with a fresh start. If no metadata file exists, it probes the
-address from explicit `--host` and `--port`, then lifecycle defaults from
-`service.json`, then `127.0.0.1:3000`. Status uses the saved lifecycle
-defaults or the built-in address. Recovery does not read `config.toml` for
-the probe. A successful probe writes recovery metadata and reports the
-existing gateway.
+`swage gateway start` (`cli/start.rs`) first takes the data-root hold
+(`DataRootHold::acquire`). Where the hold is `HoldRefused::Taken` and a launch
+record names the holder, it fails with `GatewayAlreadyRunning`, naming the
+root and that PID. It then looks for a serving gateway
+(`recovery::find_running`): runtime metadata counts only where its PID is a
+gateway process that owns the listener and published that metadata file;
+otherwise it probes the address from `--host` and `--port`, then the root's
+`service.json` lifecycle defaults, then `127.0.0.1:3000`. It never reads
+`config.toml` for the probe. A serving gateway found either way fails the
+start with `GatewayAlreadyRunning`. Stale metadata is ignored, not removed.
+
+A detached start waits up to 5 seconds for the launch to serve, reading the
+gateway's launch record (`launch::LaunchRecord`), kept outside the root
+under `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, or
+`~/.local/state/swage-launches`. Time in `Phase::Carrying` (rebuilding a
+release's store) does not count against the wait; `Phase::Failed` ends it
+with the launch's reason. Before `Launch::commit`, a failure (configuration,
+bind) leaves the store as it was (`Boundary::Before`); after it, the
+migrated store stays (`Boundary::After`). A store carried forward prints
+"The store was carried forward from the schema introduced in release
+<release>." on stderr.
 
 ### Data root anchoring
 
-`data_root_lock.rs` holds the data root as an open directory, not a path.
-`DataRootLock::acquire` canonicalises the path once, opens the directory
-without following a link and locks it; `path()` is the resolved path and
-`names_held_directory()` says whether it still names the held directory.
-The gateway process adopts the descriptor `pass_to` hands it
-(`inherited_or_acquire`) and refuses `HoldRefused::Moved` where its own
-path names another directory. A standalone `swage gateway restart` takes
-`DataRootLock::running` before the stop and passes the `RunningRoot` to
-`start::run_with_environment`, which holds that directory;
-`HoldRefused::NotHeld` refuses the restart where nothing holds the
-directory the path names, which includes a gateway of 0.0.2 or earlier. A
-service restart cannot pass a descriptor and starts on the path. A file
-that must be the operator's own is opened with
-`DataRootLock::open_entry`, beneath the descriptor, and checked on the
-descriptor it returns.
+`data_root_hold.rs` holds the data root as an open directory, not a path.
+`DataRootHold::reserve` canonicalises the path once, opens the directory and
+reserves the next hold; `acquire` reserves and holds. The account's lock is
+on `gateway.lock` (`LOCK_FILE`) beneath the root, which only the running
+account can open; the hold also takes the directory's own lock when it is
+free, so a 0.0.3 gateway, which locks only the directory, is kept out, and a
+directory lock held by this account's process refuses the hold.
+`holds_directory_lock()` is false where another account has that lock. The
+gateway process adopts the descriptor `pass_to` hands it
+(`DataRootHold::take_inherited`) and refuses `HoldRefused::Moved` where its
+own path names another directory. `path()` is the resolved path and
+`names_held_directory()` says whether it still names the held directory. A
+file that must be the operator's own is opened with `open_entry`, beneath
+the descriptor.
+
+A standalone `swage gateway restart` (`cli/restart.rs`) reserves the next
+hold on the running gateway's own data root before stopping it, and refuses
+(`GatewayRestartRefused`), leaving the gateway running, where:
+
+- the running gateway's data root and runtime directory cannot be recovered
+  from its process;
+- that PID is not among `Reserved::holders()` for the reserved directory,
+  unless it holds no lock, has runtime metadata and has the store's
+  database open (a gateway of 0.0.2 or earlier);
+- `startup::check_data_root_store` does not recognise the store.
+
+It then stops the gateway, takes the hold as it is released
+(`hold_once_released`) and starts on that directory with the old gateway's
+explicit bind. Where no gateway is found, restart refuses if the root is in
+use and otherwise starts. A restart through a systemd service
+(`supervisor::gateway_service`) refuses `--host`, `--port`, `--foreground`
+and `--log-file`, then restarts the unit; it first checks the data root
+the unit selects for its next start and leaves the service running where it
+cannot establish that root or recognise its store.
 
 ## Wire error contract
 

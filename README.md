@@ -190,14 +190,17 @@ The CLI finds the running gateway through a metadata file: under
 the same environment you started with. When
 the gateway is the main process of a systemd service, `gateway restart`
 restarts that service and waits for the new process to answer its health
-endpoint. Where it can read the service's data root, it first checks that
-this build opens the store there, and leaves the service running if not;
-and it waits longer while the restarted gateway carries its store forward.
+endpoint. It first checks that it can establish the data root the service
+will start on and that this build opens the store there, and leaves the
+service running if not; it refuses `--host`, `--port`, `--foreground` and
+`--log-file`, which belong in the service's own configuration. It waits
+longer while the restarted gateway carries its store forward.
 
 When the store was made by an earlier release this build carries forward
 from and needs rebuilding (see [Where things live](#where-things-live)),
 `gateway start` says on its error output that it is carrying the store
-forward, rebuilds it, says when it has, and only then starts the gateway.
+forward, rebuilds it, says when it has, and only then reports the gateway
+started.
 
 `swage generate-completion bash` (or `zsh`/`fish`) prints a shell
 completion script.
@@ -284,11 +287,12 @@ order. The data root contains:
   agent overlays, memory and knowledge base.
 - `scratch/` — working directories for sessions without a workspace.
 - `swage.db` — the SQLite store: conversations, turns, the audit trail, the
-  knowledge base and workflow runs. A store made by a release this build
-  upgrades from, as `CHANGELOG.md` lists them, opens with all its data,
-  converted to this build's form where it needs to be. A conversion that
-  fails or is cut off leaves the store as it was, so the next start tries
-  again. Any other store is refused and left untouched, and the refusal
+  knowledge base and workflow runs. A store already in this build's form
+  opens as it is, whichever build made it. A store made by a release this
+  build upgrades from, as `CHANGELOG.md` lists them, opens with all its
+  data, converted to this build's form where it needs to be. A conversion
+  that fails or is cut off leaves the store as it was, so the next start
+  tries again. Any other store is refused and left untouched, and the refusal
   says which release the store comes from, as far as this build knows, and
   what to do. One gateway, or one start, holds a data root at a time.
 
