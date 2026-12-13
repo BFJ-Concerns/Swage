@@ -15,6 +15,7 @@
 
 use std::fs::File;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
 use super::account_lock::Range;
@@ -28,7 +29,10 @@ use super::opened_root::same_file;
 /// Fails where the processes cannot be listed at all. A process that ends
 /// while it is read is skipped.
 pub(super) fn of(directory: &File, account: Option<&File>) -> io::Result<Vec<u32>> {
+    let device = lock_device(directory)?;
     let directory = directory.metadata()?;
+    let locks = std::fs::read_to_string("/proc/locks")?;
+    let mut candidates: Vec<_> = directory_lock_owners(&locks, device, directory.ino()).collect();
     let account = account.map(File::metadata).transpose()?;
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let this_account = unsafe { libc::geteuid() };
@@ -52,14 +56,19 @@ pub(super) fn of(directory: &File, account: Option<&File>) -> io::Result<Vec<u32
         {
             continue;
         }
-        if holds(pid, &directory, account.as_ref()) {
-            holders.push(pid);
+        if let Some(held) = holds(pid, &directory, account.as_ref()) {
+            // A readable descriptor distinguishes equal inode numbers in
+            // different Btrfs subvolumes. The lock table cannot.
+            candidates.retain(|owner| *owner != pid);
+            if held {
+                holders.push(pid);
+            }
         }
     }
     // A process can make its descriptors private even from its own account.
     // FLOCK reports the owning PID in the kernel lock table. OFD locks do
     // not, and still require their open descriptors to identify the holder.
-    for pid in directory_lock_owners(&std::fs::read_to_string("/proc/locks")?, &directory) {
+    for pid in candidates {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"));
         if status.as_deref().ok().and_then(|status| {
             status.lines().find_map(|line| {
@@ -79,14 +88,44 @@ pub(super) fn of(directory: &File, account: Option<&File>) -> io::Result<Vec<u32
     Ok(holders)
 }
 
+/// Linux reports the superblock device in /proc/locks and mountinfo.
+/// On Btrfs, stat reports the subvolume device instead. Follow the open
+/// descriptor's mount ID so a rename cannot redirect the lookup.
+fn lock_device(directory: &File) -> io::Result<libc::dev_t> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))?;
+    let mounts = std::fs::read("/proc/self/mountinfo")?;
+    // Mount paths can contain arbitrary bytes. Only the numeric fields matter.
+    mount_device(&info, &String::from_utf8_lossy(&mounts)).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cannot identify the data root's mount",
+        )
+    })
+}
+
+/// The first three mountinfo fields are mount ID, parent ID and decimal device.
+fn mount_device(info: &str, mounts: &str) -> Option<libc::dev_t> {
+    let id = info
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))?
+        .trim();
+    mounts.lines().find_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next()? != id {
+            return None;
+        }
+        let (major, minor) = fields.nth(1)?.split_once(':')?;
+        Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+    })
+}
+
 /// The kernel prints the device major and minor in hexadecimal and the
 /// inode in decimal. A blocked request starts with an arrow after its ID.
-fn directory_lock_owners<'a>(
-    locks: &'a str,
-    directory: &std::fs::Metadata,
-) -> impl Iterator<Item = u32> + 'a {
-    let dev = directory.dev();
-    let inode = directory.ino();
+fn directory_lock_owners(
+    locks: &str,
+    dev: libc::dev_t,
+    inode: u64,
+) -> impl Iterator<Item = u32> + '_ {
     locks.lines().filter_map(move |line| {
         let mut fields = line.split_ascii_whitespace().skip(1);
         if fields.next()? != "FLOCK" {
@@ -101,28 +140,38 @@ fn directory_lock_owners<'a>(
     })
 }
 
-/// Whether the process `pid` has the directory's lock, or the hold on the
-/// lock file, through one of its open files.
-fn holds(pid: u32, directory: &std::fs::Metadata, account: Option<&std::fs::Metadata>) -> bool {
-    let Ok(open_files) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    open_files.flatten().any(|open_file| {
-        // Read through the entry to the file it has open.
-        let Ok(file) = std::fs::metadata(open_file.path()) else {
-            return false;
+/// Whether the process has either lock through an open file. Private
+/// descriptors leave this unknown. Files closed during the scan are skipped.
+fn holds(
+    pid: u32,
+    directory: &std::fs::Metadata,
+    account: Option<&std::fs::Metadata>,
+) -> Option<bool> {
+    let open_files = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let mut readable = true;
+    for open_file in open_files.flatten() {
+        let file = match std::fs::metadata(open_file.path()) {
+            Ok(file) => file,
+            Err(error) => {
+                readable &= error.kind() != io::ErrorKind::PermissionDenied;
+                continue;
+            }
         };
         let wanted: fn(&str) -> bool = if same_file(&file, directory) {
             is_directory_lock
         } else if account.is_some_and(|account| same_file(&file, account)) {
             is_hold
         } else {
-            return false;
+            continue;
         };
         let name = open_file.file_name();
-        std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{}", name.to_string_lossy()))
-            .is_ok_and(|shown| shown.lines().filter_map(lock_line).any(wanted))
-    })
+        match std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{}", name.to_string_lossy())) {
+            Ok(shown) if shown.lines().filter_map(lock_line).any(wanted) => return Some(true),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => readable = false,
+            _ => {}
+        }
+    }
+    readable.then_some(false)
 }
 
 /// The lock a line of a process's `fdinfo` shows, where it shows one: what
@@ -158,9 +207,30 @@ mod tests {
         directory.try_lock().unwrap();
         let locks = std::fs::read_to_string("/proc/locks").unwrap();
         assert!(
-            directory_lock_owners(&locks, &directory.metadata().unwrap())
-                .any(|owner| owner == std::process::id())
+            directory_lock_owners(
+                &locks,
+                lock_device(&directory).unwrap(),
+                directory.metadata().unwrap().ino()
+            )
+            .any(|owner| owner == std::process::id())
         );
+    }
+
+    #[test]
+    fn the_directory_mount_selects_the_device_in_the_lock_table() {
+        let info = "pos:\t0\nmnt_id:\t59\nino:\t1234\n";
+        let mounts =
+            "12 59 0:59 / /other rw - btrfs /dev/a rw\n59 42 0:52 / /data rw - btrfs /dev/b rw";
+        let device = mount_device(info, mounts).unwrap();
+        let locks = "1: FLOCK ADVISORY WRITE 41 00:3b:1234 0 EOF\n\
+                     2: FLOCK ADVISORY WRITE 42 00:34:1234 0 EOF\n\
+                     3: -> FLOCK ADVISORY WRITE 43 00:34:1234 0 EOF\n\
+                     4: FLOCK ADVISORY WRITE 44 00:34:1235 0 EOF";
+        assert_eq!(
+            directory_lock_owners(locks, device, 1234).collect::<Vec<_>>(),
+            [42]
+        );
+        assert_eq!(mount_device("mnt_id: 1", mounts), None);
     }
 
     #[test]
