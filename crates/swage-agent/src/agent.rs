@@ -3077,6 +3077,15 @@ impl Agent {
                     // Where steps after the model call hold the round's
                     // text, none of it is kept, held text included.
                     let held_text = if held.is_none() { held_by_stream.text() } else { "" };
+                    self.persist_terminal_reasoning_best_effort(
+                        execution.turn_id,
+                        round,
+                        &text,
+                        reply_events,
+                        &mut passages,
+                        event_tx,
+                    )
+                    .await;
                     let stopped = self.settle_stopped_turn(
                         execution.thread_id,
                         execution.turn_id,
@@ -3108,6 +3117,14 @@ impl Agent {
                                     )
                                     .await?;
                             }
+                            self.persist_terminal_reasoning(
+                                execution.turn_id,
+                                round,
+                                &text,
+                                reply_events,
+                                &mut passages,
+                            )
+                            .await?;
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             let reason = provider_stop_reason.as_deref().map_or_else(
                                 || "The model refused this request.".to_owned(),
@@ -3266,6 +3283,15 @@ impl Agent {
                                     )
                                     .await;
                             }
+                            let persisted_reasoning = self
+                                .persist_terminal_reasoning(
+                                    execution.turn_id,
+                                    round,
+                                    &text,
+                                    reply_events,
+                                    &mut passages,
+                                )
+                                .await;
                             let persisted = self.persist_terminal_response(
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
@@ -3287,6 +3313,12 @@ impl Agent {
                                 },
                             });
                             let _ = event_tx.send(failed);
+                            if let Err(error) = persisted_reasoning {
+                                let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                                    turn_id: execution.turn_id,
+                                    reason: format!("streamed reasoning could not be persisted: {error}"),
+                                });
+                            }
                             if let Err(error) = persisted {
                                 let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
                                     turn_id: execution.turn_id,
@@ -3307,6 +3339,14 @@ impl Agent {
                                     )
                                     .await?;
                             }
+                            self.persist_terminal_reasoning(
+                                execution.turn_id,
+                                round,
+                                &text,
+                                reply_events,
+                                &mut passages,
+                            )
+                            .await?;
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
@@ -3376,6 +3416,15 @@ impl Agent {
             let reply = tokio::select! {
                 biased;
                 () = cancel_token.cancelled() => {
+                    self.persist_terminal_reasoning_best_effort(
+                        execution.turn_id,
+                        round,
+                        &text,
+                        reply_events,
+                        &mut passages,
+                        event_tx,
+                    )
+                    .await;
                     return Err(self
                         .settle_stopped_turn(
                             execution.thread_id,
@@ -3387,6 +3436,17 @@ impl Agent {
                 }
                 reply = steps.after(round, reply, calls) => reply,
             };
+            if self.required_step_error().is_some() {
+                self.persist_terminal_reasoning_best_effort(
+                    execution.turn_id,
+                    round,
+                    &text,
+                    reply_events,
+                    &mut passages,
+                    event_tx,
+                )
+                .await;
+            }
             self.check_required_step(execution, accumulated_prefix, reply_events)
                 .await?;
             text = reply.text;
@@ -5626,6 +5686,53 @@ impl Agent {
         }
         if let Some(content) = content {
             reply_events.finish(&content, None);
+        }
+    }
+
+    /// Keep readable reasoning captured during a round that ends early so a
+    /// reload shows it alongside the partial reply. Native replay records are
+    /// omitted so an unfinished round is never replayed to a provider.
+    async fn persist_terminal_reasoning(
+        &self,
+        turn_id: Uuid,
+        round: usize,
+        text: &str,
+        reply_events: &mut ReplyEvents<'_>,
+        passages: &mut Vec<swage_storage::model::ReasoningPassage>,
+    ) -> Result<(), swage_core::StorageError> {
+        if passages.is_empty() {
+            return Ok(());
+        }
+        self.storage
+            .record_provider_round_reply(
+                turn_id,
+                round as i64,
+                text.to_owned(),
+                Some(reply_events.take_emitted()),
+                std::mem::take(passages),
+                Vec::new(),
+            )
+            .await
+    }
+
+    async fn persist_terminal_reasoning_best_effort(
+        &self,
+        turn_id: Uuid,
+        round: usize,
+        text: &str,
+        reply_events: &mut ReplyEvents<'_>,
+        passages: &mut Vec<swage_storage::model::ReasoningPassage>,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        if let Err(error) = self
+            .persist_terminal_reasoning(turn_id, round, text, reply_events, passages)
+            .await
+        {
+            tracing::error!(%turn_id, %error, "streamed reasoning could not be persisted");
+            let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                turn_id,
+                reason: format!("streamed reasoning could not be persisted: {error}"),
+            });
         }
     }
 
