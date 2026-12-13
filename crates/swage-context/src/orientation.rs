@@ -299,17 +299,14 @@ impl OrientationElement {
         blocks.push(place.trim_end().to_string());
 
         if !self.available_skills.is_empty() {
-            let mut skills = String::from(
-                "## Skills available in this session\n\
-                 Each skill below is a set of instructions for one kind of \
-                 task, listed by its name and when it applies. A skill takes \
-                 effect once it is active, which is when its instructions \
-                 appear in your context; the operator activates one by typing \
-                 a slash and its name in the conversation. When a task fits a \
-                 skill that is not active, say so and name the skill so that \
-                 the operator can activate it, and where nobody is in the \
-                 conversation to do that, go on without it.\n",
-            );
+            let mut skills = String::from("## Skills available in this session\n");
+            skills.push_str(if self.offered_tools.contains("skill_activate") {
+                "When a skill fits the task and its instructions are not already in context, \
+                 call `skill_activate` with its name. Resolve relative paths in the instructions \
+                 from the directory it returns.\n"
+            } else {
+                "The operator can load a skill by typing a slash and its name.\n"
+            });
             for skill in &self.available_skills {
                 skills.push_str(&format!("- {} — {}\n", skill.name, skill.trigger));
             }
@@ -538,6 +535,16 @@ mod tests {
 
         let text = element.content()[0].text_content();
         assert!(text.contains("release-notes — drafting release notes"));
+        assert!(!text.contains("skill_activate"));
+        let offered = OrientationElement::new(
+            bare_environment(),
+            element.available_skills,
+            BTreeSet::from(["skill_activate".into()]),
+            BTreeMap::new(),
+        );
+        let text = offered.content()[0].text_content();
+        assert!(text.contains("call `skill_activate`"));
+        assert!(!text.contains("operator can load"));
     }
 
     #[test]

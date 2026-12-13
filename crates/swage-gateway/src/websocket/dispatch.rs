@@ -6,46 +6,10 @@ use uuid::Uuid;
 use swage_agent::approval::ApprovalDecisionValue;
 use swage_core::GatewayError;
 
+use crate::skill::discover_available_for_session;
 use crate::{state::AppState, subscription::SubscriptionState, turn};
 
 use super::{ClientEvent, ServerEvent, error_codes};
-
-/// Discover skills available to a session.
-///
-/// Resolves the Swage root, looks up the session's topic slug and agent id,
-/// builds the config hierarchy, and delegates to [`crate::skill::SkillManager`].
-/// Infrastructure failures are returned to the caller so slash-command and
-/// explicit activation flows can surface the real problem instead of treating
-/// the outage as an empty skill catalogue.
-pub(crate) async fn discover_available_for_session(
-    state: &AppState,
-    session_id: Uuid,
-) -> Result<Vec<swage_config::skill::SkillDefinition>, String> {
-    // Fetch session to get topic_id and agent_id.
-    let session = match state.storage.get_session(session_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return Err(format!(
-                "skill discovery failed: session {session_id} was not found"
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "skill discovery failed while loading session {session_id}: {e}"
-            ));
-        }
-    };
-
-    let root = skill_root_for_session(session_id).unwrap_or_else(|| state.config_root.clone());
-    crate::skill::discover_available_for_topic(
-        state,
-        session.topic_id,
-        Some(&session.agent_id),
-        &root,
-    )
-    .await
-    .map_err(|error| format!("skill discovery failed for session {session_id}: {error}"))
-}
 
 /// Resolve and activate a skill named at the head of a submitted message.
 pub(crate) async fn activate_message_skill(
@@ -95,20 +59,6 @@ pub(crate) async fn activate_message_skill(
         }
     })?;
     Ok(Some((result, skill_name, remaining_text)))
-}
-
-#[cfg(test)]
-fn skill_root_for_session(session_id: Uuid) -> Option<std::path::PathBuf> {
-    crate::skill::TEST_SKILL_ROOTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&session_id)
-        .cloned()
-}
-
-#[cfg(not(test))]
-fn skill_root_for_session(_session_id: Uuid) -> Option<std::path::PathBuf> {
-    None
 }
 
 /// Parse and dispatch a raw text frame from the client.

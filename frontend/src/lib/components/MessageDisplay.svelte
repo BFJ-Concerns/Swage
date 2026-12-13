@@ -746,7 +746,7 @@
           {@const opened = openableByRun(drawn)}
           {#each drawn as part, index (index)}
             {#if part.type === "tool_calls"}
-              <ToolCallGroup entries={part.entries} awaitsRecord={message.id === undefined} />
+              <ToolCallGroup entries={part.entries} turnId={message.turn_id} awaitsRecord={message.id === undefined} />
               {@render openable(opened.get(index))}
             {:else}
               <div
@@ -780,7 +780,7 @@
           {@const unanswered = drawingOf((message.parts ?? []).filter((part) => part.type !== "text"))}
           {#if unanswered.length > 0 && unanswered[0].type === "tool_calls"}
             <div class="route unanswered">
-              <ToolCallGroup entries={unanswered[0].entries} />
+              <ToolCallGroup entries={unanswered[0].entries} turnId={message.turn_id} />
               {@render openable(openableResults(callsOf(unanswered[0].entries)))}
             </div>
           {/if}
@@ -868,7 +868,7 @@
         <div class="body route">
         {#each liveDrawing as part, index (index)}
           {#if part.type === "tool_calls"}
-            <ToolCallGroup entries={part.entries} thinking={thinking && index === liveDrawing.length - 1} live awaitsRecord />
+            <ToolCallGroup entries={part.entries} turnId={stream?.turnId} thinking={thinking && index === liveDrawing.length - 1} live awaitsRecord />
             {@render openable(opened.get(index))}
           {:else if part.text || !preparing}
             <div class="message-content assistant-content markdown-body prose-tables">

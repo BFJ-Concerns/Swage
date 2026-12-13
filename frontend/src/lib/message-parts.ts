@@ -12,10 +12,10 @@ import type { ServerEvent, ToolCallView } from "./types";
 
 import type { MessagePart as WirePart } from "./protocol/MessagePart";
 
-type Passage = Exclude<WirePart, { type: "tool_call" }>;
-export type MessagePart = Passage | { type: "tool_call"; call: ToolCallView };
+type Passage = Extract<WirePart, { text: string }>;
+export type MessagePart = Exclude<WirePart, { type: "tool_call" }> | { type: "tool_call"; call: ToolCallView };
 
-/** Calls and reasoning share a fold, with an entry for each in arrival order. */
+/** Skills, calls and reasoning share a fold, with an entry for each in arrival order. */
 export type RunEntry = Exclude<MessagePart, { type: "text" }>;
 export type DrawnPart =
   | Extract<Passage, { type: "text" }>
@@ -143,7 +143,7 @@ export function drawingOf(parts: readonly MessagePart[]): DrawnPart[] {
     run = [];
   };
   for (const part of parts) {
-    if (part.type !== "tool_call" && !/\S/.test(part.text)) continue;
+    if ("text" in part && !/\S/.test(part.text)) continue;
     if (part.type === "text") {
       endRun();
       drawn.push(part);
@@ -169,7 +169,7 @@ function drawnRun(run: RunEntry[]): DrawnPart {
   let index = 0;
   const entries: RunEntry[] = [];
   for (const entry of run) {
-    if (entry.type === "reasoning") entries.push(entry);
+    if (entry.type !== "tool_call") entries.push(entry);
     else if (!entry.call.parent_call_id) entries.push({ type: "tool_call", call: calls[index++] });
   }
   const drawn: DrawnPart = { type: "tool_calls", entries };

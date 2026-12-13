@@ -14,6 +14,7 @@
   import type { RefusedSend, StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
+  import SlashSuggestions from "./SlashSuggestions.svelte";
   import AgentPicker from "./AgentPicker.svelte";
   import Icon from "./Icon.svelte";
   import { stirField } from "../motion/hatching-field";
@@ -35,6 +36,8 @@
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     canSelectAgent?: boolean;
     selectedAgentId?: string;
+    topicId?: string | null;
+    skillAgentId?: string;
     sessionId?: string | null;
     threadId?: string | null;
     followDefault?: boolean;
@@ -55,6 +58,8 @@
     agentDefinitions = [],
     canSelectAgent = false,
     selectedAgentId = $bindable(""),
+    topicId = null,
+    skillAgentId = "",
     sessionId = null,
     threadId = null,
     followDefault = false,
@@ -452,7 +457,19 @@
     }
   }
 
+  const listId = $props.id();
+  let suggestions = $state<SlashSuggestions>();
+  let activeId = $state<string>();
+  let dismissed = $state(false);
+  const slash = $derived(!dismissed && /^\/[a-z0-9-]*$/.test(content));
+
+  function insertCommand(name: string) {
+    content = `/${name} `;
+    textarea?.focus();
+  }
+
   function handleKeydown(event: KeyboardEvent) {
+    if (suggestions?.handleKey(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       send();
@@ -473,10 +490,21 @@
 
 <div class="dock">
   <div class="composer reactive" class:disabled={!store}>
+    {#if slash}
+      <SlashSuggestions bind:this={suggestions} id={listId} bind:activeId
+        query={content.slice(1)} {topicId} agentId={skillAgentId || selectedAgentId}
+        choose={insertCommand} dismiss={() => (dismissed = true)} />
+    {/if}
     <textarea
+      aria-autocomplete="list"
+      aria-controls={slash ? listId : undefined}
+      aria-activedescendant={slash ? activeId : undefined}
+      oninput={() => (dismissed = false)}
+      onblur={() => (dismissed = true)}
+      onfocus={() => (dismissed = false)}
       bind:this={textarea}
       bind:value={content}
-      placeholder={isStreamingHere ? "Write the next message. It is sent when this turn ends." : "Write a message. Shift+Enter starts a new line."}
+      placeholder={isStreamingHere ? "Write the next message. It is sent when this turn ends." : "Write a message. Type / for commands and skills. Shift+Enter starts a new line."}
       rows="2"
       onkeydown={handleKeydown}
       onpaste={handlePaste}
@@ -633,6 +661,7 @@
 
   /* The composer floats over the foot of the page, so it is boxed. */
   .composer {
+    position: relative;
     max-width: 50rem;
     margin: 0 auto;
     border: var(--border-strong);

@@ -224,13 +224,21 @@ impl TurnAssembler for ContextProgram<'_> {
     ) -> Result<AssemblyOutput, String> {
         let edited = self.run_before_steps(elements).await?;
 
-        let Some(edited) = edited else {
-            let output = self.assemble_body(elements).await;
-            return self.run_after_steps(output).await;
+        let mut output = if let Some(edited) = edited {
+            let mut output = self.assemble_body(&edited.elements).await;
+            output.report.declared_omissions.extend(edited.left_out);
+            output
+        } else {
+            self.assemble_body(elements).await
         };
-        let mut output = self.assemble_body(&edited.elements).await;
-        output.report.declared_omissions.extend(edited.left_out);
-        self.run_after_steps(output).await
+        output = self.run_after_steps(output).await?;
+        // A context program or a step can omit an active skill. Account for
+        // the instructions that actually survived the entire composition.
+        output.report.loaded_skills = elements
+            .iter()
+            .flat_map(|element| element.loaded_skills(&output.messages))
+            .collect();
+        Ok(output)
     }
 }
 

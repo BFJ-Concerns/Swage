@@ -28,7 +28,7 @@ function openStore() {
 
 /** The parts as a reader would list them: passages, and calls by id and status. */
 function listed(parts: readonly MessagePart[]): string[] {
-  return parts.map((part) => part.type !== "tool_call" ? part.text : `${part.call.call_id}:${part.call.status ?? "running"}`);
+  return parts.map((part) => "text" in part ? part.text : part.type === "skills_loaded" ? part.names.join(", ") : `${part.call.call_id}:${part.call.status ?? "running"}`);
 }
 
 const attached = (running_turn_id?: string): ServerEvent => ({
@@ -43,6 +43,18 @@ const toolEnd = (call_id: string): ServerEvent => ({
 });
 
 describe("a running turn's output", () => {
+  it("replays the opening skills once and keeps them out of the answer text", () => {
+    const { send, stream, messages } = openStore();
+    const skills: ServerEvent = { type: "skills_loaded", turn_id: "one", names: ["research"] };
+    send(attached(), started("one"), skills, { ...skills, turn_id: "other" });
+    expect(listed(stream().parts)).toEqual(["research"]);
+    send(attached("one"), { type: "turn_replay_started", turn_id: "one" },
+      started("one"), skills, toolStart("read"), toolEnd("read"), token("Done"),
+      { type: "turn_replay_ended", turn_id: "one" }, { type: "turn_complete", turn_id: "one" });
+    expect(listed(messages[0].parts!)).toEqual(["research", "read:success", "Done"]);
+    expect(messages[0].content).toBe("Done");
+  });
+
   it("replays provisional tool progress without recording a call or leaking it into another turn", () => {
     const { send, stream, messages } = openStore();
     const preparing = (index: number, tool: string): ServerEvent => ({ type: "tool_preparing", index, tool });

@@ -132,6 +132,24 @@ impl ContextElement for SkillsElement {
         tokeniser.count_messages(&self.content())
     }
 
+    fn loaded_skills(&self, messages: &[ChatMessage]) -> Vec<String> {
+        // Skills travel together in a single system message. Each rendering
+        // has a fresh id, so compare the role and content.
+        let Some(block) = self.content().pop() else {
+            return Vec::new();
+        };
+        if !messages
+            .iter()
+            .any(|message| message.role() == Role::System && message.content() == block.content())
+        {
+            return Vec::new();
+        }
+        self.sorted_skills()
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect()
+    }
+
     /// Human-readable provenance listing each active skill with its level and
     /// token cost.
     ///
@@ -211,6 +229,19 @@ mod tests {
     }
 
     // ── Tests ─────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn only_skills_carried_into_the_system_context_are_reported() {
+        let element = SkillsElement::new(vec![
+            user_skill("research", "Find evidence.", 1),
+            agent_skill("notes", "Take notes."),
+        ]);
+        let messages = element.content();
+        assert_eq!(element.loaded_skills(&messages), ["notes", "research"]);
+        assert!(element.loaded_skills(&[]).is_empty());
+        let copy = ChatMessage::new(Role::User, messages[0].text_content());
+        assert!(element.loaded_skills(&[copy]).is_empty());
+    }
 
     /// Empty skill list produces no messages — zero-token no-op in assembly.
     #[test]

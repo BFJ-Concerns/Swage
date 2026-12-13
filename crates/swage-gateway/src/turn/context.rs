@@ -329,7 +329,6 @@ pub(crate) async fn load_active_skills_for_agent(
     scope: &ScopeLocation,
     agent_id: &str,
     swage_root: Option<&Path>,
-    include_user_activated: bool,
     declared_skills: &[String],
     requested_skills: &[String],
 ) -> Result<Vec<ActiveSkill>, String> {
@@ -364,7 +363,6 @@ pub(crate) async fn load_active_skills_for_agent(
             }
             Ok(infos) => infos
                 .into_iter()
-                .filter(|info| include_user_activated || info.is_agent_level)
                 .map(|info| ActiveSkill {
                     name: info.name,
                     instructions: info.instructions,

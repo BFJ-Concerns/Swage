@@ -300,6 +300,13 @@
             },
             "type": "array"
           },
+          "loaded_skills": {
+            "description": "Skills included in this turn's opening context, in assembly order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "provider_attempts": {
             "default": [],
             "items": {
@@ -4299,6 +4306,26 @@
             "required": [
               "type",
               "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The skills loaded into the turn's opening context.",
+            "properties": {
+              "names": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "skills_loaded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "names"
             ],
             "type": "object"
           },
@@ -8939,6 +8966,31 @@
             },
             "required": [
               "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The skills loaded into the turn's opening context (tools channel).",
+            "properties": {
+              "names": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "skills_loaded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id",
+              "names"
             ],
             "type": "object"
           },

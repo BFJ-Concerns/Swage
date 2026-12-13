@@ -107,6 +107,11 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
             MessagePart::Reasoning { text } => {
                 mask_record_text(text, secrets);
             }
+            MessagePart::SkillsLoaded { names, .. } => {
+                for name in names {
+                    mask_record_text(name, secrets);
+                }
+            }
             MessagePart::ToolCall { call } => {
                 mask_record_text(&mut call.tool, secrets);
                 mask_optional_text(&mut call.summary, secrets);

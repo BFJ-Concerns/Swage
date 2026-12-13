@@ -9,7 +9,11 @@ import type { ProviderVisibleSummary } from "./ProviderVisibleSummary";
 import type { ToolScope } from "./ToolScope";
 import type { TurnGraphAccount } from "./TurnGraphAccount";
 
-export type AssemblyReport = { assembly_name: string, elements: Array<ElementReport>, total_tokens: number, provider_attempts?: Array<ProviderAttemptRecord>, budget?: number | null, budget_remaining?: number | null, compaction_applied: Array<CompactionRecord>, warnings: Array<string>, errors: Array<AssemblyError>,
+export type AssemblyReport = { assembly_name: string, elements: Array<ElementReport>,
+/**
+ * Skills included in this turn's opening context, in assembly order.
+ */
+loaded_skills?: Array<string>, total_tokens: number, provider_attempts?: Array<ProviderAttemptRecord>, budget?: number | null, budget_remaining?: number | null, compaction_applied: Array<CompactionRecord>, warnings: Array<string>, errors: Array<AssemblyError>,
 /**
  * Baseline elements the assembly script renounced by name, with the
  * reason it gave. An element absent from the assembled context and

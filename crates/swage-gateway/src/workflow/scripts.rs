@@ -103,7 +103,7 @@ pub(crate) async fn list_scripts_for_session(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("session {session_id} was not found"))?;
-    let skills = crate::websocket::discover_available_for_session(state, session_id).await?;
+    let skills = crate::skill::discover_available_for_session(state, session_id).await?;
     let scripts = list_effective_workflows(state, session.topic_id, &skills)
         .await?
         .into_iter()

@@ -243,7 +243,12 @@ async function handle(request, response) {
   const narrated = /narrate (\d+)ms between calls(?: gate ([a-z0-9-]+))?/.exec(askedText);
   const long = /write (\d+) sections(?: (\d+)ms apart)?/.exec(askedText);
   const thinking = /stream reasoning ([a-z0-9-]+)( after a tool)?/.exec(askedText);
-  if (thinking?.[2] && !hasToolResult(body.messages.slice(asked + 1), "list-for-reasoning")) {
+  if (lastText === "load the research skill" && body.tools?.some((tool) => tool.name === "skill_activate")) {
+    await toolResponse(response, "read-research", "skill_activate", { name: "research" });
+  } else if (hasToolResult([body.messages.at(-1)], "read-research") &&
+      lastMessage.includes("A research sweep turns a subject") && lastMessage.includes("directory")) {
+    await textResponse(response, ["Received the research instructions."]);
+  } else if (thinking?.[2] && !hasToolResult(body.messages.slice(asked + 1), "list-for-reasoning")) {
     await toolResponse(response, "list-for-reasoning", "file_list", { path: "." }, undefined, `arguments-${thinking[1]}`);
   } else if (thinking) {
     await reasoningResponse(response, thinking[1]);

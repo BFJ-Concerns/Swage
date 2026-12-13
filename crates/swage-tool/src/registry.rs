@@ -38,6 +38,7 @@ impl OfferedTools {
 /// The tool of each configuration resource is reserved by its registration
 /// ([`crate::configuration::RESOURCES`]) and is not repeated here.
 const PROTECTED_NAMES: &[&str] = &[
+    "skill_activate",
     "memory_read",
     "memory_write",
     "shell",

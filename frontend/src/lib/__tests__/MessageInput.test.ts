@@ -8,11 +8,13 @@ import messageInputSource from "../components/MessageInput.svelte?raw";
 import MessageInput from "../components/MessageInput.svelte";
 import { createStreamingStore } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
+import { listSkills } from "../api/skills";
 import * as conversationsApi from "../api/conversations";
 import type { ConversationDetail } from "../types";
 import type { StreamingStore } from "../stores/streaming";
 
 vi.mock("../api/conversations");
+vi.mock("../api/skills");
 vi.mock("../api/materials", () => ({ listSessionMaterials: vi.fn(async () => []) }));
 
 type MountedComponent = ReturnType<typeof mount>;
@@ -73,6 +75,8 @@ describe("MessageInput", () => {
     store?: StreamingStore,
     props: {
       modelOptions?: string[];
+      topicId?: string;
+      skillAgentId?: string;
       modelNames?: Record<string, string>;
       unavailableModel?: string | null;
       selectedModelId?: string | null;
@@ -107,6 +111,38 @@ describe("MessageInput", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("offers the scope’s commands and completes a choice without sending", async () => {
+    vi.mocked(listSkills).mockResolvedValue(["notes", "check"].map((name) => ({
+      name, description: "About " + name, level: "topic", tools: [], always_active: false, shipped: false,
+    })));
+    const store = mountComponent(undefined, { topicId: "work", skillAgentId: "writer" });
+    const key = (key: string) => flushSync(() => {
+      textarea().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+    const options = () => document.querySelectorAll<HTMLButtonElement>('[role="option"]');
+    setTextareaValue("/");
+    await vi.waitFor(() => expect(options()).toHaveLength(2));
+    expect(listSkills).toHaveBeenCalledWith("work", "writer");
+    key("ArrowUp");
+    expect(textarea().getAttribute("aria-activedescendant")).toBe(options()[1].id);
+    key("ArrowDown");
+    key("Tab");
+    expect(textarea().value).toBe("/check ");
+    expect(options()).toHaveLength(0);
+    setTextareaValue("/n");
+    await vi.waitFor(() => expect(options()).toHaveLength(1));
+    key("Escape");
+    expect(textarea().value).toBe("/n");
+    expect(options()).toHaveLength(0);
+    setTextareaValue("/notes/file");
+    expect(document.querySelector('[role="listbox"]')).toBeNull();
+    setTextareaValue("/no");
+    await vi.waitFor(() => expect(options()).toHaveLength(1));
+    flushSync(() => options()[0].click());
+    expect(textarea().value).toBe("/notes ");
+    expect(store.startTurn).not.toHaveBeenCalled();
+  });
 
   it.each(["delegation", "schedule"])("offers Stop for an opened processing %s turn and settles its cancellation", async (origin) => {
     vi.mocked(conversationsApi.getConversation).mockResolvedValue({

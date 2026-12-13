@@ -136,6 +136,11 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::ApprovalDecisionError { message, .. } => {
             mask_record_text(message, secrets);
         }
+        ServerEvent::SkillsLoaded { names, .. } => {
+            for name in names {
+                mask_record_text(name, secrets);
+            }
+        }
         ServerEvent::SkillActivated {
             name,
             display_name,

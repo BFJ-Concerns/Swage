@@ -1305,6 +1305,26 @@ pub trait ContextSnapshotStore: Send + Sync {
     /// Fetch the raw report JSON for `turn_id`. Returns `None` if no snapshot
     /// was stored for that turn.
     async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError>;
+    /// Read just the skills carried by these turns, without returning the
+    /// provider requests and responses in each snapshot.
+    async fn loaded_skills(
+        &self,
+        turns: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<String>>, StorageError> {
+        #[derive(serde::Deserialize)]
+        struct Skills {
+            loaded_skills: Vec<String>,
+        }
+        let mut loaded = std::collections::HashMap::new();
+        for &id in turns {
+            if let Some(snapshot) = self.get_snapshot(id).await?
+                && let Ok(skills) = serde_json::from_str::<Skills>(&snapshot)
+            {
+                loaded.insert(id, skills.loaded_skills);
+            }
+        }
+        Ok(loaded)
+    }
     /// List recent context snapshots for a topic, newest first.
     async fn list_snapshots_by_topic(
         &self,

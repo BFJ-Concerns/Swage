@@ -84,6 +84,7 @@ export interface ToolPreview {
  * outside this projection so callers can select the state for the surface
  * they are rendering. */
 export interface ConversationStreamState {
+  readonly turnId?: string | null;
   /** Destination of the live reply; null denotes the root thread. */
   readonly threadId: string | null;
   readonly compacting?: boolean;
@@ -436,6 +437,7 @@ export function createStreamingStore(
   function streamView(stream: InternalStreamState | undefined, conversationId: string | null = currentConversationId()): ConversationStreamState {
     if (!stream) return emptyStream;
     return {
+      get turnId() { return stream.runningTurnId; },
       get threadId() { return stream.threadId; },
       get preparingTools() { return stream.preparingToolsState.current; },
       watchToolArguments(active) {
@@ -718,6 +720,12 @@ export function createStreamingStore(
           writeOutput(stream, (parts) => appendText(parts, event.content, event.type === "reasoning" ? "reasoning" : "text"));
           break;
 
+        case "skills_loaded":
+          if (stream.replay?.turnId === event.turn_id || ownsTurn(stream, event.turn_id)) {
+            writeOutput(stream, (parts) => [...parts, { type: "skills_loaded", names: event.names }]);
+          }
+          break;
+
         case "tool_start":
           writeOutput(stream, (parts) => startCall(parts, event));
           break;
@@ -833,7 +841,7 @@ export function createStreamingStore(
               {
                 turn_state: "interrupted",
                 tool_calls: callsOf(parts),
-                ...(entries.some((entry) => entry.type === "reasoning") ? { entries } : {}),
+                ...(entries.some((entry) => entry.type !== "tool_call") ? { entries } : {}),
                 thread_id: stream.threadId,
               }, ownerId,
             );
@@ -902,7 +910,7 @@ export function createStreamingStore(
               client_id: stream.pendingRequest?.queued ? undefined : stream.pendingRequest?.message.client_id,
               failure_message: explanation,
               tool_calls: settledCalls,
-              ...(settledEntries.some((entry) => entry.type === "reasoning") ? { entries: settledEntries } : {}),
+              ...(settledEntries.some((entry) => entry.type !== "tool_call") ? { entries: settledEntries } : {}),
             }, ownerId);
           }
           finishStream(ownerId, stream);

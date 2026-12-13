@@ -14,6 +14,10 @@ use super::turn_graph::TurnGraphAccount;
 pub struct AssemblyReport {
     pub assembly_name: String,
     pub elements: Vec<ElementReport>,
+    /// Skills included in this turn's opening context, in assembly order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub loaded_skills: Vec<String>,
     pub total_tokens: usize,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
@@ -69,6 +73,7 @@ impl AssemblyReport {
             compaction_applied: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),
+            loaded_skills: Vec::new(),
             declared_omissions: Vec::new(),
             effective_tool_permissions: None,
             tool_scope: None,

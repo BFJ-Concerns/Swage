@@ -32,6 +32,7 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
     };
 
     text(&mut report.assembly_name);
+    report.loaded_skills.iter_mut().for_each(&text);
     if mask_elements(&mut report.elements, secrets) {
         changed.set(true);
     }

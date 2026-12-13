@@ -22,4 +22,4 @@ import type { ToolCallView } from "./ToolCallView";
  *
  * A new kind of thing a message shows in its place is a new variant.
  */
-export type MessagePart = { "type": "text", text: string, } | { "type": "reasoning", text: string, } | { "type": "tool_call", call: ToolCallView, };
+export type MessagePart = { "type": "text", text: string, } | { "type": "reasoning", text: string, } | { "type": "skills_loaded", names: Array<string>, } | { "type": "tool_call", call: ToolCallView, };

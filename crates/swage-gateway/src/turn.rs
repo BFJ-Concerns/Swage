@@ -817,7 +817,6 @@ async fn coordinate_turn(
         &scope,
         &session.agent_id,
         Some(swage_root),
-        true,
         &config.declared_skills,
         composition.skills.as_deref().unwrap_or_default(),
     )

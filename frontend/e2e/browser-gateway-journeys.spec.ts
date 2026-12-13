@@ -106,6 +106,60 @@ async function sendNewConversation(page: Page, prompt: string, effort?: "high"):
   await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
 }
 
+test("discovers slash commands and shows loaded skills live and after reload", async ({ page, request }) => {
+  await page.goto("/");
+  await openComposer(page);
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  const menu = page.getByRole("listbox", { name: "Commands and skills" });
+  const { skills } = await (await request.get("/api/skills?agent_id=gateway")).json();
+  await composer.press("/");
+  await expect(menu.getByRole("option")).toHaveCount(skills.length);
+  await composer.pressSequentially("rese");
+  await expect(menu.getByRole("option")).toHaveCount(1);
+  await composer.press("Enter");
+  await expect(composer).toHaveValue("/research ");
+  await expect(menu).toHaveCount(0);
+  const gate = randomUUID();
+  const question = `reconnect this turn ${gate}`;
+  await composer.pressSequentially(question);
+  await composer.press("Enter");
+  const loaded = page.getByRole("button", { name: "Loaded research", exact: true });
+  await expect(loaded).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  await loaded.click();
+  await expect(page.getByText("Loaded skill research into this turn’s context")).toBeVisible();
+  await writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `reconnect-${gate}`), "release");
+  await expect(page.getByText(/Second half after reconnect/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
+  await expect(loaded).toHaveAttribute("aria-expanded", "true");
+  const sent = (await providerRequests()).find(({ prompt }) => prompt === question);
+  expect(JSON.stringify(sent?.system)).toContain("Active skill: research.");
+  await page.reload();
+  await loaded.click();
+  await expect(page.getByText("Loaded skill research into this turn’s context")).toBeVisible();
+  await page.getByLabel("Assistant message").getByRole("button", { name: "Branch from this message" }).click();
+  await expect(page).toHaveURL(/\?branch=/);
+  await page.reload();
+  await expect(loaded).toBeVisible();
+});
+
+test("an agent can load instructions on demand and keep them for the next turn", async ({ page }) => {
+  await send(page, "load the research skill");
+  await expect(page.getByText("Received the research instructions.")).toBeVisible();
+  const first = (await providerRequests()).find(({ prompt }) => prompt === "load the research skill");
+  const initial = JSON.stringify(first?.system);
+  expect(initial).toContain("research —");
+  expect(initial).toContain("skill_activate");
+  expect(initial).not.toContain("A research sweep turns a subject");
+  await page.reload();
+  await expandToolCalls(page);
+  await expect(page.getByRole("button", { name: /skill_activate.*research/ }).last()).toBeVisible();
+  await sendNewConversation(page, "continue researching");
+  await expect(page.getByRole("button", { name: "Loaded research", exact: true })).toBeVisible();
+  const next = (await providerRequests()).find(({ prompt }) => prompt === "continue researching");
+  expect(JSON.stringify(next?.system)).toContain("Active skill: research.");
+});
+
 test("General keeps its own settings and supplies only trusted folders to new chats", async ({ page, request }) => {
   const { general } = await (await request.get("/api/topics")).json();
   const base = `/api/topics/${general.id}`;

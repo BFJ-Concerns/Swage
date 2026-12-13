@@ -352,6 +352,23 @@ preview of that message's opening (so a person can tell branches apart), and
 the thread's state: `idle`, `processing`, `interrupted`, `completed`, or
 `abandoned`.
 
+## Commands and skills
+
+Start a message with `/` to see the commands and skills available to the
+selected agent in this topic. Type part of the name to narrow the list.
+Click a suggestion or use the arrow keys and press Enter or Tab to insert
+it. Add your request if you have one, then send the message. Escape closes
+the list and keeps what you typed. Unknown commands and paths pass through
+as ordinary text.
+
+The agent sees skill names and descriptions. When a task fits, it can call
+`skill_activate` to read the instructions. A skill loaded by either of you
+stays active in that session. It grants no additional permissions.
+
+Open the folded line above a reply to see which skills the turn started
+with. A skill the agent loaded during the reply appears among its tool calls.
+Open the call to read the instructions it returned.
+
 ## Image attachments
 
 A message can include images alongside its text. The REST turn-submission

@@ -175,6 +175,7 @@ mod tests {
             budget: Some(1000),
             budget_remaining: Some(958),
             compaction_applied: vec![],
+            loaded_skills: Vec::new(),
             declared_omissions: Vec::new(),
             warnings: vec![],
             errors: vec![],

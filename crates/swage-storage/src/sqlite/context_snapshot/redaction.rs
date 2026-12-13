@@ -19,12 +19,12 @@ pub(in crate::sqlite) fn mask(report_json: &mut String, secrets: &[String]) {
 
 /// Mask `report_json` in place without rewriting unchanged JSON (so SQLite's
 /// `IS NOT` trigger comparison does not fire a redundant second pass on key
-/// reordering), and return `Some(history_compacted)` when `report_json` parsed
+/// reordering), and return the masked turn facts when `report_json` parsed
 /// as a typed [`Snapshot`].
-pub(in crate::sqlite) fn prepare_for_store(
+pub(super) fn prepare_for_store(
     report_json: &mut String,
     secrets: &[String],
-) -> Option<bool> {
+) -> Option<super::TurnFacts> {
     if secrets.is_empty() {
         return None;
     }
@@ -48,5 +48,10 @@ pub(in crate::sqlite) fn prepare_for_store(
     if changed {
         *report_json = serde_json::to_string(&snapshot).expect("masked snapshot serialises");
     }
-    Some(history_compacted)
+    let skills = &snapshot.assembly.loaded_skills;
+    Some(super::TurnFacts {
+        history_compacted,
+        loaded_skills: (!skills.is_empty())
+            .then(|| serde_json::to_string(skills).expect("skill names serialise")),
+    })
 }

@@ -190,6 +190,41 @@ pub(crate) async fn agent_scope_is_visible(
     .is_some())
 }
 
+/// Discover skills available to a session.
+///
+/// Resolves the Swage root, looks up the session's topic slug and agent id,
+/// builds the config hierarchy, and delegates to [`crate::skill::SkillManager`].
+/// Infrastructure failures are returned to the caller so slash-command and
+/// explicit activation flows can surface the real problem instead of treating
+/// the outage as an empty skill catalogue.
+pub(crate) async fn discover_available_for_session(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<Vec<swage_config::skill::SkillDefinition>, String> {
+    // Fetch session to get topic_id and agent_id.
+    let session = match state.storage.get_session(session_id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return Err(format!(
+                "skill discovery failed: session {session_id} was not found"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "skill discovery failed while loading session {session_id}: {e}"
+            ));
+        }
+    };
+
+    let root = test_skill_root(session_id).unwrap_or_else(|| state.config_root.clone());
+    // An ephemeral workflow worker has no agent layer or agent definition.
+    let agent = (session.agent_id != swage_config::RESERVED_WORKFLOW_AGENT_ID)
+        .then_some(session.agent_id.as_str());
+    discover_available_for_topic(state, session.topic_id, agent, &root)
+        .await
+        .map_err(|error| format!("skill discovery failed for session {session_id}: {error}"))
+}
+
 /// Discover the effective skills for one topic and optional agent beneath an
 /// already selected Swage root.
 pub(crate) async fn discover_available_for_topic(
@@ -243,21 +278,21 @@ pub(crate) async fn discover_available_for_topic_from_config(
     topic_id: Uuid,
     agent_id: Option<&str>,
 ) -> Result<Vec<SkillDefinition>, String> {
-    let root = skill_root_for_topic(topic_id).unwrap_or_else(|| state.config_root.clone());
+    let root = test_skill_root(topic_id).unwrap_or_else(|| state.config_root.clone());
     discover_available_for_topic(state, topic_id, agent_id, &root).await
 }
 
 #[cfg(test)]
-fn skill_root_for_topic(topic_id: Uuid) -> Option<std::path::PathBuf> {
+fn test_skill_root(id: Uuid) -> Option<std::path::PathBuf> {
     TEST_SKILL_ROOTS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .get(&topic_id)
+        .get(&id)
         .cloned()
 }
 
 #[cfg(not(test))]
-fn skill_root_for_topic(_topic_id: Uuid) -> Option<std::path::PathBuf> {
+fn test_skill_root(_id: Uuid) -> Option<std::path::PathBuf> {
     None
 }
 
