@@ -429,6 +429,17 @@ export function createConversationStore(
     drainedQueueIds.set(conversationId, seen);
   }
 
+  function belongsToView(conversation: ConversationDetail, threadId: string | null | undefined): boolean {
+    if (threadId === undefined) return true;
+    const selected = get(activeThreadIdStore);
+    if (threadId === null) return selected === null;
+    const current = selected ?? conversation.root_thread_id ?? rootThreads.get(conversation.id);
+    if (current !== undefined) return threadId === current;
+    // A new session has no root ID until its detail arrives. While
+    // switching back to Main, we already know which IDs are branches.
+    return !get(branchesStore).some((branch) => branch.child_thread_id === threadId);
+  }
+
   function appendMessage(
     message: {
       attachments?: MessageView["attachments"];
@@ -458,14 +469,11 @@ export function createConversationStore(
     // It joins the visible list only when that is the thread in view: a
     // reply to a turn sent on a branch the person has since left waits
     // on its own thread.
-    const threadInView = get(activeThreadIdStore) ?? activeConversation.root_thread_id;
-    const threadId = message.thread_id ?? threadInView;
-    const belongsToView =
-      message.thread_id === undefined || threadInView === undefined || message.thread_id === threadInView;
+    const threadId = message.thread_id ?? get(activeThreadIdStore) ?? activeConversation.root_thread_id;
     const pending = queuedId
       ? (activeConversation.queued ?? []).filter((item) => item.id !== queuedId)
       : activeConversation.queued;
-    if (!belongsToView) {
+    if (!belongsToView(activeConversation, message.thread_id)) {
       if (queuedId) activeConversationStore.set({ ...activeConversation, queued: pending });
       return;
     }
@@ -735,11 +743,7 @@ export function createConversationStore(
     settleUnansweredRequest(settlement, conversationId) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation || (conversationId && activeConversation.id !== conversationId)) return;
-      const activeBranch = get(activeThreadIdStore);
-      const activeThread = activeBranch ?? activeConversation.root_thread_id;
-      if (settlement.thread_id === null ? activeBranch !== null :
-        settlement.thread_id !== undefined && activeThread !== undefined && settlement.thread_id !== activeThread
-      ) return;
+      if (!belongsToView(activeConversation, settlement.thread_id)) return;
       // The request is the one its turn names; before the turn is known
       // on any row, the one sent with the client id; with neither given,
       // the latest still waiting.
@@ -802,8 +806,7 @@ export function createConversationStore(
     adoptRecordedRequest(message, conversationId) {
       const activeConversation = get(activeConversationStore);
       if (!activeConversation || activeConversation.id !== conversationId) return;
-      const threadInView = get(activeThreadIdStore) ?? activeConversation.root_thread_id;
-      if (threadInView !== undefined && message.thread_id !== threadInView) return;
+      if (!belongsToView(activeConversation, message.thread_id)) return;
       const clientId = message.client_id;
       // A saved row keeps its own identity. The client ID only replaces
       // an optimistic request that has yet to receive a recorded ID.
@@ -921,7 +924,12 @@ export function createConversationStore(
       const sameConversation = () =>
         request === selectionRequest && get(activeConversationStore)?.id === id;
       const sameView = () => !signal?.aborted && sameConversation() && threadSelection === selected;
-      const parentThreadId = selectedThread ?? root_thread_id ?? (await api.getConversation(id)).root_thread_id;
+      let parentThreadId = selectedThread ?? root_thread_id ?? rootThreads.get(id);
+      if (!parentThreadId) {
+        const detail = await api.getConversation(id);
+        rememberRoot(detail);
+        parentThreadId = detail.root_thread_id;
+      }
       if (!sameView() || !parentThreadId) return null;
       const branch = await api.createBranch(id, parentThreadId, messageId, before);
       if (!sameConversation()) return null;

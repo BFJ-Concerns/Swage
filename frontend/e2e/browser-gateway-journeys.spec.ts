@@ -846,6 +846,30 @@ test("edits an earlier request and asks again on separate branches", async ({ pa
   await expect(originalReplies).toHaveCount(2);
 });
 
+test("follow-ups keep the same branch and its creation label across reload", async ({ page }) => {
+  await send(page, "Choose a name for my cat");
+  await page.getByLabel("Assistant message").getByRole("button", { name: "Branch from this message" }).click();
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  await expect(threads).not.toHaveValue("");
+  const branch = await threads.inputValue();
+  const options = threads.getByRole("option");
+  await expect(options).toHaveCount(2);
+  const labels = await options.allTextContents();
+
+  await sendNewConversation(page, "Consider short names");
+  await page.clock.setSystemTime(new Date(Date.now() + 12 * 60_000));
+  await sendNewConversation(page, "Try a second choice");
+  await expect(threads).toHaveValue(branch);
+  await expect(options).toHaveText(labels);
+
+  await page.reload();
+  await expect(threads).toHaveValue(branch);
+  await expect(options).toHaveText(labels);
+  await expect(page.getByLabel("Your message")).toHaveText([
+    /Choose a name for my cat/, /Consider short names/, /Try a second choice/,
+  ]);
+});
+
 test("cancels an edited send while its branch is opening", async ({ page }) => {
   await send(page, "Keep the original request");
   await expect(page.getByRole("button", { name: "Ask again" })).toBeEnabled();
@@ -870,7 +894,7 @@ test("cancels an edited send while its branch is opening", async ({ page }) => {
   }
   const threads = page.getByRole("combobox", { name: "Active thread" });
   await expect(threads).toHaveValue("");
-  const branch = threads.getByRole("option", { name: /Branch from/ });
+  const branch = threads.getByRole("option", { name: /Branch 1 from/ });
   await expect(branch).toHaveCount(1);
   await threads.selectOption(await branch.getAttribute("value") ?? "");
   await expect(page.getByText("No messages yet", { exact: true })).toBeVisible();

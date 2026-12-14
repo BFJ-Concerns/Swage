@@ -1070,6 +1070,34 @@ describe("threads and branches", () => {
     });
   });
 
+  it.each(["create", "open"])("keeps a late branch reply out of a new session's main thread (%s)", async (action) => {
+    const store = createConversationStore();
+    const root = makeRootDetail("conv-1");
+    const branch = makeBranch("branch-1");
+    vi.mocked(api.createConversation).mockResolvedValue({ ...makeDetail(root.id), permission_preset: "workspace" });
+    vi.mocked(api.getConversation).mockResolvedValue(root);
+    vi.mocked(api.createBranch).mockResolvedValue(branch);
+    vi.mocked(api.getThread).mockResolvedValue({
+      id: branch.child_thread_id, session_id: root.id, agent_id: "gateway", state: "idle", messages: [], branch,
+    });
+    await store.createConversation("default");
+    if (action === "create") await store.branchFrom!("msg-1", true);
+    else await store.openBranch!(root.id, branch);
+
+    // Switch back while the branch is finishing. The root read is still
+    // in flight when both threads receive live rows.
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof api.getConversation>>>();
+    vi.mocked(api.getConversation).mockReturnValueOnce(response.promise);
+    const returning = store.selectThread!(null);
+    const reply = { timestamp: "2026-01-01T00:00:09Z", turn_state: "completed" as const };
+    store.appendAssistantMessage({ ...reply, content: "branch reply", thread_id: branch.child_thread_id }, root.id);
+    store.appendAssistantMessage({ ...reply, content: "main reply", thread_id: root.root_thread_id }, root.id);
+    expect(store.activeConversation?.messages.map((row) => row.content)).toEqual(["main reply"]);
+    response.resolve(root);
+    await returning;
+    expect(store.activeConversation?.messages.map((row) => row.content)).toEqual(["first", "main reply"]);
+  });
+
   it("keeps replies for a branch the person has left out of the open thread", async () => {
     vi.mocked(api.getConversation).mockResolvedValue(makeRootDetail("conv-1"));
     vi.mocked(api.listConversations).mockResolvedValue([makeSummary("conv-1")]);
