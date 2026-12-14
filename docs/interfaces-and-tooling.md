@@ -142,7 +142,8 @@ other than the running one this machine knows of (the default is the one
 in its runtime metadata, or `http://127.0.0.1:3000`). A browser can view the
 same conversation while the command runs.
 
-A skill name such as `/research` anywhere in the prompt activates that skill.
+A skill name such as `/research` anywhere in the prompt activates that skill,
+as it does in the chat ([Commands and skills](#commands-and-skills)).
 The run is unattended, so a tool call that needs a new approval fails without
 waiting for someone to answer. If the provider cuts a reply short, the command
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
@@ -366,10 +367,12 @@ Two actions branch and send in one step, while no reply is streaming:
 Both send with the composer's current model choice. The original thread
 stays as it was and remains in the thread switcher.
 
-Each branch listing entry shows which message the branch was taken from, a
-preview of that message's opening (so a person can tell branches apart), and
-the thread's state: `idle`, `processing`, `interrupted`, `completed`, or
-`abandoned`.
+The thread switcher lists **Main thread** first, then the branches,
+numbered in the order they were created. Each entry shows the opening of
+the message the branch was taken from and the date and time the branch was
+created, so two branches taken from the same message stay distinct; an
+abandoned branch is marked as such. Hover over the switcher to read the
+active thread's whole label where it is cut short.
 
 ## Commands and skills
 

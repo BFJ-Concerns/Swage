@@ -337,7 +337,9 @@ being repeated. The web client's repeat sends them.
 Each `ConversationBranchResponse` carries `child_thread_id`,
 `parent_thread_id`, `branched_from_message_id`, the
 `branched_from_preview` (the opening of the branch-point message, absent
-when that message no longer exists), and the thread's `state`.
+when that message no longer exists), the thread's `state` and its
+`created_at`. The list is ordered by `created_at`, oldest first; the web
+UI's thread switcher numbers branches in that order.
 
 ### Thread states
 
@@ -1687,6 +1689,16 @@ on `tool_preparation_ended` or when the turn ends. A provider can abandon
 a call before execution. Only `tool_start` means the call is running and
 supplies its complete arguments. A matching `tool_end` settles it.
 
+The text of a `send_message` frame activates skills by the same slash-name
+rule as `swage run` ([Follow one submission](#follow-one-submission));
+each activation answers with `skill_activated` or `skill_already_active`
+before the turn is submitted. `activate_skill` and `deactivate_skill`
+frames (`name`) change a session's active skills without sending a
+message. `activate_skill` answers as above, or with an `error` of code
+`skill_not_found` for a name the session cannot use; `deactivate_skill`
+answers `skill_deactivated`, or an `error` of code `request_failed`,
+which is what an agent-level skill always gets.
+
 To retry a failed turn on the same thread, send a `send_message` frame
 with `retry_of` set to that turn's ID. Supply the original submitted text
 and attachments in order. Join the texts of a queued batch with two
@@ -1794,9 +1806,13 @@ not accepted. A stream that drops before `ready` has submitted nothing and
 has no ID to poll. Closing the stream leaves any accepted submission queued
 or running.
 
-`swage run` uses this stream. Each standalone slash name in the prompt
-activates its matching skill once. Inline mentions stay in the request. On an incomplete reply, the command keeps the
-partial reply on stdout and reports the failure on stderr. Where the turn
+`swage run` uses this stream. Each whitespace-separated word of the prompt
+that is `/<name>` outside backticks (optionally after `(` or `[`, with
+trailing punctuation ignored), where `<name>` is an effective skill of the
+session, activates that skill once. The prompt reaches the model unchanged,
+except that a leading `/<name>` followed by more text is removed. A plain
+`POST /api/turns` activates no skills. On an incomplete reply, the command
+keeps the partial reply on stdout and reports the failure on stderr. Where the turn
 raises a question still open, the command exits non-zero with the question
 and the conversation's address to answer it in. Every ending but
 `completed` exits non-zero; a `completed` turn with `--audio-output` exits
@@ -2390,7 +2406,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 | Tool | Use |
 |---|---|
 | `session_values` | Set or remove a named session value. |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-256 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`. The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-256 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)). The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — held by the platform's memory curator alone; withheld from every other agent |
 | `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |

@@ -339,8 +339,9 @@ they offer, and which connections keep their own TLS.
 The per-turn sandbox is what keeps an agent's commands away from the files
 in the gateway's own data root, where its secret key, store and
 configuration live: inside the sandbox the data root is hidden, apart from
-what a turn is given there, such as its session's scratch folder and the
-shipped skills' files, which it can read but not change. The sandbox hides
+what a turn is given there, such as its session's scratch folder, the
+shipped skills' files and the folders of the skills active in the turn,
+which it can read but not change. The sandbox hides
 files; it does not keep a command from the gateway itself, and with the
 sandbox's network open, as it is by default, a command can reach the
 gateway's API over loopback. A container does not take the sandbox's

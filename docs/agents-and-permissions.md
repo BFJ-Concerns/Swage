@@ -599,7 +599,8 @@ data root. A masked
 directory reads as empty and a masked file as `/dev/null`. Of `~/.ssh`, the
 files that hold no key — `config`, `known_hosts` and the `.pub` halves —
 stay readable. The shipped skills' files, written beneath the data root,
-are readable and runnable but not writable. A grant that names the data
+are readable and runnable but not writable, and so is the folder of each
+skill active in the turn. A grant that names the data
 root reopens it.
 
 Writes go only to the workspace (when its grant allows), the workspace's
@@ -908,7 +909,8 @@ confirmation of a switch to unrestricted belongs to the session, not a
 turn: it stays open across a restart unless its timer ran out meanwhile.
 
 Each kind of question can have a timer of its own, in a table named for the
-kind — `tool_call`, `location`, `site`, `unsandboxed` or `unrestricted`
+kind — `tool_call` (which also times questions about loading a skill or
+running its scripts), `location`, `site`, `unsandboxed` or `unrestricted`
 (the confirmation of a switch to the unrestricted preset). A field the table
 leaves out is taken from `[hitl]`:
 
