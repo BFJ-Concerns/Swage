@@ -838,6 +838,7 @@ you also choose how far your answer reaches.
 | Question | When it is asked |
 |---|---|
 | A tool's call | The tool is on the `require_approval` list, or a hook asked for a review |
+| Trusting a skill | In a sandboxed turn, a call that needs review loads a skill or runs one of an active skill's scripts directly |
 | A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
 | Running without the sandbox | The sandbox could not start (see above) |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
@@ -852,14 +853,17 @@ you also choose how far your answer reaches.
 | This topic | Your answer, kept with the topic | Every session of that topic |
 | Everywhere | Your answer | Every session of the install |
 
-Each question offers only the scopes that make sense for it. A tool's call
-and a location offer all four, except that a session without a topic is
-never offered "this topic". Running without the sandbox is answered for the
-session; running a topic or the whole install without it is a setting under
+Each question offers only the scopes that make sense for it. A tool's call,
+a skill and a location offer all four, except that a session without a
+topic is never offered "this topic". A site is allowed for the session or
+everywhere. Switching to unrestricted is allowed once or everywhere.
+Running without the sandbox is answered for the session; running a topic or the whole install without it is a setting under
 Security.
 
 A remembered answer covers what you were asked and nothing more. Allowing
-one tool says nothing about another tool, or about a location. Allowing a
+one tool says nothing about another tool, or about a location. Trusting a
+skill covers loading it and running its scripts directly, for the version
+you were shown: changing any file in the skill's folder asks again. Allowing a
 location for reading does not allow writing to it: the first write there
 asks again. Allowing it for writing allows reading as well. A location
 answer covers the directory you were asked about and everything inside it,
