@@ -56,7 +56,7 @@ pub(super) fn parameters() -> Value {
                     "minimum": i32::MIN,
                     "maximum": i32::MAX
                 },
-                "description": "For save, start with the values object from read and change the requested fields. Include every declared field under its field name, preserving the other values and each field's type. A field that list names under the section's selectors chooses from the keys list gives for that selector. For completion_model, the model the plugin asks for completions of its own, an empty string chooses the conversation's model instead. With a key, pass null to clear its override and use the section defaults."
+                "description": "For save, start with the values object from read and change the requested fields. Include every declared field under its field name, keeping its type. Preserve other values even if they no longer appear in list. When changing a field named in selectors, use a key from list for that selector. For completion_model, an empty string tells the plugin to use the conversation's model. With a key, pass null to clear its override and use the section defaults."
             }
         },
         "required": ["action"],
