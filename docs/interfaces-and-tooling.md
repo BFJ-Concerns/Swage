@@ -2625,9 +2625,10 @@ To let someone choose the model for a plugin completion, give the field
 `selector = "completion_model"` and `default = ""`. The picker lists offered
 catalogue keys that can serve completions. **Conversation model** saves an
 empty string. In the script, omit `model` from `swage.complete` for that
-choice and pass the selected key otherwise. A saved model that stops being
-offered stays visible as unavailable until you replace it or choose
-**Conversation model**.
+choice and pass the selected key otherwise. If you switch off a saved model,
+the picker marks it as unavailable. Saving other settings in the
+section keeps that choice. You can switch the model back on, choose
+another one or select **Conversation model**.
 
 A section has shared values unless it declares `varies_by`. Set
 `varies_by = "model"` in `[[provides.settings_sections]]` to give each model

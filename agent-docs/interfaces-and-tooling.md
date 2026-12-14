@@ -2962,12 +2962,14 @@ section's dimension when declared and returns the configured model keys
 in `keys.model`.
 
 A text field with `selector = "completion_model"` requires `default = ""`.
-Its saved value is an exact offered catalogue key for a provider that
-supports plugin completions, or the empty string for the conversation
+To change the selection, send an exact offered catalogue key for a provider
+that supports plugin completions, or the empty string for the conversation
 model. For the latter, the plugin omits `model` when calling
 `swage.complete`. The tool lists the selector by field in `selectors`
-and its choices in `keys.completion_model`. Reads preserve unavailable
-values so the owner can replace them. Saves check the current catalogue.
+and its choices in `keys.completion_model`. If a saved key becomes unavailable,
+reads still return it. A save may keep that field's current value when
+editing other fields. Once replaced or cleared, the key must be available
+again before it can be selected.
 
 SQLite keys settings by plugin, section, dimension and catalogue key.
 A save or reset and its `configuration_change` event commit together.
