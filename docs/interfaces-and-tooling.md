@@ -376,8 +376,8 @@ active thread's whole label where it is cut short.
 
 ## Commands and skills
 
-Type `/` at the start of a word anywhere in a message to see the commands
-and skills available to the selected agent in this topic. Type part of the
+Type `/` at the start of a word anywhere in a message to see the skills
+available to the selected agent in this topic; each is used as a command. Type part of the
 name to narrow the list.
 Click a suggestion or use the arrow keys and press Enter or Tab to insert
 it. Add your request if you have one, then send the message. Escape closes
