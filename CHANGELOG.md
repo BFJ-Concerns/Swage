@@ -12,6 +12,22 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Type `/` in a message to choose from the commands and skills available
+  to the selected agent in the topic. A skill name such as `/research`
+  works anywhere in a message, in chat and in `swage run`: it loads the
+  skill and sends the whole sentence. One message can name several.
+
+- Agents can load a skill themselves when a task fits it, then read its
+  reference files and run its scripts without asking for access to the
+  folder. Open the folded line above a reply to see which skills the turn
+  started with.
+
+- When Swage asks about loading a skill or running one of its scripts in
+  the sandbox, you can trust that version of the skill for the session,
+  in the topic or everywhere. Its scripts then run without further
+  questions until a file in the skill changes. Forget the answer in
+  Settings.
+
 - Agents can find files by name across a directory tree, restrict a text
   search to matching filenames, match case, ask for paths only and read a
   range of lines. Web search can request later pages.
