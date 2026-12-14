@@ -37,6 +37,24 @@ All notable changes to Swage are documented in this file.
   set default surfaces and tags, view sessions or adjust security for the
   default topic.
 
+- While Swage prepares a reply, the conversation shows the elapsed time
+  and says when it is summarising the history. Readable reasoning streams
+  into **Thinking…** as the provider sends it, apart from the answer, and
+  stays among the folded tool results as a **Reasoning** entry after a
+  reconnect or a reload, including on a turn that stopped or failed before
+  it replied. A tool is named as soon as the model starts writing its
+  call: open **Preparing** to follow the arguments as they arrive.
+
+- A plugin can offer a model picker for the completions it asks for. A
+  settings field with `selector = "completion_model"` lists the models
+  switched on in Providers, and **Conversation model** follows the
+  conversation. A saved model that is later switched off stays in the
+  picker, marked unavailable, and the section's other settings can still
+  be saved around it. `plugin_settings` lists the keys a field accepts.
+
+- The **Active thread** menu numbers a conversation's branches in the
+  order they were made and shows when each began.
+
 ### Changed
 
 - File listing, file search and Python default to five minutes. Web search
@@ -50,6 +68,27 @@ All notable changes to Swage are documented in this file.
   of `shell_timeout_secs` still sets the default. Agents can now set
   `timeout_secs` for one command, from 1 to 3,600 seconds. Failed calls
   show how the command ended and retain output even on timeout.
+
+### Fixed
+
+- **Try again** sends a failed request once. The provider used to receive
+  the failed copy and the new one in the same message. The transcript
+  still keeps every attempt.
+- Stop ends a turn that is still preparing its context. A turn stopped
+  while Swage was reading or summarising a long history could stay
+  pending and go on to ask the model for a summary.
+- Stop withdraws a model request that a plugin step or hook has waiting
+  through `swage.complete`, and records it as interrupted. A `turn_end`
+  hook can still make its calls after the turn has stopped.
+- After returning to Main in a new session, a late reply on a branch no
+  longer appears on Main as well.
+- Opening a plugin with per-model settings no longer warns about each
+  model switched off in Providers. Their saved overrides are kept for
+  when the model is offered again.
+- On Btrfs, start refuses a data root still held by a running gateway
+  that locks only the directory, as release 0.0.3 does. It could miss
+  that lock when it could not read the running gateway's open files, and
+  start beside it.
 
 ## 0.0.6
 
