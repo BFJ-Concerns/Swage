@@ -79,7 +79,6 @@ async fn active_skill_loading_keeps_agent_skills_out_of_reserved_workflow_contex
         &ScopeLocation::General,
         "gateway",
         Some(root.path()),
-        true,
         &[],
         &[],
     )
@@ -100,7 +99,6 @@ async fn active_skill_loading_keeps_agent_skills_out_of_reserved_workflow_contex
         &ScopeLocation::General,
         swage_config::RESERVED_WORKFLOW_AGENT_ID,
         Some(root.path()),
-        false,
         &[],
         &[],
     )

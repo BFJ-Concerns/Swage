@@ -24,6 +24,8 @@ export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string
   if (scope === "once") return subject.kind === "unrestricted" ? "Switch" : "Allow once";
   const reach = REACH[scope];
   switch (subject.kind) {
+    case "skill":
+      return `Trust ${subject.name} ${reach}`;
     case "tool_call":
       return `Allow ${toolCallWords(subject)} ${reach}`;
     case "location":
@@ -42,6 +44,8 @@ export function allowedWords(subject: QuestionSubject): string {
   switch (subject.kind) {
     case "tool_call":
       return `Run ${toolCallWords(subject)}`;
+    case "skill":
+      return `Trust ${subject.name} and its scripts (${subject.directory}, version ${subject.digest.slice(0, 12)})`;
     case "location":
       return `${subject.access === "write" ? "Read and write" : "Read"} ${subject.path}`;
     case "site":

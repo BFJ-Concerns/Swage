@@ -67,6 +67,11 @@ pub trait ContextElement: Send + Sync {
     /// Examples: `"thread history"`, `"topic: my-topic"`, `"global prompts"`.
     fn source(&self) -> String;
 
+    /// Skills from this element carried into the final context, in reading order.
+    fn loaded_skills(&self, _messages: &[ChatMessage]) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A bounded, safe-to-persist glimpse of this element's content.
     ///
     /// Most elements carry operator, session, or conversation material and

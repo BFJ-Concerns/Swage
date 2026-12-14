@@ -117,6 +117,7 @@ pub(crate) async fn record_turn_isolation(
 
 #[derive(Clone)]
 pub(crate) struct SessionToolSurface {
+    pub(super) skill_files: crate::skill::TurnSkillFiles,
     pub(super) registry: Arc<swage_tool::registry::ToolRegistry>,
     pub(super) device: Option<crate::device::RegisteredDevice>,
     base_registry: Arc<swage_tool::registry::ToolRegistry>,
@@ -170,6 +171,7 @@ pub(super) async fn session_tool_surface(
             .await;
     }
     SessionToolSurface {
+        skill_files: Default::default(),
         registry: Arc::new(registry),
         device,
         base_registry,
@@ -1553,6 +1555,7 @@ pub(crate) async fn build_gateway_dispatcher(
     let install_config = state.active_config();
 
     let SessionToolSurface {
+        skill_files,
         registry,
         device,
         base_registry,
@@ -1611,6 +1614,7 @@ pub(crate) async fn build_gateway_dispatcher(
         // would otherwise sit in every future that builds a dispatcher.
         Box::pin(TurnSandbox::start(
             PolicySource {
+                skill_files: skill_files.clone(),
                 state: state.clone(),
                 config: config.clone(),
                 agent_config: agent_config.clone(),
@@ -1680,6 +1684,7 @@ pub(crate) async fn build_gateway_dispatcher(
         sandboxed: calls_sandboxed(&isolation, device.as_ref()),
     };
     let environment = Arc::new(DispatcherEnvironment {
+        skill_files,
         call_policy,
         state: state.clone(),
         plugin_completion_config: Arc::new(config.clone()),
@@ -1719,6 +1724,13 @@ pub(crate) struct DelegatedTools {
 }
 
 impl DelegatedTools {
+    /// A child's sandbox is provisioned before its session exists.
+    pub(super) fn set_active_skills(&self, skills: &[swage_context::skills::ActiveSkill]) {
+        if self.environment.skill_files.set_active(skills) {
+            self.environment.state.sandbox_grants.changed();
+        }
+    }
+
     pub(super) async fn bind(
         &self,
         session: &swage_storage::Session,
@@ -1762,6 +1774,7 @@ impl DelegatedTools {
 }
 
 struct DispatcherEnvironment {
+    skill_files: crate::skill::TurnSkillFiles,
     call_policy: swage_tool::session_policy::TurnCallPolicy,
     state: AppState,
     plugin_completion_config: Arc<swage_config::ResolvedConfig>,
@@ -1800,6 +1813,7 @@ impl DispatcherEnvironment {
                 Arc::clone(&state.storage),
                 Some(state.clone()),
             )
+            .with_skill_files(self.skill_files.clone())
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
             .with_admission(admission.clone())
             .with_call_policy(call_policy)
@@ -2892,6 +2906,7 @@ mod tests {
         )
         .unwrap();
         PolicySource {
+            skill_files: Default::default(),
             state: state.clone(),
             config,
             agent_config,
@@ -2902,6 +2917,60 @@ mod tests {
             turn_id: None,
             credentials,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn activating_a_skill_opens_only_its_directory_for_the_next_sandboxed_command() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session) = crate::test_support::make_state_with_storage_and_root(
+            Vec::new(),
+            Arc::new(crate::test_support::MockStorage::new()),
+            Some(root.path().to_owned()),
+        )
+        .await;
+        let state = state.with_test_sandbox();
+        let workspace = tempfile::tempdir().unwrap();
+        let agent_config = AgentConfig::new("gateway").with_tool_root(
+            workspace.path(),
+            vec![workspace.path().to_owned()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let dir = root.path().join("skills/notes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\ndescription: Notes\n---\nRun the script.",
+        )
+        .unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let source = policy_source(
+            &state,
+            crate::test_support::sandboxed_turn_config(),
+            agent_config,
+        );
+        let files = source.skill_files.clone();
+        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        let before = sandbox.policy().await.unwrap().unwrap();
+        assert!(!before.reach().read_only_paths.contains(&dir));
+
+        let skill = crate::skill::discover_available_for_session(&state, session)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|skill| skill.name == "notes")
+            .unwrap();
+        files.activate(&state, &skill);
+        let after = sandbox.policy().await.unwrap().unwrap();
+        let mut expected = before.reach().clone();
+        expected.read_only_paths.push(dir);
+        assert_eq!(after.reach().read_only_paths, expected.read_only_paths);
+        assert_eq!(after.reach().write_paths, expected.write_paths);
+        files.activate(&state, &skill);
+        assert!(Arc::ptr_eq(
+            &after,
+            &sandbox.policy().await.unwrap().unwrap()
+        ));
+        sandbox.shutdown().await.unwrap();
     }
 
     fn codex_config() -> swage_config::ResolvedConfig {

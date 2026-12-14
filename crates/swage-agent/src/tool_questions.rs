@@ -58,6 +58,7 @@ impl Agent {
         if !matches!(
             question.subject,
             QuestionSubject::ToolCall { .. }
+                | QuestionSubject::Skill { .. }
                 | QuestionSubject::Location { .. }
                 | QuestionSubject::Site { .. }
         ) {

@@ -817,7 +817,6 @@ async fn coordinate_turn(
         &scope,
         &session.agent_id,
         Some(swage_root),
-        true,
         &config.declared_skills,
         composition.skills.as_deref().unwrap_or_default(),
     )
@@ -1509,6 +1508,7 @@ async fn coordinate_turn(
         Some(browser),
     )
     .await;
+    tool_surface.skill_files.set_active(&active_skills);
     let offered_tools = dispatcher::turn_offered_tools(
         state,
         &config,

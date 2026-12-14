@@ -74,8 +74,7 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("session {session_id} was not found"))?;
-        let skills =
-            crate::websocket::discover_available_for_session(&self.state, session_id).await?;
+        let skills = crate::skill::discover_available_for_session(&self.state, session_id).await?;
         let script = resolve_workflow_by_name(&self.state, session.topic_id, name, &skills)
             .await?
             .ok_or_else(|| format!("workflow script {name:?} was not found"))?;

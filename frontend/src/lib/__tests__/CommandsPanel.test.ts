@@ -56,7 +56,7 @@ describe("CommandsPanel", () => {
     expect(document.querySelector('article[aria-label="/research details"]')).toBeNull();
     const detail = document.querySelector('article[aria-label="/notes details"]');
     expect(Array.from(detail?.querySelectorAll("dd") ?? [], (value) => value.textContent))
-      .toEqual(expect.arrayContaining(["Maintain project notes.", "file_write", "Every topic", "When the command is typed", "Added on this install"]));
+      .toEqual(expect.arrayContaining(["Maintain project notes.", "file_write", "Every topic", "When you send /notes or the agent activates it", "Added on this install"]));
     expect(detail?.querySelector("button, input, select, textarea")).toBeNull();
     expect(detail?.textContent).not.toContain("variant");
     expect(fetchSpy).toHaveBeenCalledTimes(1);

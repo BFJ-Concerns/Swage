@@ -54,6 +54,7 @@
 
   const SUBJECT_WORDS: Record<PendingApproval["subject"]["kind"], string> = {
     tool_call: "Tool call",
+    skill: "Skill",
     location: "Folder access",
     site: "Website",
     unsandboxed: "Outside the sandbox",
@@ -70,6 +71,9 @@
       <span class="tag head-badge">{subjectLabel}</span>
     </header>
     <p class="body-text">{approval.prompt}</p>
+    {#if approval.subject.kind === "skill"}
+      <p class="skill-version">{approval.subject.directory} · Version {approval.subject.digest.slice(0, 12)}</p>
+    {/if}
     <div class="arguments"><QuestionArguments args={approval.tool_arguments} /></div>
 
     {#if error}
@@ -145,6 +149,11 @@
     font-weight: 500;
     line-height: 1.35;
     overflow-wrap: anywhere;
+  }
+
+  .skill-version {
+    overflow-wrap: anywhere;
+    font-size: var(--font-body-sm);
   }
 
   .arguments {

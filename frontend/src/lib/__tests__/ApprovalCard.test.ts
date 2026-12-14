@@ -74,6 +74,23 @@ describe("offered answers", () => {
       button.textContent?.trim(),
     );
 
+  it("distinguishes allowing a call from trusting the skill version", () => {
+    component = mount(ApprovalCard, {
+      target: document.body,
+      props: { approval: {
+        ...approval,
+        subject: { kind: "skill", name: "demo", directory: "/skills/demo", digest: "1234567890abcdef" },
+        tool_name: "skill_activate",
+        tool_arguments: { name: "demo" },
+        prompt: "Trusting demo also allows its bundled scripts to run in the sandbox.",
+      } },
+    });
+    flushSync();
+    expect(labels()).toEqual(["Allow once", "Trust demo for this session", "Trust demo everywhere", "Deny"]);
+    expect(document.body.textContent).toContain("/skills/demo · Version 1234567890ab");
+    expect(document.body.textContent).toContain("bundled scripts");
+  });
+
   it("shows exactly the answers the question offers, and the refusal", () => {
     component = mount(ApprovalCard, {
       target: document.body,

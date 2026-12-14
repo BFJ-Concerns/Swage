@@ -108,7 +108,7 @@ in `gateway-pairings.json` in its profile directory, and the browser as its
 cookie. Nothing is asked again.
 
 `swage run` streams its own reply while a browser can view the conversation.
-A prompt beginning with a known skill's slash command activates that skill.
+A skill name such as `/research` anywhere in the prompt activates that skill.
 The run is unattended, so a tool call that needs a new approval fails without
 waiting for someone to answer. If the provider cuts a reply short, the command
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
@@ -351,6 +351,40 @@ Each branch listing entry shows which message the branch was taken from, a
 preview of that message's opening (so a person can tell branches apart), and
 the thread's state: `idle`, `processing`, `interrupted`, `completed`, or
 `abandoned`.
+
+## Commands and skills
+
+Type `/` at the start of a word anywhere in a message to see the commands
+and skills available to the selected agent in this topic. Type part of the
+name to narrow the list.
+Click a suggestion or use the arrow keys and press Enter or Tab to insert
+it. Add your request if you have one, then send the message. Escape closes
+the list and keeps what you typed. You can use several skills in one message.
+For example, “Please use /research for the comparison” loads the research
+skill and sends the whole sentence. Unknown names, paths, URLs and examples
+inside backticks pass through as ordinary text.
+
+The agent sees skill names and descriptions. When a task fits, it can call
+`skill_activate` to read the instructions. A skill loaded by either of you
+stays active in that session. The agent can read the skill’s reference files
+and run its scripts without asking for separate access to the folder. The
+folder is read-only.
+
+When Swage asks about loading a skill or running one of its scripts in
+the sandbox, **Allow once** covers that call. Choose **Trust** to allow
+that version of the skill and its scripts for the session, in the topic
+or everywhere. Changing any file in the skill requires fresh approval.
+You can forget the answer in Settings.
+
+Scripts run with the session’s sandbox limits. A script run directly by
+its absolute path, with literal arguments, can use the skill’s approval.
+A command that adds a pipeline or another command still goes through the
+usual shell checks. Loading a skill yourself or letting the agent load it
+doesn’t grant permission to run arbitrary commands.
+
+Open the folded line above a reply to see which skills the turn started
+with. A skill the agent loaded during the reply appears among its tool calls.
+Open the call to read the instructions it returned.
 
 ## Image attachments
 

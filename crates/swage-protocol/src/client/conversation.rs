@@ -344,6 +344,8 @@ pub enum MessagePart {
     Text { text: String },
     /// Readable reasoning supplied by the provider. Never part of `content`.
     Reasoning { text: String },
+    /// The skills loaded into the turn's opening context.
+    SkillsLoaded { names: Vec<String> },
     /// A tool call the message carries.
     ToolCall { call: Box<ToolCallView> },
 }
@@ -465,7 +467,9 @@ impl MessageView {
     pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCallView> {
         self.parts.iter().filter_map(|part| match part {
             MessagePart::ToolCall { call } => Some(call.as_ref()),
-            MessagePart::Text { .. } | MessagePart::Reasoning { .. } => None,
+            MessagePart::Text { .. }
+            | MessagePart::Reasoning { .. }
+            | MessagePart::SkillsLoaded { .. } => None,
         })
     }
 }
@@ -628,7 +632,9 @@ mod tests {
             .iter()
             .filter_map(|part| match part {
                 MessagePart::Text { text } => Some(text.as_str()),
-                MessagePart::ToolCall { .. } | MessagePart::Reasoning { .. } => None,
+                MessagePart::ToolCall { .. }
+                | MessagePart::Reasoning { .. }
+                | MessagePart::SkillsLoaded { .. } => None,
             })
             .collect();
         assert_eq!(text, message.content, "the text parts are the content");

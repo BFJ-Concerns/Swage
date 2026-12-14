@@ -89,6 +89,13 @@
           },
           "type": "array"
         },
+        "loaded_skills": {
+          "description": "Skills included in this turn's opening context, in assembly order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "provider_attempts": {
           "default": [],
           "items": {

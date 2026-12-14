@@ -200,6 +200,7 @@ pub(crate) async fn forget_remembered_answer(
             }
         }
         QuestionSubject::ToolCall { .. }
+        | QuestionSubject::Skill { .. }
         | QuestionSubject::Unsandboxed
         | QuestionSubject::Unrestricted => {}
     }
@@ -308,6 +309,7 @@ impl SessionAnswers {
             .filter_map(|subject| match subject {
                 QuestionSubject::Location { path, access } => Some((PathBuf::from(path), *access)),
                 QuestionSubject::ToolCall { .. }
+                | QuestionSubject::Skill { .. }
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::Unsandboxed
                 | QuestionSubject::Unrestricted => None,

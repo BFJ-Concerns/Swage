@@ -66,6 +66,7 @@ impl SandboxGrants {
 /// What a turn's sandbox policy is derived from, owned so that the turn can
 /// derive it again while it runs.
 pub(super) struct PolicySource {
+    pub(super) skill_files: crate::skill::TurnSkillFiles,
     pub(super) state: AppState,
     pub(super) config: swage_config::ResolvedConfig,
     pub(super) agent_config: AgentConfig,
@@ -125,13 +126,19 @@ impl PolicySource {
         let roots = PolicyRoots::from_environment(&self.state.config_root)?;
         let placement = self.state.provider_call_placement_file.as_deref();
         let workspace_policy = self.workspace_policy().await;
-        build_sandbox_config_with_placement(
+        let mut policy = build_sandbox_config_with_placement(
             &self.agent_config,
             Some(&workspace_policy),
             &roots,
             &self.config,
             placement,
-        )
+        )?;
+        for path in self.skill_files.read_roots(&self.state.config_root) {
+            if !policy.read_only_paths.contains(&path) {
+                policy.read_only_paths.push(path);
+            }
+        }
+        Ok(policy)
     }
 
     /// `reach` as a command is started under it: with the host's git
@@ -693,6 +700,7 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
+                skill_files: Default::default(),
                 state: state.clone(),
                 config,
                 agent_config,
@@ -794,6 +802,7 @@ mod tests {
             .unwrap();
             let sandbox = TurnSandbox::start(
                 PolicySource {
+                    skill_files: Default::default(),
                     state: state.clone(),
                     config,
                     agent_config,
@@ -870,6 +879,7 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
+                skill_files: Default::default(),
                 state: state.clone(),
                 config,
                 agent_config,

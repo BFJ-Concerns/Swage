@@ -329,6 +329,8 @@ pub enum ServerEvent {
     },
     /// Discard all proposals when the attempt ends, even on retry.
     ToolPreparationEnded,
+    /// The skills loaded into the turn's opening context (tools channel).
+    SkillsLoaded { turn_id: Uuid, names: Vec<String> },
     /// A tool call of the running turn has begun execution. The next
     /// `ToolEnd` carrying this `call_id` settles it.
     ToolStart {

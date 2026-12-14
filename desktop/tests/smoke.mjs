@@ -396,7 +396,7 @@ async function createConversationAndWaitForReply(page, expectedRuntimeText) {
   // Nothing is created until the first message.
   await page.getByRole("combobox", { name: "Topic" }).selectOption(topic.id);
   await page
-    .getByPlaceholder("Write a message. Shift+Enter starts a new line.")
+    .getByRole("textbox", { name: "Message", exact: true })
     .fill("Hello from smoke");
   await page.getByRole("button", { name: /send/i }).click();
   await page.waitForURL(/\/conversations\/conv-\d+$/);

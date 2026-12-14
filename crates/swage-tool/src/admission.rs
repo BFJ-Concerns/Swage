@@ -57,11 +57,12 @@
 //! arguments reads as a rewrite of its arguments does.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_protocol::client::conversation::{ToolExecution, ToolInvocation, ToolOutcome};
+use swage_protocol::client::question::QuestionSubject;
 
 /// Where a raised call's record takes what the call was handed over as.
 #[async_trait]
@@ -87,6 +88,7 @@ struct RecordedCall {
 #[derive(Clone, Default)]
 pub struct Admission {
     admitted: Arc<Mutex<Option<ToolInvocation>>>,
+    review: Arc<OnceLock<QuestionSubject>>,
     /// Whether the admitted invocation was withdrawn from execution: the
     /// call came back to wait and is kept for its next dispatch, but nothing
     /// of it runs until it is handed over again.
@@ -99,6 +101,7 @@ impl std::fmt::Debug for Admission {
         formatter
             .debug_struct("Admission")
             .field("admitted", &self.admitted())
+            .field("review", &self.review())
             .field("withdrawn", &self.withdrawn.load(Ordering::SeqCst))
             .field("recorded", &self.recorded.is_some())
             .finish()
@@ -106,6 +109,16 @@ impl std::fmt::Debug for Admission {
 }
 
 impl Admission {
+    /// Bind a resource-specific review to this call across its approval wait.
+    pub(crate) fn bind_review(&self, subject: QuestionSubject) -> bool {
+        self.review.set(subject).is_ok()
+    }
+
+    /// The execution strategy must check the resource still matches at use.
+    pub fn review(&self) -> Option<&QuestionSubject> {
+        self.review.get()
+    }
+
     /// The admission of a call raised as `raised_tool` with
     /// `raised_arguments`, whose handover is written onto its `record`.
     pub fn recorded(
@@ -115,6 +128,7 @@ impl Admission {
     ) -> Self {
         Self {
             admitted: Arc::default(),
+            review: Arc::default(),
             withdrawn: Arc::default(),
             recorded: Some(Arc::new(RecordedCall {
                 raised: ToolInvocation {
