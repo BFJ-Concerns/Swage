@@ -4,6 +4,8 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+## 0.0.7
+
 ### Before upgrading
 
 - Check any files you placed directly under `general/` for topic settings.
