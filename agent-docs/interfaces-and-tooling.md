@@ -54,11 +54,12 @@ with the scope that relaxed it. A save that changes the scope's overrides writes
 the readings before and after, and whose summary names how each check
 moved: `relaxed`, `relaxed further`, `relaxed differently`, `partly
 restored`, `restored`, or, for the approval list, `tightened`. A save that
-changes nothing records nothing. An edit made by hand is recorded by the
-first turn that runs under it, as described under *Sandbox configuration*
-in [agents-and-permissions](agents-and-permissions.md). The general
-settings save, the security save and that per-turn comparison hold
-`AppState::config_updates` for their read-modify-write.
+changes nothing records nothing. A hand edit of the install's
+`config.toml` is recorded when the gateway next starts; a hand edit of a
+topic's or agent's file is recorded when the first turn or reply action
+builds its tools under it (`action` `read_security_settings_file`), as
+described under *Sandbox configuration* in
+[agents-and-permissions](agents-and-permissions.md).
 
 ## Requests from another site's page
 
@@ -336,7 +337,9 @@ being repeated. The web client's repeat sends them.
 Each `ConversationBranchResponse` carries `child_thread_id`,
 `parent_thread_id`, `branched_from_message_id`, the
 `branched_from_preview` (the opening of the branch-point message, absent
-when that message no longer exists), and the thread's `state`.
+when that message no longer exists), the thread's `state` and its
+`created_at`. The list is ordered by `created_at`, oldest first; the web
+UI's thread switcher numbers branches in that order.
 
 ### Thread states
 
@@ -738,6 +741,18 @@ against the session's scope (`conversation_model_config`,
   matched during upgrade. Choose an offered model and try again." The same
   refusal meets an attachment and a reply control. Choosing a model for
   the conversation clears it.
+
+`SubmitTurnRequest.model` (`POST /api/turns`, the follow stream's `submit`,
+`swage run --model`) runs that one request on another model and leaves
+`selected_model_id` as it is; a conversation with no key does not take the
+default from it. The name is resolved to its catalogue key once, at
+submission (`resolve_requested_turn_model`), and a queued request runs on
+that key. The checks above do not apply to it; the submission is refused
+instead with 422 where the name is a key switched off in Settings
+("unknown model '<name>': it is switched off in Settings. Choose an
+offered model."), an alias several entries share ("ambiguous model alias
+'<name>'; choose a catalogue key"), or names nothing ("unknown model
+'<name>'; available models: …"), and where the scope offers no model.
 
 For file configuration, register a governed secret first (below), then use
 the returned `reference` verbatim. The IDs below are placeholders:
@@ -1478,39 +1493,72 @@ write can leave a gap.
 `swage gateway status` reports the running gateway's state: PID, discovery
 address, uptime, and health. When no runtime metadata file exists and no
 running gateway can be recovered at the recovery address, it prints
-"Gateway is not running" and exits successfully (exit 0). When stale
-metadata points to a dead PID, it removes the stale file and exits with
-an error (non-zero).
+"Gateway is not running" and exits successfully (exit 0). When the metadata
+names a PID that is no longer running, it prints "Gateway is not running
+(stale runtime metadata)", leaves the file in place and exits non-zero
+(`ClientError::GatewayNotRunning`). The next successful start publishes
+fresh metadata.
 
 ### Start recovery
 
-`swage gateway start` checks for an existing gateway before spawning. If
-runtime metadata names a PID that has terminated (even if the parent
-process has not yet reaped it), it cleans up the stale metadata file and
-proceeds with a fresh start. If no metadata file exists, it probes the
-address from explicit `--host` and `--port`, then lifecycle defaults from
-`service.json`, then `127.0.0.1:3000`. Status uses the saved lifecycle
-defaults or the built-in address. Recovery does not read `config.toml` for
-the probe. A successful probe writes recovery metadata and reports the
-existing gateway.
+`swage gateway start` (`cli/start.rs`) first takes the data-root hold
+(`DataRootHold::acquire`). Where the hold is `HoldRefused::Taken` and a launch
+record names the holder, it fails with `GatewayAlreadyRunning`, naming the
+root and that PID. It then looks for a serving gateway
+(`recovery::find_running`): runtime metadata counts only where its PID is a
+gateway process that owns the listener and published that metadata file;
+otherwise it probes the address from `--host` and `--port`, then the root's
+`service.json` lifecycle defaults, then `127.0.0.1:3000`. It never reads
+`config.toml` for the probe. A serving gateway found either way fails the
+start with `GatewayAlreadyRunning`. Stale metadata is ignored, not removed.
+
+A detached start waits up to 5 seconds for the launch to serve, reading the
+gateway's launch record (`launch::LaunchRecord`), kept outside the root
+under `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, or
+`~/.local/state/swage-launches`. Time in `Phase::Carrying` (rebuilding a
+release's store) does not count against the wait; `Phase::Failed` ends it
+with the launch's reason. Before `Launch::commit`, a failure (configuration,
+bind) leaves the store as it was (`Boundary::Before`); after it, the
+migrated store stays (`Boundary::After`). A store carried forward prints
+"The store was carried forward from the schema introduced in release
+<release>." on stderr.
 
 ### Data root anchoring
 
-`data_root_lock.rs` holds the data root as an open directory, not a path.
-`DataRootLock::acquire` canonicalises the path once, opens the directory
-without following a link and locks it; `path()` is the resolved path and
-`names_held_directory()` says whether it still names the held directory.
-The gateway process adopts the descriptor `pass_to` hands it
-(`inherited_or_acquire`) and refuses `HoldRefused::Moved` where its own
-path names another directory. A standalone `swage gateway restart` takes
-`DataRootLock::running` before the stop and passes the `RunningRoot` to
-`start::run_with_environment`, which holds that directory;
-`HoldRefused::NotHeld` refuses the restart where nothing holds the
-directory the path names, which includes a gateway of 0.0.2 or earlier. A
-service restart cannot pass a descriptor and starts on the path. A file
-that must be the operator's own is opened with
-`DataRootLock::open_entry`, beneath the descriptor, and checked on the
-descriptor it returns.
+`data_root_hold.rs` holds the data root as an open directory, not a path.
+`DataRootHold::reserve` canonicalises the path once, opens the directory and
+reserves the next hold; `acquire` reserves and holds. The account's lock is
+on `gateway.lock` (`LOCK_FILE`) beneath the root, which only the running
+account can open; the hold also takes the directory's own lock when it is
+free, so a 0.0.3 gateway, which locks only the directory, is kept out, and a
+directory lock held by this account's process refuses the hold.
+`holds_directory_lock()` is false where another account has that lock. The
+gateway process adopts the descriptor `pass_to` hands it
+(`DataRootHold::take_inherited`) and refuses `HoldRefused::Moved` where its
+own path names another directory. `path()` is the resolved path and
+`names_held_directory()` says whether it still names the held directory. A
+file that must be the operator's own is opened with `open_entry`, beneath
+the descriptor.
+
+A standalone `swage gateway restart` (`cli/restart.rs`) reserves the next
+hold on the running gateway's own data root before stopping it, and refuses
+(`GatewayRestartRefused`), leaving the gateway running, where:
+
+- the running gateway's data root and runtime directory cannot be recovered
+  from its process;
+- that PID is not among `Reserved::holders()` for the reserved directory,
+  unless it holds no lock, has runtime metadata and has the store's
+  database open (a gateway of 0.0.2 or earlier);
+- `startup::check_data_root_store` does not recognise the store.
+
+It then stops the gateway, takes the hold as it is released
+(`hold_once_released`) and starts on that directory with the old gateway's
+explicit bind. Where no gateway is found, restart refuses if the root is in
+use and otherwise starts. A restart through a systemd service
+(`supervisor::gateway_service`) refuses `--host`, `--port`, `--foreground`
+and `--log-file`, then restarts the unit; it first checks the data root
+the unit selects for its next start and leaves the service running where it
+cannot establish that root or recognise its store.
 
 ## Wire error contract
 
@@ -1549,19 +1597,11 @@ independent fact. Codes serialise as `snake_case` strings via serde.
 
 ### Coverage
 
-`GatewayError` maps exhaustively to an `ErrorCode` — a new variant must
-choose one. The gateway's own `Json` extractor answers body-parsing
-rejections (malformed JSON, unsupported media type, `deny_unknown_fields`
-violations naming the rejected field) in the same `ApiErrorBody` shape.
-Handlers construct refusals through `ApiError` rather than hand-built bodies.
-
-### Client consumers
-
-- **Rust client** — `ClientError::Gateway` variant parses the body into a
-  typed error.
-- **Frontend** — `ApiError` class (`frontend/src/lib/api/error.ts`) reads
-  the `code` field. The generated TypeScript client's request helper raises
-  `ApiError` on non-ok responses.
+Every gateway error carries one `ErrorCode`. Body-parsing rejections
+(malformed JSON, unsupported media type, an unknown field, which the
+message names) come in the same `ApiErrorBody` shape, apart from the
+exceptions listed above. The Rust client (`swage-client`) parses the body
+into `ClientError::Gateway`.
 
 ## API reference
 
@@ -1649,12 +1689,29 @@ on `tool_preparation_ended` or when the turn ends. A provider can abandon
 a call before execution. Only `tool_start` means the call is running and
 supplies its complete arguments. A matching `tool_end` settles it.
 
+The text of a `send_message` frame activates skills by the same slash-name
+rule as `swage run` ([Follow one submission](#follow-one-submission));
+each activation answers with `skill_activated` or `skill_already_active`
+before the turn is submitted. `activate_skill` and `deactivate_skill`
+frames (`name`) change a session's active skills without sending a
+message. `activate_skill` answers as above, or with an `error` of code
+`skill_not_found` for a name the session cannot use; `deactivate_skill`
+answers `skill_deactivated`, or an `error` of code `request_failed`,
+which is what an agent-level skill always gets.
+
 To retry a failed turn on the same thread, send a `send_message` frame
 with `retry_of` set to that turn's ID. Supply the original submitted text
 and attachments in order. Join the texts of a queued batch with two
 newlines. The gateway checks the thread, failed state and submission
 before linking attempts. A mismatch or an absent ID makes an ordinary
 send, even when the text repeats. A queued retry runs in its own turn.
+
+A `send_message` refused before it has a turn — for example because the
+conversation's model is switched off — neither starts a turn nor joins the
+queue, and nothing of it is recorded. The gateway answers that socket with
+`message_refused` (`client_id` as the frame carried it, `code`
+`request_failed`, `message` saying why); a running turn carries on. Give
+the message's text and attachments back to the composer.
 
 Wait for `attached` before submitting over HTTP.
 
@@ -1706,7 +1763,8 @@ pairs that supplied its reply or part of it, in order of first
 contribution, read from the turn's snapshot (`handlers::turns`): each
 provider attempt that succeeded or contributed output, then the models a
 runtime that owns its own calls (Codex) reported. `[]` means the record
-holds no such evidence; the field is absent while the turn runs, and where
+holds no such evidence; the field is absent while the turn runs, on a
+`queued` or `discarded` submission, which never became a turn, and where
 the snapshot could not be read.
 
 ### Follow one submission
@@ -1720,21 +1778,45 @@ views the same conversation. The client contract defines
 2. Read `ready` and keep its `turn_id`. Send one JSON text frame with
    `type: "submit"` and a `request` in the shape of `SubmitTurnRequest`.
    The submission uses the same unattended policy as `POST /api/turns`.
+   A text frame that does not parse as a submission, or a binary frame,
+   is answered with `not_accepted` and the stream closes.
 3. Read `accepted` with the thread and submission state, or `not_accepted`
    with the API error. After acceptance, `started` marks execution and
    `requeued` reports a return to the queue during admission. A submission
-   discarded before execution receives no `started` frame.
-4. Read masked `token` frames and any `incomplete` reason. The stream ends
-   with `ended` and its settled `TurnPollResponse`, or `record_lost` and
-   an audit error.
+   discarded before execution receives no `started` frame; it ends with
+   `ended` whose outcome has `state: "discarded"`.
+4. Read masked `token` frames, any `incomplete` reason, and
+   `approval_required` (`approval`: the `ApprovalSummary` that
+   `GET /api/approvals` lists) and `approval_settled` (`approval_id`,
+   `decision`, absent where nobody answered) for questions this turn
+   raised. The stream answers no question. The stream ends with `ended`
+   and its settled `TurnPollResponse`, or `record_lost` and an audit
+   error; a question still open at that point is first settled with no
+   decision.
 
-If the stream drops before its terminal frame, poll
-`GET /api/turns/{turn_id}` using the ID from `ready`. Closing the stream
-leaves any accepted submission queued or running.
+After `submit`, send nothing but WebSocket ping and pong frames: any other
+frame from the client closes the stream. The stream also closes without a
+terminal frame when the gateway shuts down or when the client falls 256
+notices behind.
 
-`swage run` uses this stream. Each standalone slash name in the prompt
-activates its matching skill once. Inline mentions stay in the request. On an incomplete reply, the command keeps the
-partial reply on stdout and reports the failure on stderr.
+If the stream drops after `ready` and before its terminal frame, poll
+`GET /api/turns/{turn_id}` using the ID from `ready`. A 404 there means
+the gateway holds no submission under that ID: none was sent, or it was
+not accepted. A stream that drops before `ready` has submitted nothing and
+has no ID to poll. Closing the stream leaves any accepted submission queued
+or running.
+
+`swage run` uses this stream. Each whitespace-separated word of the prompt
+that is `/<name>` outside backticks (optionally after `(` or `[`, with
+trailing punctuation ignored), where `<name>` is an effective skill of the
+session, activates that skill once. The prompt reaches the model unchanged,
+except that a leading `/<name>` followed by more text is removed. A plain
+`POST /api/turns` activates no skills. On an incomplete reply, the command
+keeps the partial reply on stdout and reports the failure on stderr. Where the turn
+raises a question still open, the command exits non-zero with the question
+and the conversation's address to answer it in. Every ending but
+`completed` exits non-zero; a `completed` turn with `--audio-output` exits
+non-zero where the speech cannot be synthesised or written.
 
 ## Build and test commands
 
@@ -2317,14 +2399,14 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list`; `install` with `source_path`; `enable` or `disable` with `plugin`; each change takes `scope` (`topic`, `install`, or `none` for an install that enables nothing) and `topic_id`, and with no `scope` applies to the session's topic, or the install for a session in the general scope. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable` or `disable` with `plugin`. Optional on each change: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). No `scope`: the session's topic, or the install for a session in the general scope. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 
 | Tool | Use |
 |---|---|
 | `session_values` | Set or remove a named session value. |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-256 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`. The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-256 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)). The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — held by the platform's memory curator alone; withheld from every other agent |
 | `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
@@ -2575,8 +2657,9 @@ with none, or with no topic ID, the install's answer applies.
 answer (an unknown ID is refused) and with none sets the install's. A
 session in the general scope carries the general scope's stored topic ID
 (`TopicStore::general_scope`), so an answer set under that ID governs it
-and the install's answer governs it otherwise. The topic list never shows
-that ID, and a general-scope session carries no `topic_id` on the wire.
+and the install's answer governs it otherwise. `GET /api/topics` gives
+that ID as `general.id` (`TopicListResponse.general`), apart from
+`topics`; a general-scope session carries no `topic_id` on the wire.
 
 A script plugin loads in a V8 isolate during installation. A process plugin
 initialises a broker and starts its process on each session's first call. A
@@ -2757,9 +2840,10 @@ entry. Handlers get the `plugin-provider-call` schema's
 `ProviderCallRequest` and `ProviderCallReply` (head, body parts, then
 `end`, or `unfinished` for a call that ended any other way, under one
 `call_id`; `unfinished` goes only to readers still open, from
-`WrappedCallState`'s drop through `tell_unfinished`, and not to one that
-stopped the reply, whose program has ended, or once the gateway is
-shutting down) and answer `continue`, `rewrite` or `veto`; bytes are
+`WrappedCallState`'s drop through `tell_unfinished`: a reader that vetoed
+at the head or a body part is still open and is handed it, one that
+vetoed at `end` is not, and nor is one whose program has ended, or any
+once the gateway is shutting down) and answer `continue`, `rewrite` or `veto`; bytes are
 `{ text }` or `{ base64 }`; `provider` is the configured id; a repeated
 header's values are joined with `, `. The URL carries the endpoint origin
 alone. Credential headers and sensitive values are withheld. Other
@@ -2819,7 +2903,13 @@ whether or not a connection was yet open, is recorded as interrupted. A
 person's Stop withdraws the turn's provider calls before it records its
 questions (`OwnedTurn::provider_withdrawal`, handed to the agent as
 `TurnRequest::provider_withdrawal`), and a withdrawn round reads nothing
-more and waits for the turn's cancellation. The
+more and waits for the turn's cancellation. The same withdrawal reaches
+the turn's plugin steps' and hooks' `swage.complete` calls
+(`InvocationLifetime::model_effect`), recorded as interrupted and returned to
+the plugin only once the turn's cancellation is signalled, and the turn's
+context preparation: succession's readers, synthesis and summary, shadow
+summaries and runtime compaction, whose completed reader reports are kept.
+A `turn_end` hook's calls are not withdrawn. The
 inspector shows a rewritten request as it left.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with

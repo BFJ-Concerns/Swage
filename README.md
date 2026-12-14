@@ -101,16 +101,25 @@ The `PATH` change applies to this terminal only. In each new terminal,
 repeat the `export PATH` command from the repository root. Examples using
 `./target/debug/swage` also assume the repository root.
 
-To test the source build from the repository root, run:
+Testing the source build needs the [just command runner](https://just.systems/)
+and, for the default Rust runner, [cargo-nextest](https://nexte.st/docs/installation/).
+From the repository root, run:
 
 ```bash
 just test
+# or, without cargo-nextest:
+SWAGE_TEST_RUNNER=cargo just test
 ```
 
 See [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands)
-for just, Rust runner, desktop and browser prerequisites.
+for the desktop and browser prerequisites.
 
-Start the gateway; it can run before a provider is configured:
+Start the gateway; it can run before a provider is configured. To try
+Swage without touching a real installation, start it with `SWAGE_HOME`
+pointing at a throwaway directory instead, as in
+`SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway start`; if Swage is
+already running, also give it its own port, as in
+[A second, isolated instance](#a-second-isolated-instance).
 
 ```bash
 ./target/debug/swage gateway start          # listens on 127.0.0.1:3000
@@ -155,9 +164,6 @@ directory. Handle any sandbox or tool approval when it appears, after
 provider setup. [First session](docs/first-session.md) covers topics
 and workspaces; neither is required for a first conversation.
 
-To try Swage without touching a real installation, point `SWAGE_HOME` at a
-throwaway directory: `SWAGE_HOME=/tmp/swage-try ./target/debug/swage gateway start`.
-
 ## Documentation
 
 - [First session](docs/first-session.md) — topics, attaching a repository as
@@ -190,14 +196,17 @@ The CLI finds the running gateway through a metadata file: under
 the same environment you started with. When
 the gateway is the main process of a systemd service, `gateway restart`
 restarts that service and waits for the new process to answer its health
-endpoint. Where it can read the service's data root, it first checks that
-this build opens the store there, and leaves the service running if not;
-and it waits longer while the restarted gateway carries its store forward.
+endpoint. It first checks that it can establish the data root the service
+will start on and that this build opens the store there, and leaves the
+service running if not; it refuses `--host`, `--port`, `--foreground` and
+`--log-file`, which belong in the service's own configuration. It waits
+longer while the restarted gateway carries its store forward.
 
 When the store was made by an earlier release this build carries forward
 from and needs rebuilding (see [Where things live](#where-things-live)),
 `gateway start` says on its error output that it is carrying the store
-forward, rebuilds it, says when it has, and only then starts the gateway.
+forward, rebuilds it, says when it has, and only then reports the gateway
+started.
 
 `swage generate-completion bash` (or `zsh`/`fish`) prints a shell
 completion script.
@@ -284,11 +293,12 @@ order. The data root contains:
   agent overlays, memory and knowledge base.
 - `scratch/` — working directories for sessions without a workspace.
 - `swage.db` — the SQLite store: conversations, turns, the audit trail, the
-  knowledge base and workflow runs. A store made by a release this build
-  upgrades from, as `CHANGELOG.md` lists them, opens with all its data,
-  converted to this build's form where it needs to be. A conversion that
-  fails or is cut off leaves the store as it was, so the next start tries
-  again. Any other store is refused and left untouched, and the refusal
+  knowledge base and workflow runs. A store already in this build's form
+  opens as it is, whichever build made it. A store made by a release this
+  build upgrades from, as `CHANGELOG.md` lists them, opens with all its
+  data, converted to this build's form where it needs to be. A conversion
+  that fails or is cut off leaves the store as it was, so the next start
+  tries again. Any other store is refused and left untouched, and the refusal
   says which release the store comes from, as far as this build knows, and
   what to do. One gateway, or one start, holds a data root at a time.
 
@@ -329,8 +339,9 @@ they offer, and which connections keep their own TLS.
 The per-turn sandbox is what keeps an agent's commands away from the files
 in the gateway's own data root, where its secret key, store and
 configuration live: inside the sandbox the data root is hidden, apart from
-what a turn is given there, such as its session's scratch folder and the
-shipped skills' files, which it can read but not change. The sandbox hides
+what a turn is given there, such as its session's scratch folder, the
+shipped skills' files and the folders of the skills active in the turn,
+which it can read but not change. The sandbox hides
 files; it does not keep a command from the gateway itself, and with the
 sandbox's network open, as it is by default, a command can reach the
 gateway's API over loopback. A container does not take the sandbox's
@@ -359,7 +370,7 @@ bear on this, only a denial stops the commands:
   the person in the conversation, or an agent allowed to change the
   session's preset, can switch it to **Workspace** without a question, and
   a topic's own `permission_preset` replaces it.
-- A review (`require_approval`, as in the example below) pauses a call only
+- A review (`require_approval = ["shell", "python_execute"]`) pauses a call only
   in a session someone attends. A turn nobody attends, such as a schedule's
   or a channel's, or one that skips questions, runs the call without
   asking.
@@ -385,13 +396,17 @@ The rest of the setup:
 [server]
 host = "0.0.0.0"
 port = 3000
+```
 
-# Only where the container cannot host the sandbox:
+Only where the container cannot host the sandbox, switch it off and deny the
+code tools, so that no turn runs commands beside the data root:
+
+```toml
 [sandbox]
 enabled = false
 
 [tools]
-require_approval = ["shell", "python_execute"]
+deny = ["shell", "python_execute"]
 ```
 
 ### A second, isolated instance

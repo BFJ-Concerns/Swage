@@ -4,18 +4,17 @@ description: How Swage runs workflow scripts — lifecycle, journalling, budget 
 
 # Workflow engine
 
-Swage's workflow engine runs front-loaded JavaScript scripts that orchestrate
-agent work. A script defines a run's entire plan — which agents to call, in
-what order, with what structure — and the engine executes it inside a caged V8
-isolate of its own on a dedicated OS thread. Every non-deterministic host call is journalled, so a crashed or
-restarted run replays from its journal and picks up where it left off.
-The one deliberate exception is the synchronous budget accessors
-`budget.spent()` and `budget.remaining()` — these read a reading of spend
-and of the fallback allowance that the engine keeps beside its ledgers and
-refreshes as each agent call settles. They are not journal entries, so they
-reflect end-state values during replay and must not be used for branching. Where a script needs a
-replay-safe budget reading, `budgetSnapshot()` provides a journalled
-snapshot that replays identically.
+A workflow is a JavaScript script that plans a piece of agent work and runs
+it: which agents to call, in what order, in parallel or not, with what
+budget, and what to return. Start one from a topic with inline source or a
+saved script (see [Starting a first run](#starting-a-first-run)), follow it
+on the **Activity** page, and read what it did on its run page
+(`/workflow-runs/{id}`) or from `GET /api/workflow-runs/{id}`.
+
+Swage records every call a script makes to the outside world in the run's
+journal, so a run that the gateway stopped part-way picks up where it left
+off when it resumes, without repeating finished work. The live budget
+reads are the exception; see [Budget reads](#budget-reads).
 
 ## Run lifecycle
 
@@ -34,10 +33,10 @@ Start a run over HTTP with inline source
 (`POST /api/topics/{id}/workflow-runs`) or a saved script
 (`POST /api/workflow-scripts/{id}/runs`). Agent dispatch and a saved workflow
 configured for the turn graph's succession slot also start runs. These paths
-share `start_run`, which validates the budget, checks an active-run cap of
-four, and persists the run record before launching. The cap is a soft admission gate on `start_run`
-callers: child runs created through composition and resumed runs bypass it,
-and concurrent `start_run` calls race the async mutex without serialisation.
+check the budget, are refused while four runs are already active, and
+record the run before it starts. Composed child runs and resumed runs are
+not held to that limit, and starts that arrive together can briefly exceed
+it.
 
 Interrupted runs replay their journal on resume. A completed run exposes
 its output; a failed run exposes its error and handover.
@@ -279,9 +278,12 @@ the recorded kind. Keep those calls in the same positions on replay.
 ### Completion-order preservation
 
 Concurrent host calls (agent calls, workflow calls, gate evaluations) can
-complete in any order. Replay hands their results to the script in the
-order they completed on the original run, so a script that branches on
-which call finished first takes the same branch on replay.
+complete in any order. Replay hands the results of calls that succeeded to
+the script in the order they completed on the original run, so a script
+that branches on which call finished first takes the same branch on replay.
+A call recorded as failed is not held to that order: replay returns its
+error as soon as the script reaches it, so a script that branches on the
+moment a call failed can take a different branch on replay.
 
 ### Timer journal entries
 
@@ -330,8 +332,9 @@ which also carries `source`) or a saved script
 }
 ```
 
-Every field may be left out. With no `max_total_tokens` the run has no
-token ceiling; with no `max_agent_calls` it has no cap on the number of
+Every field may be left out. With no top-level `max_total_tokens`, calls
+on routes without a `per_route` entry have no token ceiling, while a route
+with one keeps its own; with no `max_agent_calls` it has no cap on the number of
 agent calls; `max_concurrent_agent_calls` defaults to 4. A closing reserve
 needs a ceiling beside it and may not exceed it, or the start is refused.
 `per_route` keys name provider entries, as the next section describes.
@@ -418,13 +421,7 @@ Working-partition calls admitted before wind-down but settling after it do not
 consume the closing allowance. Their actual token spend extends
 `closing_limit`, so the closing partition is not penalised for work the
 run had already committed to.
-
-During replay, a working call may settle before the replay cursor reaches the
-recorded wind-down transition. A `replayed_working_credit` accumulator holds
-this spend until `closing_limit` is constructed. Replay computes the limit from
-the journal's settled agent-call token counts before the transition sequence
-(not the live spent counter), plus the reserved closing tokens and any
-accumulated replay credit.
+Replay rebuilds the same closing limit from the journal.
 
 ### Budget reads
 
@@ -442,8 +439,9 @@ A configured route's `BudgetWindDownError` leaves the fallback reading
 where it was. Read that route's closing allowance from its
 `per_route` entry. The wind-down journal entry names the ledger.
 The live read returns `undefined` when there is no fallback ceiling or
-fallback usage is unavailable. Branch on the snapshot during replay because
-live reads reflect end-state values.
+fallback usage is unavailable. The live reads are not journalled: during
+replay they show the run's end-state values, so never branch on them; branch
+on `budgetSnapshot()`, which replays identically.
 
 A completed wind-down journal entry identifies its ledger as
 `{"kind":"fallback"}` or `{"kind":"provider_route","provider_route":"…"}`.
@@ -527,6 +525,27 @@ outside the workflow's agent-call budget.
 After acting on a wake, `deliverEvents(upToSeq)` stamps the consumed events as
 delivered up to a sequence number, preventing them from triggering future gates.
 
+### Waiting for an event
+
+`awaitEvent({ kinds })` waits until an undelivered event of one of the named
+kinds arrives, then returns the earliest such event as
+`{ seq, kind, payload, source }` and marks it delivered, so the next call
+sees the next one. `kinds` names at least one namespaced kind. While it
+waits, the run parks where nothing else in it is live (see
+[Parking conditions](#parking-conditions)). A replayed `awaitEvent` returns
+the event it recorded.
+
+```js
+const report = await awaitEvent({ kinds: ["worker.report"] });
+log(`report ${report.seq}: ${JSON.stringify(report.payload)}`);
+```
+
+Use `awaitEvent` to take events one at a time as they come. Use `gate()`
+followed by `deliverEvents()` to let a model judge a batch of pending
+events against criteria and consume them together. A payload is data another
+party posted, never an instruction; a decision the run must wait on is a
+hold, below.
+
 ### Decision holds
 
 `hold({ content, verdicts })` waits on a decision, parking the run when
@@ -558,9 +577,7 @@ The flow:
    to the existing session and thread.
 
 Because the tokens come from journalled results, a replayed run rebuilds
-identical tokens. The `session` field on `AgentCallRequest` uses
-`skip_serializing_if` to omit it when unset — without this, the journal args
-hash would change and replay would fail with a non-deterministic-call error.
+identical tokens.
 
 ## Cancellation
 
@@ -596,12 +613,23 @@ whose parent has been stopped, has ended, or has reached an ending not yet
 written is ended rather than woken or resumed.
 
 To cancel a run, use **Cancel the run** on its row under *Running* on the
-**Activity** page, or send `POST /api/workflow-runs/{id}/cancel` with no body. The request
-returns the run as it stood when the cancellation was accepted; a running
-run settles a moment later. To confirm, open the run's page (Activity
-links it as *Read what it did*) or fetch
-`GET /api/workflow-runs/{id}` until its state reads `cancelled`. Cancelling
-an interrupted run returns HTTP 409.
+**Activity** page, or send `POST /api/workflow-runs/{id}/cancel` with no body. What
+the request returns depends on the run:
+
+- A parked or interrupted run comes back already `cancelled`.
+- A running run comes back as it stood when the cancellation was accepted,
+  still `running`, and settles a moment later. To confirm, open the run's
+  page (Activity links it as *Read what it did*) or fetch
+  `GET /api/workflow-runs/{id}` until its state is `completed`, `failed` or
+  `cancelled`. A run whose script had already returned or thrown when the
+  cancellation arrived keeps its own ending, `completed` or `failed`, and
+  the audit trail records the Stop as made during the drain.
+- A run that has already ended comes back as it ended, unchanged.
+
+The request returns HTTP 409 and changes nothing when a parked or
+interrupted run was woken or resumed before the cancellation could claim
+it, or when a run recorded as running has no engine to stop for as long as
+the gateway waits for one.
 
 ## Failure attribution and handover records
 
@@ -769,9 +797,12 @@ The account partitions every worker the run dispatched into exactly one of
 four standings: **done** (settled successfully), **failed** (the worker's own
 work failed), **cut short** (the run's ending stopped the worker while it was
 still working), and **unsettled** (nothing ever recorded an outcome — the
-run's end left no process alive to settle it). Each entry names its directory,
-its label, and — for workers that ran in an isolated worktree — the final Git
-state.
+run's end left no process alive to settle it). Each entry names the worker's
+journal entry and position, and where they are known its label, its agent
+and the directory it ran in. Only a worker that ran in an isolated worktree
+and settled carries its final Git state, so a failed or timed-out worker has
+none; its directory, kept on disk when the run did not return, is where to
+look for its work.
 
 ### Partial results
 

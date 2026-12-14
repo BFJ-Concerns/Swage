@@ -540,14 +540,18 @@ current `deny` list. Changes saved in Settings apply to new turns.
 1. **Deny wins.** A tool name or glob pattern matching the tool returns
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
-   `"*"` wildcard, or bundle expansion. No match → `PermissionDenied(NotAllowed)`.
+   `"*"` wildcard, or bundle expansion. `"*"` never matches
+   `security_settings` (`EXPLICIT_GRANT_TOOLS`), which needs a direct or
+   bundle grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` with optional
    per-entry `timeout_secs` and `timeout_policy` overrides. An attended turn
    pauses for the operator's decision. Turns with
    `approval_prompts_enabled = false` pass tool and hook review automatically.
-   Out-of-grant location requests go to the request judge and are refused if
-   no judge is configured.
+   An out-of-grant location request in an unattended turn goes to the
+   request judge and is refused without its clear yes, or with no judge
+   configured; an attended turn asks the person unless the judge is
+   confident.
 4. **Allow.** Return `Allowed`.
 
 `require_approval` entries never grant access — they only gate tools already
@@ -559,7 +563,7 @@ The file-config default (`ToolPermissionConfig::default()`, declared in
 `swage-protocol/src/client/runtime_settings/tool_settings.rs` and
 re-exported by `swage-config/src/model.rs`) is:
 
-- `allow: ["*"]` — all tools permitted
+- `allow: ["*"]` — all tools permitted but `security_settings`
 - `deny: []`
 - `require_approval: []` — nothing asks by default; the sandbox and the
   session's preset decide what runs inside the workspace. A
@@ -673,7 +677,10 @@ sandbox (`swage-sandbox`):
    home (created first where their tool is installed) and attachments
    granted write. Of `~/.ssh`, `config`, `known_hosts` and the `.pub`
    files reopen read-only; the shipped skills' directory under the data
-   root reopens read-only. A grant naming the data root reopens it.
+   root reopens read-only, as does each active skill's `skills/<name>`
+   directory under the data root (`skill/files.rs`,
+   `TurnSkillFiles::read_roots`; the file tools read the same set and
+   refuse writes there). A grant naming the data root reopens it.
    The gateway's file tools hold the same line (`PrivatePlace`,
    `tool/workspace.rs`, from `masked_paths`): a path in a masked place
    resolves only through a granted root at or beneath that place, so an
@@ -906,13 +913,15 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 |---|---|---|
 | `tool_call { tool, action }` | A call of a granted tool that needs review (`require_approval`, or a hook's request). `tool` is the registered name; `action` is present only for a tool asked about one action at a time | `once`, `session`, `topic`, `everywhere` |
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | `once`, `session`, `topic`, `everywhere` |
+| `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-256 of the whole bundle, so a changed file asks again. Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |
 
 `tool_call` and `location` are raised by the agent's gates
-(`handle_approval_gate`), and `unsandboxed` by `turn/sandbox_approval.rs`,
-which reads its remembered answer before it asks. `site` is raised by
+(`handle_approval_gate`), `skill` in place of `tool_call` where
+`ToolExecutionStrategy::review_subject` names one, and `unsandboxed` by
+`turn/sandbox_approval.rs`, which reads its remembered answer before it asks. `site` is raised by
 `browser_navigate`, `unrestricted` by a preset switch, and a running tool
 may raise `tool_call`, `location` or `site` through `ToolContext::ask`.
 

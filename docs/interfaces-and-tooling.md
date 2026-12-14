@@ -107,17 +107,6 @@ in its own data root (`SWAGE_HOME`, by default `~/.swage`), the desktop app
 in `gateway-pairings.json` in its profile directory, and the browser as its
 cookie. Nothing is asked again.
 
-`swage run` streams its own reply while a browser can view the conversation.
-A skill name such as `/research` anywhere in the prompt activates that skill.
-The run is unattended, so a tool call that needs a new approval fails without
-waiting for someone to answer. If the provider cuts a reply short, the command
-keeps the partial reply on stdout and reports the incomplete turn on stderr.
-
-Programmatic clients can open the same WebSocket at `/api/turns/follow`.
-Read the submission ID in `ready` before sending a `submit` frame. If the
-connection drops, poll `GET /api/turns/{turn_id}` with that ID to recover the
-outcome. Closing the connection leaves the accepted turn running or queued.
-
 The gate is one setting for the whole install, `[server] access`, set under
 **Settings → Security**:
 
@@ -137,6 +126,37 @@ trusted private network, such as a LAN segment or a tailnet.
 The host machine's own firewall must also permit inbound connections on the
 chosen port — a correctly bound gateway is unreachable from the LAN if the
 firewall drops the traffic.
+
+## Run a prompt from the command line
+
+`swage run` sends one prompt to the gateway in a new conversation and
+streams the reply to stdout:
+
+```bash
+swage run "Summarise what changed in this repository this week."
+```
+
+Without a prompt argument it reads one line from stdin. `--model` names a
+configured model key for the conversation, and `--url` names a gateway
+other than the running one this machine knows of (the default is the one
+in its runtime metadata, or `http://127.0.0.1:3000`). A browser can view the
+same conversation while the command runs.
+
+A skill name such as `/research` anywhere in the prompt activates that skill,
+as it does in the chat ([Commands and skills](#commands-and-skills)).
+The run is unattended, so a tool call that needs a new approval fails without
+waiting for someone to answer. If the provider cuts a reply short, the command
+keeps the partial reply on stdout and reports the incomplete turn on stderr.
+Any ending but a completed reply exits non-zero.
+
+Programmatic clients can follow their own submission the same way, on a
+WebSocket at `/api/turns/follow`. Read the submission ID in `ready` before
+sending a `submit` frame, and send nothing after it: a further text or
+binary frame closes the stream. If the
+connection drops after `ready`, poll `GET /api/turns/{turn_id}` with that ID
+to recover the outcome; a 404 means the gateway never accepted the
+submission. Closing the connection leaves the accepted turn running or
+queued.
 
 ## Outbound connections
 
@@ -347,15 +367,17 @@ Two actions branch and send in one step, while no reply is streaming:
 Both send with the composer's current model choice. The original thread
 stays as it was and remains in the thread switcher.
 
-Each branch listing entry shows which message the branch was taken from, a
-preview of that message's opening (so a person can tell branches apart), and
-the thread's state: `idle`, `processing`, `interrupted`, `completed`, or
-`abandoned`.
+The thread switcher lists **Main thread** first, then the branches,
+numbered in the order they were created. Each entry shows the opening of
+the message the branch was taken from and the date and time the branch was
+created, so two branches taken from the same message stay distinct; an
+abandoned branch is marked as such. Hover over the switcher to read the
+active thread's whole label where it is cut short.
 
 ## Commands and skills
 
-Type `/` at the start of a word anywhere in a message to see the commands
-and skills available to the selected agent in this topic. Type part of the
+Type `/` at the start of a word anywhere in a message to see the skills
+available to the selected agent in this topic; each is used as a command. Type the start of the
 name to narrow the list.
 Click a suggestion or use the arrow keys and press Enter or Tab to insert
 it. Add your request if you have one, then send the message. Escape closes
@@ -975,7 +997,18 @@ A provider entry has two credential fields, checked in order:
    redaction based on active secret values. Pattern-based safety filtering
    of tool results still applies.
 
-When both are set, `api_key_secret_ref` wins.
+When both are set, `api_key_secret_ref` wins. A provider whose key cannot
+be read — a secret revoked or missing, a file or variable absent — refuses
+every request with that reason and sends nothing.
+
+A running provider holds the key it was built with. Rotating, revoking or
+restoring a secret through Swage builds the providers that send it again
+before the change is confirmed, and a turn already under way uses the new
+key from its next model call; a call already sent finishes with the key it
+was sent with. A change Swage does not see, such as a secret's file edited
+in place, reaches the running providers at the hourly listing read (see
+[When the listing is read again](#when-the-listing-is-read-again)), the
+next settings save, or a restart, whichever comes first.
 
 A credential travels in plaintext when the provider's `base_url` is
 `http://` and names an address other than this machine's loopback: anyone
@@ -1026,7 +1059,8 @@ Three backends determine where a secret's value lives:
 - **Environment** — the secret names an environment variable, read at
   resolution time.
 - **File** — the secret names a file on the gateway host, re-read on every
-  access so externally refreshed tokens stay current. A JSON pointer
+  access, so a provider built again after the file changes reads the new
+  value (see above for when that happens). A JSON pointer
   (RFC 6901) can optionally select a single field from a JSON file rather
   than using the whole file's content.
 
@@ -2559,7 +2593,10 @@ read. Nothing else read there changes the outcome: a
 body that breaks off or stays open after the final event leaves the reply
 as the provider gave it, and it is not sent again. A wrapper with no
 `reply` handler leaves the adapter to finish reading as it would with no
-wrapper. A handler that throws, is stopped at a limit or answers something
+wrapper: an OpenAI Chat Completions, OpenRouter or Google reply is read on
+after its final event for up to ten seconds, for the usage and late
+reasoning that can follow it, while an OpenAI Responses or Anthropic reply
+settles at its final event. A handler that throws, is stopped at a limit or answers something
 that is not a decision stops the call with a reason that names the wrapper
 and keeps the script's own error for the gateway's log. A wrapper placed
 as one of several variants at a location is named by that location alone,
@@ -3130,7 +3167,11 @@ a unique alias. Swage sends the entry's upstream model ID using its
 provider's endpoint and credential. An unrecognised or ambiguous name is
 refused with a reason before any request is sent. Codex App Server entries
 serve turns and cannot serve `swage.complete`. The `plugin_completion` audit
-event records the resolved `model_key` and `provider_id`.
+event records the resolved `model_key` and `provider_id`. When the person
+stops a turn, a call a step or hook serving that turn has in flight is
+withdrawn at once, so no request leaves after the Stop is accepted, and it
+is recorded as interrupted. Calls a `turn_end` hook makes after the turn
+has stopped go ahead.
 
 The reply contains `{ content, model, input_tokens, output_tokens, cost,
 finish_reason, provider_stop_reason? }`. The reply's `model` is the
