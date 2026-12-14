@@ -394,6 +394,9 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         label = "Writer model"
         default = ""
         selector = "completion_model"
+        [provides.settings_sections.fields.note]
+        label = "Note"
+        default = ""
     "#,
     )
     .unwrap();
@@ -564,10 +567,8 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         action: "save_settings",
         summary: "Edit catalogue".into(),
     };
-    // A model switched off keeps its overrides, served again once it is
-    // switched back on.
     let writing = "editor/settings/writing";
-    let writer = |key: &str| section(1, json!({"writer": key}));
+    let writer = |key: &str| section(1, json!({"writer": key, "note": ""}));
     for key in ["", "base", "fast-route"] {
         assert_eq!(request("PUT", writing, writer(key)).await.0, StatusCode::OK);
     }
@@ -577,8 +578,9 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
             StatusCode::UNPROCESSABLE_ENTITY
         );
     }
-    let stored = fixture.storage.list_plugin_settings().await.unwrap();
-    for offered in [false, true] {
+    // Switching a model off and back on preserves its overrides.
+    let set_offered = async |offered| {
+        let stored = fixture.storage.list_plugin_settings().await.unwrap();
         change_settings(
             state,
             ConfigChangeCaller::OPERATOR_HTTP,
@@ -590,16 +592,6 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         )
         .await
         .unwrap();
-        assert_eq!(
-            request("GET", writing, Value::Null).await.1,
-            writer("fast-route")
-        );
-        if !offered {
-            assert_eq!(
-                request("PUT", writing, writer("fast-route")).await.0,
-                StatusCode::UNPROCESSABLE_ENTITY
-            );
-        }
         // As the gateway prunes at start-up, over whatever the catalogue holds.
         state
             .plugins
@@ -610,7 +602,43 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
             fixture.storage.list_plugin_settings().await.unwrap(),
             stored
         );
-    }
+    };
+
+    set_offered(false).await;
+    assert_eq!(
+        request("GET", writing, Value::Null).await.1,
+        writer("fast-route")
+    );
+
+    // Both clients submit the whole section, including the unavailable choice.
+    let edited = section(1, json!({"writer": "fast-route", "note": "short"}));
+    assert_eq!(
+        request("PUT", writing, edited.clone()).await,
+        (StatusCode::OK, edited.clone())
+    );
+    state.plugins.load().await.unwrap();
+    assert_eq!(request("GET", writing, Value::Null).await.1, edited);
+    let restored = dispatch(json!({
+        "action": "save", "plugin": "editor", "section": "writing",
+        "revision": 1, "values": {"writer": "fast-route", "note": ""}
+    }))
+    .await
+    .unwrap()
+    .result;
+    assert_eq!(restored, writer("fast-route"));
+
+    // A stale form cannot put a switched-off model back after it was cleared.
+    assert_eq!(request("PUT", writing, writer("")).await.0, StatusCode::OK);
+    assert_eq!(
+        request("PUT", writing, edited).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(request("GET", writing, Value::Null).await.1, writer(""));
+    set_offered(true).await;
+    assert_eq!(
+        request("PUT", writing, writer("fast-route")).await.0,
+        StatusCode::OK
+    );
     assert_eq!(
         request("GET", addressed, Value::Null).await.1,
         json!({"revision": 1, "values": markdown(false), "overridden": true})

@@ -789,10 +789,11 @@ impl ThreadStore for SqliteStorage {
                     // copied here, and the history it compacted precedes
                     // the turn's first input, so it is in the prefix.
                     tx.execute(
-                        "UPDATE turns SET history_compacted =
-                            (SELECT history_compacted FROM turns WHERE id = ?1)
+                        "UPDATE turns SET (history_compacted, loaded_skills) =
+                            (SELECT history_compacted, CASE WHEN ?3 THEN loaded_skills END
+                             FROM turns WHERE id = ?1)
                          WHERE id = ?2",
-                        params![original_turn_id, &child_turn_id],
+                        params![original_turn_id, &child_turn_id, keeps_activity],
                     )?;
 
                     if keeps_activity {
@@ -2011,6 +2012,7 @@ mod tests {
             &storage,
             turn.id,
             &serde_json::json!({
+                "loaded_skills": ["notes"],
                 "compaction_applied": [{ "element": "history", "messages_removed": 3 }]
             })
             .to_string(),
@@ -2053,6 +2055,12 @@ mod tests {
             .unwrap();
         assert_eq!(copied.state, TurnState::BranchPrefix);
         assert_eq!(copied.user_input.as_deref(), Some("ask"));
+        let skills =
+            crate::store::ContextSnapshotStore::loaded_skills(&storage, &[turn.id, copied.id])
+                .await
+                .unwrap();
+        assert_eq!(skills[&turn.id], ["notes"]);
+        assert!(!skills.contains_key(&copied.id));
         assert!(copied.assistant_response.is_none());
         assert!(copied.failure_message.is_none());
         assert!(copied.completed_at.is_none());
@@ -2374,6 +2382,14 @@ mod tests {
         .await
         .unwrap();
 
+        crate::store::ContextSnapshotStore::store_snapshot(
+            &storage,
+            parent_turn.id,
+            r#"{"loaded_skills":["research","notes"]}"#,
+        )
+        .await
+        .unwrap();
+
         let assistant_message = storage
             .create_message(NewMessage {
                 turn_id: Some(parent_turn.id),
@@ -2394,6 +2410,11 @@ mod tests {
         assert_eq!(child_turns.len(), 1);
         assert_ne!(child_turns[0].id, parent_turn.id);
         assert_eq!(child_turns[0].user_input.as_deref(), Some("use a tool"));
+        let skills =
+            crate::store::ContextSnapshotStore::loaded_skills(&storage, &[child_turns[0].id])
+                .await
+                .unwrap();
+        assert_eq!(skills[&child_turns[0].id], ["research", "notes"]);
         let child_reasoning = crate::store::ProviderRoundStore::list_provider_round_reasoning(
             &storage,
             child_turns[0].id,

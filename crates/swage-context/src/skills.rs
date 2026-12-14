@@ -2,7 +2,7 @@
 //!
 //! Wraps a set of active skill definitions and produces their instructions
 //! as `ChatMessage` values for the assembly engine. Agent-level skills are
-//! ordered first, followed by user-activated skills in activation order.
+//! ordered first, followed by other active skills in activation order.
 
 use std::path::PathBuf;
 
@@ -17,7 +17,7 @@ use crate::tokeniser::Tokeniser;
 /// A single skill that is currently active for a conversation turn.
 ///
 /// `is_agent_level` drives ordering: agent-level skills appear before
-/// user-activated skills regardless of `activation_order`. Within each
+/// other active skills regardless of `activation_order`. Within each
 /// group, `activation_order` determines the sequence.
 #[derive(Debug, Clone)]
 pub struct ActiveSkill {
@@ -30,19 +30,30 @@ pub struct ActiveSkill {
     /// Which config hierarchy level this skill was sourced from.
     pub level: HierarchyLevel,
     /// True when the skill was activated at the agent level (always-on).
-    /// False when the user activated it during the session.
+    /// False for global and topic skills.
     pub is_agent_level: bool,
-    /// Relative position within the user-activated group.
+    /// Relative position among global and topic skills.
     /// Lower values appear first. Ignored for agent-level skills.
     pub activation_order: u32,
 }
 
 // ── Element ───────────────────────────────────────────────────────────────────
 
+impl ActiveSkill {
+    fn render(&self) -> String {
+        format!(
+            "Active skill: {}. A relative path in its instructions names a file in the skill's own directory, {}; join the two to open it.\n\n{}",
+            self.name,
+            self.source_directory.display(),
+            self.instructions
+        )
+    }
+}
+
 /// A context element carrying the instructions of all currently active skills.
 ///
 /// Agent-level skills appear first (in the order they were loaded), followed
-/// by user-activated skills ordered by `activation_order`. All instructions
+/// by other active skills ordered by `activation_order`. All instructions
 /// are concatenated into a single `Role::System` message. If no skills are
 /// active, the element produces no messages — the assembly engine treats it
 /// as a zero-token no-op.
@@ -66,7 +77,7 @@ impl SkillsElement {
     }
 
     /// Return the skills sorted for assembly: agent-level first (stable),
-    /// then user-activated in ascending `activation_order`.
+    /// then the others in ascending `activation_order`.
     fn sorted_skills(&self) -> Vec<&ActiveSkill> {
         let mut agent: Vec<&ActiveSkill> =
             self.skills.iter().filter(|s| s.is_agent_level).collect();
@@ -93,7 +104,7 @@ impl ContextElement for SkillsElement {
 
     /// Produce a single system message containing all active skill instructions.
     ///
-    /// Agent-level skills appear first, then user-activated skills in
+    /// Agent-level skills appear first, then other active skills in
     /// activation order. Instructions are separated by `\n\n---\n\n` to give
     /// the model a clear visual boundary between skills.
     ///
@@ -106,18 +117,7 @@ impl ContextElement for SkillsElement {
         let combined = self
             .sorted_skills()
             .iter()
-            .map(|s| {
-                // The lead-in names the skill, since its instructions need
-                // not, and says where its own files are: a relative path in
-                // a skill is relative to the skill, not to the directory
-                // tool paths resolve against.
-                format!(
-                    "Active skill: {}. A relative path in its instructions names a file in the skill's own directory, {}; join the two to open it.\n\n{}",
-                    s.name,
-                    s.source_directory.display(),
-                    s.instructions
-                )
-            })
+            .map(|skill| skill.render())
             .collect::<Vec<_>>()
             .join("\n\n---\n\n");
 
@@ -130,6 +130,27 @@ impl ContextElement for SkillsElement {
         }
         // Count via the generated message so framing overhead is included.
         tokeniser.count_messages(&self.content())
+    }
+
+    fn loaded_skills(&self, messages: &[ChatMessage]) -> Vec<String> {
+        // A context program can combine system messages or keep just
+        // some of the instructions. Check each rendered skill separately.
+        if self.skills.is_empty() {
+            return Vec::new();
+        }
+        let system: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role() == Role::System)
+            .map(ChatMessage::text_content)
+            .collect();
+        self.sorted_skills()
+            .into_iter()
+            .filter(|skill| {
+                let rendered = skill.render();
+                system.iter().any(|text| text.contains(&rendered))
+            })
+            .map(|skill| skill.name.clone())
+            .collect()
     }
 
     /// Human-readable provenance listing each active skill with its level and
@@ -212,6 +233,26 @@ mod tests {
 
     // ── Tests ─────────────────────────────────────────────────────────────────
 
+    #[test]
+    fn only_skills_carried_into_the_system_context_are_reported() {
+        let element = SkillsElement::new(vec![
+            user_skill("research", "Find evidence.", 1),
+            agent_skill("notes", "Take notes."),
+        ]);
+        let messages = element.content();
+        assert_eq!(element.loaded_skills(&messages), ["notes", "research"]);
+        assert!(element.loaded_skills(&[]).is_empty());
+        let copy = ChatMessage::new(Role::User, messages[0].text_content());
+        assert!(element.loaded_skills(&[copy]).is_empty());
+        let combined = ChatMessage::new(
+            Role::System,
+            format!("Context\n{}", messages[0].text_content()),
+        );
+        assert_eq!(element.loaded_skills(&[combined]), ["notes", "research"]);
+        let retained = ChatMessage::new(Role::System, element.skills[0].render());
+        assert_eq!(element.loaded_skills(&[retained]), ["research"]);
+    }
+
     /// Empty skill list produces no messages — zero-token no-op in assembly.
     #[test]
     fn empty_skills_produce_no_messages() {
@@ -284,7 +325,7 @@ mod tests {
         }
     }
 
-    /// Agent-level skills appear before user-activated skills regardless of
+    /// Agent-level skills appear before other active skills regardless of
     /// the order they were passed to the constructor.
     #[test]
     fn agent_level_skills_appear_before_user_activated() {

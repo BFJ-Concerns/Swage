@@ -4,7 +4,7 @@
   whole account while folded, so a failure is named on it.
 -->
 <script module lang="ts">
-  /** Which runs the person has opened, by the id of a run's first call, so a run stays open when its record replaces the running reply. */
+  /** Which runs the person has opened, by the first call or the turn that loaded skills, so a run stays open when its record replaces the running reply. */
   export const TOOL_GROUP_OPEN_CONTEXT = Symbol("tool-group-open-state");
 </script>
 
@@ -19,6 +19,7 @@
 
   interface Props {
     entries: RunEntry[];
+    turnId?: string | null;
     /** The last entry is still receiving reasoning. */
     thinking?: boolean;
     /** The calls belong to the running reply: one without a status is still running. */
@@ -27,14 +28,16 @@
     awaitsRecord?: boolean;
   }
 
-  let { entries, thinking = false, live = false, awaitsRecord = false }: Props = $props();
+  let { entries, turnId, thinking = false, live = false, awaitsRecord = false }: Props = $props();
 
   const calls = $derived(callsOf(entries));
-  const hasReasoning = $derived(entries.length > calls.length);
+  const hasReasoning = $derived(entries.some((entry) => entry.type === "reasoning"));
+  const skills = $derived(entries.flatMap((entry) => entry.type === "skills_loaded" ? entry.names : []));
+  const skillLabel = $derived(skills.length ? `Loaded ${skills.join(", ")}` : "");
   const reasoningLabel = $derived(thinking ? "Thinking…" : "Reasoning");
 
   const openGroups = getContext<Map<string, boolean> | undefined>(TOOL_GROUP_OPEN_CONTEXT);
-  const key = $derived(calls[0]?.call_id);
+  const key = $derived(skills.length && turnId ? `skills/${turnId}` : calls[0]?.call_id);
   // Active reasoning opens automatically until the reader chooses otherwise.
   let choice = $state(untrack(() => key ? openGroups?.get(key) : undefined));
   const open = $derived(choice ?? thinking);
@@ -52,9 +55,9 @@
   const unnamed = $derived(summary.ran.length - named.length);
   const problemTools = $derived([...new Set(summary.problems)]);
   const panelId = $props.id();
-  const label = $derived(calls.length === 0
-    ? reasoningLabel
-    : `Tool calls. ${toolRunWords(summary)}. ${open ? "Hide" : "Show"} the calls${hasReasoning ? " and reasoning" : ""}`);
+  const label = $derived([skillLabel, calls.length === 0
+    ? (hasReasoning ? reasoningLabel : "")
+    : `Tool calls. ${toolRunWords(summary)}. ${open ? "Hide" : "Show"} the calls${hasReasoning ? " and reasoning" : ""}`].filter(Boolean).join(". "));
 
   // The running call's time so far, counted here while it runs.
   const runningId = $derived(summary.running?.call_id);
@@ -78,6 +81,7 @@
   >
     <span class="station" aria-hidden="true"></span>
     <span class="run-words">
+      {#if skillLabel}<span class="ran">{skillLabel}</span>{/if}
       {#if summary.running}
         <span class="running">
           Running <span class="tool">{displayedTool(summary.running)}</span>
@@ -115,7 +119,11 @@
   {#if open}
     <div class="run-calls" id={panelId}>
       {#each entries as entry, index (index)}
-        {#if entry.type === "reasoning"}
+        {#if entry.type === "skills_loaded"}
+          {#each entry.names as name}
+            <div class="skill">Loaded skill <strong>{name}</strong> into this turn’s context</div>
+          {/each}
+        {:else if entry.type === "reasoning"}
           <ReasoningPassage text={entry.text} active={thinking && index === entries.length - 1} nested={calls.length > 0} />
         {:else}
           {@const toolCall = entry.call}
@@ -129,6 +137,13 @@
 </div>
 
 <style>
+  .skill {
+    padding: var(--space-2) 0;
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    overflow-wrap: anywhere;
+  }
+
   .tool-run {
     position: relative;
   }

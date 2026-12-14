@@ -516,12 +516,14 @@ impl GatewayDelegatedContextAssembler {
             &self.topic.location(),
             &self.agent_id,
             Some(&self.swage_root),
-            false,
             &self.config.declared_skills,
             self.composition.skills.as_deref().unwrap_or_default(),
         )
         .await
         .map_err(AgentError::InvalidConfig)?;
+        if let Some(tools) = &self.delegated_tools {
+            tools.set_active_skills(&active_skills);
+        }
         let context_choices = select_context_assembly(
             &self.state,
             &self.config,

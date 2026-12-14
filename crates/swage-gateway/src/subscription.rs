@@ -162,6 +162,7 @@ impl SubscriptionState {
             }
             ServerEvent::ToolPreparationEnded
             | ServerEvent::ToolPreparing { .. }
+            | ServerEvent::SkillsLoaded { .. }
             | ServerEvent::ToolStart { .. }
             | ServerEvent::ToolEnd { .. } => self.is_subscribed(ObservabilityChannel::Tools),
 

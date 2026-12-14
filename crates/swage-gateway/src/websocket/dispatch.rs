@@ -6,109 +6,85 @@ use uuid::Uuid;
 use swage_agent::approval::ApprovalDecisionValue;
 use swage_core::GatewayError;
 
+use crate::skill::discover_available_for_session;
 use crate::{state::AppState, subscription::SubscriptionState, turn};
 
 use super::{ClientEvent, ServerEvent, error_codes};
 
-/// Discover skills available to a session.
-///
-/// Resolves the Swage root, looks up the session's topic slug and agent id,
-/// builds the config hierarchy, and delegates to [`crate::skill::SkillManager`].
-/// Infrastructure failures are returned to the caller so slash-command and
-/// explicit activation flows can surface the real problem instead of treating
-/// the outage as an empty skill catalogue.
-pub(crate) async fn discover_available_for_session(
-    state: &AppState,
-    session_id: Uuid,
-) -> Result<Vec<swage_config::skill::SkillDefinition>, String> {
-    // Fetch session to get topic_id and agent_id.
-    let session = match state.storage.get_session(session_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return Err(format!(
-                "skill discovery failed: session {session_id} was not found"
-            ));
+fn activation_event(result: crate::skill::SkillActivationResult, name: &str) -> ServerEvent {
+    use crate::skill::SkillActivationResult;
+    match result {
+        SkillActivationResult::Activated {
+            name,
+            display_name,
+            description,
+            token_count,
+        } => ServerEvent::SkillActivated {
+            name,
+            display_name,
+            description,
+            token_count,
+        },
+        SkillActivationResult::AlreadyActive => {
+            ServerEvent::SkillAlreadyActive { name: name.into() }
         }
-        Err(e) => {
-            return Err(format!(
-                "skill discovery failed while loading session {session_id}: {e}"
-            ));
-        }
-    };
-
-    let root = skill_root_for_session(session_id).unwrap_or_else(|| state.config_root.clone());
-    crate::skill::discover_available_for_topic(
-        state,
-        session.topic_id,
-        Some(&session.agent_id),
-        &root,
-    )
-    .await
-    .map_err(|error| format!("skill discovery failed for session {session_id}: {error}"))
+    }
 }
 
-/// Resolve and activate a skill named at the head of a submitted message.
-pub(crate) async fn activate_message_skill(
+/// Resolve all names against the same catalogue. Keep inline mentions in
+/// the prose so the agent knows which part of the request each applies to.
+/// A leading command with arguments still passes just its arguments on.
+pub(crate) async fn activate_message_skills(
     state: &AppState,
     session_id: Uuid,
-    content: &str,
-) -> Result<Option<(crate::skill::SkillActivationResult, String, Option<String>)>, (String, String)>
-{
-    use crate::skill::{SkillError, SkillManager, SlashCommandResult};
+    content: &mut String,
+) -> Result<Vec<ServerEvent>, (String, String)> {
+    use crate::skill::SkillManager;
     use swage_context::tokeniser::TiktokenTokeniser;
 
-    let SlashCommandResult::SkillActivation {
-        skill_name,
-        remaining_text,
-    } = crate::skill::parse_slash_command(content)
-    else {
-        return Ok(None);
-    };
+    let mut names = crate::skill::slash_skill_names(content).peekable();
+    if names.peek().is_none() {
+        return Ok(Vec::new());
+    }
     let available = discover_available_for_session(state, session_id)
         .await
         .map_err(|message| (error_codes::INTERNAL_ERROR.to_owned(), message))?;
-    if !available.iter().any(|skill| skill.name == skill_name) {
-        return Ok(None);
-    }
-
+    let mut seen = std::collections::HashSet::new();
+    let mut events = Vec::new();
     let config = state.active_config();
-    let tokeniser = TiktokenTokeniser::new(config.default_model_id());
-    let result = SkillManager::activate(
-        session_id,
-        &skill_name,
-        &available,
-        state.storage.as_ref(),
-        &tokeniser,
-    )
-    .await
-    .map_err(|error| match error {
-        SkillError::NotFound(name) => (
-            error_codes::SKILL_NOT_FOUND.to_owned(),
-            format!("skill '{name}' not found"),
-        ),
-        error => {
-            tracing::warn!(%session_id, skill = %skill_name, ?error, "skill activation failed");
+    let mut tokeniser = None;
+    let mut prefix = 0;
+    for name in names {
+        if !available.iter().any(|skill| skill.name == name) || !seen.insert(name) {
+            continue;
+        }
+        let result = SkillManager::activate(
+            session_id,
+            name,
+            &available,
+            state.storage.as_ref(),
+            tokeniser.get_or_insert_with(|| TiktokenTokeniser::new(config.default_model_id())),
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(%session_id, skill = %name, ?error, "skill activation failed");
             (
                 error_codes::INTERNAL_ERROR.to_owned(),
                 "skill activation failed".into(),
             )
+        })?;
+        events.push(activation_event(result, name));
+        if let Some(tail) = content
+            .strip_prefix('/')
+            .and_then(|text| text.strip_prefix(name))
+            && tail.starts_with(char::is_whitespace)
+            && !tail.trim_start().is_empty()
+        {
+            prefix = content.len() - tail.trim_start().len();
         }
-    })?;
-    Ok(Some((result, skill_name, remaining_text)))
-}
-
-#[cfg(test)]
-fn skill_root_for_session(session_id: Uuid) -> Option<std::path::PathBuf> {
-    crate::skill::TEST_SKILL_ROOTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&session_id)
-        .cloned()
-}
-
-#[cfg(not(test))]
-fn skill_root_for_session(_session_id: Uuid) -> Option<std::path::PathBuf> {
-    None
+    }
+    content.drain(..prefix);
+    Ok(events)
 }
 
 /// Parse and dispatch a raw text frame from the client.
@@ -227,7 +203,7 @@ pub(crate) async fn dispatch_client_message(
     tx: mpsc::UnboundedSender<ServerEvent>,
     subscription: Arc<Mutex<SubscriptionState>>,
 ) {
-    use crate::skill::{SkillActivationResult, SkillError, SkillManager};
+    use crate::skill::{SkillError, SkillManager};
     use swage_context::tokeniser::TiktokenTokeniser;
 
     let event = match serde_json::from_str::<ClientEvent>(text) {
@@ -261,33 +237,18 @@ pub(crate) async fn dispatch_client_message(
         } => {
             let model_choice = normalise_selected_model_id(selected_model_id);
 
-            let content = match activate_message_skill(state, session_id, &content).await {
-                Ok(Some((activation, skill_name, remaining))) => {
-                    let event = match activation {
-                        SkillActivationResult::Activated {
-                            name,
-                            display_name,
-                            description,
-                            token_count,
-                        } => ServerEvent::SkillActivated {
-                            name,
-                            display_name,
-                            description,
-                            token_count,
-                        },
-                        SkillActivationResult::AlreadyActive => {
-                            ServerEvent::SkillAlreadyActive { name: skill_name }
-                        }
-                    };
-                    let _ = tx.send(event);
-                    remaining.unwrap_or(content)
+            let mut content = content;
+            match activate_message_skills(state, session_id, &mut content).await {
+                Ok(events) => {
+                    for event in events {
+                        let _ = tx.send(event);
+                    }
                 }
-                Ok(None) => content,
                 Err((code, message)) => {
                     let _ = tx.send(ServerEvent::Error { code, message });
                     return;
                 }
-            };
+            }
             submit_person_turn(
                 state,
                 session_id,
@@ -325,21 +286,8 @@ pub(crate) async fn dispatch_client_message(
             )
             .await
             {
-                Ok(SkillActivationResult::Activated {
-                    name,
-                    display_name,
-                    description,
-                    token_count,
-                }) => {
-                    let _ = tx.send(ServerEvent::SkillActivated {
-                        name,
-                        display_name,
-                        description,
-                        token_count,
-                    });
-                }
-                Ok(SkillActivationResult::AlreadyActive) => {
-                    let _ = tx.send(ServerEvent::SkillAlreadyActive { name });
+                Ok(result) => {
+                    let _ = tx.send(activation_event(result, &name));
                 }
                 Err(SkillError::NotFound(n)) => {
                     let _ = tx.send(ServerEvent::Error {

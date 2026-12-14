@@ -336,7 +336,7 @@ async fn operator_skill_workflow_runs_by_name_and_authored_source_shadows_it() {
         .expect("session");
     let _skill_root = crate::skill::TestSkillRootGuard::at(session.id, root.path());
 
-    let available = crate::websocket::discover_available_for_session(&state, session.id)
+    let available = crate::skill::discover_available_for_session(&state, session.id)
         .await
         .expect("skill discovery");
     let listed = list_effective_workflows(&state, topic.id, &available)

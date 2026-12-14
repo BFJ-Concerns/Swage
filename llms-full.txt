@@ -3144,7 +3144,9 @@ ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 
 - `context` adds context assembly reports, output schema retries and
   available usage fields on `turn_complete`.
-- `tools` adds `tool_preparing`, `tool_preparation_ended`, `tool_start` and `tool_end`.
+- `tools` adds `skills_loaded` (the turn ID and the names of skills in its
+  opening context), `tool_preparing`, `tool_preparation_ended`, `tool_start`
+  and `tool_end`.
 - `tool_arguments` adds partial argument text for tools being prepared.
 - `retry` adds provider retry progress.
 
@@ -3302,8 +3304,8 @@ not accepted. A stream that drops before `ready` has submitted nothing and
 has no ID to poll. Closing the stream leaves any accepted submission queued
 or running.
 
-`swage run` uses this stream. A known slash command at the start of the
-prompt activates its skill. On an incomplete reply, the command keeps the
+`swage run` uses this stream. Each standalone slash name in the prompt
+activates its matching skill once. Inline mentions stay in the request. On an incomplete reply, the command keeps the
 partial reply on stdout and reports the failure on stderr. Where the turn
 raises a question still open, the command exits non-zero with the question
 and the conversation's address to answer it in. Every ending but
@@ -3410,8 +3412,8 @@ A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. A `MessageView` carries its
 reply text, readable reasoning and tool calls as `parts` in arrival order.
 Only `{"type":"text","text":…}` parts contribute to `content`.
-`{"type":"reasoning","text":…}` and `{"type":"tool_call","call":…}`
-parts sit alongside them. Where only the provider replay record gives
+`{"type":"skills_loaded","names":[…]}`, `{"type":"reasoning","text":…}`
+and `{"type":"tool_call","call":…}` parts sit alongside them. Where only the provider replay record gives
 the reasoning, its readable text precedes that round's answer. Text the gateway kept from views while it
 ran (hooks or an output schema may rewrite a reply until its turn ends)
 comes where views were sent it, after the calls made before then. A reply
@@ -3898,6 +3900,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 | Tool | Use |
 |---|---|
 | `session_values` | Set or remove a named session value. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-256 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`. The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — held by the platform's memory curator alone; withheld from every other agent |
 | `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
@@ -4543,12 +4546,14 @@ section's dimension when declared and returns the configured model keys
 in `keys.model`.
 
 A text field with `selector = "completion_model"` requires `default = ""`.
-Its saved value is an exact offered catalogue key for a provider that
-supports plugin completions, or the empty string for the conversation
+To change the selection, send an exact offered catalogue key for a provider
+that supports plugin completions, or the empty string for the conversation
 model. For the latter, the plugin omits `model` when calling
 `swage.complete`. The tool lists the selector by field in `selectors`
-and its choices in `keys.completion_model`. Reads preserve unavailable
-values so the owner can replace them. Saves check the current catalogue.
+and its choices in `keys.completion_model`. If a saved key becomes unavailable,
+reads still return it. A save may keep that field's current value when
+editing other fields. Once replaced or cleared, the key must be available
+again before it can be selected.
 
 SQLite keys settings by plugin, section, dimension and catalogue key.
 A save or reset and its `configuration_change` event commit together.

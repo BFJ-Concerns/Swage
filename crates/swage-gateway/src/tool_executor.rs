@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use swage_config::ResolvedConfig;
 use swage_core::{SandboxError, ToolError};
+use swage_protocol::client::question::QuestionSubject;
 use swage_sandbox::Sandbox;
 use swage_storage::store::Storage;
 use swage_tool::context::{SerializableToolContext, ToolContext, serialise_tool_context};
@@ -66,6 +67,7 @@ pub(crate) enum ToolInvocation {
 
 #[derive(Clone)]
 pub struct GatewayToolContext {
+    pub(crate) skill_files: crate::skill::TurnSkillFiles,
     questions: Option<Arc<dyn swage_tool::question::AskQuestion>>,
     /// The policy the turn's dispatcher decides this call under, for a tool
     /// that decides its own reach — a browser destination — the same way.
@@ -127,6 +129,7 @@ impl GatewayToolContext {
         storage: Arc<dyn Storage>,
     ) -> Self {
         Self {
+            skill_files: Default::default(),
             questions: ctx.questions(),
             call_policy: None,
             can_read_topic_security: false,
@@ -409,6 +412,7 @@ impl ToolExecutionStrategy for SandboxedExecutor {
 /// delegate unchanged to the optional inner strategy (typically
 /// `SandboxedExecutor`) or direct execution.
 pub struct GatewayExecutionStrategy {
+    skill_files: crate::skill::TurnSkillFiles,
     /// Optional inner strategy — e.g. `SandboxedExecutor` when sandbox is enabled.
     inner: Option<Arc<dyn ToolExecutionStrategy>>,
     python_execution: Option<PythonExecution>,
@@ -440,6 +444,11 @@ pub struct GatewayExecutionStrategy {
 }
 
 impl GatewayExecutionStrategy {
+    pub(crate) fn with_skill_files(mut self, files: crate::skill::TurnSkillFiles) -> Self {
+        self.skill_files = files;
+        self
+    }
+
     pub fn new(
         inner: Option<Arc<dyn ToolExecutionStrategy>>,
         ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -449,6 +458,7 @@ impl GatewayExecutionStrategy {
         app_state: Option<AppState>,
     ) -> Self {
         Self {
+            skill_files: Default::default(),
             inner,
             python_execution: None,
             ws_tx,
@@ -522,6 +532,7 @@ impl GatewayExecutionStrategy {
                 .with_session_dispatcher(self.session_dispatcher.clone())
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
+        gateway_ctx.skill_files = self.skill_files.clone();
         gateway_ctx.can_read_topic_security = self.can_read_topic_security;
         gateway_ctx.admission = self.admission.clone();
         gateway_ctx.call_stop = ctx.call_stop().cloned();
@@ -533,12 +544,38 @@ impl GatewayExecutionStrategy {
 
 #[async_trait]
 impl ToolExecutionStrategy for GatewayExecutionStrategy {
+    async fn review_subject(
+        &self,
+        tool_name: &str,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Option<QuestionSubject> {
+        if !self.call_policy.is_some_and(|policy| policy.sandboxed) {
+            return None;
+        }
+        self.skill_files
+            .review_subject(
+                self.app_state.as_ref()?,
+                ctx.session_id(),
+                tool_name,
+                params,
+            )
+            .await
+    }
+
     async fn approval_note(
         &self,
         tool: &dyn Tool,
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Option<String> {
+        if let Some(QuestionSubject::Skill { name, .. }) =
+            ctx.call_admission().and_then(|a| a.review())
+        {
+            return Some(format!(
+                "Allow once covers this call. Trusting {name} also allows its bundled scripts to run in the sandbox. Changing any file requires fresh approval."
+            ));
+        }
         // A context the gateway already built — a nested call's — carries
         // what the note reads as it is.
         if ctx.as_any().is::<GatewayToolContext>() {
@@ -663,7 +700,7 @@ impl GatewayExecutionStrategy {
         ctx: &dyn ToolContext,
         gateway_ctx: &mut GatewayToolContext,
     ) -> Result<Value, ToolError> {
-        let (resolved_params, resolved_secrets) = if tool.device_secret_keys().is_empty() {
+        let (mut resolved_params, resolved_secrets) = if tool.device_secret_keys().is_empty() {
             (params.clone(), Vec::new())
         } else {
             resolve_secret_params(
@@ -675,6 +712,24 @@ impl GatewayExecutionStrategy {
             .await?
         };
         self.check_admission(tool_name)?;
+        if let Some(review) = ctx.call_admission().and_then(|a| a.review()) {
+            let state = self.app_state.as_ref().ok_or_else(|| {
+                ToolError::ExecutionFailed {
+                    name: tool_name.into(),
+                    message: "The reviewed skill is unavailable.".into(),
+                }
+                .before_execution()
+            })?;
+            self.skill_files
+                .prepare_execution(
+                    state,
+                    ctx.session_id(),
+                    tool_name,
+                    &mut resolved_params,
+                    review,
+                )
+                .await?;
+        }
         gateway_ctx.resolved_secrets = resolved_secrets;
         let gateway_ctx = &*gateway_ctx;
 

@@ -136,6 +136,11 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::ApprovalDecisionError { message, .. } => {
             mask_record_text(message, secrets);
         }
+        ServerEvent::SkillsLoaded { names, .. } => {
+            for name in names {
+                mask_record_text(name, secrets);
+            }
+        }
         ServerEvent::SkillActivated {
             name,
             display_name,
@@ -165,6 +170,9 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                         .is_some_and(|action| mask_record_text(action, secrets));
                     mask_record_text(tool, secrets) || action_masked
                 }
+                QuestionSubject::Skill {
+                    name, directory, ..
+                } => mask_record_text(name, secrets) | mask_record_text(directory, secrets),
                 QuestionSubject::Location { path, .. } => mask_record_text(path, secrets),
                 QuestionSubject::Site { host } => mask_record_text(host, secrets),
                 QuestionSubject::Unsandboxed | QuestionSubject::Unrestricted => false,

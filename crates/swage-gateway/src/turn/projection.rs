@@ -267,6 +267,15 @@ pub(super) async fn project_agent_events(
                     }
                 }
 
+                if !assembly_report.loaded_skills.is_empty() {
+                    let event = ServerEvent::SkillsLoaded {
+                        turn_id: started_id,
+                        names: assembly_report.loaded_skills.clone(),
+                    };
+                    if subscription.lock().await.should_deliver(&event) {
+                        let _ = ws_tx.send(event);
+                    }
+                }
                 // Deliver the ContextAssembled event (subscription-gated).
                 let assembled_event = ServerEvent::ContextAssembled {
                     turn_id: started_id,

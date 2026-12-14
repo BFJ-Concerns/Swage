@@ -113,11 +113,12 @@ fn target<'a>(
     Ok(Some((dimension, key)))
 }
 
-/// A saved choice can outlive its model. Keep it readable so the owner
-/// can see what was chosen, but check new saves against the live catalogue.
+/// A save includes every field. Check the catalogue only for changed choices
+/// so an unavailable model does not prevent edits to other settings.
 fn validate_settings(
     section: &PluginSettingsSection,
     values: &BTreeMap<String, PluginSettingValue>,
+    current: &PluginSettingsSectionValues,
     config: &ResolvedConfig,
 ) -> Result<(), String> {
     section.validate_values(values)?;
@@ -125,6 +126,7 @@ fn validate_settings(
         if let (Some(PluginSettingSelector::CompletionModel), PluginSettingValue::Text(key)) =
             (field.selector, &values[name])
             && !key.is_empty()
+            && values[name] != current.values[name]
             && !is_completion_model(config, key)
         {
             return Err(format!(
@@ -255,7 +257,8 @@ impl PluginService {
                 None => "defaults",
             };
             let (effective, origin) = if let Some(values) = &values {
-                validate_settings(declared, values, config).map_err(PluginServiceError::Refused)?;
+                validate_settings(declared, values, &current, config)
+                    .map_err(PluginServiceError::Refused)?;
                 (
                     values.clone(),
                     if target.is_some() {

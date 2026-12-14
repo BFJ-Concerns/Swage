@@ -16,7 +16,7 @@ import type { MessageAttachment } from "../protocol/MessageAttachment";
 import type { QuestionSubject } from "../protocol/QuestionSubject";
 import { stopConversationTurn } from "../api/conversations";
 import {
-  appendText, callsOf, endCall, startCall, textOf, withCalls, type MessagePart, type RunEntry,
+  appendText, callsOf, endCall, hasReplyOutput, startCall, textOf, withCalls, type MessagePart, type RunEntry,
 } from "../message-parts";
 import type { ConversationDetail, MessageView, ServerEvent, ToolCallView, TurnPrompt } from "../types";
 import type { ConversationStore } from "./conversations";
@@ -84,6 +84,7 @@ export interface ToolPreview {
  * outside this projection so callers can select the state for the surface
  * they are rendering. */
 export interface ConversationStreamState {
+  readonly turnId?: string | null;
   /** Destination of the live reply; null denotes the root thread. */
   readonly threadId: string | null;
   readonly compacting?: boolean;
@@ -436,6 +437,7 @@ export function createStreamingStore(
   function streamView(stream: InternalStreamState | undefined, conversationId: string | null = currentConversationId()): ConversationStreamState {
     if (!stream) return emptyStream;
     return {
+      get turnId() { return stream.runningTurnId; },
       get threadId() { return stream.threadId; },
       get preparingTools() { return stream.preparingToolsState.current; },
       watchToolArguments(active) {
@@ -578,7 +580,7 @@ export function createStreamingStore(
     if (recovering) {
       // Keep any partial reply until the record supplies its output and outcome.
       const parts = get(stream.partsStore);
-      if (parts.length) {
+      if (hasReplyOutput(parts)) {
         pushAssistantMessage(conversationId, parts, null, stream.runningTurnId ?? undefined);
       }
       dropTurnQuestions(stream, stream.runningTurnId);
@@ -603,13 +605,15 @@ export function createStreamingStore(
     parts: MessagePart[],
     failureMessage?: string,
   ): void {
-    if (parts.length > 0) {
+    if (hasReplyOutput(parts)) {
       pushAssistantMessage(conversationId, parts, turnState, turnId, failureMessage);
     } else if (callsOf(get(stream.partsStore)).length === 0) {
+      const skills = get(stream.partsStore).filter((part) => part.type === "skills_loaded");
       options?.conversationStore?.settleUnansweredRequest?.(
         {
           turn_state: turnState,
           tool_calls: [],
+          ...(skills.length ? { entries: skills } : {}),
           thread_id: stream.threadId,
           ...(stream.runningTurnId ? { turn_id: stream.runningTurnId } : {}),
           ...(stream.pendingRequest && !stream.pendingRequest.queued ? { client_id: stream.pendingRequest.message.client_id } : {}),
@@ -716,6 +720,12 @@ export function createStreamingStore(
         case "reasoning":
         case "token":
           writeOutput(stream, (parts) => appendText(parts, event.content, event.type === "reasoning" ? "reasoning" : "text"));
+          break;
+
+        case "skills_loaded":
+          if (stream.replay?.turnId === event.turn_id || ownsTurn(stream, event.turn_id)) {
+            writeOutput(stream, (parts) => [...parts, { type: "skills_loaded", names: event.names }]);
+          }
           break;
 
         case "tool_start":
@@ -833,7 +843,7 @@ export function createStreamingStore(
               {
                 turn_state: "interrupted",
                 tool_calls: callsOf(parts),
-                ...(entries.some((entry) => entry.type === "reasoning") ? { entries } : {}),
+                ...(entries.some((entry) => entry.type !== "tool_call") ? { entries } : {}),
                 thread_id: stream.threadId,
               }, ownerId,
             );
@@ -902,7 +912,7 @@ export function createStreamingStore(
               client_id: stream.pendingRequest?.queued ? undefined : stream.pendingRequest?.message.client_id,
               failure_message: explanation,
               tool_calls: settledCalls,
-              ...(settledEntries.some((entry) => entry.type === "reasoning") ? { entries: settledEntries } : {}),
+              ...(settledEntries.some((entry) => entry.type !== "tool_call") ? { entries: settledEntries } : {}),
             }, ownerId);
           }
           finishStream(ownerId, stream);

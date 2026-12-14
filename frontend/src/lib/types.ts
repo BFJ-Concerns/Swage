@@ -269,6 +269,7 @@ const serverEventKinds = {
   cancelled: true,
   lagged: true,
   shutdown: true,
+  skills_loaded: true,
   skill_activated: true,
   skill_already_active: true,
   skill_deactivated: true,

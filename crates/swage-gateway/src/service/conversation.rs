@@ -294,6 +294,7 @@ fn place_tool_calls(
 struct TurnAccounts {
     state: HashMap<Uuid, TurnState>,
     tool_calls_by_message: HashMap<Uuid, Vec<PlacedCall>>,
+    loaded_skills: HashMap<Uuid, Vec<String>>,
     round_text: HashMap<Uuid, BTreeMap<i32, ProviderRoundText>>,
     failure_message: HashMap<Uuid, String>,
     step_failure_notices: HashMap<Uuid, Vec<String>>,
@@ -324,9 +325,21 @@ impl TurnAccounts {
                 }
             }
         }
+        let turns: Vec<_> = turns.into_iter().collect();
+        let ids: Vec<_> = turns.iter().map(|turn| turn.id).collect();
+        let mut loaded = storage.loaded_skills(&ids).await?;
         for turn in turns {
             let turn_id = turn.id;
             if let Some(&last_message) = accounts.last_message.get(&turn_id) {
+                if let Some(names) = loaded.remove(&turn_id)
+                    && !names.is_empty()
+                {
+                    let owner = replies
+                        .get(&turn_id)
+                        .and_then(|rows| rows.first())
+                        .map_or(last_message, |reply| reply.id);
+                    accounts.loaded_skills.insert(owner, names);
+                }
                 let records = storage.list_tool_calls_by_turn(turn_id).await?;
                 let rounds = recorded_rounds(storage, turn_id).await?;
                 if !rounds.is_empty() {
@@ -388,7 +401,7 @@ impl TurnAccounts {
                     == Some(&message.id)
             })
             .and_then(|id| self.round_text.get(&id));
-        let parts = if message.role == Role::Assistant {
+        let mut parts = if message.role == Role::Assistant {
             rounds
                 .and_then(|rounds| parts_in_recorded_order(&message.content, calls, rounds))
                 .unwrap_or_else(|| {
@@ -431,6 +444,15 @@ impl TurnAccounts {
                 });
             text.into_iter().chain(turn_output).collect()
         };
+        if let Some(names) = self.loaded_skills.get(&message.id) {
+            let index = usize::from(message.role != Role::Assistant && !message.content.is_empty());
+            parts.insert(
+                index,
+                MessagePart::SkillsLoaded {
+                    names: names.clone(),
+                },
+            );
+        }
         let failure_message = turn_id
             .filter(|_| is_last)
             .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
@@ -1303,6 +1325,7 @@ mod message_part_tests {
             .iter()
             .map(|part| match part {
                 MessagePart::Text { text } | MessagePart::Reasoning { text } => text.as_str(),
+                MessagePart::SkillsLoaded { .. } => "skills",
                 MessagePart::ToolCall { call } => call.call_id.as_str(),
             })
             .collect()
@@ -2090,6 +2113,7 @@ mod branch_tests {
             .iter()
             .map(|part| match part {
                 MessagePart::Text { text } | MessagePart::Reasoning { text } => text.clone(),
+                MessagePart::SkillsLoaded { names } => names.join(", "),
                 MessagePart::ToolCall { call } => call.call_id.clone(),
             })
             .collect()

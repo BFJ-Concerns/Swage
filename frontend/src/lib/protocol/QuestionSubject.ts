@@ -15,4 +15,4 @@ tool: string,
  * Absent for a tool asked about as a whole, where an answer allows
  * every call of it.
  */
-action?: string | null, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };
+action?: string | null, } | { "kind": "skill", name: string, directory: string, digest: string, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };

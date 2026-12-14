@@ -425,10 +425,10 @@ pub fn location_approval_error(
 /// Relative paths are interpreted from `ctx.working_directory()`. Absolute
 /// paths are accepted only when they remain inside the working directory, one
 /// of `ctx.allowed_paths()`, or the `.swage/tool-output` subtree of the
-/// output directory, or the shipped-skill projection. Built-in file tools use
+/// output directory or a skill directory. Built-in file tools use
 /// this resolver as their runtime permission boundary so location approvals can
 /// take effect without rebuilding a sandbox mount set mid-turn. Output and
-/// shipped-skill grants permit reads only.
+/// skill grants permit reads only.
 pub fn resolve_context_path(
     ctx: &dyn ToolContext,
     requested: &str,
@@ -909,7 +909,20 @@ fn context_roots(ctx: &dyn ToolContext) -> Result<Vec<PathBuf>, String> {
     {
         roots.push(root);
     }
+    roots.extend(active_skill_read_roots(ctx));
     Ok(roots)
+}
+
+fn active_skill_read_roots(ctx: &dyn ToolContext) -> Vec<PathBuf> {
+    let Some(gateway) = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+    else {
+        return Vec::new();
+    };
+    gateway.app_state().map_or_else(Vec::new, |state| {
+        gateway.skill_files.read_roots(&state.config_root)
+    })
 }
 
 fn shipped_skill_read_root(ctx: &dyn ToolContext) -> Option<PathBuf> {
@@ -1158,6 +1171,18 @@ fn require_runtime_read_only(
             name: tool_name.to_owned(),
             message: format!(
                 "Permission denied: shipped skills have read-only access: {}",
+                path.display()
+            ),
+        });
+    }
+    if active_skill_read_roots(ctx)
+        .iter()
+        .any(|root| path.starts_with(root))
+    {
+        return Err(ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message: format!(
+                "Permission denied: active skills have read-only access: {}",
                 path.display()
             ),
         });

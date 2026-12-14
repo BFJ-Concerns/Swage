@@ -93,7 +93,7 @@
           <div><dt>What it is for</dt><dd>{selected.description || "No description"}</dd></div>
           <div><dt>Applies to</dt><dd>{scopeLabel(selected)}</dd></div>
           <div><dt>Tools</dt><dd>{selected.tools.length ? selected.tools.join(", ") : "None"}</dd></div>
-          <div><dt>When it loads</dt><dd>{selected.always_active ? "In every turn" : isCommands ? "When the command is typed" : "When a task calls for it"}</dd></div>
+          <div><dt>When it loads</dt><dd>{selected.always_active ? "In every turn" : `When you send /${selected.name} or the agent activates it`}</dd></div>
           <div><dt>Where it comes from</dt><dd>{selected.shipped ? "Shipped with Swage" : "Added on this install"}</dd></div>
         </dl>
       </article>

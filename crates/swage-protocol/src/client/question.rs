@@ -82,6 +82,13 @@ pub enum QuestionSubject {
         #[ts(optional = nullable)]
         action: Option<String>,
     },
+    /// Activation or a direct call to a bundled script. A remembered
+    /// answer covers this exact definition and all files in its directory.
+    Skill {
+        name: String,
+        directory: String,
+        digest: String,
+    },
     /// Reaching a directory outside the session's granted locations, for
     /// reading or for writing. `path` is the directory as the asker resolved
     /// it, absolute and canonical.
@@ -300,7 +307,7 @@ pub struct RememberedAnswerListResponse {
 impl QuestionSubject {
     pub fn kind(&self) -> QuestionKind {
         match self {
-            Self::ToolCall { .. } => QuestionKind::ToolCall,
+            Self::ToolCall { .. } | Self::Skill { .. } => QuestionKind::ToolCall,
             Self::Location { .. } => QuestionKind::Location,
             Self::Site { .. } => QuestionKind::Site,
             Self::Unsandboxed => QuestionKind::Unsandboxed,
@@ -314,7 +321,7 @@ impl QuestionSubject {
     /// exactly these, and the decision route refuses any other.
     pub fn offered_scopes(&self, place: &QuestionPlace) -> Vec<AnswerScope> {
         let kind_offers: &[AnswerScope] = match self {
-            Self::ToolCall { .. } | Self::Location { .. } => &[
+            Self::ToolCall { .. } | Self::Skill { .. } | Self::Location { .. } => &[
                 AnswerScope::Once,
                 AnswerScope::Session,
                 AnswerScope::Topic,
@@ -365,11 +372,13 @@ impl QuestionSubject {
                 // not `/srv/database`.
                 access.includes(*asked_access) && Path::new(asked_path).starts_with(Path::new(path))
             }
+            (Self::Skill { .. }, Self::Skill { .. }) => self == asked,
             (Self::Site { host }, Self::Site { host: asked }) => host == asked,
             (Self::Unsandboxed, Self::Unsandboxed) => true,
             (Self::Unrestricted, Self::Unrestricted) => true,
             (
                 Self::ToolCall { .. }
+                | Self::Skill { .. }
                 | Self::Location { .. }
                 | Self::Site { .. }
                 | Self::Unsandboxed
@@ -424,6 +433,21 @@ mod tests {
         let subjects = [
             tool("shell"),
             action("shell", "run"),
+            QuestionSubject::Skill {
+                name: "demo".into(),
+                directory: "/skills/demo".into(),
+                digest: "first".into(),
+            },
+            QuestionSubject::Skill {
+                name: "demo".into(),
+                directory: "/skills/demo".into(),
+                digest: "changed".into(),
+            },
+            QuestionSubject::Skill {
+                name: "demo".into(),
+                directory: "/topic/skills/demo".into(),
+                digest: "first".into(),
+            },
             location("/srv/data", LocationAccess::Write),
             QuestionSubject::Site {
                 host: "example.org".to_string(),

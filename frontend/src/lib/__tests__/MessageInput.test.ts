@@ -8,11 +8,13 @@ import messageInputSource from "../components/MessageInput.svelte?raw";
 import MessageInput from "../components/MessageInput.svelte";
 import { createStreamingStore } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
+import { listSkills } from "../api/skills";
 import * as conversationsApi from "../api/conversations";
 import type { ConversationDetail } from "../types";
 import type { StreamingStore } from "../stores/streaming";
 
 vi.mock("../api/conversations");
+vi.mock("../api/skills");
 vi.mock("../api/materials", () => ({ listSessionMaterials: vi.fn(async () => []) }));
 
 type MountedComponent = ReturnType<typeof mount>;
@@ -73,6 +75,8 @@ describe("MessageInput", () => {
     store?: StreamingStore,
     props: {
       modelOptions?: string[];
+      topicId?: string;
+      skillAgentId?: string;
       modelNames?: Record<string, string>;
       unavailableModel?: string | null;
       selectedModelId?: string | null;
@@ -107,6 +111,91 @@ describe("MessageInput", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
+
+  it("offers the scope’s commands and completes a choice without sending", async () => {
+    vi.mocked(listSkills).mockResolvedValue(["notes", "check"].map((name) => ({
+      name, description: "About " + name, level: "topic", tools: [], always_active: false, shipped: false,
+    })));
+    const store = mountComponent(undefined, { topicId: "work", skillAgentId: "writer" });
+    const key = (key: string) => flushSync(() => {
+      textarea().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+    const options = () => document.querySelectorAll<HTMLButtonElement>('[role="option"]');
+    setTextareaValue("/");
+    await vi.waitFor(() => expect(options()).toHaveLength(2));
+    expect(listSkills).toHaveBeenCalledWith("work", "writer");
+    key("ArrowUp");
+    expect(textarea().getAttribute("aria-activedescendant")).toBe(options()[1].id);
+    key("ArrowDown");
+    key("Tab");
+    expect(textarea().value).toBe("/check ");
+    expect(options()).toHaveLength(0);
+    setTextareaValue("/n");
+    await vi.waitFor(() => expect(options()).toHaveLength(1));
+    key("Escape");
+    expect(textarea().value).toBe("/n");
+    expect(options()).toHaveLength(0);
+    setTextareaValue("/notes/file");
+    expect(document.querySelector('[role="listbox"]')).toBeNull();
+    setTextareaValue("/no");
+    await vi.waitFor(() => expect(options()).toHaveLength(1));
+    flushSync(() => options()[0].click());
+    expect(textarea().value).toBe("/notes ");
+    expect(store.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("keeps a partial inline name in the draft while suggestions load", () => {
+    vi.mocked(listSkills).mockReturnValueOnce(new Promise(() => {}));
+    const store = mountComponent();
+    setTextareaValue("Try /no");
+    flushSync(() => textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+    expect(store.startTurn).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("Try /no");
+  });
+
+  it("completes the slash name at the caret and preserves the surrounding text", async () => {
+    vi.mocked(listSkills).mockResolvedValue([{
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+    }]);
+    const store = mountComponent();
+    for (const text of ["https://example.org/no", "Open /notes/file", "A/B", "Try `use /no"]) {
+      setTextareaValue(text);
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+    }
+    setTextareaValue("Use /no here.");
+    flushSync(() => {
+      textarea().setSelectionRange(7, 7);
+      textarea().dispatchEvent(new Event("selectionchange"));
+    });
+    const option = () => document.querySelector<HTMLButtonElement>('[role="option"]');
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes here.");
+    expect(textarea().selectionStart).toBe("Use /notes ".length);
+    expect(store.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("replaces the rest of a name at the caret and keeps a word that follows a newly typed slash", async () => {
+    vi.mocked(listSkills).mockResolvedValue([{
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+    }]);
+    mountComponent();
+    const option = () => document.querySelector<HTMLButtonElement>('[role="option"]');
+    const edit = (value: string, caret: number, typed: string | null = null) => flushSync(() => {
+      textarea().value = value;
+      textarea().setSelectionRange(caret, caret);
+      textarea().dispatchEvent(new InputEvent("input", { data: typed, bubbles: true }));
+    });
+    edit("Use /note here.", "Use /no".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes here.");
+    edit("Use /for now", "Use /".length, "/");
+    edit("Use /nofor now", "Use /no".length, "o");
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for now");
+  });
 
   it.each(["delegation", "schedule"])("offers Stop for an opened processing %s turn and settles its cancellation", async (origin) => {
     vi.mocked(conversationsApi.getConversation).mockResolvedValue({

@@ -32,6 +32,7 @@ pub mod schedule;
 pub mod security_settings;
 pub mod session_variable;
 pub mod shell;
+pub mod skill_activate;
 pub mod surface;
 pub mod task_definition;
 pub mod tool_result_read;

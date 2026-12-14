@@ -14,6 +14,7 @@
   import type { RefusedSend, StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
+  import SlashSuggestions from "./SlashSuggestions.svelte";
   import AgentPicker from "./AgentPicker.svelte";
   import Icon from "./Icon.svelte";
   import { stirField } from "../motion/hatching-field";
@@ -35,6 +36,8 @@
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     canSelectAgent?: boolean;
     selectedAgentId?: string;
+    topicId?: string | null;
+    skillAgentId?: string;
     sessionId?: string | null;
     threadId?: string | null;
     followDefault?: boolean;
@@ -55,6 +58,8 @@
     agentDefinitions = [],
     canSelectAgent = false,
     selectedAgentId = $bindable(""),
+    topicId = null,
+    skillAgentId = "",
     sessionId = null,
     threadId = null,
     followDefault = false,
@@ -452,7 +457,64 @@
     }
   }
 
+  const listId = $props.id();
+  let suggestions = $state<SlashSuggestions>();
+  let activeId = $state<string>();
+  let dismissed = $state(false);
+  let caret = $state<number | null>(null);
+
+  // Where a slash was typed directly before a word already in the draft.
+  // It holds while the caret stays in the name after that slash.
+  let slashBeforeWord: number | null = null;
+
+  function trackCaret() {
+    caret = textarea && textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : null;
+    if (slashBeforeWord === null) return;
+    const name = caret === null ? "" : textarea!.value.slice(slashBeforeWord, caret);
+    if (!/^\/[a-z0-9-]*$/.test(name)) slashBeforeWord = null;
+  }
+
+  function trackInput(event: Event) {
+    dismissed = false;
+    trackCaret();
+    if ((event as InputEvent).data === "/" && caret !== null && /[a-z0-9-]/.test(textarea!.value[caret] ?? "")) {
+      slashBeforeWord = caret - 1;
+    }
+  }
+
+  // Match the standalone slash names the gateway recognises. Keep both
+  // halves of the draft when completing a word in the middle of a sentence.
+  const slash = $derived.by(() => {
+    if (dismissed || caret === null) return null;
+    const before = content.slice(0, caret);
+    const match = /(?:^|\s)[(\[]*\/([a-z0-9-]*)$/.exec(before);
+    if (!match || (before.match(/`/g)?.length ?? 0) % 2) return null;
+    const after = /^([a-z0-9-]*)(?=[.,!?:;)\]]*(?:\s|$))/.exec(content.slice(caret));
+    if (!after) return null;
+    return { query: match[1], start: caret - match[1].length - 1, end: caret, following: after[1] };
+  });
+
+  function insertCommand(name: string) {
+    if (!textarea || !slash) return;
+    const { start, end, query, following } = slash;
+    // Text after the caret is the rest of the name being completed, unless
+    // the slash was typed just before a word, which must stay intact.
+    const keepsWord = slashBeforeWord === start && name !== query + following;
+    const finish = keepsWord ? end : end + following.length;
+    const separator = finish === content.length || (following && finish === end) ? " " : "";
+    textarea.setRangeText(`/${name}${separator}`, start, finish, "end");
+    if (!separator && textarea.value[textarea.selectionEnd] === " ") {
+      const next = textarea.selectionEnd + 1;
+      textarea.setSelectionRange(next, next);
+    }
+    content = textarea.value;
+    textarea.focus();
+    dismissed = true;
+    slashBeforeWord = null;
+  }
+
   function handleKeydown(event: KeyboardEvent) {
+    if (suggestions?.handleKey(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       send();
@@ -473,10 +535,22 @@
 
 <div class="dock">
   <div class="composer reactive" class:disabled={!store}>
+    {#if slash}
+      <SlashSuggestions bind:this={suggestions} id={listId} bind:activeId
+        query={slash.query} {topicId} agentId={skillAgentId || selectedAgentId}
+        choose={insertCommand} dismiss={() => (dismissed = true)} />
+    {/if}
     <textarea
+      aria-autocomplete="list"
+      aria-controls={slash ? listId : undefined}
+      aria-activedescendant={slash ? activeId : undefined}
+      oninput={trackInput}
+      onselectionchange={trackCaret}
+      onblur={() => (dismissed = true)}
+      onfocus={() => { dismissed = false; trackCaret(); }}
       bind:this={textarea}
       bind:value={content}
-      placeholder={isStreamingHere ? "Write the next message. It is sent when this turn ends." : "Write a message. Shift+Enter starts a new line."}
+      placeholder={isStreamingHere ? "Write the next message. It is sent when this turn ends." : "Write a message. Type / for commands and skills. Shift+Enter starts a new line."}
       rows="2"
       onkeydown={handleKeydown}
       onpaste={handlePaste}
@@ -633,6 +707,7 @@
 
   /* The composer floats over the foot of the page, so it is boxed. */
   .composer {
+    position: relative;
     max-width: 50rem;
     margin: 0 auto;
     border: var(--border-strong);

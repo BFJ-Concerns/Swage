@@ -71,7 +71,7 @@ describe("SkillsPanel", () => {
       ["What it is for", "Maintain project notes."],
       ["Tools", "file_write"],
       ["Applies to", "Every topic"],
-      ["When it loads", "When a task calls for it"],
+      ["When it loads", "When you send /notes or the agent activates it"],
       ["Where it comes from", "Added on this install"],
     ]));
     expect(detail?.querySelector("button, input, select, textarea")).toBeNull();

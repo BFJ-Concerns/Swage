@@ -2,6 +2,13 @@ import { describe, expect, it } from "vitest";
 import { allowLabel, allowedWords } from "../question-words";
 
 describe("the words for a question about a tool call", () => {
+  it("identifies the version of a trusted skill separately from the shell", () => {
+    const subject = { kind: "skill" as const, name: "demo", directory: "/skills/demo", digest: "1234567890abcdef" };
+    expect(allowLabel(subject, "once")).toBe("Allow once");
+    expect(allowLabel(subject, "topic")).toBe("Trust demo in this topic");
+    expect(allowedWords(subject)).toBe("Trust demo and its scripts (/skills/demo, version 1234567890ab)");
+  });
+
   it("names the tool alone where the tool is asked about as a whole", () => {
     const subject = { kind: "tool_call" as const, tool: "shell" };
     expect(allowLabel(subject, "session")).toBe("Allow shell for this session");

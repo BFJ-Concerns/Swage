@@ -237,6 +237,8 @@ CREATE TABLE turns (
     parent_turn_id TEXT,
     inbound_audit TEXT,
     history_compacted INTEGER NOT NULL DEFAULT 0,
+    -- Names in the opening context, kept with the reply on branch copies.
+    loaded_skills TEXT,
     delegated_input_tokens INTEGER,
     delegated_output_tokens INTEGER,
     isolation_kind TEXT,

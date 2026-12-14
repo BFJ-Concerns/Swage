@@ -300,6 +300,13 @@
             },
             "type": "array"
           },
+          "loaded_skills": {
+            "description": "Skills included in this turn's opening context, in assembly order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "provider_attempts": {
             "default": [],
             "items": {
@@ -4303,6 +4310,26 @@
             "type": "object"
           },
           {
+            "description": "The skills loaded into the turn's opening context.",
+            "properties": {
+              "names": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "skills_loaded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "names"
+            ],
+            "type": "object"
+          },
+          {
             "description": "A tool call the message carries.",
             "properties": {
               "call": {
@@ -6759,6 +6786,31 @@
             "type": "object"
           },
           {
+            "description": "Activation or a direct call to a bundled script. A remembered\nanswer covers this exact definition and all files in its directory.",
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "directory": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "skill",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "directory",
+              "digest"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Reaching a directory outside the session's granted locations, for\nreading or for writing. `path` is the directory as the asker resolved\nit, absolute and canonical.",
             "properties": {
               "access": {
@@ -8939,6 +8991,31 @@
             },
             "required": [
               "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The skills loaded into the turn's opening context (tools channel).",
+            "properties": {
+              "names": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "skills_loaded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id",
+              "names"
             ],
             "type": "object"
           },

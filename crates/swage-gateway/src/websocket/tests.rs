@@ -436,6 +436,55 @@ async fn slash_command_with_missing_session_surfaces_discovery_error() {
     }
 }
 
+async fn sqlite_session(root: &std::path::Path) -> (AppState, Uuid) {
+    use swage_storage::store::{SessionStore, Storage, TopicStore};
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let session_id = session.id;
+    let state = AppState::new_with_config_root(
+        storage.clone() as Arc<dyn Storage>,
+        storage as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.to_path_buf(),
+    );
+    (state, session_id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_skills_load_once_in_message_order_and_preserve_the_request() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session) = sqlite_session(root.path()).await;
+    let request = "Use /unknown and /research, then /commission. Repeat /research";
+    let mut message = request.to_owned();
+    let events = activate_message_skills(&state, session, &mut message)
+        .await
+        .unwrap();
+    assert_eq!(message, request);
+    assert!(matches!(&events[..], [
+        ServerEvent::SkillActivated { name: first, .. },
+        ServerEvent::SkillActivated { name: second, .. },
+    ] if first == "research" && second == "commission"));
+    let mut leading = "/research\nCheck /commission too".to_owned();
+    let events = activate_message_skills(&state, session, &mut leading)
+        .await
+        .unwrap();
+    assert_eq!(leading, "Check /commission too");
+    assert!(matches!(
+        &events[..],
+        [
+            ServerEvent::SkillAlreadyActive { .. },
+            ServerEvent::SkillAlreadyActive { .. }
+        ]
+    ));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn failed_bare_skill_activation_emits_only_the_activation_error() {
     let (state, session_id, storage) = make_state_with_session_and_storage().await;
@@ -1469,24 +1518,8 @@ async fn a_duplicate_socket_receives_the_reason_over_the_websocket() {
     use futures::StreamExt;
     use tokio::time::{Duration, timeout};
 
-    use swage_storage::store::{SessionStore, Storage, TopicStore};
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
-    let topic = storage.general_scope().await.unwrap();
-    let session = storage
-        .create_session(swage_storage::fixtures::new_session(topic.id))
-        .await
-        .unwrap();
-    let session_id = session.id;
-    let state = AppState::new_with_config_root(
-        storage.clone() as Arc<dyn Storage>,
-        storage as Arc<dyn TopicStore>,
-        Arc::new(MockProvider::new(vec![])),
-        swage_config::ResolvedConfig::default(),
-        crate::tool::ToolDispatcher::allow_all(vec![]),
-        None,
-        root.path().to_path_buf(),
-    );
+    let (state, session_id) = sqlite_session(root.path()).await;
     let router = axum::Router::new()
         .route("/ws/{id}", get(super::ws_handler))
         .with_state(state);

@@ -26,7 +26,7 @@ const end = (call_id: string, parent_call_id?: string): ToolEnd => ({
 
 /** The parts as a reader would list them: passages, and calls by id and status. */
 function listed(parts: readonly MessagePart[]): string[] {
-  return parts.map((part) => part.type !== "tool_call" ? part.text : `${part.call.call_id}:${part.call.status ?? "running"}`);
+  return parts.map((part) => "text" in part ? part.text : part.type === "skills_loaded" ? part.names.join(", ") : `${part.call.call_id}:${part.call.status ?? "running"}`);
 }
 
 const call = (call_id: string, parent_call_id: string | null = null): ToolCallView => ({

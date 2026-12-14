@@ -196,6 +196,7 @@ fn default_assembly_inner(
 
     let report = AssemblyReport {
         assembly_name: "default".to_string(),
+        loaded_skills: Vec::new(),
         elements: element_reports,
         total_tokens,
         provider_attempts: Vec::new(),

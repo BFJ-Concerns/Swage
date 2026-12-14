@@ -106,6 +106,79 @@ async function sendNewConversation(page: Page, prompt: string, effort?: "high"):
   await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
 }
 
+test("discovers slash commands and shows loaded skills live and after reload", async ({ page, request }) => {
+  await page.goto("/");
+  await openComposer(page);
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  const menu = page.getByRole("listbox", { name: "Commands and skills" });
+  const { skills } = await (await request.get("/api/skills?agent_id=gateway")).json();
+  await composer.press("/");
+  await expect(menu.getByRole("option")).toHaveCount(skills.length);
+  await composer.pressSequentially("rese");
+  await expect(menu.getByRole("option")).toHaveCount(1);
+  await composer.press("Enter");
+  await expect(composer).toHaveValue("/research ");
+  await expect(menu).toHaveCount(0);
+  const gate = randomUUID();
+  const question = `reconnect this turn ${gate}`;
+  await composer.pressSequentially(question);
+  await composer.press("Enter");
+  const loaded = page.getByRole("button", { name: "Loaded research", exact: true });
+  await expect(loaded).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  await loaded.click();
+  await expect(page.getByText("Loaded skill research into this turn’s context")).toBeVisible();
+  await writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `reconnect-${gate}`), "release");
+  await expect(page.getByText(/Second half after reconnect/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
+  await expect(loaded).toHaveAttribute("aria-expanded", "true");
+  const sent = (await providerRequests()).find(({ prompt }) => prompt === question);
+  expect(JSON.stringify(sent?.system)).toContain("Active skill: research.");
+  await page.reload();
+  await loaded.click();
+  await expect(page.getByText("Loaded skill research into this turn’s context")).toBeVisible();
+  await page.getByLabel("Assistant message").getByRole("button", { name: "Branch from this message" }).click();
+  await expect(page).toHaveURL(/\?branch=/);
+  await page.reload();
+  await expect(loaded).toBeVisible();
+});
+
+test("completes a skill inside a draft and sends the whole sentence with its instructions", async ({ page }) => {
+  await page.goto("/");
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await composer.fill("Please use for this comparison.");
+  await composer.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(11, 11));
+  await composer.pressSequentially("/rese");
+  const menu = page.getByRole("listbox", { name: "Commands and skills" });
+  await expect(menu.getByRole("option")).toHaveCount(1);
+  await composer.press("Tab");
+  await composer.pressSequentially("sources ");
+  const prompt = "Please use /research sources for this comparison.";
+  await expect(composer).toHaveValue(prompt);
+  await composer.press("Enter");
+  await expect(page.getByRole("button", { name: "Loaded research", exact: true })).toBeVisible();
+  await expect(page.getByText("Streamed response reached the browser.")).toBeVisible();
+  const sent = (await providerRequests()).find((entry) => entry.prompt === prompt);
+  expect(JSON.stringify(sent?.system)).toContain("Active skill: research.");
+});
+
+test("an agent can load instructions on demand and keep them for the next turn", async ({ page }) => {
+  await send(page, "load the research skill");
+  await expect(page.getByText("Received the research instructions.")).toBeVisible();
+  const first = (await providerRequests()).find(({ prompt }) => prompt === "load the research skill");
+  const initial = JSON.stringify(first?.system);
+  expect(initial).toContain("research —");
+  expect(initial).toContain("skill_activate");
+  expect(initial).not.toContain("A research sweep turns a subject");
+  await page.reload();
+  await expandToolCalls(page);
+  await expect(page.getByRole("button", { name: /skill_activate.*research/ }).last()).toBeVisible();
+  await sendNewConversation(page, "continue researching");
+  await expect(page.getByRole("button", { name: "Loaded research", exact: true })).toBeVisible();
+  const next = (await providerRequests()).find(({ prompt }) => prompt === "continue researching");
+  expect(JSON.stringify(next?.system)).toContain("Active skill: research.");
+});
+
 test("General keeps its own settings and supplies only trusted folders to new chats", async ({ page, request }) => {
   const { general } = await (await request.get("/api/topics")).json();
   const base = `/api/topics/${general.id}`;
@@ -773,6 +846,30 @@ test("edits an earlier request and asks again on separate branches", async ({ pa
   await expect(originalReplies).toHaveCount(2);
 });
 
+test("follow-ups keep the same branch and its creation label across reload", async ({ page }) => {
+  await send(page, "Choose a name for my cat");
+  await page.getByLabel("Assistant message").getByRole("button", { name: "Branch from this message" }).click();
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  await expect(threads).not.toHaveValue("");
+  const branch = await threads.inputValue();
+  const options = threads.getByRole("option");
+  await expect(options).toHaveCount(2);
+  const labels = await options.allTextContents();
+
+  await sendNewConversation(page, "Consider short names");
+  await page.clock.setSystemTime(new Date(Date.now() + 12 * 60_000));
+  await sendNewConversation(page, "Try a second choice");
+  await expect(threads).toHaveValue(branch);
+  await expect(options).toHaveText(labels);
+
+  await page.reload();
+  await expect(threads).toHaveValue(branch);
+  await expect(options).toHaveText(labels);
+  await expect(page.getByLabel("Your message")).toHaveText([
+    /Choose a name for my cat/, /Consider short names/, /Try a second choice/,
+  ]);
+});
+
 test("cancels an edited send while its branch is opening", async ({ page }) => {
   await send(page, "Keep the original request");
   await expect(page.getByRole("button", { name: "Ask again" })).toBeEnabled();
@@ -797,7 +894,7 @@ test("cancels an edited send while its branch is opening", async ({ page }) => {
   }
   const threads = page.getByRole("combobox", { name: "Active thread" });
   await expect(threads).toHaveValue("");
-  const branch = threads.getByRole("option", { name: /Branch from/ });
+  const branch = threads.getByRole("option", { name: /Branch 1 from/ });
   await expect(branch).toHaveCount(1);
   await threads.selectOption(await branch.getAttribute("value") ?? "");
   await expect(page.getByText("No messages yet", { exact: true })).toBeVisible();

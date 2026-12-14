@@ -21,7 +21,7 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { ConversationBranch, Topic } from "../types";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
-  import { relativeTime } from "../utils/relative-time";
+  import { momentWords } from "../schedule-words";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
 
@@ -184,9 +184,8 @@
   // root thread is the only thread and a control would be noise.
   const branches = $derived(conversationStore.branches ?? []);
   const activeThreadId = $derived(conversationStore.activeThreadId ?? null);
-  const activeBranch = $derived(
-    branches.find((branch) => branch.child_thread_id === activeThreadId) ?? null,
-  );
+  const activeBranchIndex = $derived(branches.findIndex((branch) => branch.child_thread_id === activeThreadId));
+  const activeBranch = $derived(branches[activeBranchIndex]);
   const activeBranchAbandoned = $derived(activeBranch?.state === "abandoned");
   const waitingQuestion = $derived(activeStream?.pendingApproval ?? streamingStore.pendingApproval);
 
@@ -195,12 +194,12 @@
     selectedThreadId = activeThreadId ?? "";
   });
 
-  function branchLabel(branch: ConversationBranch): string {
-    const from = branch.branched_from_preview
-      ? `Branch from “${branch.branched_from_preview}”`
-      : "Branch";
-    const when = relativeTime(branch.created_at);
-    return branch.state === "abandoned" ? `${from}, ${when} (abandoned)` : `${from}, ${when}`;
+  // Branches are listed oldest first, including abandoned ones. Two
+  // alternatives can start at the same message in the same minute.
+  function branchLabel(branch: ConversationBranch, ordinal: number): string {
+    const from = branch.branched_from_preview ? ` from “${branch.branched_from_preview}”` : "";
+    const state = branch.state === "abandoned" ? " (abandoned)" : "";
+    return `Branch ${ordinal}${state}${from} · created ${momentWords(branch.created_at)}`;
   }
 
   // A thread action that fails (the conversation gone, the branch mid-turn,
@@ -359,12 +358,13 @@
         id="active-thread"
         class="input"
         aria-label="Active thread"
+        title={activeBranch ? branchLabel(activeBranch, activeBranchIndex + 1) : "Main thread"}
         bind:value={selectedThreadId}
         onchange={(event) => switchThread(event.currentTarget.value)}
       >
         <option value="">Main thread</option>
-        {#each branches as branch (branch.child_thread_id)}
-          <option value={branch.child_thread_id}>{branchLabel(branch)}</option>
+        {#each branches as branch, index (branch.child_thread_id)}
+          <option value={branch.child_thread_id}>{branchLabel(branch, index + 1)}</option>
         {/each}
       </select>
       {#if activeBranch && !activeBranchAbandoned && !(activeStream?.isStreaming ?? false)}
@@ -406,7 +406,7 @@
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned and takes no more messages. Switch to the main thread or another branch to carry on.</p>
     {:else}
-      <MessageInput bind:this={composer} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
+      <MessageInput bind:this={composer} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>
@@ -592,7 +592,8 @@
     width: auto;
     flex: 1;
     min-width: 0;
-    max-width: 32rem;
+    max-width: 42rem;
+    text-overflow: ellipsis;
   }
 
   .transcript {
