@@ -3806,8 +3806,14 @@ turn's grants and installed capabilities.
 | `python_execute` | Run `code` under the turn’s execution policy. |
 
 A filename glob matches at any depth. A glob with a slash matches relative
-to `path` and `**` crosses directories. Recursive listing and content search
-share directory exclusions. Both default to the working directory.
+to `path`, so `./*.rs` selects only direct children. Globs are case-sensitive.
+`**` crosses directories. Brace alternatives are rejected. Recursive listing
+and content search share directory exclusions and include Git-ignored files
+outside those exclusions. Both default to the working directory.
+
+`partial: true` means the result covers only part of the search. Read
+`skipped` and `first_error` for unreadable entries or `timed_out` for a
+deadline. An empty partial page cannot rule out a match.
 
 File listing, search and Python default to 300 seconds, web search and URL
 fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.

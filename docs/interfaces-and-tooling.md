@@ -1772,9 +1772,18 @@ To find a file by name, use `file_list` with a `glob`. To find text, use
 matching file, or `case_sensitive` to match capitalisation. Both searches
 accept a filename glob such as `*.rs` at any depth. A glob containing a
 slash, such as `src/**/*.rs`, matches paths relative to the directory being
-searched. Recursive searches skip hidden directories and common generated
-directories such as `target` and `node_modules`. Without a glob, `file_list`
-shows just the immediate directory, including hidden entries and links.
+searched. Use `./*.rs` for Rust files directly in that directory. Globs are
+case-sensitive. Use separate calls for alternatives such as `*.rs` and
+`*.md`. Recursive searches skip hidden directories and common generated
+directories such as `target` and `node_modules`. They include files ignored
+by Git elsewhere in the tree. Without a glob, `file_list` shows just the
+immediate directory, including hidden entries and links.
+
+If a search cannot read part of the tree, it returns the results it collected
+with `partial: true`, the number of entries skipped in `skipped` and the
+first error in `first_error`. When time runs out, `timed_out: true` marks
+a partial page. An empty partial page cannot rule out a match. Narrow
+`path` or `glob`, or increase `timeout_secs` to search longer.
 
 Use `file_read` with `start_line` (counting from 1) and `line_count` to read
 a passage around a search hit. The returned text keeps the file’s line
