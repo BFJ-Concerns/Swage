@@ -218,6 +218,10 @@ pub(super) fn matches_glob(glob: &FileGlob, relative: &Path) -> bool {
     )
 }
 
+pub(super) fn in_scope(target: &Path, root: &Path, closed: &[PathBuf]) -> bool {
+    target.starts_with(root) && !closed.iter().any(|place| target.starts_with(place))
+}
+
 /// Stable depth-first order makes byte continuations repeatable. Check the
 /// canonical target of every link before exposing a name or opening a file.
 pub(super) fn walk_files(
@@ -226,12 +230,25 @@ pub(super) fn walk_files(
     closed: &[PathBuf],
     glob: Option<&FileGlob>,
     control: &SearchControl,
-    mut visit: impl FnMut(&Path, &Path) -> Result<(), String>,
+    mut visit: impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut visited = std::collections::HashSet::new();
-    let mut stack = vec![root.to_owned()];
-    while let Some(path) = stack.pop() {
+    let mut stack = vec![(root.to_owned(), false)];
+    while let Some((path, regular)) = stack.pop() {
         control.check()?;
+        let mut visit_file = || {
+            let relative = path
+                .strip_prefix(root)
+                .expect("entry beneath requested directory");
+            if glob.is_none_or(|pattern| matches_glob(pattern, relative)) {
+                visit(&path)?;
+            }
+            Ok::<_, String>(())
+        };
+        if regular {
+            visit_file()?;
+            continue;
+        }
         let requested = path == root;
         let inspect = || -> std::io::Result<_> {
             let canonical = path.canonicalize()?;
@@ -246,9 +263,7 @@ pub(super) fn walk_files(
                 continue;
             }
         };
-        if !canonical.starts_with(workspace_root)
-            || closed.iter().any(|place| canonical.starts_with(place))
-        {
+        if !in_scope(&canonical, workspace_root, closed) {
             if requested {
                 return Err(format!(
                     "Search path is outside the workspace: {}",
@@ -258,12 +273,7 @@ pub(super) fn walk_files(
             continue;
         }
         if metadata.is_file() && !requested {
-            let relative = path
-                .strip_prefix(root)
-                .expect("entry beneath requested directory");
-            if glob.is_none_or(|pattern| matches_glob(pattern, relative)) {
-                visit(&path, &canonical)?;
-            }
+            visit_file()?;
             continue;
         }
         if !metadata.is_dir() {
@@ -300,7 +310,13 @@ pub(super) fn walk_files(
                     continue;
                 }
             };
-            stack.push(path.join(entry.file_name()));
+            // A regular entry belongs to the canonical directory we just
+            // opened. Resolve links here, and recheck files before reading.
+            let regular = entry.file_type().is_ok_and(|kind| kind.is_file());
+            if regular && !closed.is_empty() && !in_scope(&entry.path(), workspace_root, closed) {
+                continue;
+            }
+            stack.push((path.join(entry.file_name()), regular));
         }
         stack[start..].sort_unstable_by(|a, b| b.cmp(a));
     }
@@ -316,6 +332,73 @@ mod tests {
     use serde_json::json;
     use std::{fs, sync::Arc};
     use swage_tool::context::MockToolContext;
+
+    #[tokio::test]
+    async fn ignored_files_remain_searchable_and_pages_keep_walk_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        fs::write(dir.path().join(".gitignore"), "*.rs\n").unwrap();
+        let mut expected = Vec::new();
+        for n in 0..24 {
+            let name = format!("{n:02}.rs");
+            let padding = if n == 0 {
+                "a".repeat(100_000)
+            } else {
+                String::new()
+            };
+            fs::write(dir.path().join(&name), format!("{padding}\n😀 hit\nhit")).unwrap();
+            expected.push(format!("{name}:2: 😀 hit\n{name}:3: hit"));
+        }
+        let expected = expected.join("\n");
+        let tool = FileSearchTool {
+            max_output_bytes: 1000,
+        };
+        for size in [10, 73, 1000] {
+            let mut args = json!({"pattern":"hit","max_output_bytes":size});
+            let mut output = String::new();
+            loop {
+                let page = tool.execute(args, &ctx).await.unwrap();
+                assert!(page.get("partial").is_none());
+                output.push_str(page["output"].as_str().unwrap());
+                if page.get("follow_up").is_none() {
+                    break;
+                }
+                assert_eq!(page["total_bytes"], expected.len());
+                assert_eq!(page["next_offset_bytes"], output.len());
+                args = page["follow_up"]["arguments"].clone();
+            }
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_canonical_directory_excludes_closed_files_even_through_aliases() {
+        use super::{Duration, OutputWindow, SearchControl, walk_files};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("folder")).unwrap();
+        fs::write(root.join("folder/visible"), "yes").unwrap();
+        fs::write(root.join("folder/closed"), "no").unwrap();
+        std::os::unix::fs::symlink("folder", root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("folder/closed", root.join("link")).unwrap();
+        let control = SearchControl::new(Duration::from_secs(5), OutputWindow::new(0, 100));
+        let mut paths = Vec::new();
+        walk_files(
+            &root,
+            &root,
+            &[root.join("folder/closed")],
+            None,
+            &control,
+            |path| {
+                paths.push(path.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(paths, [root.join("alias/visible")]);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

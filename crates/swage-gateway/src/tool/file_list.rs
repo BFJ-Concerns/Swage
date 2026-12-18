@@ -115,7 +115,7 @@ impl Tool for FileListTool {
                     &closed,
                     Some(&glob),
                     control,
-                    |path, _| {
+                    |path| {
                         window.entry(
                             &path
                                 .strip_prefix(&working_directory)

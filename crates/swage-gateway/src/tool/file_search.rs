@@ -17,7 +17,8 @@ use swage_tool::context::ToolContext;
 
 use super::{
     file_discovery::{
-        FileGlob, SearchControl, file_glob, glob_schema, matches_glob, run_search, walk_files,
+        FileGlob, SearchControl, file_glob, glob_schema, in_scope, matches_glob, run_search,
+        walk_files,
     },
     output_window::{OutputWindow, optional_offset_bytes},
 };
@@ -197,9 +198,7 @@ fn search_tree(
     control.check()?;
     let path_error = |error: io::Error| format!("Cannot search {}: {error}", root.display());
     let canonical = root.canonicalize().map_err(path_error)?;
-    if !canonical.starts_with(workspace_root)
-        || closed.iter().any(|place| canonical.starts_with(place))
-    {
+    if !in_scope(&canonical, workspace_root, closed) {
         return Err(format!(
             "Search path is outside the workspace: {}",
             root.display()
@@ -226,22 +225,139 @@ fn search_tree(
             root.display()
         ));
     }
+    // A continuation needs the exact byte count before each file to
+    // retain only the requested slice. Never allocate up to a caller's
+    // arbitrary offset in each reader.
+    if window.offset == 0 {
+        return search_directory(root, workspace_root, closed, query, window, control);
+    }
     walk_files(
         root,
         workspace_root,
         closed,
         query.glob.as_ref(),
         control,
-        |path, canonical| {
-            if let FileSearchOutcome::Unreadable(error) =
-                search_file(path, canonical, query, window, control)?
-            {
-                control.skipped(path, error);
-            }
+        |path| {
+            search_candidate(path, workspace_root, closed, query, window, control)?;
             control.publish(window);
             Ok(())
         },
     )
+}
+
+fn search_candidate(
+    path: &Path,
+    workspace_root: &Path,
+    closed: &[PathBuf],
+    query: &SearchQuery,
+    window: &mut OutputWindow,
+    control: &SearchControl,
+) -> Result<(), String> {
+    control.check()?;
+    // A queued path may have changed since the directory was read.
+    match path.canonicalize() {
+        Ok(target) if in_scope(&target, workspace_root, closed) => {
+            if let FileSearchOutcome::Unreadable(error) =
+                search_file(path, &target, query, window, control)?
+            {
+                control.skipped(path, error);
+            }
+        }
+        Ok(_) => (),
+        Err(error) => control.skipped(path, error),
+    }
+    Ok(())
+}
+
+/// Readers work independently, but the collector consumes replies
+/// in walk order. Bounding the queue bounds both open handles and retained
+/// pages, even if the first file is slow.
+fn search_directory(
+    root: &Path,
+    workspace_root: &Path,
+    closed: &[PathBuf],
+    query: &SearchQuery,
+    window: &mut OutputWindow,
+    control: &SearchControl,
+) -> Result<(), String> {
+    use std::{
+        sync::{Mutex, mpsc},
+        thread,
+    };
+    struct Job {
+        path: PathBuf,
+        reply: mpsc::Sender<Result<OutputWindow, String>>,
+    }
+
+    let readers = thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let limit = window.limit;
+    let (jobs, work) = mpsc::sync_channel::<Job>(readers);
+    let work = &Mutex::new(work);
+    let (order, replies) =
+        mpsc::sync_channel::<mpsc::Receiver<Result<OutputWindow, String>>>(readers * 2);
+    thread::scope(move |scope| {
+        for _ in 0..readers {
+            thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    loop {
+                        let job = work.lock().expect("file queue").recv();
+                        let Ok(Job { path, reply }) = job else {
+                            break;
+                        };
+                        let mut page = OutputWindow::new(0, limit);
+                        let result = search_candidate(
+                            &path,
+                            workspace_root,
+                            closed,
+                            query,
+                            &mut page,
+                            control,
+                        )
+                        .map(|()| page);
+                        // The collector can leave on a deadline. Drain already
+                        // queued work so a blocked sender can also observe it.
+                        let _ = reply.send(result);
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        let collector = thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                for reply in replies {
+                    let page = reply.recv().map_err(|e| e.to_string())??;
+                    if page.matches > 0 {
+                        window.entry(&page.output);
+                        window.total_bytes += page.total_bytes - page.output.len();
+                        window.matches += page.matches - 1;
+                        control.publish(window);
+                    }
+                }
+                Ok::<_, String>(())
+            })
+            .map_err(|e| e.to_string())?;
+        let walked = walk_files(
+            root,
+            workspace_root,
+            closed,
+            query.glob.as_ref(),
+            control,
+            |path| {
+                let (reply, result) = mpsc::channel();
+                order.send(result).map_err(|e| e.to_string())?;
+                jobs.send(Job {
+                    path: path.to_owned(),
+                    reply,
+                })
+                .map_err(|e| e.to_string())
+            },
+        );
+        drop(order);
+        drop(jobs);
+        collector
+            .join()
+            .map_err(|_| "File search collector panicked".to_owned())??;
+        walked
+    })
 }
 
 enum FileSearchOutcome {
@@ -1284,9 +1400,11 @@ async fn workspace_search_latency() {
     use swage_tool::context::MockToolContext;
 
     let mut ctx = MockToolContext::new("agent", "session");
-    ctx.working_directory = PathBuf::from(std::env::var_os("SEARCH_ROOT").unwrap())
-        .canonicalize()
-        .unwrap();
+    ctx.working_directory = PathBuf::from(
+        std::env::var_os("SEARCH_ROOT").expect("set SEARCH_ROOT to the workspace to measure"),
+    )
+    .canonicalize()
+    .unwrap();
     let tool = FileSearchTool {
         max_output_bytes: 65536,
     };
