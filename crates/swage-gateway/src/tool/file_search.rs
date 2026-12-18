@@ -1263,3 +1263,72 @@ mod regression_tests {
         );
     }
 }
+
+/// Compare a warm full-tree search with ripgrep on a real checkout. Use a
+/// tree without symlinks (ripgrep does not enforce workspace boundaries).
+/// SEARCH_ROOT=/path/to/checkout cargo test --release -p swage-gateway --lib workspace_search_latency -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "requires rg and a representative workspace"]
+async fn workspace_search_latency() {
+    use std::{process::Command, time::Instant};
+    use swage_tool::context::MockToolContext;
+
+    let mut ctx = MockToolContext::new("agent", "session");
+    ctx.working_directory = PathBuf::from(std::env::var_os("SEARCH_ROOT").unwrap())
+        .canonicalize()
+        .unwrap();
+    let tool = FileSearchTool {
+        max_output_bytes: 65536,
+    };
+    let pattern = std::env::var("SEARCH_PATTERN").unwrap_or_else(|_| "FileSearchTool".into());
+    let mut timings = [Vec::new(), Vec::new()];
+    for round in 0..8 {
+        let start = Instant::now();
+        let result = tool
+            .execute(json!({"pattern":pattern}), &ctx)
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(result.get("partial").is_none(), "{result}");
+        let start = Instant::now();
+        let rg = Command::new("rg")
+            .current_dir(&ctx.working_directory)
+            .args([
+                "--no-config",
+                "--hidden",
+                "--no-ignore",
+                "-g",
+                "!.*/",
+                "-g",
+                "!target/",
+                "-g",
+                "!node_modules/",
+                "-g",
+                "!venv/",
+                "-g",
+                "!__pycache__/",
+                "-inF",
+                "-e",
+                &pattern,
+                ".",
+            ])
+            .output()
+            .unwrap();
+        let rg_elapsed = start.elapsed();
+        assert!(matches!(rg.status.code(), Some(0 | 1)), "{:?}", rg.status);
+        if round > 0 {
+            timings[0].push(elapsed);
+            timings[1].push(rg_elapsed);
+        } else {
+            eprintln!(
+                "file_search output bytes: {}, rg output bytes: {}",
+                result["output"].as_str().unwrap().len(),
+                rg.stdout.len()
+            );
+        }
+    }
+    for (name, mut samples) in ["file_search", "rg"].into_iter().zip(timings) {
+        samples.sort();
+        eprintln!("{name} median {:?} over {samples:?}", samples[3]);
+    }
+}
