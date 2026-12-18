@@ -16,9 +16,7 @@ use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
 use super::{
-    file_discovery::{
-        GLOB_DESCRIPTION, SearchControl, file_glob, matches_glob, run_search, walk_files,
-    },
+    file_discovery::{SearchControl, file_glob, glob_schema, matches_glob, run_search, walk_files},
     output_window::{OutputWindow, optional_offset_bytes},
 };
 use crate::tool::Tool;
@@ -69,7 +67,7 @@ impl Tool for FileSearchTool {
                     "type": "string",
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
                 },
-                "glob": {"type":"string", "description": GLOB_DESCRIPTION},
+                "glob": glob_schema("Omit to search files of every name."),
                 "case_sensitive": {
                     "type":"boolean",
                     "description":"Match the exact case of the text. Defaults to ignoring case."

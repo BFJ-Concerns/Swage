@@ -18,7 +18,7 @@ use crate::tool::workspace::{location_approval_error, resolve_context_path};
 // ---------------------------------------------------------------------------
 
 use super::{
-    file_discovery::{GLOB_DESCRIPTION, SearchControl, file_glob, run_search, walk_files},
+    file_discovery::{SearchControl, file_glob, glob_schema, run_search, walk_files},
     output_window::{OutputWindow, optional_offset_bytes},
     workspace::closed_places,
 };
@@ -60,7 +60,10 @@ impl Tool for FileListTool {
                     "type": "string",
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
                 },
-                "glob": {"type":"string", "description": GLOB_DESCRIPTION},
+                "glob": glob_schema(
+                    "Omit to list the entries directly in `path`, subdirectories among them, \
+                     without descending."
+                ),
                 "offset_bytes": {"type":"integer", "minimum":0, "description":"Use the previous listing’s next_offset_bytes with the same path and glob. Omit to start at the beginning."},
                 "path": {
                     "type": "string",

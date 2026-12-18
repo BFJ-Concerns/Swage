@@ -1,5 +1,5 @@
 //! Shared listing and content search. The walker never opens file contents.
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use swage_core::ToolError;
 
@@ -68,7 +68,22 @@ where
         .map_err(|error| error.to_string())?
 }
 
-pub(super) const GLOB_DESCRIPTION: &str = "Case-sensitive filename filter at any depth. A glob containing / matches the path relative to the requested directory. * and ? stay within one name and ** spans directories. Omit for all files.";
+/// What a `glob` argument selects, in the words the model reads. It states
+/// the rules [`file_glob`] and [`matches_glob`] apply, so a change to either
+/// is a change to this text.
+const GLOB_MATCHING: &str = "Selects files by name. A pattern without `/` is compared with each \
+     file's name, at any depth beneath `path`. A pattern containing `/` is compared with the \
+     file's path relative to `path`; begin a name pattern with `./` to match only files \
+     directly in `path`. `*` and `?` match within one name, `**` matches across directories, \
+     and letter case must match.";
+
+/// The schema of a tool's `glob` parameter. How a pattern matches is the same
+/// for every tool and is stated once, above. What a call without a glob does
+/// differs from tool to tool, so each passes its own sentence for that as
+/// `when_omitted`, written for the model.
+pub(super) fn glob_schema(when_omitted: &str) -> Value {
+    json!({"type":"string", "description": format!("{GLOB_MATCHING} {when_omitted}")})
+}
 
 pub(super) fn file_glob(params: &Value, tool: &str) -> Result<Option<glob::Pattern>, ToolError> {
     let Some(pattern) = params["glob"].as_str() else {
