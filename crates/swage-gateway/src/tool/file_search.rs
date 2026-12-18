@@ -55,8 +55,8 @@ impl Tool for FileSearchTool {
          lines with paths and line numbers, or one path per matching file with `files_only`. \
          Use `glob` to filter names and `file_list` to find files by name alone. \
          Skip binary files, hidden directories and build and dependency directories such as \
-         `target` and `node_modules`. A cut result gives a `follow_up` call. Narrow `path` \
-         or `glob` if a search times out."
+         `target` and `node_modules`. A cut result gives a `follow_up` call. \
+         `partial` means some paths could not be read or time ran out. Narrow `path` or `glob` to retry."
     }
 
     fn parameters(&self) -> Value {
@@ -149,18 +149,20 @@ impl Tool for FileSearchTool {
         };
         let closed = closed_places(ctx, &resolved.root);
         let timeout = call_limits::timeout(&params, self.name(), call_limits::DISCOVERY_TIMEOUT)?;
-        let window = run_search(timeout, move |control| {
-            let mut window = OutputWindow::new(offset_bytes, cap);
-            search_tree(
-                &resolved.path,
-                &resolved.root,
-                &closed,
-                &query,
-                &mut window,
-                &control,
-            )?;
-            Ok(window)
-        })
+        let window = run_search(
+            timeout,
+            OutputWindow::new(offset_bytes, cap),
+            move |control, window| {
+                search_tree(
+                    &resolved.path,
+                    &resolved.root,
+                    &closed,
+                    &query,
+                    window,
+                    control,
+                )
+            },
+        )
         .await
         .map_err(|message| {
             ToolError::ExecutionFailed {
@@ -231,7 +233,12 @@ fn search_tree(
         query.glob.as_ref(),
         control,
         |path, canonical| {
-            search_file(path, canonical, query, window, control)?;
+            if let FileSearchOutcome::Unreadable(error) =
+                search_file(path, canonical, query, window, control)?
+            {
+                control.skipped(path, error);
+            }
+            control.publish(window);
             Ok(())
         },
     )
@@ -549,10 +556,7 @@ fn case_context(ch: char) -> (bool, bool) {
 #[cfg(test)]
 fn search_text(source: impl Read, rel: &str, pattern: &str) -> Option<Vec<String>> {
     let mut window = OutputWindow::new(0, usize::MAX);
-    let control = SearchControl {
-        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
-    };
+    let control = SearchControl::new(std::time::Duration::from_secs(30), OutputWindow::new(0, 0));
     search_into(source, rel, pattern, &mut window, &control).unwrap();
     (window.matches > 0).then(|| window.output.lines().map(str::to_owned).collect())
 }
@@ -712,7 +716,7 @@ mod tests {
     }
 
     /// A directory the search was asked for that cannot be read fails with
-    /// the reason; one inside it that cannot be read is passed over.
+    /// the reason; one inside it that cannot be read makes the result partial.
     #[tokio::test]
     async fn a_requested_directory_that_cannot_be_read_fails() {
         use std::os::unix::fs::PermissionsExt;
@@ -741,7 +745,11 @@ mod tests {
             error.contains("Cannot search") && error.contains("closed"),
             "{error}"
         );
-        let output = walked.unwrap()["output"].as_str().unwrap().to_owned();
+        let walked = walked.unwrap();
+        assert_eq!(walked["partial"], true);
+        assert_eq!(walked["skipped"], 1);
+        assert!(walked["first_error"].as_str().unwrap().contains("closed"));
+        let output = walked["output"].as_str().unwrap();
         assert!(output.contains("open.txt"), "{output}");
     }
 
@@ -941,10 +949,7 @@ mod tests {
 mod regression_tests {
     use super::*;
     fn control() -> SearchControl {
-        SearchControl {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
-        }
+        SearchControl::new(std::time::Duration::from_secs(2), OutputWindow::new(0, 0))
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -980,10 +985,10 @@ mod regression_tests {
         let first_line = "needle ".repeat(14_286);
         let text = format!("{first_line}\n{}needle tail\n", "x\n".repeat(LINES));
         let mut window = OutputWindow::new(0, LIMIT);
-        let control = SearchControl {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(86_400),
-        };
+        let control = SearchControl::new(
+            std::time::Duration::from_secs(86_400),
+            OutputWindow::new(0, 0),
+        );
 
         search_into(
             text.as_bytes(),
@@ -1071,28 +1076,31 @@ mod regression_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes"), "needle").unwrap();
         let path = dir.path().to_path_buf();
-        let result = run_search(std::time::Duration::ZERO, move |control| {
-            let mut window = OutputWindow::new(0, 100);
-            search_tree(
-                &path,
-                &path,
-                &[],
-                &SearchQuery {
-                    pattern: "needle".into(),
-                    ..Default::default()
-                },
-                &mut window,
-                &control,
-            )?;
-            Ok(window)
-        })
+        let result = run_search(
+            std::time::Duration::ZERO,
+            OutputWindow::new(0, 100),
+            move |control, window| {
+                search_tree(
+                    &path,
+                    &path,
+                    &[],
+                    &SearchQuery {
+                        pattern: "needle".into(),
+                        ..Default::default()
+                    },
+                    window,
+                    control,
+                )
+            },
+        )
         .await;
-        assert!(
-            result
-                .as_ref()
-                .is_err_and(|error| error.contains("deadline")),
-            "deadline was not enforced"
-        );
+        let page = result
+            .unwrap()
+            .result("file_search", serde_json::json!({}), "No matches".into())
+            .unwrap();
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["timed_out"], true);
+        assert_eq!(page["output"], "");
     }
     #[tokio::test]
     async fn regression_search_cancellation_reaches_worker() {
@@ -1124,11 +1132,11 @@ mod regression_tests {
         let (settled, result) = tokio::sync::oneshot::channel();
         let execution = tokio::spawn(run_search(
             std::time::Duration::from_secs(2),
-            move |control| {
-                let mut window = OutputWindow::new(0, 32);
-                let outcome = search_into(reader, "notes", "needle", &mut window, &control);
+            OutputWindow::new(0, 32),
+            move |control, window| {
+                let outcome = search_into(reader, "notes", "needle", window, control);
                 let _ = settled.send(outcome);
-                Ok(window)
+                Ok(())
             },
         ));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
