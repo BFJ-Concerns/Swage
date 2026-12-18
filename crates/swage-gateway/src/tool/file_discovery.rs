@@ -85,7 +85,12 @@ pub(super) fn glob_schema(when_omitted: &str) -> Value {
     json!({"type":"string", "description": format!("{GLOB_MATCHING} {when_omitted}")})
 }
 
-pub(super) fn file_glob(params: &Value, tool: &str) -> Result<Option<glob::Pattern>, ToolError> {
+pub(super) struct FileGlob {
+    pattern: glob::Pattern,
+    relative: bool,
+}
+
+pub(super) fn file_glob(params: &Value, tool: &str) -> Result<Option<FileGlob>, ToolError> {
     let Some(pattern) = params["glob"].as_str() else {
         return Ok(None);
     };
@@ -93,6 +98,8 @@ pub(super) fn file_glob(params: &Value, tool: &str) -> Result<Option<glob::Patte
         name: tool.into(),
         message,
     };
+    let relative = pattern.contains('/');
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
     if pattern.is_empty()
         || Path::new(pattern).is_absolute()
         || pattern.split('/').any(|part| part == "..")
@@ -101,18 +108,26 @@ pub(super) fn file_glob(params: &Value, tool: &str) -> Result<Option<glob::Patte
             "Give a non-empty glob relative to path, without ..".into(),
         ));
     }
-    glob::Pattern::new(pattern.strip_prefix("./").unwrap_or(pattern))
-        .map(Some)
+    if pattern.split('{').skip(1).any(|part| {
+        part.split_once('}')
+            .is_some_and(|(choices, _)| choices.contains(','))
+    }) {
+        return Err(invalid(
+            "Brace alternatives are unsupported. Use one glob per call.".into(),
+        ));
+    }
+    glob::Pattern::new(pattern)
+        .map(|pattern| Some(FileGlob { pattern, relative }))
         .map_err(|error| invalid(format!("Invalid glob: {error}")))
 }
 
-pub(super) fn matches_glob(pattern: &glob::Pattern, relative: &Path) -> bool {
-    let name = if pattern.as_str().contains('/') {
+pub(super) fn matches_glob(glob: &FileGlob, relative: &Path) -> bool {
+    let name = if glob.relative {
         relative
     } else {
         Path::new(relative.file_name().unwrap_or_default())
     };
-    pattern.matches_path_with(
+    glob.pattern.matches_path_with(
         name,
         glob::MatchOptions {
             require_literal_separator: true,
@@ -127,7 +142,7 @@ pub(super) fn walk_files(
     root: &Path,
     workspace_root: &Path,
     closed: &[PathBuf],
-    glob: Option<&glob::Pattern>,
+    glob: Option<&FileGlob>,
     control: &SearchControl,
     mut visit: impl FnMut(&Path, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -170,6 +185,10 @@ pub(super) fn walk_files(
             if requested {
                 return Err(format!("Not a directory: {}", root.display()));
             }
+            continue;
+        }
+        // A name anchored with ./ cannot match descendants.
+        if !requested && glob.is_some_and(|g| g.relative && !g.pattern.as_str().contains('/')) {
             continue;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -261,6 +280,16 @@ mod tests {
                 "src/deep/café.rs:2: Find 😀\nsrc/deep/café.rs:4: Find again",
             ),
             (
+                "file_list",
+                json!({"path":"src","glob":"./*.rs"}),
+                "src/wrong.rs",
+            ),
+            (
+                "file_search",
+                json!({"path":"src","pattern":"find","glob":"./*.rs"}),
+                "src/wrong.rs:1: find",
+            ),
+            (
                 "file_read",
                 json!({"path":"src/deep/café.rs","start_line":2,"line_count":2}),
                 "Find 😀\r\nHere\n",
@@ -325,6 +354,7 @@ mod tests {
                 "dir/  z\nfile  é  (3 bytes)"
             }
         );
+        assert!(list.validate_call(&json!({"glob":"*.{rs,md}"})).is_err());
         assert!(list.validate_call(&json!({"glob":"["})).is_err());
         assert!(list.validate_call(&json!({"glob":"../*"})).is_err());
     }
