@@ -621,6 +621,32 @@ describe("SchedulesPage", () => {
     expect(document.body.textContent).toContain("Name the model that makes the check, or switch the check off.");
   });
 
+  it("leaves one-shot seconds and the gate alone when editing the instruction", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [
+      { ...SCHEDULE, spec: { kind: "one_shot", at: "2030-04-01T11:15:43.123Z" } },
+    ] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
+    await flushUi();
+    expect(document.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.value).toContain(":43");
+    setFieldValue(fieldLabelled("Instruction"), "Check again.");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { message: "Check again." });
+  });
+
+  it("re-arms a changed interval without overwriting the instruction or gate", async () => {
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Every"), "3");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { spec: { kind: "interval", every: "every 3 hours" } });
+  });
+
   it("changes a schedule from a form filled with what it does now", async () => {
     render();
     await flushUi();
@@ -649,7 +675,6 @@ describe("SchedulesPage", () => {
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith("schedule-1", {
       message: "Review the whole queue.",
-      spec: { kind: "interval", every: "every 1 hour" },
       gate: { action: "clear" },
     });
     expect(document.querySelector('[role="status"]')?.textContent).toContain("Schedule changed.");

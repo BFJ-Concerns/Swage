@@ -46,6 +46,7 @@
   import type { Schedule } from "../protocol/Schedule";
   import type { ScheduleRun } from "../protocol/ScheduleRun";
   import type { ScheduleSpec } from "../protocol/ScheduleSpec";
+  import type { UpdateScheduleRequest } from "../protocol/UpdateScheduleRequest";
   import type { SessionPolicy } from "../protocol/SessionPolicy";
   import type { ServerEvent, Topic } from "../types";
 
@@ -292,7 +293,7 @@
   function localInputValue(iso: string): string {
     const date = new Date(iso);
     const two = (part: number) => String(part).padStart(2, "0");
-    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}`;
+    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
   }
 
   function fillGate(gate: GateConfig | null | undefined): void {
@@ -301,6 +302,19 @@
     gateCriteria = gate?.criteria ?? "";
     gateFiles = (gate?.observations ?? []).map((observation) => observation.path).join("\n");
   }
+
+  function timingFields(): string {
+    if (kind === "interval") return intervalText(everyCount, everyUnit);
+    if (kind === "cron") return cron.trim();
+    return at;
+  }
+
+  function gateFields(): string {
+    return gateEnabled ? JSON.stringify([gateModel, gateCriteria, gateFiles]) : "";
+  }
+
+  let initialTiming = "";
+  let initialGate = "";
 
   function openForm(schedule: Schedule | null): void {
     editing = schedule;
@@ -324,6 +338,8 @@
       formTopicId = topicId ?? "";
       agentId = "";
     }
+    initialTiming = timingFields();
+    initialGate = gateFields();
     formOpen = true;
     // The form opens above the list, which may be scrolled out of sight.
     queueMicrotask(() => {
@@ -389,29 +405,27 @@
       return;
     }
 
-    let spec: ScheduleSpec;
-    let gate: GateConfig | null;
-    let session: SessionPolicy | null = null;
-    try {
-      spec = specFromForm();
-      gate = gateFromForm();
-      if (!editing) session = sessionFromForm();
-    } catch (err) {
-      formError = reasonFrom(err, "The schedule is not complete.");
-      return;
-    }
-
     saving = true;
     try {
       if (editing) {
-        await updateSchedule(editing.id, {
-          message: instruction,
-          spec,
-          gate: gate ? { action: "set", ...gate } : editing.gate ? { action: "clear" } : undefined,
-        });
+        // Supplying a spec re-arms the schedule, even for the same interval.
+        const patch: UpdateScheduleRequest = {};
+        if (instruction !== editing.message.trim()) patch.message = instruction;
+        if (kind !== editing.spec.kind || timingFields() !== initialTiming) patch.spec = specFromForm();
+        if (gateFields() !== initialGate) {
+          const gate = gateFromForm();
+          patch.gate = gate ? { action: "set", ...gate } : { action: "clear" };
+        }
+        if (Object.keys(patch).length === 0) {
+          closeForm();
+          return;
+        }
+        await updateSchedule(editing.id, patch);
         notice = "Schedule changed.";
       } else {
-        const created = await createSchedule({ message: instruction, spec, session: session!, routing: null, gate });
+        const created = await createSchedule({
+          message: instruction, spec: specFromForm(), session: sessionFromForm(), routing: null, gate: gateFromForm(),
+        });
         notice = created.next_run_at
           ? `Schedule made. It first runs ${momentWords(created.next_run_at)}.`
           : "Schedule made.";
@@ -490,7 +504,7 @@
               <code>0 0 9 * * *</code> is nine o’clock every morning, and <code>0 30 17 * * Mon-Fri</code> is half past five on weekdays.
             </p>
           {:else}
-            <input class="input moment" type="datetime-local" aria-label="Date and time" bind:value={at} />
+            <input class="input moment" type="datetime-local" step="1" aria-label="Date and time" bind:value={at} />
           {/if}
         </div>
       </div>
