@@ -673,6 +673,61 @@ out again, with the exact names, paths, values and identifiers it will need.
 Write to the assistant as \"you\", in plain text without headings, in no more \
 than 500 words; a conversation that settled little needs fewer.";
 
+/// Readers' reports as the writers working from them are given them: each
+/// whole in a `part_report` tag of its own, in the order given, which is
+/// the history's.
+pub fn part_reports(reports: &[String]) -> String {
+    reports
+        .iter()
+        .map(|report| format!("<part_report>\n{}\n</part_report>", report.trim()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// A focus as the last part of a request, nearest the reply; nothing when
+/// the agent gave none.
+pub fn requested_focus(focus: Option<&str>) -> String {
+    focus
+        .map(|focus| format!("\n\n<requested_focus>\n{focus}\n</requested_focus>"))
+        .unwrap_or_default()
+}
+
+/// The hand-over notes' request when the older history reaches the writer
+/// only as readers' reports on it (`from_part_reports`): the carried
+/// context, every report in its own `part_report` tag in the history's
+/// order, and the focus last. The messages themselves are not sent. Like
+/// [`summary_request`] it sets no output limit, so the instruction's word
+/// limit is the notes' only bound.
+pub fn summary_request_from_part_reports(
+    instructions: &str,
+    carried: &[ChatMessage],
+    reports: &[String],
+    focus: Option<&str>,
+    model: Option<&str>,
+) -> CompletionRequest {
+    let carried_text = transcript(carried);
+    let reports = part_reports(reports);
+    let focus_block = requested_focus(focus);
+    CompletionRequest {
+        effort: None,
+        messages: vec![
+            ChatMessage::new(Role::System, instructions),
+            ChatMessage::new(
+                Role::User,
+                format!(
+                    "<assistant_standing_context>\n{carried_text}\n</assistant_standing_context>\n\n{reports}{focus_block}"
+                ),
+            ),
+        ],
+        model: model.map(str::to_owned),
+        max_tokens: None,
+        temperature: Some(0.3),
+        stop_sequences: None,
+        metadata: None,
+        tool_definitions: vec![],
+    }
+}
+
 fn summary_request(
     instructions: &str,
     carried: &[ChatMessage],
@@ -683,9 +738,7 @@ fn summary_request(
     // Each part sits in its own tags, named as the instruction names them,
     // so that a heading or an instruction inside the conversation cannot be
     // read as the summariser's own. The focus comes last, nearest the reply.
-    let focus_block = focus
-        .map(|focus| format!("\n\n<requested_focus>\n{focus}\n</requested_focus>"))
-        .unwrap_or_default();
+    let focus_block = requested_focus(focus);
     let carried_text = transcript(carried);
     let older_text = transcript(older);
     CompletionRequest {

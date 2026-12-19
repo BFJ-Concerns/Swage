@@ -1267,15 +1267,19 @@ interrupted turns.
 
 The first trigger takes precedence when both are present.
 
-When walls trigger succession, separate readers each examine part of the
-history to locate what went wrong, and a synthesis combines their reports.
-The readers share the history by size, so a few large tool results do not
-leave one reader with nearly all of it.
-The successor carries the ordinary summary of the older conversation, so what
-it established is kept, followed by that diagnosis.
+When walls trigger succession, the older history is read once. Separate
+readers each report on part of it: what that part established and where the
+work went wrong. The readers share the history by size, so a few large tool
+results do not leave one reader with nearly all of it. Two writers then work
+from the readers' reports, side by side and without the messages: one writes
+the notes on what the conversation established, under the session's summary
+instructions, and the other a synthesis of what went wrong. The successor
+carries the notes, so work unrelated to the walls is kept, followed by the
+synthesis.
 
 - A turn whose walls match the set the previous diagnosis answered carries
-  that same diagnosis again, without repeating the model calls.
+  the same notes and synthesis again over the same split, without any model
+  call; the messages since that split are kept as they were.
 - Once the checks find no wall, the turn uses full history unless the
   ordinary compaction threshold is exceeded.
 
@@ -1283,8 +1287,8 @@ The diagnosis models are selected by model catalogue entry or alias, resolved
 the same way as ordinary turns resolve a model. When neither key is set, the
 session's own model handles both stages.
 
-If a diagnosis reader or the synthesis fails or returns an empty report, the
-turn falls back to threshold-only compaction — it compacts only when the
+If a reader fails, or its report is empty or cut short, or the synthesis or
+the notes cannot be written, the turn falls back to threshold-only compaction — it compacts only when the
 context exceeds the threshold — and the failed attempt is retained in the
 context record.
 

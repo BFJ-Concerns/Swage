@@ -18,14 +18,16 @@
 //! agent's own recorded failures across the thread's recent turns
 //! (`recent_degradation`, `detect_walls`) trigger a pass whose summary is a
 //! conversation summary accompanied by a diagnosis written from outside the
-//! session — blind readers each locate
-//! where things went wrong in a slice of the history, and a synthesis over
-//! their findings names the problems. The successor keeps only the newest
-//! message verbatim, so the failing attempts do not follow it in. Every turn
-//! runs on such a successor while the walls are still in the window; a turn
-//! whose window holds the same walls its predecessor's diagnosis answered
-//! carries that diagnosis again rather than writing a new one, and a turn
-//! whose window no longer shows a wall gets its full history back.
+//! session. The older history is read once: readers each report on a part
+//! of it, what the part established and where the work went wrong, and the
+//! notes on what the conversation established and a synthesis naming the
+//! problems are both written from their reports, never from the messages.
+//! The successor keeps only the newest message verbatim, so the failing
+//! attempts do not follow it in. Every turn runs on such a successor while
+//! the walls are still in the window; a turn whose window holds the same
+//! walls its predecessor's diagnosis answered carries that diagnosis and
+//! its notes again over the same split, sending nothing to a model, and a
+//! turn whose window no longer shows a wall gets its full history back.
 //!
 //! The instruction the conversation summary is written under is the
 //! session's variant at `prompts.succession_summary`
@@ -456,56 +458,9 @@ pub(super) async fn succeed_over_threshold(
             visit.compacting(true).await;
         }
         let started = std::time::Instant::now();
-        let (outcome, diagnosis, mut calls) =
-            succeed_on_degradation(&site, degradation, &history).await;
         let carried = carried_context(&elements, &output, site.variables);
-        // A diagnosis explains the walls; the ordinary summary preserves what
-        // the conversation established, including results unrelated to them.
-        // Rebuild those notes even when the diagnosis is reused: the history
-        // is rebuilt from storage on every turn and may contain new work.
-        let outcome = match outcome {
-            Ok(successor) => {
-                async {
-                    let established = site
-                        .prepare(succession::summarise(
-                            selected_summary_instructions(&site)
-                                .await?
-                                .from_conversation,
-                            &SuccessionRequest {
-                                carried: &carried,
-                                history: &history[..successor.record.messages_removed],
-                                focus: site.focus,
-                                model: site.model,
-                                retain_at_most: None,
-                            },
-                            site.provider,
-                            &mut calls,
-                        ))
-                        .await??;
-                    succession::successor_after(
-                        &SuccessionRequest {
-                            carried: &carried,
-                            history: &history,
-                            focus: site.focus,
-                            model: site.model,
-                            retain_at_most: None,
-                        },
-                        successor.record.messages_removed,
-                        format!(
-                            "{established}\n\n{}",
-                            diagnosis
-                                .synthesis
-                                .as_deref()
-                                .expect("a successful diagnosis has a synthesis")
-                        ),
-                        DEGRADATION_STRATEGY,
-                        site.tokeniser,
-                    )
-                }
-                .await
-            }
-            Err(error) => Err(error),
-        };
+        let (outcome, diagnosis, calls) =
+            succeed_on_degradation(&site, degradation, &history, &carried).await;
         match outcome {
             Ok(mut succession) => {
                 succession.record.calls = calls;
@@ -866,6 +821,9 @@ pub(crate) struct PriorDiagnosis {
     /// The walls it answered.
     pub walls: Vec<String>,
     pub synthesis: String,
+    /// The notes on what the conversation established that the successor
+    /// carried ahead of the synthesis.
+    pub notes: String,
     /// How many of the history's oldest messages it replaced.
     pub summarised: usize,
 }
@@ -960,10 +918,13 @@ where
         let ran = record.requested_strategy == DEGRADATION_STRATEGY
             && record.actual_strategy == THRESHOLD_STRATEGY;
         let diagnosis = record.diagnosis.filter(|_| ran)?;
+        // A diagnosis recorded without its notes cannot be carried whole,
+        // so the turn diagnoses afresh.
         Some(PriorDiagnosis {
             written_in: diagnosis.reused_from_turn.unwrap_or(turn_id),
             walls: diagnosis.walls,
             synthesis: diagnosis.synthesis?,
+            notes: diagnosis.notes?,
             summarised: record.messages_removed,
         })
     })
@@ -1048,8 +1009,9 @@ pub(super) fn ended_on_its_own(rounds: &[ProviderRoundRecord]) -> bool {
     }
 }
 
-/// How many blind readers share the history between them.
-const LOCATOR_COUNT: usize = 3;
+/// How many readers share a stalled conversation's older history between
+/// them.
+const READER_COUNT: usize = 3;
 
 /// What each reader is told. The reader's, the synthesis's and the
 /// part-report summary's instructions are written for one reading of a
@@ -1154,16 +1116,19 @@ introduces it. Write to the assistant as \"you\", in plain text without \
 headings, in no more than 300 words.";
 
 /// The degradation-triggered pass. When the previous turn's diagnosis
-/// answered these same walls, the successor carries it again over the same
-/// split. Otherwise blind readers locate where the history went wrong, a
-/// synthesis names the problems. The coordinator combines this diagnosis
-/// with the ordinary conversation summary before reassembly; only the newest
-/// message is kept verbatim. The diagnosis record comes back whether or not
-/// a successor did; its calls are returned separately for the compaction record.
+/// answered these same walls, the successor carries its notes and synthesis
+/// again over the same split, and nothing is sent to a model: the messages
+/// since that split are retained as they were. Otherwise the older history
+/// is read once, by readers in parts, and the notes on what the
+/// conversation established and the account of what went wrong are both
+/// written from their reports (`diagnose`); only the newest message is kept
+/// verbatim. The diagnosis record comes back whether or not a successor
+/// did; its calls are returned separately for the compaction record.
 async fn succeed_on_degradation(
     site: &SuccessionSite<'_>,
     degradation: &Degradation,
     history: &[ChatMessage],
+    carried: &[ChatMessage],
 ) -> (
     Result<succession::Succession, SuccessionError>,
     DiagnosisRecord,
@@ -1173,25 +1138,27 @@ async fn succeed_on_degradation(
         signal: degradation.signal.describe(),
         walls: degradation.walls.clone(),
         synthesis: None,
+        notes: None,
         reused_from_turn: None,
     };
+    let request = SuccessionRequest {
+        carried,
+        history,
+        focus: site.focus,
+        model: site.model,
+        retain_at_most: Some(1),
+    };
     if let Some(previous) = degradation.reusable() {
-        let request = SuccessionRequest {
-            carried: &[],
-            history,
-            focus: site.focus,
-            model: site.model,
-            retain_at_most: None,
-        };
         match succession::successor_after(
             &request,
             previous.summarised,
-            previous.synthesis.clone(),
+            stall_notes(&previous.notes, &previous.synthesis),
             DEGRADATION_STRATEGY,
             site.tokeniser,
         ) {
             Ok(succession) => {
                 diagnosis.synthesis = Some(previous.synthesis.clone());
+                diagnosis.notes = Some(previous.notes.clone());
                 diagnosis.reused_from_turn = Some(previous.written_in);
                 return (Ok(succession), diagnosis, Vec::new());
             }
@@ -1202,8 +1169,15 @@ async fn succeed_on_degradation(
         }
     }
     let mut calls = Vec::new();
-    let outcome = diagnose(site, degradation, history, &mut diagnosis, &mut calls).await;
+    let outcome = diagnose(site, degradation, &request, &mut diagnosis, &mut calls).await;
     (outcome, diagnosis, calls)
+}
+
+/// What a stalled conversation's successor carries in place of its older
+/// history: the notes on what it established, then the account of what
+/// went wrong, which opens by saying what it is.
+fn stall_notes(notes: &str, synthesis: &str) -> String {
+    format!("{notes}\n\n{synthesis}")
 }
 
 /// Why a provider withheld a diagnosis call's reply, when it did: a refusal's
@@ -1217,12 +1191,17 @@ fn withheld(finish_reason: &swage_core::FinishReason) -> Option<&'static str> {
     }
 }
 
-/// A fresh diagnosis of `history`, with each model call appended to `calls`
-/// for the compaction record.
+/// A fresh diagnosis of `request`'s history, with each model call appended
+/// to `calls` for the compaction record. The older history is sent once, to
+/// the readers, each given its part; the synthesis and the notes on what
+/// the conversation established are both written from the readers'
+/// reports, side by side, since neither needs the other's reply. A report
+/// cut short, withheld or empty fails the pass: it is all of its part that
+/// either writer is given.
 async fn diagnose(
     site: &SuccessionSite<'_>,
     degradation: &Degradation,
-    history: &[ChatMessage],
+    request: &SuccessionRequest<'_>,
     diagnosis: &mut DiagnosisRecord,
     calls: &mut Vec<SuccessionCall>,
 ) -> Result<succession::Succession, SuccessionError> {
@@ -1230,21 +1209,15 @@ async fn diagnose(
         .diagnosis_models
         .as_ref()
         .map_err(|error| SuccessionError::Diagnosis(error.clone()))?;
-    let request = SuccessionRequest {
-        carried: &[],
-        history,
-        focus: site.focus,
-        model: site.model,
-        retain_at_most: Some(1),
-    };
-    let summarised = succession::split_point(&request)?;
-    let older = &history[..summarised];
+    let summarised = succession::split_point(request)?;
+    let older = &request.history[..summarised];
     let weights: Vec<usize> = older
         .iter()
         .map(|message| site.tokeniser.count_messages(std::slice::from_ref(message)))
         .collect();
     let reader_model = models.reader.as_deref();
     let slices = reader_slices(older, &weights)?;
+    let focus = succession::requested_focus(site.focus);
     let findings = futures::future::join_all(slices.iter().map(|slice| async {
         // Race each reader separately so the record keeps completed
         // reports even when Stop drops another reader in the same batch.
@@ -1252,7 +1225,10 @@ async fn diagnose(
         let finding = site
             .prepare(site.diagnosis_providers.reader.complete(diagnosis_request(
                 READER_INSTRUCTIONS,
-                succession::transcript(slice),
+                format!(
+                    "<conversation_part>\n{}\n</conversation_part>{focus}",
+                    succession::transcript(slice)
+                ),
                 reader_model,
             )))
             .await;
@@ -1276,6 +1252,10 @@ async fn diagnose(
                 if let Some(why) = withheld(&response.finish_reason) {
                     call.failure_reason = Some(format!("the reader's report was withheld: {why}"));
                     failed_reader = true;
+                } else if response.finish_reason == swage_core::FinishReason::Length {
+                    call.failure_reason =
+                        Some("the reader's report reached its output limit".to_string());
+                    failed_reader = true;
                 } else if response.content.trim().is_empty() {
                     call.failure_reason = Some("the reader returned an empty report".to_string());
                     failed_reader = true;
@@ -1285,7 +1265,7 @@ async fn diagnose(
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, "a blind reader failed");
+                tracing::warn!(%error, "a reader failed");
                 failed_reader = true;
             }
         }
@@ -1296,83 +1276,107 @@ async fn diagnose(
     }
     if failed_reader {
         return Err(SuccessionError::Diagnosis(
-            "one or more readers failed to examine their history".to_string(),
+            "one or more readers failed to report on their part of the history".to_string(),
         ));
     }
     if reports.is_empty() {
         return Err(SuccessionError::Diagnosis(
-            "no reader located anything".to_string(),
+            "no reader reported on the history".to_string(),
         ));
     }
-    let focus = site
-        .focus
-        .map(|focus| {
-            format!("The assistant asked that the notes attend to the following:\n{focus}\n\n")
-        })
-        .unwrap_or_default();
-    let reports = reports
-        .iter()
-        .enumerate()
-        .map(|(index, report)| format!("### Reader {}\n\n{}", index + 1, report.trim()))
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let instructions = selected_summary_instructions(site).await?.from_part_reports;
     let synthesis_model = models.synthesis.as_deref();
-    let started = std::time::Instant::now();
-    let synthesis = site
-        .prepare(
-            site.diagnosis_providers
-                .synthesis
-                .complete(diagnosis_request(
-                    SYNTHESIS_INSTRUCTIONS,
-                    format!(
-                        "{focus}## What the record shows\n\n{}\n\n## Readers' reports\n\n{reports}",
-                        degradation.signal.describe()
-                    ),
-                    synthesis_model,
-                )),
-        )
-        .await?;
-    let mut call = succession::recorded_call(
-        site.diagnosis_providers.synthesis,
-        SuccessionStage::Synthesis,
+    let synthesis_request = diagnosis_request(
+        SYNTHESIS_INSTRUCTIONS,
+        format!(
+            "<recorded_failures>\n{}\n</recorded_failures>\n\n{}{focus}",
+            degradation.signal.describe(),
+            succession::part_reports(&reports)
+        ),
         synthesis_model,
-        &synthesis,
     );
-    call.duration_ms = Some(succession::elapsed_ms(started));
-    calls.push(call);
+    let notes_request = succession::summary_request_from_part_reports(
+        instructions,
+        request.carried,
+        &reports,
+        site.focus,
+        site.model,
+    );
+    let mut notes_calls = Vec::new();
+    let ((synthesis, synthesis_ms), notes) = futures::join!(
+        async {
+            let started = std::time::Instant::now();
+            let synthesis = site
+                .prepare(
+                    site.diagnosis_providers
+                        .synthesis
+                        .complete(synthesis_request),
+                )
+                .await;
+            (synthesis, succession::elapsed_ms(started))
+        },
+        site.prepare(succession::complete_summary(
+            site.provider,
+            notes_request,
+            &mut notes_calls,
+        )),
+    );
+    // The synthesis's call first, then the notes', as the record orders
+    // its stages.
+    let synthesis = match synthesis {
+        Ok(synthesis) => {
+            let mut call = succession::recorded_call(
+                site.diagnosis_providers.synthesis,
+                SuccessionStage::Synthesis,
+                synthesis_model,
+                &synthesis,
+            );
+            call.duration_ms = Some(synthesis_ms);
+            let usable = usable_synthesis(synthesis, &mut call);
+            calls.push(call);
+            Some(usable)
+        }
+        Err(_) => None,
+    };
+    calls.append(&mut notes_calls);
+    let (Some(synthesis), Ok(notes)) = (synthesis, notes) else {
+        return Err(SuccessionError::Stopped);
+    };
     let synthesis = synthesis?;
-    if let Some(why) = withheld(&synthesis.finish_reason) {
-        let reason = format!("the diagnosis synthesis was withheld: {why}");
-        calls
-            .last_mut()
-            .expect("synthesis call was recorded")
-            .failure_reason = Some(reason.clone());
-        return Err(SuccessionError::Diagnosis(reason));
-    }
-    if synthesis.finish_reason == swage_core::FinishReason::Length {
-        let reason = "the diagnosis synthesis reached its output limit";
-        calls
-            .last_mut()
-            .expect("synthesis call was recorded")
-            .failure_reason = Some(reason.to_string());
-        return Err(SuccessionError::Diagnosis(reason.to_string()));
-    }
-    let synthesis = synthesis.content;
-    if synthesis.trim().is_empty() {
-        calls
-            .last_mut()
-            .expect("synthesis call was recorded")
-            .failure_reason = Some(SuccessionError::Unusable(UnusableSummary::Empty).to_string());
-        return Err(SuccessionError::Unusable(UnusableSummary::Empty));
-    }
-    let succession = succession::successor(
-        &request,
-        synthesis.clone(),
+    diagnosis.synthesis = Some(synthesis.clone());
+    let notes = notes?;
+    diagnosis.notes = Some(notes.clone());
+    succession::successor(
+        request,
+        stall_notes(&notes, &synthesis),
         DEGRADATION_STRATEGY,
         site.tokeniser,
-    )?;
-    diagnosis.synthesis = Some(synthesis);
-    Ok(succession)
+    )
+}
+
+/// The synthesis's reply as the notes can carry it, or why it cannot be,
+/// recorded on `call`.
+fn usable_synthesis(
+    synthesis: Result<swage_core::CompletionResponse, swage_core::ProviderError>,
+    call: &mut SuccessionCall,
+) -> Result<String, SuccessionError> {
+    let synthesis = synthesis?;
+    let failure = if let Some(why) = withheld(&synthesis.finish_reason) {
+        SuccessionError::Diagnosis(format!("the diagnosis synthesis was withheld: {why}"))
+    } else if synthesis.finish_reason == swage_core::FinishReason::Length {
+        SuccessionError::Diagnosis("the diagnosis synthesis reached its output limit".to_string())
+    } else if synthesis.content.trim().is_empty() {
+        SuccessionError::Unusable(UnusableSummary::Empty)
+    } else {
+        return Ok(synthesis.content);
+    };
+    // The call says what went wrong with it in its own words; the pass's
+    // failure says it was the diagnosis.
+    call.failure_reason = Some(match &failure {
+        SuccessionError::Diagnosis(reason) => reason.clone(),
+        other => other.to_string(),
+    });
+    Err(failure)
 }
 
 /// The history divided between the readers by size: each slice is near an
@@ -1387,7 +1391,7 @@ fn reader_slices<'h>(
     let mut slices = Vec::new();
     let mut start = 0;
     while start < history.len() {
-        let readers_left = LOCATOR_COUNT - slices.len();
+        let readers_left = READER_COUNT - slices.len();
         if readers_left == 1 {
             slices.push(&history[start..]);
             break;
@@ -1435,6 +1439,10 @@ fn share_end(weights: &[usize], readers: usize) -> usize {
     weights.len()
 }
 
+/// A reader's or the synthesis's request. Like a summary's it sets no
+/// output limit: each instruction's word limits are the only bound on its
+/// reply, and a reasoning model spends part of any fixed limit before it
+/// writes.
 fn diagnosis_request(
     instructions: &str,
     material: String,
@@ -1447,7 +1455,7 @@ fn diagnosis_request(
             ChatMessage::new(Role::User, material),
         ],
         model: model.map(str::to_owned),
-        max_tokens: Some(1024),
+        max_tokens: None,
         temperature: Some(0.3),
         stop_sequences: None,
         metadata: None,
@@ -1715,7 +1723,7 @@ mod tests {
             .extend((7..9).map(|index| ChatMessage::new(Role::User, format!("message {index}"))));
         let slices =
             reader_slices(&history, &vec![1; history.len()]).expect("history can be chunked");
-        assert_eq!(slices.len(), LOCATOR_COUNT);
+        assert_eq!(slices.len(), READER_COUNT);
         assert_eq!(slices.iter().map(|slice| slice.len()).sum::<usize>(), 9);
         assert!(slices.iter().any(|slice| {
             let transcript = succession::transcript(slice);
@@ -1923,9 +1931,10 @@ mod tests {
         assert_eq!(instructions.asked(), 0);
         assert!(provider.requests.lock().unwrap().is_empty());
 
-        // A diagnosis that could not be written is followed by no summary.
+        // Readers that could not report are followed by no summary: the
+        // notes are written from their reports.
         let provider = RecordingProvider {
-            failing_synthesis: true,
+            failing_reader: Some(1),
             ..Default::default()
         };
         let result = pass_over_eight_messages(&provider, &instructions, true, 100).await;
@@ -1958,10 +1967,10 @@ mod tests {
             );
             assert_eq!(
                 records[0].calls.len(),
-                LOCATOR_COUNT + 1,
-                "the diagnosis's completions stay recorded; no summary was requested"
+                READER_COUNT,
+                "the readers' completions stay recorded; neither writer was asked"
             );
-            assert_eq!(provider.requests.lock().unwrap().len(), LOCATOR_COUNT + 1);
+            assert_eq!(provider.requests.lock().unwrap().len(), READER_COUNT);
         }
 
         // Over its room, the refused selection is the threshold pass's
@@ -2007,6 +2016,8 @@ mod tests {
         blank_reader: Option<usize>,
         /// The reader at this index is refused by its provider.
         refused_reader: Option<usize>,
+        /// The reader at this index is cut at its output limit.
+        truncated_reader: Option<usize>,
         failing_synthesis: bool,
         refused_synthesis: bool,
         blank_synthesis: bool,
@@ -2033,7 +2044,7 @@ mod tests {
             };
             if (is_summary && self.summary_mode == Some("failed"))
                 || self.failing_reader == Some(index)
-                || (self.failing_synthesis && index == LOCATOR_COUNT)
+                || (self.failing_synthesis && index == READER_COUNT)
             {
                 return Err(swage_core::ProviderError::StreamError(
                     "diagnosis provider unavailable".into(),
@@ -2042,10 +2053,10 @@ mod tests {
             Ok(swage_core::CompletionResponse {
                 content: if (is_summary && self.summary_mode == Some("blank"))
                     || self.blank_reader == Some(index)
-                    || (self.blank_synthesis && index == LOCATOR_COUNT)
+                    || (self.blank_synthesis && index == READER_COUNT)
                 {
                     "  ".to_string()
-                } else if self.truncated_synthesis && index == LOCATOR_COUNT {
+                } else if self.truncated_synthesis && index == READER_COUNT {
                     "TRUNCATED_DIAGNOSIS: the missing file was ca".to_string()
                 } else {
                     "The read of notes/missing.md kept failing.".to_string()
@@ -2053,12 +2064,13 @@ mod tests {
                 input_tokens: 11,
                 output_tokens: 7,
                 usage_reported: true,
-                finish_reason: if (self.truncated_synthesis && index == LOCATOR_COUNT)
+                finish_reason: if (self.truncated_synthesis && index == READER_COUNT)
+                    || self.truncated_reader == Some(index)
                     || (is_summary && self.summary_mode == Some("truncated"))
                 {
                     swage_core::FinishReason::Length
                 } else if self.refused_reader == Some(index)
-                    || (self.refused_synthesis && index == LOCATOR_COUNT)
+                    || (self.refused_synthesis && index == READER_COUNT)
                 {
                     swage_core::FinishReason::Refusal
                 } else {
@@ -2087,9 +2099,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blind_readers_see_only_history_and_the_synthesis_sees_the_record() {
+    async fn readers_alone_see_the_history_and_both_writers_see_their_reports() {
         let provider = RecordingProvider::default();
-        // The summary's provider: a diagnosis is never sent through it.
+        // The summary's provider: only the notes are sent through it.
         let summary_provider = RecordingProvider::default();
         let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
         let variables = BTreeMap::new();
@@ -2100,7 +2112,7 @@ mod tests {
             threshold: &threshold,
             model: None,
             model_key: None,
-            focus: None,
+            focus: Some("Keep the note paths."),
             variables: &variables,
             tokeniser: &tokeniser,
             degradation: None,
@@ -2142,26 +2154,35 @@ mod tests {
             previous: None,
         };
 
+        let carried = [ChatMessage::new(Role::System, "STANDING CONTEXT")];
         let (outcome, diagnosis, calls) =
-            succeed_on_degradation(&site, &degradation, &history).await;
+            succeed_on_degradation(&site, &degradation, &history, &carried).await;
         let succession = outcome.expect("the diagnosis runs");
 
         let requests = provider.requests.lock().expect("requests");
         assert_eq!(
             requests.len(),
-            LOCATOR_COUNT + 1,
+            READER_COUNT + 1,
             "three readers and one synthesis"
         );
-        assert!(
-            summary_provider
-                .requests
-                .lock()
-                .expect("requests")
-                .is_empty(),
-            "every diagnosis stage goes to its own entry's provider"
-        );
         let shown = |request: &CompletionRequest| request.messages[1].text_content();
-        let readers: Vec<String> = requests[..LOCATOR_COUNT].iter().map(shown).collect();
+        let notes_requests = summary_provider.requests.lock().expect("requests");
+        assert_eq!(
+            notes_requests.len(),
+            1,
+            "only the notes go to the session's own provider"
+        );
+        let readers: Vec<String> = requests[..READER_COUNT].iter().map(shown).collect();
+        for reader in &readers {
+            assert!(
+                reader.starts_with("<conversation_part>\n")
+                    && reader.ends_with(
+                        "</conversation_part>\n\n<requested_focus>\nKeep the note paths.\n</requested_focus>"
+                    ),
+                "a reader is sent its part and the focus: {reader}"
+            );
+            assert!(!reader.contains("STANDING CONTEXT"));
+        }
         for index in 0..6 {
             let message = format!("history message {index}");
             assert_eq!(
@@ -2189,17 +2210,40 @@ mod tests {
             1,
             "a reader sees the failed call and its error result: {readers:?}"
         );
-        let synthesis = shown(&requests[LOCATOR_COUNT]);
-        assert!(synthesis.contains("`file_read` tool was called 3 times"));
+        let reply = "The read of notes/missing.md kept failing.";
+        let reports = format!("<part_report>\n{reply}\n</part_report>");
+        let reports = [reports.as_str(); READER_COUNT].join("\n\n");
+        let focus = "\n\n<requested_focus>\nKeep the note paths.\n</requested_focus>";
+        let synthesis = shown(&requests[READER_COUNT]);
+        assert_eq!(
+            synthesis,
+            format!(
+                "<recorded_failures>\n{}\n</recorded_failures>\n\n{reports}{focus}",
+                degradation.signal.describe()
+            ),
+            "the synthesis reads the record and every report, in order"
+        );
+        let notes = &notes_requests[0];
+        assert_eq!(notes.messages[0].text_content(), SUMMARY_INSTRUCTIONS);
+        assert_eq!(
+            shown(notes),
+            format!(
+                "<assistant_standing_context>\n{}\n</assistant_standing_context>\n\n{reports}{focus}",
+                succession::transcript(&carried)
+            ),
+            "the notes are written from the standing context and the reports, never the messages"
+        );
+        assert_eq!(notes.max_tokens, None);
         assert!(
-            !synthesis.contains("history message"),
-            "the synthesis reads the readers, not the history"
+            requests.iter().all(|request| request.max_tokens.is_none()),
+            "no reply is cut short of the words its instruction allows"
         );
         assert_eq!(
             succession.record.requested_strategy,
             "succession-degradation"
         );
         assert_eq!(succession.retained_history.len(), 1);
+        assert_eq!(succession.element.summary(), format!("{reply}\n\n{reply}"));
 
         let models: Vec<Option<&str>> = requests
             .iter()
@@ -2215,7 +2259,6 @@ mod tests {
             ],
             "each stage goes to its configured model"
         );
-        let reply = "The read of notes/missing.md kept failing.";
         let call = |stage, model: &str, report: Option<&str>| SuccessionCall {
             stage,
             model: model.to_string(),
@@ -2244,19 +2287,26 @@ mod tests {
                 reader.clone(),
                 reader,
                 call(SuccessionStage::Synthesis, "synthesis-model", None),
+                SuccessionCall {
+                    response: Some(reply.to_owned()),
+                    ..call(SuccessionStage::Summary, "recording", None)
+                },
             ],
             "every call is recorded with its model, usage and report"
         );
         assert_eq!(diagnosis.synthesis.as_deref(), Some(reply));
+        assert_eq!(diagnosis.notes.as_deref(), Some(reply));
         assert_eq!(diagnosis.walls, ["tool_call:a"]);
         assert_eq!(diagnosis.reused_from_turn, None);
     }
 
-    /// The readers share a long history by its size: where a few tool
-    /// results hold most of it, no reader is sent the bulk of it while the
-    /// others read little, and each message still reaches exactly one.
+    /// A stalled long history is sent to the models once: each older
+    /// message reaches exactly one completion of the five the pass makes,
+    /// the readers share it by size, so where a few tool results hold most
+    /// of it no reader is sent the bulk while the others read little, and
+    /// the newest message, kept as it was, is sent to none.
     #[tokio::test]
-    async fn readers_share_a_long_tool_history_by_size() {
+    async fn a_long_tool_history_is_sent_once_and_shared_by_size() {
         // The last four of 36 results hold most of the history, as the
         // large reads of a long session do.
         let (history, markers) =
@@ -2295,18 +2345,28 @@ mod tests {
             previous: None,
         };
 
-        let (outcome, _, calls) = succeed_on_degradation(&site, &degradation, &history).await;
+        let (outcome, _, calls) = succeed_on_degradation(&site, &degradation, &history, &[]).await;
         outcome.expect("the diagnosis runs");
 
         let requests = provider.requests.lock().expect("requests");
-        let readers = &requests[..LOCATOR_COUNT];
+        assert_eq!(
+            requests.len(),
+            READER_COUNT + 2,
+            "readers, synthesis, notes"
+        );
+        let readers = &requests[..READER_COUNT];
         let (older, newest) = markers.split_at(markers.len() - 1);
         assert_eq!(
             super::test_support::times_sent(readers, older),
             vec![1; older.len()],
             "each summarised message reaches exactly one reader"
         );
-        assert_eq!(super::test_support::times_sent(readers, newest), [0]);
+        assert_eq!(
+            super::test_support::times_sent(&requests, older),
+            vec![1; older.len()],
+            "and no other completion"
+        );
+        assert_eq!(super::test_support::times_sent(&requests, newest), [0]);
         let sizes: Vec<usize> = readers
             .iter()
             .map(|request| tokeniser.count_messages(&request.messages[1..]))
@@ -2324,11 +2384,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_reader_report_fails_the_diagnosis_and_records_the_failure() {
-        for mode in ["failed", "blank", "refused"] {
+        // A report cut at its output limit is missing too: it is all of its
+        // part that either writer is given.
+        for mode in ["failed", "blank", "refused", "truncated"] {
             let provider = RecordingProvider {
                 failing_reader: (mode == "failed").then_some(1),
                 blank_reader: (mode == "blank").then_some(1),
                 refused_reader: (mode == "refused").then_some(1),
+                truncated_reader: (mode == "truncated").then_some(1),
                 ..Default::default()
             };
             let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
@@ -2362,7 +2425,7 @@ mod tests {
                 previous: None,
             };
             let (result, _diagnosis, calls) =
-                succeed_on_degradation(&site, &degradation, &history).await;
+                succeed_on_degradation(&site, &degradation, &history, &[]).await;
             assert!(
                 result.is_err(),
                 "an incomplete read cannot replace all older history"
@@ -2372,10 +2435,19 @@ mod tests {
                 calls[1].failure_reason.is_some(),
                 "the missing reader is recorded"
             );
+            if mode == "truncated" {
+                assert!(
+                    calls[1]
+                        .failure_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("output limit")),
+                    "{calls:?}"
+                );
+            }
             assert_eq!(
                 provider.requests.lock().unwrap().len(),
                 3,
-                "synthesis must not run"
+                "neither the synthesis nor the notes run"
             );
         }
     }
@@ -2465,7 +2537,7 @@ mod tests {
         assert_eq!(records[0].messages_removed, 1);
         assert_eq!(records[1].requested_strategy, DEGRADATION_STRATEGY);
         assert_eq!(records[1].actual_strategy, "none");
-        assert_eq!(records[1].calls.len(), LOCATOR_COUNT);
+        assert_eq!(records[1].calls.len(), READER_COUNT);
         assert!(records[1].calls[1].failure_reason.is_some());
         assert_eq!(records[2].requested_strategy, THRESHOLD_STRATEGY);
         assert_eq!(records[2].actual_strategy, THRESHOLD_STRATEGY);
@@ -2539,12 +2611,18 @@ mod tests {
             assert_eq!(records[0].requested_strategy, DEGRADATION_STRATEGY);
             assert_eq!(records[0].actual_strategy, "none");
             let calls = &records[0].calls;
-            assert_eq!(calls.len(), LOCATOR_COUNT + 1);
-            assert_eq!(calls.last().unwrap().stage, SuccessionStage::Synthesis);
+            assert_eq!(
+                calls.len(),
+                READER_COUNT + 2,
+                "the notes were written beside the synthesis"
+            );
+            let synthesis = &calls[READER_COUNT];
+            assert_eq!(synthesis.stage, SuccessionStage::Synthesis);
             assert!(
-                calls.last().unwrap().failure_reason.is_some(),
+                synthesis.failure_reason.is_some(),
                 "synthesis failure recorded"
             );
+            assert_eq!(calls[READER_COUNT + 1].stage, SuccessionStage::Summary);
             assert!(records[0].diagnosis.as_ref().unwrap().synthesis.is_none());
             if mode == "truncated" {
                 assert!(
@@ -2555,9 +2633,7 @@ mod tests {
                     "the successor must not carry the cut-off synthesis"
                 );
                 assert!(
-                    calls
-                        .last()
-                        .unwrap()
+                    synthesis
                         .failure_reason
                         .as_deref()
                         .unwrap()

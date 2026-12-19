@@ -138,8 +138,9 @@ pub struct CompactionRecord {
     #[ts(optional, as = "Option<_>")]
     pub focus: Option<String>,
     /// Every model call this succession pass made, in order: readers,
-    /// synthesis, then summary. A reused diagnosis adds no reader or
-    /// synthesis calls. Ordinary succession records its summary here too.
+    /// synthesis, then summary. A reused diagnosis makes no call: it
+    /// carries the notes and synthesis of the pass that wrote it. Ordinary
+    /// succession records its summary here too.
     pub calls: Vec<SuccessionCall>,
     /// The walls a successor built for a stalled session answers and the
     /// diagnosis it carries.
@@ -168,11 +169,19 @@ pub struct DiagnosisRecord {
     /// was read from (`tool_call:<id>`, `turn:<id>`). A later turn reuses
     /// this diagnosis while its window's walls are the same set.
     pub walls: Vec<String>,
-    /// The notes the successor carries in place of the summarised history;
-    /// absent when the diagnosis could not be written.
+    /// The account of what went wrong, written from the readers' reports,
+    /// which the successor carries after `notes`; absent when it could not
+    /// be written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub synthesis: Option<String>,
+    /// The notes on what the conversation established, written from the
+    /// same reports, which the successor carries in place of the summarised
+    /// history ahead of `synthesis`; absent when they could not be written.
+    /// A turn that carries this diagnosis again carries these notes too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub notes: Option<String>,
     /// The turn whose recorded diagnosis this successor carries again,
     /// when the walls had not changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,9 +202,12 @@ pub struct SuccessionCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub cost: Option<f64>,
-    /// What a reader reported. A synthesis's output is in
-    /// `CompactionRecord.diagnosis.synthesis`; summaries are carried in the
-    /// successor's conversation context.
+    /// What a reader reported on its part of the history: what the part
+    /// established and where the work went wrong in it. A synthesis's output
+    /// is in `CompactionRecord.diagnosis.synthesis` and the notes written
+    /// from the reports in `CompactionRecord.diagnosis.notes`; a summary
+    /// written from the messages is carried in the successor's conversation
+    /// context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub report: Option<String>,
@@ -231,7 +243,8 @@ pub struct SuccessionCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SuccessionStage {
-    /// A blind reader locating where one slice of the history went wrong.
+    /// A reader reporting on one part of a stalled conversation's history:
+    /// what the part established and where the work went wrong in it.
     Reader,
     /// The synthesis naming the problems from the readers' reports.
     Synthesis,
