@@ -209,9 +209,18 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       // surface it just gained is the one to show.
       if (currentSessionId === null) currentSessionId = sessionId;
       const surface = await surfacesApi.createSurface(sessionId, title, libraryEntryId);
-      const response = await surfacesApi.listSurfaces(sessionId);
+      // Once creation succeeds a retry would make a second copy. If the
+      // list cannot be read, use the confirmed title until the next refresh.
+      try {
+        await refreshList(sessionId);
+      } catch (err) {
+        if (sessionId !== currentSessionId) return null;
+        console.error("Failed to refresh the surface list after creation", err);
+        const { id, title, updated_at } = surface;
+        surfacesStore.update(rows => rows.some(row => row.id === id)
+          ? rows : [...rows, { id, title, updated_at }]);
+      }
       if (sessionId !== currentSessionId) return null;
-      surfacesStore.set(response.surfaces);
       activeSurfaceStore.set(surface);
       return surface;
     },

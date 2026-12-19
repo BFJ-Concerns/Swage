@@ -23,6 +23,7 @@
     secrets: import("../../protocol/SecretResponse").SecretResponse[]; secretsError: string; onretrysecrets: () => void;
     adapters: readonly ProviderAdapterChoice[]; adapterListing: "loading" | "failed" | "loaded";
     id: string; provider: ProviderSettings; displayName: string; kindLabel: string;
+    context: SettingsResponse["context"];
     models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
     selected: boolean; discoveryWaiting: boolean; query: string; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
@@ -34,7 +35,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, only = false, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, only = false, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider is open while it is the one being worked on, until the person
   // opens or closes it themselves.
   let openChoice = $state<boolean | null>(null);
@@ -242,7 +243,7 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">The provider's list of models is read as soon as these changes are saved.</p>{/if}
-      <ProviderModelManagement providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {codexUsable} listingReadOnItsOwn={provider.protocol !== "codex"} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} />
+      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {codexUsable} listingReadOnItsOwn={provider.protocol !== "codex"} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} />
 
       <div class="removal">
         {#if confirmingRemoval}

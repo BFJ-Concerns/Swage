@@ -181,6 +181,38 @@ describe("SurfacesPane module controls", () => {
     expect(form()).toBeNull();
   });
 
+  it("keeps a refused title and library choice ready to retry", async () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [{ id: "saved", name: "Planning" }] });
+    const pending = Promise.withResolvers<SurfaceResponse>();
+    store.createSurface.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(surface([]));
+    component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID } });
+    flushSync();
+    button("New").click();
+    flushSync();
+    const form = document.querySelector<HTMLFormElement>('form[aria-label="New surface"]')!;
+    const title = form.querySelector("input")!;
+    const entry = form.querySelector("select")!;
+    title.value = "Monday";
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    entry.value = "saved";
+    entry.dispatchEvent(new Event("change", { bubbles: true }));
+    flushSync();
+    const submit = button("Create", form);
+    submit.click();
+    flushSync();
+    expect(submit.disabled).toBe(true);
+    pending.reject(new Error("This template is unavailable"));
+    await settled();
+    expect(form.querySelector('[role="alert"]')?.textContent).toBe("This template is unavailable");
+    expect(title.value).toBe("Monday");
+    expect(entry.value).toBe("saved");
+    submit.click();
+    await settled();
+    expect(store.createSurface).toHaveBeenNthCalledWith(2, SESSION_ID, "Monday", "saved");
+    expect(form.isConnected).toBe(false);
+  });
+
   it("names the schedule and run that delivered a module, and says nothing on one written by hand", async () => {
     const delivered: SurfaceModuleView = {
       ...module("m-1", "DELIVERY-SURFACE-OK", 0),

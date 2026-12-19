@@ -46,6 +46,9 @@
 
   // The form that makes a surface shows when asked for, and whenever the
   // session has none: making the first is then the only thing to do here.
+  let creating = $state(false);
+  let createError = $state<string | null>(null);
+  let sessionRevision = 0;
   let adding = $state(false);
 
   let newTitle = $state("");
@@ -100,6 +103,10 @@
   $effect(() => {
     // A picker selection belongs to one session's view: switching sessions
     // must not carry a selection into the next create.
+    sessionRevision++;
+    newTitle = "";
+    creating = false;
+    createError = null;
     newEntryId = "";
     renamingSurfaceId = null;
     savingToLibrary = false;
@@ -238,13 +245,27 @@
 
   async function createSurface(): Promise<void> {
     const title = newTitle.trim();
-    if (!title) return;
-    const entryId = newEntryId;
+    if (!title || creating) return;
+    const revision = sessionRevision;
+    creating = true;
+    adding = true;
+    createError = null;
+    let created;
+    try {
+      created = await store.createSurface(sessionId, title, newEntryId || undefined);
+    } catch (err) {
+      if (revision === sessionRevision) {
+        createError = err instanceof Error ? err.message : "Could not create the surface.";
+      }
+      return;
+    } finally {
+      if (revision === sessionRevision) creating = false;
+    }
+    if (!created || revision !== sessionRevision) return;
     newTitle = "";
     newEntryId = "";
     adding = false;
-    const created = await store.createSurface(sessionId, title, entryId || undefined);
-    if (created) onOpenSurface?.(created.id);
+    onOpenSurface?.(created.id);
   }
 
   function startSaving(): void {
@@ -416,7 +437,7 @@
       {/each}
       {#if store.surfaces.length > 0}
         <li>
-          <button type="button" class="surface-tab add" aria-expanded={adding} onclick={() => (adding = !adding)}><Icon name="plus" size={0.75} /><span>New</span></button>
+          <button type="button" class="surface-tab add" aria-expanded={adding} disabled={creating} onclick={() => (adding = !adding)}><Icon name="plus" size={0.75} /><span>New</span></button>
         </li>
       {/if}
     </ul>
@@ -436,12 +457,12 @@
       {/if}
       <label class="stack">
         <span>New surface title</span>
-        <input class="input" bind:value={newTitle} autocomplete="off" />
+        <input class="input" disabled={creating} bind:value={newTitle} autocomplete="off" />
       </label>
       {#if store.library.length > 0}
         <label class="stack">
           <span>Start from</span>
-          <select class="input" aria-label="From the library" bind:value={newEntryId}>
+          <select class="input" aria-label="From the library" disabled={creating} bind:value={newEntryId}>
             <option value="">A blank surface</option>
             {#each store.library as entry (entry.id)}
               <option value={entry.id} title={entry.description}>{entry.name}</option>
@@ -449,10 +470,11 @@
           </select>
         </label>
       {/if}
+      {#if createError}<p class="notice error" role="alert">{createError}</p>{/if}
       <div class="row">
-        <button type="submit" class="btn small primary" disabled={!newTitle.trim()}>Create</button>
+        <button type="submit" class="btn small primary" disabled={creating || !newTitle.trim()}>{creating ? "Creating…" : "Create"}</button>
         {#if store.surfaces.length > 0}
-          <button type="button" class="btn small quiet" onclick={() => (adding = false)}>Cancel</button>
+          <button type="button" class="btn small quiet" disabled={creating} onclick={() => (adding = false)}>Cancel</button>
         {/if}
       </div>
     </form>

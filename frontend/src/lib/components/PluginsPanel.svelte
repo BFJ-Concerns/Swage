@@ -228,12 +228,28 @@
     return `v${plugin.version} · ${label} ${plugin.revision}`;
   }
 
-  function serviceLabel(plugin: PluginSummary): string {
+  // An active revision can serve calls even while its turn functions are off.
+  // Provider wrappers are placed separately and have no enablement switch.
+  function serviceLabel(plugin: PluginSummary, topic: string | null): string {
+    const service = runtimeLabel(plugin);
+    if (plugin.provides.provider_wrappers?.length) return service;
+    if (topic) {
+      return `Turn functions ${enabledInTopic(plugin, topic) ? "on" : "off"} in this topic · ${service}`;
+    }
+    const state = plugin.enabled_for_install ? "on" : "off";
+    const exceptions = plugin.enabled_for_install ? plugin.disabled_topics : plugin.enabled_topics;
+    const overrides = exceptions.length
+      ? `, ${plugin.enabled_for_install ? "off" : "on"} in ${exceptions.length} ${exceptions.length === 1 ? "topic" : "topics"}`
+      : "";
+    return `Turn functions ${state} for the install${overrides} · ${service}`;
+  }
+
+  function runtimeLabel(plugin: PluginSummary): string {
     switch (plugin.service.state) {
       case "inactive":
         return "No active revision";
       case "serving":
-        return "Serving";
+        return "Ready for calls";
       case "terminated":
         return `Terminated: ${plugin.service.reason}; restarts on its next call`;
       case "failed":
@@ -265,7 +281,7 @@
           >
             <span class="catalogue-name">{plugin.name}</span>
             <span class="catalogue-meta">{revisionLabel(plugin)} · {provenanceLabel(plugin)}</span>
-            <span class="catalogue-meta" class:warn={plugin.service.state !== "serving"}>{serviceLabel(plugin)}</span>
+            <span class="catalogue-meta" class:warn={plugin.service.state !== "serving"}>{serviceLabel(plugin, topicId)}</span>
             {#if plugin.description}<span class="catalogue-about">{plugin.description}</span>{/if}
           </button>
         {/each}
@@ -289,7 +305,7 @@
                 disabled={installing || changing !== null}
                 onchange={(event) => void setEnabled(selected, null, event.currentTarget as HTMLInputElement)}
               />
-              <span>Enabled for the install</span>
+              <span>Enable for the install</span>
             </label>
             {#if topicId}
               <label class="check">
@@ -319,7 +335,7 @@
             <div><dt>What it is for</dt><dd>{selected.description || "No description"}</dd></div>
             <div><dt>Where it comes from</dt><dd>{provenanceLabel(selected)}</dd></div>
             {#if selected.profile}<div><dt>Runs as</dt><dd>{runsAs(selected)}</dd></div>{/if}
-            <div><dt>Service</dt><dd>{serviceLabel(selected)}</dd></div>
+            <div><dt>Service</dt><dd>{serviceLabel(selected, topicId)}</dd></div>
             <div>
               <dt>Tools</dt>
               <dd>
