@@ -751,12 +751,12 @@ impl ModelEndpointConfig {
     }
 
     /// Whether a change of this model's effort loses its provider's prompt
-    /// cache when `protocol` serves it: the model's own setting, or, where
-    /// it sets none, the protocol's default.
+    /// cache when `protocol` serves it: the model's own setting, else what
+    /// its provider's listing declares, else the protocol's default.
     pub fn effort_change_costs_cache(&self, protocol: &Protocol) -> SettledAnswer {
         settled(
             self.capabilities.effort_change_costs_cache,
-            None,
+            self.listed.effort_change_costs_cache,
             protocol.effort_change_costs_cache(&self.model_id),
         )
     }
@@ -1766,6 +1766,47 @@ mod tests {
                 .effort_choices(&Protocol::Anthropic)
                 .change_costs_cache
         );
+    }
+
+    /// A listing's word on the cache stands where the model's settings say
+    /// nothing, and gives way to them where they do.
+    #[test]
+    fn a_listed_cache_answer_stands_between_a_setting_and_the_protocol() {
+        let listed = |costs| ModelEndpointConfig {
+            model_id: "qwen3-32b".into(),
+            listed: ListedCapabilities {
+                effort_change_costs_cache: Some(costs),
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let answer = listed(true).effort_change_costs_cache(&Protocol::OpenAi);
+        assert!(answer.answer);
+        assert_eq!(answer.source, CapabilitySource::Listing);
+        assert!(
+            listed(true)
+                .effort_choices(&Protocol::OpenAi)
+                .change_costs_cache
+        );
+        let claude = ModelEndpointConfig {
+            model_id: "anthropic/claude-opus-4.5".into(),
+            ..listed(false)
+        };
+        assert!(
+            !claude
+                .effort_change_costs_cache(&Protocol::OpenRouter)
+                .answer
+        );
+        let overridden = ModelEndpointConfig {
+            capabilities: ModelCapabilitiesConfig {
+                effort_change_costs_cache: Some(false),
+                ..ModelCapabilitiesConfig::default()
+            },
+            ..listed(true)
+        };
+        let answer = overridden.effort_change_costs_cache(&Protocol::OpenAi);
+        assert!(!answer.answer);
+        assert_eq!(answer.source, CapabilitySource::Model);
     }
 
     /// Unset, only a Chat Completions model takes supplied reasoning and

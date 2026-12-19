@@ -299,7 +299,7 @@
               </div>
             {/if}
             {#if efforts.length || switchOn}
-              {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether a request at another effort than the one before loses the provider's prompt cache, so the next request pays for the whole conversation again. Where it is lost, changing a session's effort asks first.", null, effortChangeCostsCache?.[modelKey] ?? null)}
+              {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether a request at another effort than the one before loses the provider's prompt cache, so the next request pays for the whole conversation again. Where it is lost, changing a session's effort asks first.", model.listed?.effort_change_costs_cache, effortChangeCostsCache?.[modelKey] ?? null)}
             {/if}
             {#if supportsReasoningReplay}
               <div class="detail">
