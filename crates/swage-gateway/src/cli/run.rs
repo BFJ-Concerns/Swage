@@ -275,7 +275,8 @@ async fn poll_after_disconnect(
                     ClientError::ConnectionFailed { .. }
                         | ClientError::RequestFailed { .. }
                         | ClientError::Gateway {
-                            code: swage_client::error::ErrorCode::NotFound,
+                            code: swage_client::error::ErrorCode::NotFound
+                                | swage_client::error::ErrorCode::InternalError,
                             ..
                         }
                 );
@@ -560,7 +561,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn polling_recovers_a_submission_after_a_transport_error() {
+    async fn polling_recovers_after_transport_and_store_errors() {
         use axum::{Json, Router, body::Body, response::IntoResponse, routing::get};
         use std::sync::{
             Arc,
@@ -576,7 +577,12 @@ mod tests {
                 move || {
                     let polls = polls.clone();
                     async move {
-                        if polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        let attempt = polls.fetch_add(1, Ordering::Relaxed);
+                        if attempt == 1 {
+                            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({"code":"internal_error","message":"store busy"}))).into_response();
+                        }
+                        if attempt == 0 {
                             let failed_body = futures::stream::once(async {
                                 Err::<String, _>(io::Error::other("the connection was lost"))
                             });
@@ -610,7 +616,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(outcome.turn_id, turn_id);
-        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        assert_eq!(polls.load(Ordering::Relaxed), 3);
         server.abort();
         let _ = server.await;
     }
