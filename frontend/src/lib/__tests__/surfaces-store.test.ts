@@ -116,6 +116,34 @@ describe("surfaces store", () => {
     vi.restoreAllMocks();
   });
 
+  it("loads titles without the library and clears them immediately on switching sessions", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(listBody))
+      .mockResolvedValueOnce(jsonResponse(otherListBody));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    expect(store.surfaces[0].title).toBe("Planning");
+    const switching = store.loadSurfaces(OTHER_SESSION_ID, { titlesOnly: true });
+    expect(store.surfaces).toEqual([]);
+    await switching;
+    expect(store.surfaces[0].title).toBe("Other planning");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a newer list when the initial card titles arrive late", async () => {
+    const first = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", vi.fn()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(jsonResponse(listBody)));
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    const initial = store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    first.resolve(jsonResponse({ surfaces: [] }));
+    await initial;
+    expect(store.surfaces[0].title).toBe("Planning");
+  });
+
   it("loads the session's surfaces and the library, and opens one", async () => {
     const fetchMock = vi
       .fn()

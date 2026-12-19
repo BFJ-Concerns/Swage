@@ -234,9 +234,17 @@
   const openingConversation = $derived(
     Boolean(route?.conversationId && route.conversationId !== activeConversation?.id),
   );
-  const showSurfaces = $derived(
-    place === "sessions" && surfacesOpen && Boolean(activeConversation) && !workflowRunId && !libraryMode && !openingConversation,
-  );
+  // Cards name surfaces even before the pane and its library are opened.
+  const sessionInView = $derived(place === "sessions" && !workflowRunId && !libraryMode && !openingConversation
+    ? activeConversation?.id : undefined);
+  const showSurfaces = $derived(Boolean(sessionInView) && surfacesOpen);
+  $effect(() => {
+    if (sessionInView && surfacesStore && !showSurfaces) {
+      void surfacesStore.loadSurfaces(sessionInView, { titlesOnly: true }).catch(() => {
+        // Cards retain their tool headline until a signal or opening the pane retries the list.
+      });
+    }
+  });
 
   // On a narrow window the index is a drawer over the page.
   let indexOpen = $state(false);
