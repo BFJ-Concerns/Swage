@@ -559,6 +559,7 @@ async fn queue_channel_rows(
             own_turn: false,
             requested_model: None,
             turn_options: None,
+            skill_names: Vec::new(),
             delivery_targets: Vec::new(),
             attended: false,
             client_id: None,

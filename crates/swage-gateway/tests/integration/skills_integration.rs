@@ -757,6 +757,117 @@ async fn observe_queued_skill_turn(subscribe_to_context: bool) -> Vec<Value> {
     events
 }
 
+/// A follow-up that names a skill while a turn runs waits for its own turn:
+/// the skill is not active while the message is queued, the running turn
+/// never assembles it, and the turn that admits the message does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_message_activates_its_skill_in_its_own_turn() {
+    use swage_storage::SkillActivationStore;
+
+    let root = tempfile::TempDir::new().unwrap();
+    create_skill(
+        root.path(),
+        "debug-helper",
+        "Debugging assistance",
+        "Help the user debug issues step by step.",
+    );
+    let (first_chunks, first_round) = tokio::sync::mpsc::channel(4);
+    let (queued_chunks, queued_round) = tokio::sync::mpsc::channel(4);
+    let provider = swage_gateway::fixtures::ChannelProvider::new(
+        "mock-skills-model",
+        vec![first_round, queued_round],
+    );
+    let config = sandboxed_config_with_approvals(vec![]);
+    let (router, addr, storage) =
+        start_test_server_with_config(root.path(), provider, config).await;
+    let (status, conversation) = http(&router, "POST", "/api/conversations").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conversation_id: uuid::Uuid = conversation["id"].as_str().unwrap().parse().unwrap();
+    let (mut sink, mut stream) = connect_ws(addr, conversation["id"].as_str().unwrap()).await;
+    ws_send(
+        &mut sink,
+        json!({"type": "subscribe", "channels": ["context"]}),
+    )
+    .await;
+    ws_send(
+        &mut sink,
+        json!({"type": "send_message", "content": "Look at this."}),
+    )
+    .await;
+    first_chunks
+        .send(StreamChunk::Delta {
+            content: "Looking.".into(),
+        })
+        .await
+        .unwrap();
+    ws_wait_for_event(&mut stream, "token", WEBSOCKET_EVENT_DEADLINE).await;
+
+    ws_send(
+        &mut sink,
+        json!({"type": "send_message", "content": "/debug-helper what next?"}),
+    )
+    .await;
+    let queued = ws_wait_for_event(&mut stream, "message_queued", WEBSOCKET_EVENT_DEADLINE).await;
+    assert_eq!(queued["queued"]["content"], "what next?");
+    assert!(
+        storage
+            .list_active_skills(conversation_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a queued message's skill waits for its turn"
+    );
+
+    first_chunks
+        .send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .await
+        .unwrap();
+    let first = ws_collect_until(&mut stream, "turn_complete", WEBSOCKET_EVENT_DEADLINE).await;
+    let carries_skill = |events: &[Value]| {
+        events.iter().any(|event| {
+            event["type"] == "context_assembled"
+                && event["report"]["elements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|element| {
+                        element["name"] == "skills"
+                            && element["source"]
+                                .as_str()
+                                .unwrap_or("")
+                                .contains("debug-helper")
+                    })
+        })
+    };
+    assert!(
+        !carries_skill(&first),
+        "the running turn never loads it: {first:#?}"
+    );
+
+    queued_chunks
+        .send(StreamChunk::Delta {
+            content: "Describe the error.".into(),
+        })
+        .await
+        .unwrap();
+    queued_chunks
+        .send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .await
+        .unwrap();
+    let second = ws_collect_until(&mut stream, "turn_complete", WEBSOCKET_EVENT_DEADLINE).await;
+    assert!(
+        second
+            .iter()
+            .any(|event| event["type"] == "skill_activated" && event["name"] == "debug-helper"),
+        "the queued message's turn activates its skill: {second:#?}"
+    );
+    assert!(carries_skill(&second), "and assembles it: {second:#?}");
+}
+
 /// Deactivation of agent-level skills is rejected.
 ///
 /// Spans: skill discovery (config, agent-level detection) + activation

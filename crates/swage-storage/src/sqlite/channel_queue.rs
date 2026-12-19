@@ -367,6 +367,7 @@ mod tests {
                         own_turn: false,
                         requested_model: None,
                         turn_options: None,
+                        skill_names: Vec::new(),
                         session_id,
                         thread_id,
                         origin: MessageOrigin::User,

@@ -170,11 +170,14 @@ pub(crate) async fn accept_submission(
     )
     .await
     .map_err(ApiError::from)?;
-    if activate_named_skill {
-        crate::websocket::activate_message_skills(&state, req.conversation_id, &mut req.message)
+    // The turn that admits the submission activates the skills it names.
+    let skill_names = if activate_named_skill {
+        crate::websocket::message_skill_names(&state, req.conversation_id, &mut req.message)
             .await
-            .map_err(|(_, message)| ApiError::internal(message))?;
-    }
+            .map_err(|(_, message)| ApiError::internal(message))?
+    } else {
+        Vec::new()
+    };
     // A message that arrives while a turn is running is held for the next
     // turn, as is one behind a standing queue: the store records no turn of
     // its own while messages wait. A turn started here holds the session
@@ -228,6 +231,7 @@ pub(crate) async fn accept_submission(
                                 thread_id: thread.id,
                                 client_id: None,
                                 origin: swage_storage::MessageOrigin::User,
+                                skill_names,
                                 content: req.message,
                                 attachments: crate::turn::attachment_records(&req.attachments),
                                 attended: false,
@@ -264,7 +268,8 @@ pub(crate) async fn accept_submission(
 
     // Run in the background so the submitter can poll and live views can
     // follow the turn without owning it.
-    let input = crate::turn::TurnInput::with_attachments(req.message, req.attachments);
+    let input = crate::turn::TurnInput::with_attachments(req.message, req.attachments)
+        .with_skill_names(skill_names);
     let output_schema = req.output_schema;
     let compaction_focus = req.compaction_focus;
     let session_id = req.conversation_id;

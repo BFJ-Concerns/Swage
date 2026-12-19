@@ -632,6 +632,7 @@ mod tests {
                 client_id: None,
                 requested_model: None,
                 turn_options: None,
+                skill_names: Vec::new(),
                 attachments: vec![],
                 attended: true,
                 delivery_targets: vec![],

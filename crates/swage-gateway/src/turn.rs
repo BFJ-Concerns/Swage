@@ -612,6 +612,7 @@ async fn coordinate_turn(
         step_failure_plan,
         held_turn_end,
         model_choice,
+        skill_names,
     } = input;
 
     let cancel_token = match &authority {
@@ -810,18 +811,6 @@ async fn coordinate_turn(
     // Skill discovery, topic memory loading, and assembly search paths all use
     // the root retained when this application state was constructed.
     let swage_root = resolve_swage_root(state);
-
-    let active_skills = load_active_skills_for_agent(
-        state,
-        session_id,
-        &scope,
-        &session.agent_id,
-        Some(swage_root),
-        &config.declared_skills,
-        composition.skills.as_deref().unwrap_or_default(),
-    )
-    .await
-    .map_err(GatewayError::ConfigError)?;
 
     // Step 4: Ensure the turn exists before any hook execution so the raw
     // input is recorded durably even when inbound processing blocks the turn.
@@ -1252,6 +1241,47 @@ async fn coordinate_turn(
             return Err(refusal);
         }
     };
+    // The skills a message named join the turn that carries it, once its
+    // admission has let it through: a message that waited is activated
+    // here and not when it was sent, and a refused one activates nothing.
+    let skill_names = if awaiting_admission.is_empty() {
+        skill_names
+    } else {
+        record_failed_turn_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            admitted_skill_names(state, prepared_turn_id, &admitted).await,
+        )
+        .await?
+    };
+    let activations = record_failed_turn_on_error(
+        state,
+        session_id,
+        prepared_turn_id,
+        crate::websocket::activate_named_skills(state, session_id, &skill_names).await,
+    )
+    .await?;
+    for event in activations {
+        let _ = ws_tx.send(event);
+    }
+    let active_skills = record_failed_turn_on_error(
+        state,
+        session_id,
+        prepared_turn_id,
+        load_active_skills_for_agent(
+            state,
+            session_id,
+            &scope,
+            &session.agent_id,
+            Some(swage_root),
+            &config.declared_skills,
+            composition.skills.as_deref().unwrap_or_default(),
+        )
+        .await
+        .map_err(GatewayError::ConfigError),
+    )
+    .await?;
     let retry_of = if let Some(attempt) = retry_of {
         let queued = awaiting_admission
             .first()
@@ -2226,6 +2256,27 @@ fn agent_task_failure_message(error: tokio::task::JoinError) -> String {
 
 #[cfg(test)]
 mod approval_decision_tests;
+/// The skills the admitted messages of a drained batch named, in the order
+/// the messages were sent.
+async fn admitted_skill_names(
+    state: &AppState,
+    batch_turn_id: Uuid,
+    admitted: &[(Uuid, String)],
+) -> Result<Vec<String>, GatewayError> {
+    let mut names: Vec<String> = Vec::new();
+    for account in state.storage.turn_input_accounts(batch_turn_id).await? {
+        if !admitted.iter().any(|(id, _)| *id == account.message_id) {
+            continue;
+        }
+        for name in account.source.skill_names {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    Ok(names)
+}
+
 #[cfg(test)]
 mod cancellation_tests;
 #[cfg(test)]

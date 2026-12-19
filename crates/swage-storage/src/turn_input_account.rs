@@ -18,6 +18,9 @@ pub struct QueuedInputSource {
     /// The queue settings needed to put an input back before admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<QueuedInputSettings>,
+    /// Skills the input named, activated once admission lets it through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -44,6 +47,7 @@ impl From<&QueuedTurnInput> for QueuedInputSource {
                 requested_model: input.requested_model.clone(),
                 turn_options: input.turn_options.clone(),
             }),
+            skill_names: input.skill_names.clone(),
         }
     }
 }
