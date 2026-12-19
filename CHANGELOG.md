@@ -4,32 +4,12 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
-### Changed
-
-- A session that keeps hitting walls is diagnosed from one reading of its
-  history. Each reader now also notes what its part established, and the
-  hand-over notes are written from those reports beside the account of
-  what went wrong, so the history is no longer sent a second time for the
-  notes. While the walls stay the same, later turns carry the same notes
-  and account without asking a model anything.
-
-- A turn's context view says how long preparing a long conversation took,
-  for the whole pass and for each model call in it, beside the tokens each
-  call was sent.
-
 ### Fixed
 
 - A plugin keeps what its script holds between calls after a call that
   succeeded. Now and then a plugin started afresh as a call ended, so a
   provider wrapper stopped a call it was reading with a message that it
   had started afresh, and lost what it kept about other calls.
-
-- When a session that keeps hitting walls is diagnosed, the readers now
-  share its history by size. A conversation whose few large tool results
-  held most of it sent one reader nearly the whole history.
-
-- The readers and the account of what went wrong are no longer cut off at
-  1,024 tokens, which a reasoning model could spend before writing.
 
 ## 0.0.7
 
