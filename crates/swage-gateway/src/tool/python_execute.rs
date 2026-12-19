@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use swage_core::ToolError;
-use swage_python::{PythonWorkerRuntime, WorkerBoundary, WorkerPool};
+use swage_python::{PythonWorkerError, PythonWorkerRuntime, WorkerBoundary, WorkerPool};
 
 use crate::tool_executor::PythonBoundary;
 use swage_storage::store::Storage;
@@ -276,9 +276,11 @@ async fn program_result(
     }
     if let Some(reason) = run.interruption {
         result["partial"] = Value::Bool(true);
-        result["diagnostic"] = Value::String(reason);
-        if run.timed_out {
-            result["timed_out"] = Value::Bool(true);
+        result["diagnostic"] = Value::String(reason.to_string());
+        match reason {
+            PythonWorkerError::Stopped => result["stopped"] = Value::Bool(true),
+            PythonWorkerError::ExecutionTimeout(_) => result["timed_out"] = Value::Bool(true),
+            _ => {}
         }
     }
     result
@@ -336,14 +338,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
         ctx.working_directory = dir.path().into();
-        for timed_out in [false, true] {
+        use swage_protocol::client::conversation::ToolExecution;
+        for (reason, expected, timed_out) in [
+            (
+                PythonWorkerError::Stopped,
+                ToolExecution::cancelled(true),
+                false,
+            ),
+            (
+                PythonWorkerError::ExecutionTimeout(1),
+                ToolExecution::failed(),
+                true,
+            ),
+            (
+                PythonWorkerError::Protocol("closed".into()),
+                ToolExecution::failed(),
+                false,
+            ),
+        ] {
             let run = swage_python::PythonExecutionResult {
                 stdout: "before\0after".into(),
-                timed_out,
-                interruption: Some("interrupted".into()),
+                interruption: Some(reason),
                 ..Default::default()
             };
             let page = program_result(&ctx, run, 4).await;
+            assert_eq!(super::super::program_outcome(&page), expected);
             assert_eq!(page["partial"], true);
             assert_eq!(page["success"], false);
             assert_eq!(page.get("timed_out").is_some(), timed_out);

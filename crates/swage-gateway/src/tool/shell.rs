@@ -282,7 +282,10 @@ fn command_result(
                 None => format!("Command ended by {status}."),
             }
         }
-        CommandEnd::Stopped(_) => "Command stopped before it finished.".to_owned(),
+        CommandEnd::Stopped(_) => {
+            result["stopped"] = json!(true);
+            "Command stopped before it finished.".to_owned()
+        }
         CommandEnd::Failed(error) => format!("Failed to collect command result: {error}."),
         CommandEnd::TimedOut => {
             let seconds = timeout.as_secs_f64();
@@ -624,6 +627,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["timed_out"], true);
+        assert_eq!(
+            shell.execution_outcome(&result),
+            swage_protocol::client::conversation::ToolExecution::failed()
+        );
         assert_eq!(result["partial"], true);
         assert_eq!(result["success"], false);
         assert!(result["exit_code"].is_null());

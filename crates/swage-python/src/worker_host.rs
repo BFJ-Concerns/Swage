@@ -62,14 +62,13 @@ pub enum PythonWorkerError {
     Stopped,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct PythonExecutionResult {
     pub stdout: String,
     pub exception_type: Option<String>,
     pub traceback: Option<String>,
     /// Why the program or its output collection ended early.
-    pub interruption: Option<String>,
-    pub timed_out: bool,
+    pub interruption: Option<PythonWorkerError>,
 }
 
 #[async_trait]
@@ -362,13 +361,14 @@ impl PythonWorkerRuntime {
                 ..Default::default()
             },
             Err(error) => PythonExecutionResult {
-                timed_out: matches!(error, PythonWorkerError::ExecutionTimeout(_)),
-                interruption: Some(error.to_string()),
+                interruption: Some(error),
                 ..Default::default()
             },
         };
         if let Err(error) = drained {
-            result.interruption.get_or_insert_with(|| error.to_string());
+            result
+                .interruption
+                .get_or_insert_with(|| PythonWorkerError::Protocol(error.to_string()));
         }
         result.stdout = String::from_utf8(stdout)
             .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
@@ -1071,8 +1071,10 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             .unwrap()
             .unwrap();
         assert_eq!(result.stdout, "x".repeat(100_000));
-        assert!(!result.timed_out);
-        assert!(result.interruption.is_some());
+        assert!(matches!(
+            result.interruption,
+            Some(PythonWorkerError::Stopped)
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -1206,8 +1208,10 @@ print([name for name in dir(swage) if name.startswith("memory_")])
 
         let execution = execution.unwrap();
         assert_eq!(execution.stdout, "42");
-        assert!(execution.timed_out);
-        assert!(execution.interruption.is_some());
+        assert!(matches!(
+            execution.interruption,
+            Some(PythonWorkerError::ExecutionTimeout(1))
+        ));
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while worker.child.is_running() {

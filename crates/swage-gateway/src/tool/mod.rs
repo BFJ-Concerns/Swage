@@ -53,13 +53,15 @@ pub use swage_tool::dispatch::ToolDispatcher;
 pub use swage_tool::registry::ToolRegistry;
 pub use swage_tool::tool::Tool;
 
-/// A failed program returns data so the caller can inspect its output.
-/// The dispatcher still records the failure and raises it for nested calls.
+/// A reply to Stop carries output but cannot confirm completion. A timeout
+/// or a capture error can also yield partial output without a Stop.
 fn program_outcome(
     result: &serde_json::Value,
 ) -> swage_protocol::client::conversation::ToolExecution {
     use swage_protocol::client::conversation::ToolExecution;
-    if result["success"] == false {
+    if result["stopped"] == true {
+        ToolExecution::cancelled(true)
+    } else if result["success"] == false {
         ToolExecution::failed()
     } else {
         ToolExecution::succeeded()

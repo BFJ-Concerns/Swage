@@ -969,6 +969,16 @@ async fn stopped_shell_keeps_binary_output_for_a_later_sandboxed_command() {
     .await
     .unwrap();
     let result = reply.unwrap().output;
+    use swage_gateway::tool::shell::{ShellEnvironment, ShellTool};
+    use swage_tool::tool::Tool;
+    let shell = ShellTool::new(
+        &swage_config::ToolConfig::default(),
+        ShellEnvironment::Inherited,
+    );
+    assert_eq!(
+        shell.execution_outcome(&result),
+        swage_protocol::client::conversation::ToolExecution::cancelled(true)
+    );
     assert_eq!(result["success"], false, "{result}");
     assert_eq!(result["partial"], true);
     assert!(result.get("timed_out").is_none());
