@@ -1,5 +1,6 @@
 mod changelog;
 mod estate_leakage;
+mod test_repeat;
 mod tracker_tags;
 
 use std::{
@@ -102,6 +103,7 @@ fn run() -> Result<()> {
         Some("check-design-tokens") => check_frontend_design_tokens(),
         Some("clippy") => clippy(),
         Some("test") => test(),
+        Some("test-repeat") => test_repeat::run(args),
         Some("test-lib") => test_lib(args),
         Some("test-integration") => test_integration(args),
         Some("verify" | "ci") => verify(),
@@ -469,6 +471,22 @@ fn test() -> Result<()> {
     run_with_final_sweep("test", run_test_suite)
 }
 
+/// The gate and repeated measurements must schedule the same workspace.
+fn workspace_tests() -> Command {
+    command(
+        "cargo",
+        [
+            "nextest",
+            "run",
+            "--workspace",
+            "--profile",
+            "ci",
+            "--success-output",
+            "immediate",
+        ],
+    )
+}
+
 fn run_test_suite() -> Result<()> {
     setup()?;
 
@@ -482,18 +500,7 @@ fn run_test_suite() -> Result<()> {
             record_stage_result(
                 &mut failures,
                 "Running Rust tests (nextest)",
-                command(
-                    "cargo",
-                    [
-                        "nextest",
-                        "run",
-                        "--workspace",
-                        "--profile",
-                        "ci",
-                        "--success-output",
-                        "immediate",
-                    ],
-                ),
+                workspace_tests(),
             );
             record_stage_result(
                 &mut failures,
@@ -1617,7 +1624,7 @@ fn option_value(arg: &str) -> &str {
 
 fn print_help() {
     println!(
-        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-changelog-entries\n  gather-changelog (moves changelog.d/ entries into CHANGELOG.md)\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
+        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-changelog-entries\n  gather-changelog (moves changelog.d/ entries into CHANGELOG.md)\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-repeat <filter> <count>\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
     );
 }
 

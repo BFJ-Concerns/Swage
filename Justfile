@@ -53,6 +53,10 @@ test-e2e: fetch-v8
     cargo run -p xtask -- build-dev --embed-frontend
     cd frontend && PLAYWRIGHT_HTML_OPEN=never npm run test:e2e
 
+# Rust test name regex, e.g. just test-repeat "data_root_hold|probe_accepts" 20
+test-repeat filter count: fetch-v8
+    cargo run -p xtask -- test-repeat {{ quote(filter) }} {{ quote(count) }}
+
 test-lib package *filter: fetch-v8
     cargo run -p xtask -- test-lib {{ package }} {{ filter }}
 

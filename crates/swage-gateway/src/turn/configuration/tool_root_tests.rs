@@ -97,6 +97,7 @@ async fn unattended_turn_accepts_an_active_workspace_when_scratch_root_is_relati
     )
     .await;
     let workspace = tempfile::tempdir().expect("workspace root");
+    let workspace_root = workspace.path().canonicalize().expect("resolve workspace");
     let session = storage
         .get_session(session_id)
         .await
@@ -106,7 +107,7 @@ async fn unattended_turn_accepts_an_active_workspace_when_scratch_root_is_relati
         .create_workspace_attachment(NewWorkspaceAttachment {
             topic_id: session.topic_id,
             label: "configured workspace".into(),
-            path: workspace.path().to_string_lossy().into_owned(),
+            path: workspace_root.to_string_lossy().into_owned(),
             permissions: vec!["read".into(), "write".into()],
             is_trusted: true,
         })
@@ -143,7 +144,7 @@ async fn unattended_turn_accepts_an_active_workspace_when_scratch_root_is_relati
             _ => None,
         })
         .expect("the unattended turn reports a tool root");
-    assert_eq!(effective_root, workspace.path().canonicalize().unwrap());
+    assert_eq!(effective_root, workspace_root);
 }
 
 #[test]

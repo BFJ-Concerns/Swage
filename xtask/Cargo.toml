@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+regex = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 swage-config = { path = "../crates/swage-config" }
+tempfile = { workspace = true }

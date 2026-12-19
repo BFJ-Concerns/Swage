@@ -1,11 +1,9 @@
 use std::collections::VecDeque;
-use std::ffi::{OsStr, OsString};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::{Router, http::StatusCode};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures::StreamExt;
 use serde_json::Value;
 use swage_core::{
@@ -13,18 +11,15 @@ use swage_core::{
     ToolCompletionResponse,
 };
 pub use swage_gateway::fixtures::{
-    sandboxed_config_with_approvals, unsandboxed_config_with_approvals,
+    ProcessEnvGuard, sandboxed_config_with_approvals, unsandboxed_config_with_approvals,
 };
 use swage_provider::LlmProvider;
-use swage_storage::MANAGED_SECRET_KEY_ENV;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite;
 
 pub type WsStream = futures::stream::SplitStream<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 >;
-
-static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 /// Names the parent directory for disposable test roots, for a machine whose
 /// system temporary directory is too small for test state.
@@ -314,73 +309,6 @@ async fn receive_through<F>(
         events.push(event);
         if reached_terminal {
             return;
-        }
-    }
-}
-
-pub struct ProcessEnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved_vars: Vec<(OsString, Option<OsString>)>,
-}
-
-impl ProcessEnvGuard {
-    pub fn new() -> Self {
-        Self {
-            _lock: PROCESS_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-            saved_vars: Vec::new(),
-        }
-    }
-
-    pub fn set_swage_home(&mut self, path: &std::path::Path) {
-        self.set_var("SWAGE_HOME", path);
-    }
-
-    pub fn set_managed_secret_key(&mut self, byte: u8) {
-        self.set_var(MANAGED_SECRET_KEY_ENV, BASE64.encode([byte; 32]));
-    }
-
-    pub fn remove_managed_secret_key(&mut self) {
-        self.remove_var(MANAGED_SECRET_KEY_ENV);
-    }
-
-    pub fn set_var<K, V>(&mut self, key: K, value: V)
-    where
-        K: AsRef<OsStr>,
-        V: AsRef<OsStr>,
-    {
-        self.save_original(&key);
-        unsafe { std::env::set_var(key, value) };
-    }
-
-    pub fn remove_var<K>(&mut self, key: K)
-    where
-        K: AsRef<OsStr>,
-    {
-        self.save_original(&key);
-        unsafe { std::env::remove_var(key) };
-    }
-
-    fn save_original<K>(&mut self, key: K)
-    where
-        K: AsRef<OsStr>,
-    {
-        let key = key.as_ref().to_os_string();
-        if self.saved_vars.iter().any(|(saved, _)| saved == &key) {
-            return;
-        }
-        self.saved_vars.push((key.clone(), std::env::var_os(key)));
-    }
-}
-
-impl Drop for ProcessEnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in self.saved_vars.iter().rev() {
-            match value {
-                Some(value) => unsafe { std::env::set_var(key, value) },
-                None => unsafe { std::env::remove_var(key) },
-            }
         }
     }
 }
