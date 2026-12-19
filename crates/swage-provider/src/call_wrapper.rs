@@ -639,7 +639,7 @@ fn naming_request(
 ) -> ConnectionError {
     let masked = mask_address_credentials(url.as_str(), address);
     if reqwest::Url::parse(&masked).is_ok() {
-        error.message = format!("{} for url ({masked})", error.message);
+        error.url = Some(masked);
     }
     error
 }

@@ -101,15 +101,29 @@ pub struct Published {
 }
 
 /// A held connection could not be opened, read from, or sent on. The
-/// message made here names the endpoint by host and port alone, so it
-/// carries nothing of the address's path, query or user information; the
-/// transport adds the request's URL, masked, to one it hands on.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
+/// message names the endpoint by host and port alone, so it carries
+/// nothing of the address's path, query or user information. The
+/// transport names the request's URL, masked, beside it in `url`, which
+/// the error's text ends with; [`Self::without_url`] is the text without
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionError {
     pub stage: ConnectionStage,
     pub message: String,
+    pub url: Option<String>,
 }
+
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)?;
+        if let Some(url) = &self.url {
+            write!(f, " for url ({url})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConnectionError {}
 
 /// Where a held connection failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +150,14 @@ impl ConnectionError {
                 "the connection to {} {what}",
                 endpoint.to_str().unwrap_or("the provider's endpoint")
             ),
+            url: None,
         }
+    }
+
+    /// What failed, naming the endpoint by host and port alone, for a
+    /// caller that may not show the request's URL.
+    pub fn without_url(&self) -> &str {
+        &self.message
     }
 
     /// Whether any of the request may have left the machine.

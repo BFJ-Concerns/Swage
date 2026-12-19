@@ -106,8 +106,9 @@ impl ListingCall {
             )),
             SendError::Transport(error) => self.failed(error),
             SendError::Connection(error) => ApiError::validation(format!(
-                "model discovery at {} failed: {error}",
-                self.endpoint
+                "model discovery at {} failed: {}",
+                self.endpoint,
+                error.without_url()
             )),
         })
     }
@@ -273,6 +274,29 @@ mod tests {
         assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
         assert_eq!(*redirected.lock().unwrap(), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_listing_that_cannot_connect_names_its_endpoint_by_origin() {
+        // A port nothing listens on: bound, then let go.
+        let origin = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let url = reqwest::Url::parse(&format!("{origin}/key-in-path/v1/models")).unwrap();
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(Probe);
+        let call = ListingCall::new("hosted", &url, &origin, Some(wrapper));
+        let client = call
+            .client(&url, reqwest::redirect::Policy::default)
+            .unwrap();
+        let error = call.send(client.get(url)).await.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "model discovery at {origin} failed: the connection to"
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("key-in-path"), "{error}");
     }
 
     #[tokio::test]
