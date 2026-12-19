@@ -23,12 +23,15 @@
 //! nothing else, and carries the stop of an invocation the gateway owns, so
 //! a caller going away or a shutdown ends a running handler.
 //!
-//! # The connection
+//! # The connection and the provider's evidence
 //!
 //! The transport opens the connection a request will leave on before the
 //! wrappers are asked (`swage_provider::call_wrapper::connection`), and
 //! every handler is handed who its peer is in the request's `connection`.
-//! A request the wrappers let go leaves on that connection and no other.
+//! A wrapper whose package declares paths the provider publishes evidence
+//! at is handed their answers in the request's `evidence`, read by the
+//! gateway outside any handler and recorded ([`evidence`]). A request the
+//! wrappers let go leaves on that connection and no other.
 //!
 //! # Whatever goes wrong, the call is stopped
 //!
@@ -90,6 +93,8 @@ use uuid::Uuid;
 
 use super::{Execution, PluginService, invocation::PluginInvocations, secrets::SecretOnlyHost};
 
+pub(crate) mod evidence;
+
 /// The audit event kind of a provider call a placed wrapper stopped.
 pub(crate) const STOPPED_EVENT: &str = "provider_call_stopped";
 
@@ -135,6 +140,7 @@ struct WrapperServing {
     config: Arc<RwLock<ResolvedConfig>>,
     root: PathBuf,
     topics: Arc<dyn swage_storage::TopicStore>,
+    evidence: evidence::KeptEvidence,
 }
 
 impl std::fmt::Debug for InstallCallWrapper {
@@ -170,6 +176,7 @@ impl InstallCallWrapper {
             config: Arc::clone(&state.runtime_config),
             root: state.config_root.clone(),
             topics: Arc::clone(&state.topic_store),
+            evidence: evidence::KeptEvidence::default(),
         });
     }
 
@@ -241,6 +248,8 @@ struct ServingWrapper {
     placed: PlacedWrapper,
     runtime: Arc<PluginRuntime>,
     function: Option<String>,
+    /// What the wrapper's declaration asks to be handed of each provider.
+    evidence: Vec<swage_plugin::EvidenceDeclaration>,
 }
 
 impl PluginService {
@@ -269,21 +278,22 @@ impl PluginService {
                 placed.revision, active.record.revision
             )));
         }
-        if !active
+        let Some(declared) = active
             .manifest
             .provides
             .provider_wrappers
             .iter()
-            .any(|declared| declared.name == placed.wrapper)
-        {
+            .find(|declared| declared.name == placed.wrapper)
+        else {
             return Err(unmet(format!(
                 "is not one that revision {} declares",
                 placed.revision
             )));
-        }
+        };
         match &active.execution {
             Ok(Execution::Isolate(runtime)) => Ok(ServingWrapper {
                 placed: placed.clone(),
+                evidence: declared.evidence.clone(),
                 runtime: Arc::clone(runtime),
                 function: {
                     let location =
@@ -676,6 +686,15 @@ impl CallWrapper for InstallCallWrapper {
                 Err(reason) => return Err(wrapped.stop_request(&fallback, reason).await),
             };
             let placed = &wrapper.placed;
+            // Each wrapper is handed what it declared and no other's.
+            request.evidence = match serving
+                .evidence
+                .for_call(&wrapper, &call.connection, &record)
+                .await
+            {
+                Ok(evidence) => evidence,
+                Err(reason) => return Err(wrapped.stop_request(placed, reason).await),
+            };
             let entered = Arc::new(AtomicU64::new(0));
             wrapped.deciding = Some((placed.clone(), Arc::clone(&entered)));
             let host = match wrapper_host(&record, &wrapper) {
