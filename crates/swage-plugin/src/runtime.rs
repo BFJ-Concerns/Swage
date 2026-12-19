@@ -393,6 +393,19 @@ impl PluginRuntime {
                             &invocation.context_json,
                         )
                         .await;
+                        // Take the entry's stop away before letting go of
+                        // its host: the host may own that stop and fire it
+                        // as it goes, and a stop fired while the entry still
+                        // held it would end a program whose handler had
+                        // already answered, and all the program kept.
+                        live.set_entry_cancellation(None);
+                        // A stop that reached the entry as it finished
+                        // terminated the program after its result was
+                        // taken; the next entry gets a fresh isolate
+                        // rather than one that ends as it starts.
+                        if live.termination().is_some() {
+                            program = None;
+                        }
                         let delivered = host_calls.finish();
                         if !delivered.is_empty() {
                             settle_secret_result(
@@ -404,16 +417,6 @@ impl PluginRuntime {
                             // Globals and closures can retain delivered material.
                             // End its lifetime with the invocation that received it.
                             program = None;
-                        }
-                        if let Some(live) = program.as_mut() {
-                            live.set_entry_cancellation(None);
-                            // A stop that reached the entry as it finished
-                            // terminated the program after its result was
-                            // taken; the next entry gets a fresh isolate
-                            // rather than one that ends as it starts.
-                            if live.termination().is_some() {
-                                program = None;
-                            }
                         }
                         if let Err(error) = &result {
                             if let PluginError::Terminated(termination) = error {
@@ -2247,6 +2250,64 @@ mod tests {
             .await
             .expect("serves on a fresh isolate");
         assert_eq!(served, 1, "the stopped handler's isolate is gone");
+    }
+
+    /// A host that owns its invocation's stop, as the gateway's hosts do,
+    /// and fires it as it is let go of. It lingers after firing, longer
+    /// than the isolate's watchdog takes to look, so a stop still held by
+    /// the entry is seen.
+    struct StopOwningHost(CancellationToken);
+
+    impl Drop for StopOwningHost {
+        fn drop(&mut self) {
+            self.0.cancel();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[async_trait]
+    impl PluginHost for StopOwningHost {
+        async fn call_tool(&self, _: &str, _: Value) -> Result<Value, HostCallFailure> {
+            unreachable!("the handler calls no tool")
+        }
+
+        fn log(&self, _: &str) {}
+
+        fn invocation_stop(&self) -> Option<CancellationToken> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_stops_its_invocation_as_it_goes_leaves_the_program_serving() {
+        let runtime = PluginRuntime::start(
+            manifest("\"tools\"", ""),
+            r#"
+            let served = 0;
+            swage.provide.tool("probe", () => {
+                served += 1;
+                return served;
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        for expected in 1..=3 {
+            let served = runtime
+                .invoke_tool(
+                    "probe",
+                    &json!({}),
+                    &context(),
+                    Arc::new(StopOwningHost(CancellationToken::new())),
+                )
+                .await
+                .expect("serves");
+            assert_eq!(
+                served, expected,
+                "the program that answered keeps what it kept"
+            );
+        }
+        assert_eq!(runtime.state(), PluginRuntimeState::Serving);
     }
 
     #[tokio::test]
