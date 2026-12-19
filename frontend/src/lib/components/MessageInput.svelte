@@ -50,6 +50,8 @@
     effortChoices?: Record<string, EffortChoices>;
     /** The effort chosen for the session in view; null leaves each turn to its model's default. */
     sessionEffort?: Effort | null;
+    /** Told the effort the gateway holds for a session each time a change or a read gives it. */
+    onEffortKept?: (sessionId: string, effort: Effort | null) => void;
     /** The gateway's session signal; the shared one unless a test supplies its own. */
     openChannel?: () => WorkSurfaceChannel;
   }
@@ -76,6 +78,7 @@
     onRefreshModels,
     effortChoices,
     sessionEffort = null,
+    onEffortKept,
     openChannel = openSharedWorkSurfaceChannel,
   }: Props = $props();
 
@@ -368,9 +371,10 @@
   // the session's own effort, and a choice is applied to the session at once.
   let selectedEffort = $state<"" | Effort>("");
   let effortSessionId = $state<string | null | undefined>(undefined);
-  // A change that may cost the provider's prompt cache waits here for the
-  // person to confirm it, with the model it was chosen for.
-  let pendingEffort = $state<{ value: "" | Effort; model: string } | null>(null);
+  // A change that may cost a provider's prompt cache waits here for the
+  // person to confirm it, with the model it was chosen for and the model
+  // whose cache it may cost.
+  let pendingEffort = $state<{ value: "" | Effort; model: string; cacheModel: string } | null>(null);
   let effortError = $state<string | null>(null);
 
   $effect(() => {
@@ -393,7 +397,9 @@
     Promise.resolve()
       .then(() => getConversationEffort(id))
       .then((effort) => {
-        if (read === effortReads && sessionId === id) selectedEffort = effort ?? "";
+        if (read !== effortReads) return;
+        onEffortKept?.(id, effort);
+        if (sessionId === id) selectedEffort = effort ?? "";
       })
       .catch(() => {
         // A failed read leaves the effort as it was shown.
@@ -407,6 +413,8 @@
       if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") rereadEffort(id);
     });
     channel.onReconnect(() => rereadEffort(id));
+    // The effort may have changed while nothing here was listening.
+    rereadEffort(id);
     return () => {
       effortReads++;
       channel.close();
@@ -469,9 +477,18 @@
       selectedEffort = value;
       return;
     }
-    // Where no catalogue says, the change may cost the cache as well.
-    if (!choices || choices.change_costs_cache) {
-      pendingEffort = { value, model: effortModel };
+    // The change is written to the session at once, while the session is
+    // still on its own model: a model chosen in the composer becomes the
+    // session's only when the message goes. So the session's model's cache
+    // is at stake too, and where no catalogue says, a change may cost it.
+    const costsCache = (model: string) => !effortChoices?.[model] || effortChoices[model].change_costs_cache;
+    const cacheModel = costsCache(effortModel)
+      ? effortModel
+      : modelFallback && modelFallback !== effortModel && costsCache(modelFallback)
+        ? modelFallback
+        : null;
+    if (cacheModel !== null) {
+      pendingEffort = { value, model: effortModel, cacheModel };
       return;
     }
     void applyEffort(value);
@@ -485,11 +502,26 @@
     void applyEffort(pending.value);
   }
 
+  // The effort change still on its way to the gateway. A message sent
+  // meanwhile waits for it, so that its turn asks for the effort chosen.
+  let effortWrite: { session: string; done: Promise<void> } | null = null;
+
   async function applyEffort(value: "" | Effort): Promise<void> {
     const target = sessionId;
     if (!target) return;
+    const write = { session: target, done: writeEffort(target, value) };
+    effortWrite = write;
+    await write.done;
+    if (effortWrite === write) effortWrite = null;
+  }
+
+  async function writeEffort(target: string, value: "" | Effort): Promise<void> {
     try {
       const kept = await setConversationEffort(target, value || null);
+      // A read started before the change landed would show the effort it
+      // replaced.
+      effortReads++;
+      onEffortKept?.(target, kept);
       if (sessionId === target) selectedEffort = kept ?? "";
     } catch (error) {
       if (sessionId === target) {
@@ -558,10 +590,19 @@
     if (reason) throw new Error(reason);
     const model = offeredOverride || null;
     const agent = selectedAgentId || null;
-    const effort = selectedEffort || null;
-    return (text: TurnPrompt, attachments?: MessageAttachment[]) => attachments?.length
+    const start = (effort: Effort | null) => (text: TurnPrompt, attachments?: MessageAttachment[]) => attachments?.length
       ? store?.startTurn(text, model, agent, effort, attachments)
       : store?.startTurn(text, model, agent, effort);
+    const write = effortWrite?.session === sessionId ? effortWrite : null;
+    if (!write) return start(selectedEffort || null);
+    // Sent to the session the change was made in once the change lands, at
+    // the effort it left, or not at all where another session has been
+    // opened meanwhile.
+    return (text: TurnPrompt, attachments?: MessageAttachment[]) => write.done.then(() => {
+      if (sessionId !== write.session) return null;
+      const started = start(selectedEffort || null)(text, attachments);
+      return started instanceof Promise ? started : write.session;
+    });
   }
 
   export function sendRequest(text: TurnPrompt, attachments?: MessageAttachment[]) {
@@ -734,7 +775,12 @@
     {#if pendingEffort !== null && pendingEffort.model === effortModel}
       <div class="feedback effort-confirmation">
         <p role="alert">
-          {#if choices}
+          {#if pendingEffort.cacheModel !== effortModel}
+            This conversation stays on {modelLabels[pendingEffort.cacheModel] ?? pendingEffort.cacheModel} until
+            your message goes, and changing to {effortName(pendingEffort.value)} now
+            {effortChoices?.[pendingEffort.cacheModel] ? "loses" : "may lose"} its prompt cache, so a reply on it
+            would pay for the whole conversation again.
+          {:else if choices}
             Changing to {effortName(pendingEffort.value)} loses this model's prompt cache, so the next reply
             pays for the whole conversation again.
           {:else}

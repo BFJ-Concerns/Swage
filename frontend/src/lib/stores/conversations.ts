@@ -14,6 +14,7 @@ import type {
 } from "../types";
 import type { MessageView as WireMessageView } from "../protocol/MessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "../protocol/QueuedMessageView";
+import type { Effort } from "../protocol/Effort";
 import * as api from "../api/conversations";
 import { isPersonsMessage } from "../message-authorship";
 import { textThenCalls, type MessagePart, type RunEntry } from "../message-parts";
@@ -56,7 +57,7 @@ export interface ConversationStore {
     topicId?: string | null,
     selectedModelId?: string | null,
     agentId?: string | null,
-    effort?: import("../protocol/Effort").Effort | null,
+    effort?: Effort | null,
     shouldInstall?: () => boolean,
   ): Promise<void>;
   deleteConversation(id: string): Promise<void>;
@@ -128,6 +129,8 @@ export interface ConversationStore {
   /** Drop messages the conversation no longer holds, by id. */
   discardOptimisticRequest?(clientId: string, conversationId: string): void;
   removeMessages?(messageIds: string[], conversationId: string): void;
+  /** Keep the effort the gateway holds for the conversation, as a change or a read gave it. */
+  noteConversationEffort?(conversationId: string, effort: Effort | null): void;
   /** Install a fetched snapshot only when its owner is still selected. */
   replaceActiveConversationIfCurrent?(conversation: ConversationDetail): void;
   /** Re-read the selected thread, allowing the caller to reject an obsolete read. */
@@ -792,6 +795,12 @@ export function createConversationStore(
       const messages = active.messages.filter((message) =>
         message.id !== undefined || message.client_id !== clientId || !isPersonsMessage(message));
       if (messages.length !== active.messages.length) activeConversationStore.set({ ...active, messages });
+    },
+
+    noteConversationEffort(conversationId, effort) {
+      const active = get(activeConversationStore);
+      if (active?.id !== conversationId || (active.effort ?? null) === effort) return;
+      activeConversationStore.set({ ...active, effort });
     },
 
     removeMessages(messageIds, conversationId) {

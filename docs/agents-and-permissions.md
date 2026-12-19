@@ -244,15 +244,20 @@ the provider's prompt cache, so the next request pays for the whole
 conversation again. Where the session's model says so, or nothing
 describes the model, the composer asks before changing the effort of a
 session under way, and changes it only once the person confirms; choosing
-another model drops a question still open. Whether a model says so is its
+another model drops a question still open. With another model chosen in
+the composer but not yet sent, the change still reaches the session at
+once, on the model it is on, so the composer asks where that model's cache
+would be lost. A message sent while a change is still on its way waits for
+it, and so runs at the effort chosen. Whether a model says so is its
 `effort_change_costs_cache` capability, set on the model's row in
 **Settings → Providers** (**Prompt cache after an effort change**) or under
 `[models.entries.<model>.capabilities]`. Where the row sets nothing, the
 answer is yes for a Claude model wherever it is served — on Anthropic, or
 relayed by OpenRouter (`anthropic/claude-…`), Bedrock
-(`anthropic.claude-…`) or another endpoint — since Anthropic's prompt
-cache keeps no message across a change to a request's thinking settings,
-and no for every other model.
+(`anthropic.claude-…`, or a regional profile such as
+`us.anthropic.claude-…`), Vertex AI or any other endpoint, whichever API
+it speaks — since Anthropic's prompt cache keeps no message across a
+change to a request's thinking settings, and no for every other model.
 
 When none of these supplies a value, no effort control is sent. A default
 effort is sent only where the model is served an effort control; one the

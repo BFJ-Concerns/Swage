@@ -247,8 +247,14 @@ Before a session exists the choice is a draft sent with
 `createConversation`, reset to the default when the composer's model does
 not serve it. With a session open the menu shows
 `ConversationDetail.effort`, applies each choice through the effort route,
-and re-reads it with `GET` on the session's `session_updated`, `lagged` and
-reconnect signals (`openChannel`, the shared work-surface channel). A model
+and re-reads it with `GET` when it opens a session and on the session's
+`session_updated`, `lagged` and reconnect signals (`openChannel`, the
+shared work-surface channel). Each effort a write or read gives is handed
+to `onEffortKept`, which `ConversationChannel` passes to the conversation
+store's `noteConversationEffort`, so the active `ConversationDetail` holds
+it when the composer mounts again. A message sent while a write is on its
+way waits for it (`prepareSendRequest`), and goes nowhere if another
+session has been opened meanwhile. A model
 chosen in the composer but not yet sent changes nothing: where it does not
 serve the kept effort the menu shows **Model's default**, which is what the
 gateway's fit leaves once the message goes.
@@ -256,15 +262,21 @@ gateway's fit leaves once the message goes.
 Where `EffortChoices.change_costs_cache` is set for that model, or there
 is no entry for it, and a session is open, a change waits on an inline
 confirmation (**Change effort** / **Keep …**) before the route is called.
+The write reaches the session at once, while the session is still on its
+own model, so with another model chosen in the composer the session's
+model (`modelFallback`) is checked too, and the question names it.
 The question belongs to the model it was asked for: choosing another model
 drops it, and a confirmation is re-checked against the model's choices.
 `change_costs_cache` is `ModelEndpointConfig::effort_change_costs_cache`:
 the row's `capabilities.effort_change_costs_cache`, else
 `Protocol::effort_change_costs_cache(model_id)` — `true` for `anthropic`,
-and for a Claude model id (`claude-…`, `vendor/claude-…`,
-`anthropic.claude-…`) on `openai`, `openrouter` or `plugin`, since
-Anthropic's prompt cache keeps no message across a change to thinking
-settings; `false` otherwise. Settings → Providers shows it as **Prompt
+and for a Claude model id on any other protocol (`names_a_claude_model`:
+`claude-…` after the last `/`, so `anthropic/claude-…`, Vertex's
+`publishers/anthropic/models/claude-…` and Bedrock ARNs count, with any
+prefix up to `anthropic.` dropped, so Bedrock's `anthropic.claude-…` and
+its regional profiles `us.anthropic.claude-…` count), since Anthropic's
+prompt cache keeps no message across a change to thinking settings;
+`false` otherwise. Settings → Providers shows it as **Prompt
 cache after an effort change** (Lost / Kept) on rows that have an effort
 control, with each row's default in
 `ProviderCapabilitiesResponse.effort_change_costs_cache[<key>]`.
