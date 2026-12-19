@@ -175,7 +175,7 @@ describe("MessageInput", () => {
     expect(store.startTurn).not.toHaveBeenCalled();
   });
 
-  it("replaces the rest of a name at the caret and keeps a word that follows a newly typed slash", async () => {
+  it("replaces the rest of a name the caret moved into and keeps a word a slash came to stand before", async () => {
     vi.mocked(listSkills).mockResolvedValue([{
       name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
     }]);
@@ -186,15 +186,46 @@ describe("MessageInput", () => {
       textarea().setSelectionRange(caret, caret);
       textarea().dispatchEvent(new InputEvent("input", { data: typed, bubbles: true }));
     });
-    edit("Use /note here.", "Use /no".length);
+    const moveCaret = (caret: number) => flushSync(() => {
+      textarea().setSelectionRange(caret, caret);
+      textarea().dispatchEvent(new Event("selectionchange"));
+    });
+    edit("Use /note here.", "Use /note here.".length);
+    moveCaret("Use /no".length);
     await vi.waitFor(() => expect(option()).not.toBeNull());
     flushSync(() => option()!.click());
     expect(textarea().value).toBe("Use /notes here.");
+    edit("Use for now", "Use ".length);
     edit("Use /for now", "Use /".length, "/");
     edit("Use /nofor now", "Use /no".length, "o");
     await vi.waitFor(() => expect(option()).not.toBeNull());
     flushSync(() => option()!.click());
     expect(textarea().value).toBe("Use /notes for now");
+    // A pasted slash carries no typed data.
+    edit("Paste here", "Paste ".length);
+    edit("Paste /here", "Paste /".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Paste /notes here");
+    // Deleting the space between a slash and the next word joins them.
+    edit("Join / now", "Join /".length);
+    edit("Join /now", "Join /".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Join /notes now");
+  });
+
+  it("offers names outside code and none inside a span or fence still open", async () => {
+    vi.mocked(listSkills).mockResolvedValue([{
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+    }]);
+    mountComponent();
+    for (const text of ["Try ``a ` b /no", "````\n```\n/no", "~~~\n/no"]) {
+      setTextareaValue(text);
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+    }
+    setTextareaValue("Try ``a ` b`` /no");
+    await vi.waitFor(() => expect(document.querySelector('[role="option"]')).not.toBeNull());
   });
 
   it.each(["delegation", "schedule"])("offers Stop for an opened processing %s turn and settles its cancellation", async (origin) => {

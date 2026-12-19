@@ -15,6 +15,7 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
   import SlashSuggestions from "./SlashSuggestions.svelte";
+  import { slashContext, type SlashContext } from "../slash-names";
   import AgentPicker from "./AgentPicker.svelte";
   import Icon from "./Icon.svelte";
   import { stirField } from "../motion/hatching-field";
@@ -463,42 +464,41 @@
   let dismissed = $state(false);
   let caret = $state<number | null>(null);
 
-  // Where a slash was typed directly before a word already in the draft.
+  // Where a slash came to stand directly before a word already in the
+  // draft: typed, pasted, or joined to it by deleting what lay between.
   // It holds while the caret stays in the name after that slash.
   let slashBeforeWord: number | null = null;
+  // The command the caret was in after the last change, to tell a word the
+  // change joined to a slash from the rest of a name being edited.
+  let lastContext: SlashContext | null = null;
 
   function trackCaret() {
     caret = textarea && textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : null;
+    lastContext = caret === null ? null : slashContext(textarea!.value, caret);
     if (slashBeforeWord === null) return;
     const name = caret === null ? "" : textarea!.value.slice(slashBeforeWord, caret);
     if (!/^\/[a-z0-9-]*$/.test(name)) slashBeforeWord = null;
   }
 
-  function trackInput(event: Event) {
+  function trackInput() {
     dismissed = false;
+    const previous = lastContext;
     trackCaret();
-    if ((event as InputEvent).data === "/" && caret !== null && /[a-z0-9-]/.test(textarea!.value[caret] ?? "")) {
-      slashBeforeWord = caret - 1;
+    const now = lastContext;
+    if (now?.following && !(previous?.start === now.start && previous.following === now.following)) {
+      slashBeforeWord = now.start;
     }
   }
 
   // Match the standalone slash names the gateway recognises. Keep both
   // halves of the draft when completing a word in the middle of a sentence.
-  const slash = $derived.by(() => {
-    if (dismissed || caret === null) return null;
-    const before = content.slice(0, caret);
-    const match = /(?:^|\s)[(\[]*\/([a-z0-9-]*)$/.exec(before);
-    if (!match || (before.match(/`/g)?.length ?? 0) % 2) return null;
-    const after = /^([a-z0-9-]*)(?=[.,!?:;)\]]*(?:\s|$))/.exec(content.slice(caret));
-    if (!after) return null;
-    return { query: match[1], start: caret - match[1].length - 1, end: caret, following: after[1] };
-  });
+  const slash = $derived(dismissed || caret === null ? null : slashContext(content, caret));
 
   function insertCommand(name: string) {
     if (!textarea || !slash) return;
     const { start, end, query, following } = slash;
     // Text after the caret is the rest of the name being completed, unless
-    // the slash was typed just before a word, which must stay intact.
+    // the slash came to stand just before a word, which must stay intact.
     const keepsWord = slashBeforeWord === start && name !== query + following;
     const finish = keepsWord ? end : end + following.length;
     const separator = finish === content.length || (following && finish === end) ? " " : "";
@@ -511,6 +511,7 @@
     textarea.focus();
     dismissed = true;
     slashBeforeWord = null;
+    lastContext = null;
   }
 
   function handleKeydown(event: KeyboardEvent) {
