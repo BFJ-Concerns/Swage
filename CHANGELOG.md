@@ -7,7 +7,7 @@ All notable changes to Swage are documented in this file.
 ### Fixed
 
 - A skill name inside code in a message — an inline code span, a fenced or
-  indented code block, in a quote, a list or a table too — stays text and loads no
+  indented code block, in a quote, a list or a table cell too — stays text and loads no
   skill, and the composer offers no skills there.
 - A message reaches the model exactly as typed, skill commands, indentation
   and surrounding whitespace included, from the composer, an edited message
