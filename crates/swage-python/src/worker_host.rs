@@ -201,7 +201,7 @@ impl PythonWorkerRuntime {
         if let Some(bridge) = &bridge {
             command.envs(bridge.endpoint.environment());
         }
-        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
         let mut child = ChildProcessManager::spawn(command).map_err(|error| {
             PythonWorkerError::SpawnFailed(format!("child spawn failed: {error}"))
         })?;
@@ -224,21 +224,24 @@ impl PythonWorkerRuntime {
         }
 
         let startup_result = async {
-            let stream = tokio::time::timeout(
-                Duration::from_secs(self.config.startup_timeout_secs),
-                listener.accept(),
-            )
-            .await
-            .map_err(|_| PythonWorkerError::StartupTimeout(self.config.startup_timeout_secs))?
-            .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))?
-            .0;
-
-            let mut transport = WorkerTransport::new(stream);
+            // Each worker has its own listener. The bootstrap connects
+            // the control socket first and stdout second, before user code.
+            let accept = async || {
+                tokio::time::timeout(
+                    Duration::from_secs(self.config.startup_timeout_secs),
+                    listener.accept(),
+                )
+                .await
+                .map_err(|_| PythonWorkerError::StartupTimeout(self.config.startup_timeout_secs))?
+                .map(|(stream, _)| stream)
+                .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))
+            };
+            let mut transport = WorkerTransport::new(accept().await?);
             match transport
                 .receive_timeout(Duration::from_secs(self.config.startup_timeout_secs))
                 .await?
             {
-                WorkerToHostMessage::Ready => Ok(transport),
+                WorkerToHostMessage::Ready => Ok((transport, accept().await?)),
                 WorkerToHostMessage::Error { message } => Err(PythonWorkerError::Protocol(message)),
                 other => Err(PythonWorkerError::Protocol(format!(
                     "expected ready message, got {other:?}"
@@ -248,7 +251,8 @@ impl PythonWorkerRuntime {
         .await;
 
         match startup_result {
-            Ok(transport) => Ok(ReadyWorker {
+            Ok((transport, stdout)) => Ok(ReadyWorker {
+                stdout: Some(stdout),
                 child,
                 transport,
                 sandboxed,
@@ -324,10 +328,13 @@ impl PythonWorkerRuntime {
             })
             .await?;
 
-        let mut pipe = worker.child.take_stdout().expect("worker stdout is piped");
+        let mut output_stream = worker
+            .stdout
+            .take()
+            .ok_or_else(|| PythonWorkerError::Protocol("worker output already consumed".into()))?;
         let mut stdout = Vec::new();
         // The status socket may never answer. Drain the unbuffered stdout
-        // pipe while waiting, including while a nested call is in progress.
+        // stream while waiting, including while a nested call is in progress.
         let run = async {
             let outcome = tokio::select! {
                 result = worker.transport.program_status(&request_id, tool_host, timeout) => result,
@@ -339,16 +346,16 @@ impl PythonWorkerRuntime {
             outcome
         };
         let (outcome, drained) = {
-            let read = pipe.read_to_end(&mut stdout);
+            let read = output_stream.read_to_end(&mut stdout);
             tokio::pin!(read, run);
             tokio::select! {
                 drained = &mut read => (run.await, drained),
                 outcome = &mut run => {
-                    // A descendant might still hold the pipe. Leave time
+                    // A descendant might still hold the stream. Leave time
                     // for the gateway to save output and answer Stop.
                     let drained = tokio::time::timeout(Duration::from_millis(50), read)
                         .await.unwrap_or_else(|_| Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut, "Python output pipe stayed open"
+                            std::io::ErrorKind::TimedOut, "Python output stream stayed open"
                         )));
                     (outcome, drained)
                 }
@@ -455,6 +462,7 @@ enum Placement {
 }
 
 pub struct ReadyWorker {
+    stdout: Option<UnixStream>,
     child: ChildProcessManager,
     transport: WorkerTransport,
     sandboxed: bool,

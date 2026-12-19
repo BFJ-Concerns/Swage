@@ -128,8 +128,6 @@ def _program_builtins(allowed_imports):
 def _execute_python(request_id, connection, reader, payload):
     module = _make_python_execute_module(connection, reader, request_id)
     previous_working_directory = os.getcwd()
-    # The host drains this pipe independently of the final status message.
-    sys.stdout.reconfigure(encoding="utf-8", write_through=True)
 
     globals_dict = {
         "__builtins__": _program_builtins({"swage": module}),
@@ -158,6 +156,13 @@ def main():
     connection.connect(socket_path)
     reader = connection.makefile("rb")
 
+    # Only the interpreter writes to the second connection. The launcher
+    # keeps its own stdout, so its diagnostics cannot enter the printout.
+    # Configure the original stream before dup2 changes its seekability.
+    sys.stdout.reconfigure(encoding="utf-8", write_through=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as output:
+        output.connect(socket_path)
+        os.dup2(output.fileno(), sys.stdout.fileno())
     _send(connection, {"type": "ready"})
 
     message = _recv(reader)
