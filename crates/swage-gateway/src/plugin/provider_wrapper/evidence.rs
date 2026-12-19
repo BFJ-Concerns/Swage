@@ -61,7 +61,9 @@ struct Source {
 
 struct Kept {
     read: Instant,
-    until: Instant,
+    /// When the answer's age is up; `None` where that is past what the
+    /// clock can count.
+    until: Option<Instant>,
     published: Published,
 }
 
@@ -217,20 +219,26 @@ impl KeptEvidence {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(source)
-            .filter(|kept| now < kept.until)
+            .filter(|kept| kept.until.is_none_or(|until| now < until))
             .map(|kept| (kept.published.clone(), kept.read))
     }
 
-    /// Hold `published`, read at `read`, for `source` for `keeps`, letting go of every
-    /// answer whose age is up.
+    /// Hold `published`, read at `read`, for `source` for `keeps`, letting
+    /// go of every answer whose age is up. An answer read later for the
+    /// same source, by a call whose record was written first, is kept in
+    /// its place. A `keeps` too long for the clock to count holds the
+    /// answer until the gateway stops.
     fn keep(&self, source: Source, published: &Published, read: Instant, keeps: Duration) {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        held.retain(|_, kept| read < kept.until);
+        held.retain(|_, kept| kept.until.is_none_or(|until| read < until));
+        if held.get(&source).is_some_and(|kept| kept.read > read) {
+            return;
+        }
         held.insert(
             source,
             Kept {
                 read,
-                until: read + keeps,
+                until: read.checked_add(keeps),
                 published: published.clone(),
             },
         );
@@ -256,5 +264,54 @@ fn source(
             || peer.address.clone(),
             |session| session.public_key_sha384.clone(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> Source {
+        Source {
+            plugin: "attested-calls".to_owned(),
+            revision: 1,
+            wrapper: "attested".to_owned(),
+            name: "report".to_owned(),
+            endpoint: "https://provider.example/v1/".to_owned(),
+            peer: "peer-key".to_owned(),
+        }
+    }
+
+    fn published(body: &'static str) -> Published {
+        Published {
+            status: reqwest::StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: bytes::Bytes::from_static(body.as_bytes()),
+        }
+    }
+
+    #[test]
+    fn an_answer_kept_longer_than_the_clock_counts_is_held_not_a_panic() {
+        let kept = KeptEvidence::default();
+        kept.keep(
+            source(),
+            &published("report"),
+            Instant::now(),
+            Duration::from_secs(u64::MAX),
+        );
+        let (answer, _) = kept.kept(&source()).expect("held");
+        assert_eq!(answer.body, "report");
+    }
+
+    #[test]
+    fn an_answer_read_earlier_does_not_replace_one_read_later() {
+        let kept = KeptEvidence::default();
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_millis(5);
+        let keeps = Duration::from_secs(60);
+        kept.keep(source(), &published("newer"), later, keeps);
+        kept.keep(source(), &published("older"), earlier, keeps);
+        let (answer, read) = kept.kept(&source()).expect("held");
+        assert_eq!((answer.body.as_ref(), read), (b"newer".as_ref(), later));
     }
 }
