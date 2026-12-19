@@ -1718,3 +1718,87 @@ async fn a_reply_tool_without_a_listed_action_offers_only_the_stored_once_answer
         assert_eq!(approval.state, swage_storage::ApprovalState::Approved);
     }
 }
+
+/// A control's calls read the folders of the session's active skills, as a
+/// turn of the session reads them, without asking about the location.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_reads_the_folders_of_the_sessions_active_skills() {
+    use swage_storage::TopicStore;
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval.clear();
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-skill-files",
+            manifest: r#"
+                name = "reply-skill-files"
+                version = "1.0.0"
+                description = "Read a file for a reply."
+                script = "plugin.js"
+                grants = ["tools"]
+
+                [[provides.reply_controls]]
+                name = "read_file"
+                label = "Read a file"
+                text_label = "Path"
+            "#,
+            script: r#"
+                swage.provide.replyControl("read_file", async ({ text }) => {
+                  const result = await swage.callTool("file_read", { path: text });
+                  return { message: JSON.stringify(result) };
+                });
+            "#,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    )
+    .await;
+    let skill = fixture.state.config_root.join("skills/house-style");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\ndescription: Write in the house style\n---\n\nRead reference.md.",
+    )
+    .unwrap();
+    let reference = skill.join("reference.md");
+    std::fs::write(&reference, "Prefer short sentences.").unwrap();
+    let scope = fixture.storage.general_scope().await.unwrap().location();
+    let available = crate::skill::discover_available_for_scope(
+        &fixture.state.config_root,
+        &scope,
+        Some(swage_storage::fixtures::FIXTURE_AGENT_ID),
+    );
+    crate::skill::SkillManager::activate(
+        fixture.session_id,
+        "house-style",
+        &available,
+        fixture.storage.as_ref(),
+        &swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o"),
+    )
+    .await
+    .expect("the skill activates");
+
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        invoke(
+            &fixture.state,
+            call_for(
+                &fixture,
+                fixture.reply_id,
+                "read_file",
+                1,
+                Some(reference.to_str().unwrap()),
+            ),
+        ),
+    )
+    .await
+    .expect("the read asks nothing")
+    .expect("the control runs");
+    assert!(
+        read.message.contains("Prefer short sentences."),
+        "{}",
+        read.message
+    );
+}

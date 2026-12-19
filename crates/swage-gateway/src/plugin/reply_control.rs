@@ -791,6 +791,30 @@ impl ReplyControlHost {
         )
         .await
         .map_err(|error| error.to_string())?;
+        // The session's active skills, as a turn of the session would
+        // load them, so a control's calls read their folders as the
+        // session's own calls do.
+        match crate::turn::load_active_skills_for_agent(
+            state,
+            self.session.id,
+            &topic.location(),
+            &agent_config.agent_id,
+            Some(crate::turn::resolve_swage_root(state)),
+            &config.declared_skills,
+            &[],
+        )
+        .await
+        {
+            Ok(skills) => build.set_active_skills(state, &skills),
+            Err(error) => {
+                crate::turn::shutdown_sandbox_guard(
+                    &build.sandbox_guard,
+                    "failed to shut down a reply control's sandbox",
+                )
+                .await;
+                return Err(error);
+            }
+        }
         if let Err(error) = crate::turn::record_build_audit(
             state,
             &build.isolation,
