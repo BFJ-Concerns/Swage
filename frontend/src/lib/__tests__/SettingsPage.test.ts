@@ -2453,6 +2453,39 @@ describe("SettingsPage", () => {
     expect(fieldError(metadata)).toBeNull();
   });
 
+  it("keeps a locally refused address across navigation until it is corrected", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
+    const active = writable(true);
+    const route = fromStore(active);
+    let retained = false;
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: {
+        tab: "providers",
+        get active() { return route.current; },
+        get retainDraft() { return retained; },
+        set retainDraft(value: boolean) { retained = value; },
+      },
+    });
+    await flushUi();
+    const address = () => document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!;
+    const original = address().value;
+    type(address(), "not-a-url");
+    flushSync(() => active.set(false));
+    expect(retained).toBe(true);
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    flushSync(() => active.set(true));
+    await flushUi();
+    expect(address().value).toBe("not-a-url");
+    expect(fieldError(address())?.textContent).toContain("must start with http");
+    type(address(), original);
+    flushSync(() => active.set(false));
+    expect(retained).toBe(false);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
   it("counts a refused provider base URL as not saved", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });

@@ -97,7 +97,7 @@
   const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
-    if (!editsPending && !isPersisting) return;
+    if (!editsPending && !isPersisting && !refusedEditsShown) return;
     event.preventDefault();
     event.returnValue = "";
   }
@@ -485,7 +485,7 @@
       // Navigation hides the form. Keep its draft through the last write
       // or until the person can recover a failed save.
       if (canAutosave) void untrack(persist);
-      else if (!saveFailed) retainDraft = false;
+      else retainDraft = saveFailed || refusedEditsShown;
       return;
     }
     if (!canAutosave) return;
@@ -518,7 +518,7 @@
 {/snippet}
 
 {#if !active}
-  <div class="detached">{@render errorNotice()}</div>
+  {#if failedSave}<div class="detached">{@render errorNotice()}</div>{/if}
 {:else}
 <div class="settings-pane" aria-label="Settings">
   {#if editsGatewaySettings && settings}
