@@ -185,6 +185,30 @@ pub struct Response {
 }
 
 impl Route {
+    /// The JSON Schema of this route's request body, complete in itself:
+    /// a reference to the named schema, with it and every definition it
+    /// refers to under `$defs`. `None` for a route that takes no body.
+    pub fn request_schema(&self) -> Option<serde_json::Value> {
+        static SURFACE: std::sync::LazyLock<serde_json::Value> =
+            std::sync::LazyLock::new(|| schemars::schema_for!(super::ClientSurface).to_value());
+        let name = self.request.as_deref()?;
+        let surface = SURFACE.get("$defs")?.as_object()?;
+        let mut definitions = serde_json::Map::new();
+        let mut pending = vec![name.to_owned()];
+        while let Some(next) = pending.pop() {
+            if definitions.contains_key(&next) {
+                continue;
+            }
+            let schema = surface.get(&next)?;
+            referenced_definitions(schema, &mut pending);
+            definitions.insert(next, schema.clone());
+        }
+        Some(serde_json::json!({
+            "$ref": format!("{DEFINITION_PREFIX}{name}"),
+            "$defs": definitions,
+        }))
+    }
+
     /// Render this template with deterministic values suitable for a router probe.
     pub fn probe_path(&self) -> String {
         self.path_parameters
@@ -195,6 +219,31 @@ impl Route {
                     parameter.kind.probe_value(),
                 )
             })
+    }
+}
+
+/// How a schema in the surface's document refers to one of its definitions.
+const DEFINITION_PREFIX: &str = "#/$defs/";
+
+/// Add the name of every definition `schema` refers to.
+fn referenced_definitions(schema: &serde_json::Value, names: &mut Vec<String>) {
+    match schema {
+        serde_json::Value::Object(fields) => {
+            for (key, value) in fields {
+                match value.as_str().filter(|_| key == "$ref") {
+                    Some(reference) => {
+                        names.extend(reference.strip_prefix(DEFINITION_PREFIX).map(str::to_owned));
+                    }
+                    None => referenced_definitions(value, names),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                referenced_definitions(item, names);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2046,6 +2095,26 @@ pub fn routes() -> Vec<Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_schema_carries_every_definition_it_refers_to() {
+        for route in routes() {
+            let Some(schema) = route.request_schema() else {
+                assert_eq!(route.request, None, "{} has no schema", route.operation_id);
+                continue;
+            };
+            let mut referenced = Vec::new();
+            referenced_definitions(&schema, &mut referenced);
+            assert!(!referenced.is_empty(), "{}", route.operation_id);
+            for name in referenced {
+                assert!(
+                    schema["$defs"].get(&name).is_some(),
+                    "{} refers to {name} without carrying it",
+                    route.operation_id
+                );
+            }
+        }
+    }
 
     #[test]
     fn operation_ids_are_unique_and_path_parameters_match_the_template() {
