@@ -364,11 +364,17 @@ ALLOWED_PUBLIC_KEYS = re.compile(r"ML-DSA|SLH-DSA|ML-KEM|MLDSA|SLHDSA|MLKEM|P-38
 
 def key_algorithm(path, label):
     """What `openssl` names the public-key algorithm of a PEM file."""
-    command = (
-        ["openssl", "x509", "-noout", "-text", "-in", str(path)]
-        if "CERTIFICATE" in label
-        else ["openssl", "pkey", "-noout", "-text", "-in", str(path)]
-    )
+    if label == "CERTIFICATE REQUEST":
+        command = ["openssl", "req", "-noout", "-text", "-in", str(path)]
+    elif "CERTIFICATE" in label:
+        command = ["openssl", "x509", "-noout", "-text", "-in", str(path)]
+    elif label == "RSA PUBLIC KEY":
+        command = ["openssl", "rsa", "-RSAPublicKey_in", "-noout", "-text", "-in", str(path)]
+    elif "PUBLIC KEY" in label:
+        command = ["openssl", "pkey", "-pubin", "-noout", "-text_pub", "-in", str(path)]
+    else:
+        # Only the public half is shown, so no private material is read out.
+        command = ["openssl", "pkey", "-noout", "-text_pub", "-in", str(path)]
     try:
         shown = subprocess.run(command, capture_output=True, text=True, check=False)
     except FileNotFoundError:
