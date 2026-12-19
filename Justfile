@@ -70,6 +70,11 @@ ci: verify
 sweep: fetch-v8
     cargo run -p xtask -- sweep
 
+# Move the changelog entries under changelog.d/ into CHANGELOG.md's
+# Unreleased section; a release runs this before naming that section.
+gather-changelog:
+    cargo run -q -p xtask -- gather-changelog
+
 # Record the store schema shipped by a release before bumping its version.
 record-release-schema version:
     python3 scripts/record-release-schema.py {{ quote(version) }}

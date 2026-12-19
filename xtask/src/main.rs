@@ -1,3 +1,4 @@
+mod changelog;
 mod estate_leakage;
 mod tracker_tags;
 
@@ -12,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use changelog::{check_changelog_entries, gather_changelog};
 use estate_leakage::{check_configured_estate_leakage, check_estate_leakage};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -94,6 +96,8 @@ fn run() -> Result<()> {
         Some("check") => check(),
         Some("check-gate") => check_gate(),
         Some("check-tracker-tags") => check_tracker_tags(),
+        Some("check-changelog-entries") => check_changelog_entries(),
+        Some("gather-changelog") => gather_changelog(),
         Some("check-estate-leakage") => check_estate_leakage(),
         Some("check-design-tokens") => check_frontend_design_tokens(),
         Some("clippy") => clippy(),
@@ -453,6 +457,7 @@ fn clippy() -> Result<()> {
 fn check_gate() -> Result<()> {
     check_tracked_local_state()?;
     check_tracker_tags()?;
+    check_changelog_entries()?;
     check_documentation_indexes()?;
     fmt_check()?;
     check_frontend_types()?;
@@ -1612,7 +1617,7 @@ fn option_value(arg: &str) -> &str {
 
 fn print_help() {
     println!(
-        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
+        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-changelog-entries\n  gather-changelog (moves changelog.d/ entries into CHANGELOG.md)\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
     );
 }
 
@@ -1633,6 +1638,7 @@ mod tests {
         match call {
             "check_tracked_local_state" => "Tracked-local-state check",
             "check_tracker_tags" => "Tracker-tag check",
+            "check_changelog_entries" => "Changelog-entry check",
             "check_documentation_indexes" => "Documentation-index check",
             "fmt_check" => "Format check",
             "check_frontend_types" => "Frontend type check",
