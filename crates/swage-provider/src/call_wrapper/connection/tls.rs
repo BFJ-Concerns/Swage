@@ -39,8 +39,9 @@ const CHANNEL_BINDING_LENGTH: usize = 32;
 /// The configuration each [`PeerTrust`] was first asked for with, kept so
 /// that the machine's certificate store is loaded once and not for every
 /// call.
-static CONFIGS: LazyLock<Mutex<Vec<(PeerTrust, Arc<ClientConfig>)>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+type KeptConfigs = Mutex<Vec<(PeerTrust, Arc<ClientConfig>)>>;
+
+static CONFIGS: LazyLock<KeptConfigs> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// The client configuration a peer verified as `trust` says is reached
 /// with, or why this machine cannot verify one.

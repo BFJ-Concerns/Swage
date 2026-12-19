@@ -2136,7 +2136,7 @@ mod tests {
         let wrapper = std::sync::Arc::new(Refusing::default());
         let endpoint = crate::test_support::Unanswering::start();
         let provider = GoogleProvider::from_config(
-            ProviderConfig::new("test-key", "gemini-pro", &endpoint.base_url())
+            ProviderConfig::new("test-key", "gemini-pro", endpoint.base_url())
                 .with_call_wrapper(Some(wrapper.clone())),
         );
         let request = CompletionRequest {
@@ -2163,15 +2163,16 @@ mod tests {
                 if message.contains("No evidence for this endpoint.")),
             "{chunks:?}"
         );
-        let handed = wrapper.0.lock().unwrap();
-        assert_eq!(handed.len(), 2);
-        for call in handed.iter() {
-            assert!(!call.headers.contains_key("x-goog-api-key"), "{call:?}");
-            assert!(!String::from_utf8_lossy(&call.body).contains("test-key"));
+        {
+            let handed = wrapper.0.lock().unwrap();
+            assert_eq!(handed.len(), 2);
+            for call in handed.iter() {
+                assert!(!call.headers.contains_key("x-goog-api-key"), "{call:?}");
+                assert!(!String::from_utf8_lossy(&call.body).contains("test-key"));
+            }
         }
         // The wrapper keeps every call it was handed, and with each the
         // connection its request would have left on.
-        drop(handed);
         drop(provider);
         drop(wrapper);
         assert_eq!(
