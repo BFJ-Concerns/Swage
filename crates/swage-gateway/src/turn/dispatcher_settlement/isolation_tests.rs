@@ -732,16 +732,15 @@ async fn shutdown_during_unsandboxed_approval_reports_gateway_shutdown() {
         )
         .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let approval_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            if matches!(
-                events.recv().await.expect("session event"),
-                ServerEvent::ApprovalRequired {
-                    subject: QuestionSubject::Unsandboxed,
-                    ..
-                }
-            ) {
-                break;
+            if let ServerEvent::ApprovalRequired {
+                subject: QuestionSubject::Unsandboxed,
+                approval_id,
+                ..
+            } = events.recv().await.expect("session event")
+            {
+                break approval_id;
             }
         }
     })
@@ -749,6 +748,18 @@ async fn shutdown_during_unsandboxed_approval_reports_gateway_shutdown() {
     .expect("the sandbox question reached the client");
     crate::shutdown::shutdown_active_turns(&state).await;
     turn.await.unwrap().unwrap();
+
+    let question = state
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(question.state, swage_storage::ApprovalState::Expired);
+    assert_eq!(
+        question.decision_reason.as_deref(),
+        Some(crate::shutdown::TURN_SHUTDOWN_REASON)
+    );
 
     let mut ending = None;
     while let Ok(event) = events.try_recv() {
