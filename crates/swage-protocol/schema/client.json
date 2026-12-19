@@ -2428,6 +2428,13 @@
           ],
           "description": "The model's reasoning control: its levels and whether it can be\nswitched off."
         },
+        "effort_change_costs_cache": {
+          "description": "Whether a request at another effort than the one before it loses\nthe provider's prompt cache\n([`ModelCapabilitiesConfig::effort_change_costs_cache`]).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "effort_parameters": {
           "anyOf": [
             {
@@ -3853,6 +3860,13 @@
             }
           ],
           "description": "The model's reasoning control: its levels and whether it can be\nswitched off."
+        },
+        "effort_change_costs_cache": {
+          "description": "Whether a request at another effort than the one before it loses\nthe provider's prompt cache\n([`ModelCapabilitiesConfig::effort_change_costs_cache`]).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "effort_parameters": {
           "anyOf": [

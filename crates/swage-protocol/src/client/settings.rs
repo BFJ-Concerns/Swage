@@ -411,6 +411,12 @@ pub struct ListedCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub answers_chat: Option<bool>,
+    /// Whether a request at another effort than the one before it loses
+    /// the provider's prompt cache
+    /// ([`ModelCapabilitiesConfig::effort_change_costs_cache`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort_change_costs_cache: Option<bool>,
 }
 
 impl ListedCapabilities {
@@ -432,6 +438,7 @@ impl ListedCapabilities {
             reasoning_replay,
             reasons,
             answers_chat,
+            effort_change_costs_cache,
         } = other;
         self.name = self.name.take().or(name);
         self.context_window = self.context_window.or(context_window);
@@ -444,6 +451,8 @@ impl ListedCapabilities {
         self.reasoning_replay = self.reasoning_replay.or(reasoning_replay);
         self.reasons = self.reasons.or(reasons);
         self.answers_chat = self.answers_chat.or(answers_chat);
+        self.effort_change_costs_cache =
+            self.effort_change_costs_cache.or(effort_change_costs_cache);
     }
 
     /// The listing as Swage can honour it: an effort control or request

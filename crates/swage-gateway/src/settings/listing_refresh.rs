@@ -364,6 +364,142 @@ mod tests {
         (state, home)
     }
 
+    /// A plugin says what a listed model can do by standing a provider
+    /// wrapper around the listing read: it rewrites the endpoint's own
+    /// account of each model into Swage's words under `swage`, and the
+    /// row takes what that says as its listing's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugins_wrapper_says_what_a_listed_model_can_do() {
+        const MANIFEST: &str = r#"
+            name = "listing-notes"
+            version = "1"
+            description = "Reads an endpoint's own notes on its models."
+            script = "plugin.js"
+            [[provides.provider_wrappers]]
+            name = "notes"
+        "#;
+        const SCRIPT: &str = r#"
+            // The endpoint's listing is ASCII sent in one piece, so every
+            // part arrives as `text`; a wrapper for an endpoint whose
+            // listing may split a character keeps `base64` parts as bytes.
+            const listings = Object.create(null);
+            swage.provide.providerWrapper("notes", {
+                request(call) {
+                    if (call.method === "GET") listings[call.call_id] = "";
+                    return { action: "continue" };
+                },
+                reply({ call_id, part }) {
+                    if (!(call_id in listings)) return { action: "continue" };
+                    if (part.kind === "body") {
+                        listings[call_id] += part.bytes.text;
+                        return { action: "rewrite", bytes: { text: "" } };
+                    }
+                    if (part.kind !== "end") {
+                        if (part.kind === "unfinished") delete listings[call_id];
+                        return { action: "continue" };
+                    }
+                    const listing = JSON.parse(listings[call_id]);
+                    delete listings[call_id];
+                    for (const entry of listing.data) {
+                        const notes = entry.notes ?? {};
+                        entry.swage = {
+                            context_window: notes.window,
+                            effort: { control: "levels", levels: notes.levels, can_disable: true },
+                            effort_parameters: {
+                                level: { key: notes.level_field, placement: "chat_template_kwargs" },
+                            },
+                            reasoning_replay: "tool_rounds",
+                            effort_change_costs_cache: notes.cache_lost,
+                        };
+                    }
+                    return { action: "rewrite", bytes: { text: JSON.stringify(listing) } };
+                },
+            });
+        "#;
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [{
+            "id": "vision",
+            "notes": {
+                "window": 32768, "levels": ["low", "high"],
+                "level_field": "reasoning_strength", "cache_lost": true
+            }
+        }]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let mut state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            storage as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(package.path().join("plugin.toml"), MANIFEST).unwrap();
+        std::fs::write(package.path().join("plugin.js"), SCRIPT).unwrap();
+        let reserved = crate::plugin::built_in_tool_names(&state);
+        state
+            .plugins
+            .install(package.path(), &reserved, None)
+            .await
+            .unwrap();
+        state.place_provider_wrappers(
+            crate::plugin::provider_wrapper::InstallCallWrapper::for_placement(
+                swage_config::ProviderCallPlacement {
+                    wrappers: vec![swage_config::PlacedWrapper {
+                        plugin: "listing-notes".into(),
+                        wrapper: "notes".into(),
+                        revision: 1,
+                    }],
+                },
+            )
+            .expect("a placement"),
+        );
+        let document = serde_json::from_value(json!({
+            "default_provider": "local",
+            "providers": {"local": {"protocol": "openai", "base_url": base_url}},
+            "default_model": "local:vision",
+            "models": {
+                "local:vision": {"provider_id": "local", "model_id": "vision", "aliases": []}
+            },
+            "generation_presets": {},
+        }))
+        .unwrap();
+        crate::settings::save_settings(&state, document)
+            .await
+            .unwrap();
+        crate::settings::discover_models(&state, "local".into(), None, None)
+            .await
+            .unwrap();
+
+        let config = state.active_config();
+        let row = &config.models.entries["local:vision"];
+        assert_eq!(row.listed.context_window, Some(32768));
+        assert_eq!(
+            row.listed.effort_parameters,
+            Some(swage_config::EffortParameters {
+                level: Some(swage_protocol::client::settings::RequestParameter {
+                    key: "reasoning_strength".into(),
+                    placement:
+                        swage_protocol::client::settings::ParameterPlacement::ChatTemplateKwargs,
+                }),
+                switch: None,
+                off_level: None,
+            })
+        );
+        assert_eq!(
+            row.listed.reasoning_replay,
+            Some(swage_config::ReasoningReplay::ToolRounds)
+        );
+        let protocol = swage_config::Protocol::OpenAi;
+        let cache = row.effort_change_costs_cache(&protocol);
+        assert!(cache.answer);
+        assert_eq!(cache.source, swage_config::CapabilitySource::Listing);
+        assert!(row.effort_choices(&protocol).change_costs_cache);
+        server.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_listing_write_does_not_supersede_an_older_read() {
         let (state, home) = configured("http://127.0.0.1:65535/v1").await;
@@ -838,10 +974,10 @@ mod tests {
         let listing = Arc::new(Mutex::new(Some(json!({"data": [
             {
                 "id": "vision",
-                "meta": {"llamaswap": {
-                    "input": ["text", "image"], "context": 65536, "tools": false,
-                    "reasoning_toggle": "enable_thinking"
-                }}
+                "architecture": {"input_modalities": ["text", "image"]},
+                "context_length": 65536,
+                "supported_parameters": ["reasoning"],
+                "swage": {"supports_tools": false, "effort_change_costs_cache": true}
             },
             {"id": "coder"}
         ]}))));
@@ -871,6 +1007,9 @@ mod tests {
             row.supports_tools(&protocol).source,
             swage_config::CapabilitySource::Listing
         );
+        let cache = row.effort_change_costs_cache(&protocol);
+        assert!(cache.answer);
+        assert_eq!(cache.source, swage_config::CapabilitySource::Listing);
         // A model nobody added is offered under its provider's name.
         let coder = &config.models.entries["local/coder"];
         assert!(coder.from_listing && coder.offered);
@@ -1451,7 +1590,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_draft_for_another_endpoint_is_not_followed() {
         let listing = Arc::new(Mutex::new(Some(json!({"data": [{
-            "id": "vision", "meta": {"llamaswap": {"tools": false}}
+            "id": "vision", "supported_parameters": []
         }]}))));
         let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
         let (state, _home) = configured("http://127.0.0.1:9/v1").await;

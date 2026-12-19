@@ -8,6 +8,12 @@
 //! and a value one reader sets is not replaced by a later one. Adding a
 //! format is adding a reader to [`READERS`].
 //!
+//! A listing entry may also say what a model can do in Swage's own words,
+//! under `swage` ([`read_swage_block`]). That is the place for whatever the
+//! formats below have no field for, and the way a plugin says it: a
+//! provider wrapper rewrites the listing on its way in, from whatever its
+//! endpoint gives, before any reader sees it.
+//!
 //! What a reader cannot honour as written — an effort level Swage has no
 //! name for, a request field that would overwrite one the adapter writes
 //! for itself — is left unset rather than guessed at
@@ -15,15 +21,14 @@
 
 use serde_json::Value;
 use swage_protocol::client::settings::{
-    DiscoveredModel, Effort, EffortCapability, EffortParameters, ListedCapabilities,
-    ParameterPlacement, ReasoningReplay, RequestParameter,
+    DiscoveredModel, Effort, EffortCapability, ListedCapabilities,
 };
 
 type Reader = fn(&Value) -> ListedCapabilities;
 
 /// Every format a listing entry is read in, the more specific first.
 const READERS: &[Reader] = &[
-    read_llama_swap_meta,
+    read_swage_block,
     read_openrouter,
     read_reasoning_without_levels,
     read_openai_compatible,
@@ -64,6 +69,29 @@ fn read_entry(entry: &Value) -> Option<DiscoveredModel> {
     })
 }
 
+/// Swage's own account of a model under the entry's `swage` key, in the
+/// fields and shapes of [`ListedCapabilities`], which are those a plugin
+/// adapter's `models` answers with. It is read first, since it is written
+/// for Swage, and it alone can carry where a request puts the effort level
+/// and switch (`effort_parameters`), how far earlier reasoning is sent back
+/// (`reasoning_replay`) and whether a change of effort costs the provider's
+/// cache (`effort_change_costs_cache`). Each field is read on its own: one
+/// that is not in Swage's shape for it is left unset, and the rest of the
+/// block still counts.
+fn read_swage_block(entry: &Value) -> ListedCapabilities {
+    let Some(block) = entry.get("swage").and_then(Value::as_object) else {
+        return ListedCapabilities::default();
+    };
+    let mut listed = ListedCapabilities::default();
+    for (key, value) in block {
+        let field = serde_json::Map::from_iter([(key.clone(), value.clone())]);
+        if let Ok(fields) = serde_json::from_value::<ListedCapabilities>(Value::Object(field)) {
+            listed.fill_from(fields);
+        }
+    }
+    listed
+}
+
 /// The fields every OpenAI-compatible server may give: a display `name`
 /// and a context size under `context_length` (OpenRouter, LiteLLM),
 /// `context_window` or `max_model_len` (vLLM).
@@ -82,7 +110,7 @@ fn read_openai_compatible(entry: &Value) -> ListedCapabilities {
 
 /// Whether a model of the kind a listing names answers chat: no for the
 /// kinds a conversation cannot run on, yes for a chat or language model,
-/// and unsaid for a word that names no kind (llama-swap's `model`).
+/// and unsaid for a word that names no kind (`model`).
 fn kind_answers_chat(kind: &str) -> Option<bool> {
     match kind.trim().to_ascii_lowercase().as_str() {
         "embed" | "embedding" | "embeddings" | "rerank" | "reranker" | "reranking"
@@ -195,8 +223,8 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
         supports_tools: parameters.map(|parameters| parameters.iter().any(|p| p == "tools")),
         // Reasoning can be switched off unless the listing says it is
         // mandatory.
-        effort: (!efforts.levels.is_empty()).then(|| EffortCapability::Levels {
-            levels: efforts.levels,
+        effort: (!efforts.is_empty()).then(|| EffortCapability::Levels {
+            levels: efforts,
             can_disable: reasoning
                 .and_then(|reasoning| reasoning.get("mandatory"))
                 .and_then(Value::as_bool)
@@ -207,105 +235,19 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
     }
 }
 
-/// llama-swap's `meta.llamaswap` block, which carries the metadata a
-/// model's configuration gives it: `name`, `input` modalities, `context`
-/// and `output` sizes, `tools`, and its reasoning — `reasoning` (whether it
-/// reasons at all), `reasoning_levels` (a list, or one comma-separated
-/// string), `reasoning_default`, `reasoning_key` (the chat-template field
-/// its level goes in), `reasoning_toggle` (the chat-template field that
-/// switches reasoning on or off) and `reasoning_replay`.
-fn read_llama_swap_meta(entry: &Value) -> ListedCapabilities {
-    let Some(meta) = entry.pointer("/meta/llamaswap") else {
-        return ListedCapabilities::default();
-    };
-    let template_field = |key: &str| {
-        string(meta.get(key)).map(|key| RequestParameter {
-            key,
-            placement: ParameterPlacement::ChatTemplateKwargs,
-        })
-    };
-    let reasons = meta.get("reasoning").and_then(Value::as_bool);
-    let named = levels(meta.get("reasoning_levels"));
-    let switch = template_field("reasoning_toggle");
-    let (effort, effort_parameters) = if reasons == Some(false) {
-        (Some(EffortCapability::None), None)
-    } else {
-        let effort = if !named.levels.is_empty() {
-            Some(EffortCapability::Levels {
-                levels: named.levels,
-                can_disable: named.off.is_some() || switch.is_some(),
-            })
-        } else if switch.is_some() {
-            Some(EffortCapability::Switch)
-        } else {
-            None
-        };
-        let level = template_field("reasoning_key");
-        // With no switch, `off` goes in the level's field as the listing
-        // spells it.
-        let off_level = named.off.filter(|_| level.is_some() && switch.is_none());
-        let parameters = (level.is_some() || switch.is_some()).then_some(EffortParameters {
-            level,
-            switch,
-            off_level,
-        });
-        (effort, parameters)
-    };
-    let input = modality_names(meta.get("input"));
-    ListedCapabilities {
-        name: string(meta.get("name")),
-        context_window: tokens(meta.get("context")),
-        output_limit: tokens(meta.get("output")),
-        // A model that takes no text in, a speech recogniser for instance,
-        // answers no chat; a `type` the owner gives it can say so too.
-        answers_chat: modalities_answer_chat(input.clone())
-            .filter(|answers| !answers)
-            .or_else(|| string(meta.get("type")).and_then(|kind| kind_answers_chat(&kind))),
-        reasons,
-        reads_images: input.map(|modalities| modalities.iter().any(|m| m == "image")),
-        supports_tools: meta.get("tools").and_then(Value::as_bool),
-        effort,
-        default_effort: level(meta.get("reasoning_default")),
-        effort_parameters,
-        reasoning_replay: string(meta.get("reasoning_replay"))
-            .and_then(|replay| reasoning_replay(&replay)),
-    }
-}
-
-/// A replay setting in the words listings use for it.
-fn reasoning_replay(word: &str) -> Option<ReasoningReplay> {
-    match word.trim().to_ascii_lowercase().as_str() {
-        "always" | "every_request" | "all" => Some(ReasoningReplay::EveryRequest),
-        "tool_rounds" | "turn" | "within_turn" => Some(ReasoningReplay::ToolRounds),
-        "never" | "off" | "none" => Some(ReasoningReplay::Off),
-        _ => None,
-    }
-}
-
-/// The levels a listing names, in Swage's words, and the level that
-/// switches reasoning off, as the listing spells it. A name Swage has no
-/// level for is left out.
-#[derive(Default)]
-struct NamedLevels {
-    levels: Vec<Effort>,
-    off: Option<String>,
-}
-
-fn levels(value: Option<&Value>) -> NamedLevels {
-    let names: Vec<String> = match value {
-        Some(Value::String(list)) => list.split(',').map(str::to_owned).collect(),
-        Some(value) => strings(Some(value)).unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let mut named = NamedLevels::default();
-    for name in names {
+/// The levels a listing's list names, in Swage's words. A name Swage has
+/// no level for is left out, and so is `off`, which a listing says through
+/// whether reasoning is mandatory.
+fn levels(value: Option<&Value>) -> Vec<Effort> {
+    let mut levels = Vec::new();
+    for name in strings(value).unwrap_or_default() {
         match effort(&name) {
-            Some(Effort::Off) => named.off = Some(name.trim().to_owned()),
-            Some(level) if !named.levels.contains(&level) => named.levels.push(level),
-            _ => {}
+            Some(Effort::Off) | None => {}
+            Some(level) if !levels.contains(&level) => levels.push(level),
+            Some(_) => {}
         }
     }
-    named
+    levels
 }
 
 fn level(value: Option<&Value>) -> Option<Effort> {
@@ -368,6 +310,9 @@ fn tokens(value: Option<&Value>) -> Option<u32> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use swage_protocol::client::settings::{
+        EffortParameters, ParameterPlacement, ReasoningReplay, RequestParameter,
+    };
 
     fn only(body: Value) -> DiscoveredModel {
         let mut models = read_listing(&body).expect("a listing");
@@ -439,149 +384,146 @@ mod tests {
         assert_eq!(model.listed.default_effort, None);
     }
 
+    /// A block in Swage's own words states what no other format has a
+    /// place for, and stands over what the entry says elsewhere.
     #[test]
-    fn a_llama_swap_block_declares_levels_under_its_own_template_field() {
+    fn a_swage_block_states_what_a_model_can_do_in_swages_own_words() {
         let model = only(json!({"data": [{
-            "id": "local",
-            "meta": {"llamaswap": {
-                "input": ["text", "image"], "context": 262_144, "output": 32768,
-                "tools": true, "reasoning": true, "reasoning_key": "reasoning_effort",
-                "reasoning_levels": "low,medium,xhigh", "reasoning_default": "medium",
-                "reasoning_replay": "always"
-            }}
+            "id": "local", "context_length": 8192,
+            "supported_parameters": ["tools"],
+            "swage": {
+                "name": "Local", "context_window": 262_144, "output_limit": 32768,
+                "reads_images": true, "supports_tools": false, "reasons": true,
+                "effort": {"control": "levels", "levels": ["low", "medium", "xhigh"], "can_disable": true},
+                "default_effort": "medium",
+                "effort_parameters": {
+                    "level": {"key": "reasoning_effort", "placement": "chat_template_kwargs"},
+                    "switch": {"key": "enable_thinking", "placement": "chat_template_kwargs"}
+                },
+                "reasoning_replay": "every_request",
+                "effort_change_costs_cache": true,
+                "answers_chat": true
+            }
         }]}));
         assert_eq!(
             model.listed,
             ListedCapabilities {
-                name: None,
+                name: Some("Local".into()),
                 context_window: Some(262_144),
                 output_limit: Some(32768),
                 reads_images: Some(true),
-                supports_tools: Some(true),
+                supports_tools: Some(false),
                 effort: Some(EffortCapability::Levels {
                     levels: vec![Effort::Low, Effort::Medium, Effort::Xhigh],
-                    can_disable: false,
+                    can_disable: true,
                 }),
                 default_effort: Some(Effort::Medium),
                 effort_parameters: Some(EffortParameters {
                     level: Some(in_template("reasoning_effort")),
-                    switch: None,
+                    switch: Some(in_template("enable_thinking")),
                     off_level: None,
                 }),
                 reasoning_replay: Some(ReasoningReplay::EveryRequest),
                 reasons: Some(true),
-                answers_chat: None,
+                answers_chat: Some(true),
+                effort_change_costs_cache: Some(true),
             }
         );
+
+        // What the block leaves unsaid, the entry's other fields still say.
+        let partial = only(json!({"data": [{
+            "id": "p", "context_length": 8192, "supported_parameters": ["tools"],
+            "swage": {"effort": {"control": "switch"}}
+        }]}));
+        assert_eq!(partial.listed.context_window, Some(8192));
+        assert_eq!(partial.listed.supports_tools, Some(true));
+        assert_eq!(partial.listed.effort, Some(EffortCapability::Switch));
+
+        // A block that says the model takes no effort is not overridden by
+        // another field saying it reasons.
+        let none = only(json!({"data": [{
+            "id": "n", "supported_features": ["reasoning"],
+            "swage": {"reasons": false, "effort": {"control": "none"}}
+        }]}));
+        assert_eq!(none.listed.effort, Some(EffortCapability::None));
+        assert_eq!(none.listed.reasons, Some(false));
     }
 
-    #[test]
-    fn a_llama_swap_toggle_alone_is_a_switch_and_with_levels_lets_them_switch_off() {
-        let switch_only = only(json!({"data": [{"id": "s", "meta": {"llamaswap": {
-            "reasoning": true, "reasoning_toggle": "enable_thinking"
-        }}}]}));
-        assert_eq!(switch_only.listed.effort, Some(EffortCapability::Switch));
-        assert_eq!(
-            switch_only.listed.effort_parameters,
-            Some(EffortParameters {
-                level: None,
-                switch: Some(in_template("enable_thinking")),
-                off_level: None,
-            })
-        );
-
-        let both = only(json!({"data": [{"id": "b", "meta": {"llamaswap": {
-            "reasoning_key": "reasoning_strength", "reasoning_levels": ["low", "high"],
-            "reasoning_toggle": "enable_thinking"
-        }}}]}));
-        assert_eq!(
-            both.listed.effort,
-            Some(EffortCapability::Levels {
-                levels: vec![Effort::Low, Effort::High],
-                can_disable: true,
-            })
-        );
-
-        let text_only = only(json!({"data": [{"id": "t", "meta": {"llamaswap": {
-            "input": ["text"], "tools": false, "reasoning": false,
-            "reasoning_toggle": "enable_thinking"
-        }}}]}));
-        assert_eq!(text_only.listed.reads_images, Some(false));
-        assert_eq!(text_only.listed.supports_tools, Some(false));
-        assert_eq!(text_only.listed.effort, Some(EffortCapability::None));
-        assert_eq!(text_only.listed.effort_parameters, None);
-    }
-
-    /// A listing that names `off` among its levels under a template key,
-    /// with no switch, has `off` sent in that key as it spells it.
-    #[test]
-    fn a_listed_off_level_under_a_template_key_keeps_its_spelling() {
-        let model = only(json!({"data": [{"id": "o", "meta": {"llamaswap": {
-            "reasoning_key": "reasoning_strength", "reasoning_levels": "Off,low,high"
-        }}}]}));
-        assert_eq!(
-            model.listed.effort,
-            Some(EffortCapability::Levels {
-                levels: vec![Effort::Low, Effort::High],
-                can_disable: true,
-            })
-        );
-        assert_eq!(
-            model.listed.effort_parameters,
-            Some(EffortParameters {
-                level: Some(in_template("reasoning_strength")),
-                switch: None,
-                off_level: Some("Off".to_owned()),
-            })
-        );
-
-        // With a switch, off is the switch's, and the level field takes none.
-        let switched = only(json!({"data": [{"id": "s", "meta": {"llamaswap": {
-            "reasoning_key": "reasoning_strength", "reasoning_levels": "off,low",
-            "reasoning_toggle": "enable_thinking"
-        }}}]}));
-        assert_eq!(
-            switched
-                .listed
-                .effort_parameters
-                .and_then(|parameters| parameters.off_level),
-            None
-        );
-    }
-
-    /// What Swage cannot honour as written is left unset: a level it has
-    /// no name for, a default the levels do not serve, a field that would
-    /// overwrite one the request writes for itself.
+    /// What Swage cannot honour as written is left unset: a field not in
+    /// Swage's shape for it, a default the levels do not serve, a field
+    /// that would overwrite one the request writes for itself. The rest of
+    /// a block is still read beside a field that is left unset.
     #[test]
     fn a_listing_value_that_cannot_be_honoured_is_left_unset() {
-        let model = only(json!({"data": [{"id": "x", "meta": {"llamaswap": {
-            "reasoning_levels": "fast,deep", "reasoning_default": "high",
-            "reasoning_replay": "sometimes"
-        }}}]}));
+        let model = only(json!({"data": [{"id": "x", "swage": {
+            "effort": {"control": "levels", "levels": ["fast", "deep"], "can_disable": false},
+            "reasoning_replay": "sometimes",
+            "context_window": "large",
+            "default_effort": "high",
+            "supports_tools": true
+        }}]}));
         assert_eq!(model.listed.effort, None);
         assert_eq!(model.listed.reasoning_replay, None);
+        assert_eq!(model.listed.context_window, None);
         assert_eq!(model.listed.default_effort, Some(Effort::High));
+        assert_eq!(model.listed.supports_tools, Some(true));
 
-        let unserved_default = only(json!({"data": [{"id": "y", "meta": {"llamaswap": {
-            "reasoning_levels": "low", "reasoning_default": "high"
-        }}}]}));
+        let unserved_default = only(json!({"data": [{"id": "y", "swage": {
+            "effort": {"control": "levels", "levels": ["low"], "can_disable": false},
+            "default_effort": "high"
+        }}]}));
         assert_eq!(unserved_default.listed.default_effort, None);
 
-        let clash = read_entry(&json!({"id": "z"})).unwrap();
-        assert!(clash.listed.is_empty());
-        let mut listed = ListedCapabilities {
-            effort_parameters: Some(EffortParameters {
-                level: Some(RequestParameter {
-                    key: "messages".into(),
-                    placement: ParameterPlacement::Body,
+        let clash = only(json!({"data": [{"id": "z", "swage": {
+            "effort_parameters": {"level": {"key": "messages", "placement": "body"}}
+        }}]}));
+        assert_eq!(clash.listed.effort_parameters, None);
+
+        // A block that is not an object says nothing.
+        for block in [json!("fast"), json!(["reasons"]), json!(null)] {
+            let model = only(json!({"data": [{"id": "w", "swage": block}]}));
+            assert!(model.listed.is_empty(), "{block}");
+        }
+    }
+
+    /// llama-swap's own listing gives a model's capabilities in OpenRouter's
+    /// shapes, which every llama-swap user's listing carries; the
+    /// `meta.llamaswap` block beside them holds whatever metadata a person
+    /// configured, and is not read.
+    #[test]
+    fn a_llama_swap_listing_is_read_from_its_openrouter_shapes_alone() {
+        let model = only(json!({"data": [{
+            "id": "qwen", "object": "model", "owned_by": "llama-swap", "name": "Qwen",
+            "architecture": {
+                "input_modalities": ["text", "image"], "output_modalities": ["text"],
+                "modality": "text+image->text"
+            },
+            "supported_parameters": ["tools", "tool_choice", "reasoning", "reasoning_effort"],
+            "context_length": 65536, "context_window": 65536,
+            "reasoning": {"mandatory": false, "supported_efforts": ["low", "medium", "high"]},
+            "meta": {
+                "llamaswap": {
+                    "type": "model", "reasoning": {"supported": true, "efforts": ["low", "medium", "high"]},
+                    "context": 1, "tools": false, "reasoning_key": "reasoning_strength"
+                },
+                "n_ctx": 65536
+            }
+        }]}));
+        assert_eq!(
+            model.listed,
+            ListedCapabilities {
+                name: Some("Qwen".into()),
+                context_window: Some(65536),
+                reads_images: Some(true),
+                supports_tools: Some(true),
+                effort: Some(EffortCapability::Levels {
+                    levels: vec![Effort::Low, Effort::Medium, Effort::High],
+                    can_disable: true,
                 }),
-                switch: None,
-                off_level: None,
-            }),
-            ..Default::default()
-        };
-        listed = listed.validated();
-        assert_eq!(listed.effort_parameters, None);
+                reasons: Some(true),
+                ..ListedCapabilities::default()
+            }
+        );
     }
 
     #[test]
@@ -645,12 +587,6 @@ mod tests {
             named.listed.effort,
             Some(EffortCapability::Levels { .. })
         ));
-        // llama-swap's own `reasoning: false` is not overridden.
-        let none = only(json!({"data": [{
-            "id": "l", "supported_features": ["reasoning"], "meta": {"llamaswap": {"reasoning": false}}
-        }]}));
-        assert_eq!(none.listed.effort, Some(EffortCapability::None));
-        assert_eq!(none.listed.reasons, Some(false));
         assert!(
             only(json!({"data": [{"id": "q"}]}))
                 .listed
@@ -662,26 +598,20 @@ mod tests {
     #[test]
     fn a_listing_that_marks_a_model_as_not_answering_chat_is_read_whatever_its_shape() {
         let answers = |entry: Value| only(json!({"data": [entry]})).listed.answers_chat;
-        // llama-swap: a speech recogniser takes no text in.
+        // Swage's own block.
+        assert_eq!(
+            answers(json!({"id": "asr", "swage": {"answers_chat": false}})),
+            Some(false)
+        );
+        // A speech recogniser takes no text in.
         assert_eq!(
             answers(
-                json!({"id": "asr", "meta": {"llamaswap": {"input": ["audio"], "type": "model"}}})
+                json!({"id": "asr", "architecture": {"input_modalities": ["audio"], "output_modalities": ["text"]}})
             ),
             Some(false)
         );
-        assert_eq!(
-            answers(
-                json!({"id": "emb", "meta": {"llamaswap": {"input": ["text"], "type": "embedding"}}})
-            ),
-            Some(false)
-        );
-        // An embedding entry that says nothing of its kind is offered as before.
-        assert_eq!(
-            answers(
-                json!({"id": "plain", "meta": {"llamaswap": {"input": ["text"], "type": "model"}}})
-            ),
-            None
-        );
+        // A word that names no kind says nothing.
+        assert_eq!(answers(json!({"id": "plain", "type": "model"})), None);
         // OpenRouter's architecture, as an output list or a modality string.
         assert_eq!(
             answers(
@@ -710,12 +640,6 @@ mod tests {
             let model = only(json!({"data": [{"id": "x", "architecture": architecture}]}));
             assert_eq!(model.listed.answers_chat, None, "{architecture}");
             assert_eq!(model.listed.reads_images, None, "{architecture}");
-        }
-        for input in [json!([null]), json!([" ", ""])] {
-            assert_eq!(
-                answers(json!({"id": "l", "meta": {"llamaswap": {"input": input}}})),
-                None
-            );
         }
         assert_eq!(
             answers(json!({"id": "a", "architecture": {"output_modalities": ["", "text"]}})),
@@ -763,6 +687,7 @@ mod tests {
                 // `supported_parameters` names `reasoning`.
                 reasons: Some(true),
                 answers_chat: None,
+                effort_change_costs_cache: None,
             }
         );
 

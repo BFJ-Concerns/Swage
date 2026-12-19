@@ -48,4 +48,10 @@ reasons?: boolean | null,
  * other model a conversation cannot run on does not, and is not
  * offered on its listing's word alone.
  */
-answers_chat?: boolean | null, };
+answers_chat?: boolean | null,
+/**
+ * Whether a request at another effort than the one before it loses
+ * the provider's prompt cache
+ * ([`ModelCapabilitiesConfig::effort_change_costs_cache`]).
+ */
+effort_change_costs_cache?: boolean | null, };

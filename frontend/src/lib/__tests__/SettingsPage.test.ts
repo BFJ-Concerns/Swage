@@ -484,6 +484,18 @@ describe("SettingsPage", () => {
     expect(sent.capabilities).toMatchObject({ effort_change_costs_cache: true });
   });
 
+  it("names the listing's word on the cache as a row's inherited answer", async () => {
+    const settings = configuredProvider("stored");
+    const model = "proxy:MixedCase-Model";
+    settings.model_effort_choices[model] = { levels: ["low", "high"] };
+    settings.models[model].listed = { effort_change_costs_cache: true };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const cache = modelSetting(model, "Prompt cache after an effort change");
+    await vi.waitFor(() => expect(cache.options[0].textContent).toBe("From listing (Lost)"));
+  });
+
   it("does not ask about the cache of a model that takes no effort setting", async () => {
     const settings = configuredProvider("stored");
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
