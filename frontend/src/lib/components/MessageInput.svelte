@@ -15,7 +15,8 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
   import type { EffortChoices } from "../protocol/EffortChoices";
-  import { setConversationEffort } from "../api/conversations";
+  import { getConversationEffort, setConversationEffort } from "../api/conversations";
+  import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
   import AgentPicker from "./AgentPicker.svelte";
@@ -49,6 +50,8 @@
     effortChoices?: Record<string, EffortChoices>;
     /** The effort chosen for the session in view; null leaves each turn to its model's default. */
     sessionEffort?: Effort | null;
+    /** The gateway's session signal; the shared one unless a test supplies its own. */
+    openChannel?: () => WorkSurfaceChannel;
   }
 
   let {
@@ -73,6 +76,7 @@
     onRefreshModels,
     effortChoices,
     sessionEffort = null,
+    openChannel = openSharedWorkSurfaceChannel,
   }: Props = $props();
 
   let modelOverride = $state("");
@@ -364,9 +368,9 @@
   // the session's own effort, and a choice is applied to the session at once.
   let selectedEffort = $state<"" | Effort>("");
   let effortSessionId = $state<string | null | undefined>(undefined);
-  // A change that would cost the provider's prompt cache waits here for the
-  // person to confirm it.
-  let pendingEffort = $state<"" | Effort | null>(null);
+  // A change that may cost the provider's prompt cache waits here for the
+  // person to confirm it, with the model it was chosen for.
+  let pendingEffort = $state<{ value: "" | Effort; model: string } | null>(null);
   let effortError = $state<string | null>(null);
 
   $effect(() => {
@@ -381,30 +385,70 @@
     }
   });
 
+  // A change made anywhere else — another tab, another client — reaches the
+  // open session through the gateway's session signal.
+  let effortReads = 0;
+  function rereadEffort(id: string): void {
+    const read = ++effortReads;
+    Promise.resolve()
+      .then(() => getConversationEffort(id))
+      .then((effort) => {
+        if (read === effortReads && sessionId === id) selectedEffort = effort ?? "";
+      })
+      .catch(() => {
+        // A failed read leaves the effort as it was shown.
+      });
+  }
+  $effect(() => {
+    const id = sessionId;
+    if (!id) return;
+    const channel = openChannel();
+    channel.onSignal((event) => {
+      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") rereadEffort(id);
+    });
+    channel.onReconnect(() => rereadEffort(id));
+    return () => {
+      effortReads++;
+      channel.close();
+    };
+  });
+
   const effortLabels: Record<Effort, string> = {
     off: "Reasoning off", minimal: "Minimal", low: "Low", medium: "Medium",
     high: "High", xhigh: "Extra high", max: "Maximum",
   };
   // The model the next turn runs on, whose effort control the menu offers.
   const effortModel = $derived(selectedModel || modelFallback);
-  // What that model offers; unknown where no catalogue describes it, and
-  // then every level is offered and the gateway fits the choice to the model.
+  // What that model offers; unknown where no catalogue describes it.
   const choices = $derived<EffortChoices | undefined>(effortChoices?.[effortModel]);
   function servedBy(model: string, level: Effort): boolean {
     const offered = effortChoices?.[model];
-    return !offered || Boolean(offered.switch_on) || offered.levels.includes(level);
+    return Boolean(offered) && (Boolean(offered!.switch_on) || offered!.levels.includes(level));
   }
   const switchOn = $derived(choices?.switch_on ?? null);
   const effortOptions = $derived<{ value: Effort; label: string }[]>(
     !choices
-      ? (Object.keys(effortLabels) as Effort[]).map((value) => ({ value, label: effortLabels[value] }))
+      ? []
       : switchOn
         ? [{ value: "off", label: "Reasoning off" }, { value: switchOn, label: "On" }]
         : choices.levels.map((value) => ({ value, label: effortLabels[value] })),
   );
-  const offersEffort = $derived(effortOptions.length > 0);
+  // The effort the next turn will ask for. A model chosen in the composer
+  // for a session under way, but not yet sent, that does not take the
+  // session's effort will return it to the default when its message goes
+  // (the gateway does this as the model becomes the session's), so the
+  // menu shows that default now.
+  const nextEffort = $derived<"" | Effort>(
+    sessionId && offeredOverride && choices && selectedEffort && !servedBy(effortModel, selectedEffort)
+      ? ""
+      : selectedEffort,
+  );
+  // A kept effort the model does not offer, or one no catalogue describes,
+  // is still shown so that it can be seen and cleared.
+  const unofferedEffort = $derived(nextEffort && !servedBy(effortModel, nextEffort) ? nextEffort : null);
+  const offersEffort = $derived(effortOptions.length > 0 || unofferedEffort !== null);
   // A switch takes no level: any level but off is shown as On.
-  const shownEffort = $derived(switchOn && selectedEffort && selectedEffort !== "off" ? switchOn : selectedEffort);
+  const shownEffort = $derived(switchOn && nextEffort && nextEffort !== "off" ? switchOn : nextEffort);
 
   // A draft choice the model now chosen does not serve returns to its
   // default.
@@ -412,35 +456,38 @@
     if (!sessionId && selectedEffort && !servedBy(effortModel, selectedEffort)) selectedEffort = "";
   });
 
-  // Choosing another model for a session under way returns its kept effort
-  // to the default where the new model does not serve it. Only the
-  // person's choice does this: opening a session whose kept effort its
-  // model fits to another level leaves the session as it is.
   function chooseModel(model: string): void {
     modelOverride = model;
-    const next = model || modelFallback;
-    if (sessionId && selectedEffort && !servedBy(next, selectedEffort)) void applyEffort("");
+    pendingEffort = null;
   }
 
   function chooseEffort(value: "" | Effort): void {
     effortError = null;
     pendingEffort = null;
-    if (value === selectedEffort) return;
+    if (value === nextEffort) return;
     if (!sessionId) {
       selectedEffort = value;
       return;
     }
-    if (choices?.change_costs_cache) {
-      pendingEffort = value;
+    // Where no catalogue says, the change may cost the cache as well.
+    if (!choices || choices.change_costs_cache) {
+      pendingEffort = { value, model: effortModel };
       return;
     }
     void applyEffort(value);
   }
 
+  function confirmEffort(): void {
+    const pending = pendingEffort;
+    pendingEffort = null;
+    if (!pending || pending.model !== effortModel) return;
+    if (pending.value && !servedBy(effortModel, pending.value)) return;
+    void applyEffort(pending.value);
+  }
+
   async function applyEffort(value: "" | Effort): Promise<void> {
     const target = sessionId;
     if (!target) return;
-    pendingEffort = null;
     try {
       const kept = await setConversationEffort(target, value || null);
       if (sessionId === target) selectedEffort = kept ?? "";
@@ -684,15 +731,20 @@
     {#if pendingReads > 0}<p class="feedback" role="status">Attaching…</p>{/if}
     {#if attachmentNotice}<p class="feedback" role="status">{attachmentNotice}</p>{/if}
     {#if attachmentError}<p class="feedback bad" role="alert">{attachmentError}</p>{/if}
-    {#if pendingEffort !== null}
+    {#if pendingEffort !== null && pendingEffort.model === effortModel}
       <div class="feedback effort-confirmation">
         <p role="alert">
-          Changing to {effortName(pendingEffort)} loses this model's prompt cache, so the next reply
-          pays for the whole conversation again.
+          {#if choices}
+            Changing to {effortName(pendingEffort.value)} loses this model's prompt cache, so the next reply
+            pays for the whole conversation again.
+          {:else}
+            Swage cannot tell whether changing to {effortName(pendingEffort.value)} keeps this model's prompt
+            cache. If it does not, the next reply pays for the whole conversation again.
+          {/if}
         </p>
         <span class="confirmation-actions">
-          <button type="button" class="text-btn" onclick={() => void applyEffort(pendingEffort ?? "")}>Change effort</button>
-          <button type="button" class="text-btn" onclick={() => (pendingEffort = null)}>Keep {effortName(selectedEffort)}</button>
+          <button type="button" class="text-btn" onclick={confirmEffort}>Change effort</button>
+          <button type="button" class="text-btn" onclick={() => (pendingEffort = null)}>Keep {effortName(nextEffort)}</button>
         </span>
       </div>
     {/if}
@@ -749,12 +801,13 @@
             title={sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}
             disabled={!store || (!sessionId && isStreamingHere)}
           >
-            <option value="">Model's default</option>
-            {#if selectedEffort && !servedBy(effortModel, selectedEffort)}
-              <option value={selectedEffort} disabled>{effortLabels[selectedEffort]} (not offered by this model)</option>
+            <!-- Each option says whether it is the one shown, so the shown effort stays selected when the options under it are replaced. -->
+            <option value="" selected={shownEffort === ""}>Model's default</option>
+            {#if unofferedEffort}
+              <option value={unofferedEffort} selected disabled>{effortLabels[unofferedEffort]} ({choices ? "not offered by this model" : "this model's levels are unknown"})</option>
             {/if}
             {#each effortOptions as option (option.value)}
-              <option value={option.value}>{option.label}</option>
+              <option value={option.value} selected={option.value === shownEffort}>{option.label}</option>
             {/each}
           </select>
         </label>

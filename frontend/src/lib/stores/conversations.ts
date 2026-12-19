@@ -678,6 +678,7 @@ export function createConversationStore(
         agent_id: resp.agent_id,
         agent_display_name: resp.agent_display_name,
         selected_model_id: resp.selected_model_id ?? null,
+        effort: resp.effort ?? null,
         created_at: resp.created_at,
         last_activity: resp.last_activity,
         messages: [],

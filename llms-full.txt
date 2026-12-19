@@ -202,14 +202,21 @@ Effort resolves through a three-step fallback:
    creation via the `effort` field of `CreateConversationRequest`, and
    changed or cleared at any point by `PUT /api/conversations/{id}/effort`
    (`SetConversationEffortRequest { effort: Effort | null }`, answered with
-   `ConversationEffortResponse`; `conversation_effort::set`). `null`
+   `ConversationEffortResponse`; `conversation_effort::set`), and read by
+   `GET` on the same path. `null`
    removes the key (`clear_session_metadata_key`), so turns fall to step 3;
    a JSON `null` *stored* under the key is a workflow worker's pin to no
    effort and is distinct from an absent key. A change reaches the next
    turn, never one already running; each one records a `set_session_effort`
    config-change audit event with the effort before and after, and
-   announces `session_updated`. `ConversationDetail.effort` carries the
-   chosen effort (a valid level only; absent otherwise).
+   announces `session_updated`. `ConversationDetail.effort` and
+   `ConversationResponse.effort` carry the chosen effort (a valid level
+   only; absent otherwise). Where a person's message makes another model
+   the session's own (`turn.rs` as the turn takes the session, and
+   `websocket/dispatch.rs` `select_conversation_model` for a message that
+   waits), `conversation_effort::fit_to_selected_model` clears a chosen
+   effort the new model's `EffortChoices::serves` refuses, recording it with
+   source `model_choice`; a model the catalogue cannot describe leaves it.
 3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
    the row's own `default_effort` (`ModelEndpointConfig` in config,
    `ModelSettings` on the wire), else the listing's
@@ -222,33 +229,43 @@ Only an effort the person chose is stored: when conversation creation
 omits `effort`, the session keeps none, and each turn takes the default of
 whichever model serves it.
 
-The composer's **Effort** menu (`MessageInput.svelte`) is driven by
-`ConversationModelCatalogue.effort_choices[<key>]` for the model the next
-turn runs on (the composer's choice, else the session's or default model):
-for a switch (`switch_on` set), **Reasoning off** and **On** (value
-`switch_on`; a stored level other than `off` shows as On); otherwise the
-`levels`, `off` among them where the model can switch off; with no levels
-and no switch, no menu. Without a catalogue entry it offers every level.
-**Model's default** is always first. Before a session exists the choice is
-a draft sent with `createConversation`, reset to the default when the
-composer's model does not serve it. With a session open the menu shows
-`ConversationDetail.effort` and applies each choice through the effort
-route. Choosing another model in the composer clears the session's effort
-where the new model does not serve it; opening a session never does, and a
-kept level the model does not serve shows as a disabled `(not offered by
-this model)` option.
+The composer's **Effort** menu (`MessageInput.svelte`) is driven by the
+effort choices for the model the next turn runs on (the composer's choice,
+else the session's or default model):
+`ConversationModelCatalogue.effort_choices[<key>]`, or, where the
+composer's agent carries no catalogue and its model list falls back to
+Settings, `SettingsResponse.model_effort_choices[<key>]`. For a switch
+(`switch_on` set), **Reasoning off** and **On** (value `switch_on`; a
+stored level other than `off` shows as On); otherwise the `levels`, `off`
+among them where the model can switch off. With no levels and no switch,
+or no entry for the model, it offers no level: the menu shows only where a
+session keeps an effort, as a disabled `(not offered by this model)` or
+`(this model's levels are unknown)` option beside **Model's default**.
+Before a session exists the choice is a draft sent with
+`createConversation`, reset to the default when the composer's model does
+not serve it. With a session open the menu shows
+`ConversationDetail.effort`, applies each choice through the effort route,
+and re-reads it with `GET` on the session's `session_updated`, `lagged` and
+reconnect signals (`openChannel`, the shared work-surface channel). A model
+chosen in the composer but not yet sent changes nothing: where it does not
+serve the kept effort the menu shows **Model's default**, which is what the
+gateway's fit leaves once the message goes.
 
-Where `EffortChoices.change_costs_cache` is set for that model and a
-session is open, a change waits on an inline confirmation (**Change
-effort** / **Keep …**) before the route is called.
+Where `EffortChoices.change_costs_cache` is set for that model, or there
+is no entry for it, and a session is open, a change waits on an inline
+confirmation (**Change effort** / **Keep …**) before the route is called.
+The question belongs to the model it was asked for: choosing another model
+drops it, and a confirmation is re-checked against the model's choices.
 `change_costs_cache` is `ModelEndpointConfig::effort_change_costs_cache`:
 the row's `capabilities.effort_change_costs_cache`, else
-`Protocol::effort_change_costs_cache()` — `true` for `anthropic` (its
-prompt cache keeps no message across a change to thinking settings),
-`false` for every other protocol. Settings → Providers shows it as
-**Prompt cache after an effort change** (Lost / Kept) on rows that have an
-effort control, with the protocol default in
-`ProviderCapabilitiesResponse.effort_change_costs_cache`.
+`Protocol::effort_change_costs_cache(model_id)` — `true` for `anthropic`,
+and for a Claude model id (`claude-…`, `vendor/claude-…`,
+`anthropic.claude-…`) on `openai`, `openrouter` or `plugin`, since
+Anthropic's prompt cache keeps no message across a change to thinking
+settings; `false` otherwise. Settings → Providers shows it as **Prompt
+cache after an effort change** (Lost / Kept) on rows that have an effort
+control, with each row's default in
+`ProviderCapabilitiesResponse.effort_change_costs_cache[<key>]`.
 
 Settings → Providers shows **Default effort** on a model row only where
 `SettingsResponse.model_effort_choices[<key>].levels` is non-empty or the

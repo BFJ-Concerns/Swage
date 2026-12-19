@@ -270,6 +270,22 @@ describe("createConversation", () => {
     expect(store.activeConversation?.messages).toEqual([]);
   });
 
+  it("keeps the effort the gateway stored with a new conversation in its detail", async () => {
+    const store = createConversationStore();
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+      id: "new-conv",
+      agent_id: "gateway",
+      agent_display_name: "Swage default",
+      effort: "high",
+      created_at: "2026-01-05T00:00:00Z",
+      last_activity: "2026-01-05T00:00:00Z",
+    });
+
+    await store.createConversation("proj-1", null, null, "high");
+
+    expect(store.activeConversation?.effort).toBe("high");
+  });
+
   it("prepends the new conversation to an existing list", async () => {
     const store = createConversationStore();
     vi.mocked(api.listConversations).mockResolvedValueOnce([

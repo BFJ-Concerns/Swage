@@ -32,6 +32,7 @@
   import { fetchWorkflowRun } from "../api/workflow-runs";
   import { conversationThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
+  import type { EffortChoices } from "../protocol/EffortChoices";
   import type { Route } from "../router";
   import type { DesktopRuntimeInfo } from "../runtime";
   import type { ConnectionStore } from "../stores/connection";
@@ -65,6 +66,8 @@
     modelOptions?: string[];
     /** The name each model's listing gives it, by catalogue key. */
     modelNames?: Record<string, string>;
+    /** What each model offers someone choosing its effort, by catalogue key, from the settings catalogue the model list falls back to. */
+    modelEffortChoices?: Record<string, EffortChoices>;
     /** Catalogue keys switched off in Settings. */
     switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
@@ -96,6 +99,7 @@
     displayPreferences,
     modelOptions = [],
     modelNames = {},
+    modelEffortChoices = {},
     switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
@@ -442,6 +446,7 @@
             {displayPreferences}
             {modelOptions}
             {modelNames}
+            {modelEffortChoices}
             {switchedOffModels}
             {modelCatalogueReady}
             {topicConfigurationError}

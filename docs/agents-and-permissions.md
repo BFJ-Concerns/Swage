@@ -205,7 +205,8 @@ Effort can be set in three places, checked in this order:
    delegated turns.
 2. **Session level** — the effort chosen for the session, stored in its
    metadata and used for every turn in that session unless overridden. The
-   session-creation request's `effort` field sets it, and
+   session-creation request's `effort` field sets it,
+   `GET /api/conversations/{id}/effort` reads it, and
    `PUT /api/conversations/{id}/effort` changes or clears it at any point;
    a change reaches the session's next turn, never one already running.
    The composer's **Effort** menu does both: before the first message it
@@ -225,20 +226,30 @@ whose model is replaced takes the new model's default.
 The composer's **Effort** menu offers what the composer's chosen model
 takes: **Off** and **On** for a model whose reasoning only switches, the
 model's own levels where it has levels, and no menu where the model takes
-no effort setting. Choosing another model resets a choice the new model
-does not serve to **Model's default**, and for a session already under way
-clears the stored effort the same way.
+no effort setting or nothing describes the model. A session's effort that
+its model does not offer, or whose model nothing describes, is still shown
+so that it can be cleared. Before a session exists, choosing another model
+returns a choice the new model does not take to **Model's default**. For a
+session under way, choosing another model in the composer changes nothing
+yet: the message sent with it makes that model the session's, and the
+gateway then returns a stored effort the new model does not take to the
+model's default, in the audit trail like any other change. A session open
+in more than one place follows a change made in any of them.
 
 On some providers a request at another effort than the one before loses
 the provider's prompt cache, so the next request pays for the whole
-conversation again. Where the session's model says so, the composer asks
-before changing the effort of a session that already has messages, and
-changes it only once the person confirms. Whether a model says so is its
+conversation again. Where the session's model says so, or nothing
+describes the model, the composer asks before changing the effort of a
+session under way, and changes it only once the person confirms; choosing
+another model drops a question still open. Whether a model says so is its
 `effort_change_costs_cache` capability, set on the model's row in
 **Settings → Providers** (**Prompt cache after an effort change**) or under
-`[models.entries.<model>.capabilities]`; where the row sets nothing, the
-provider's protocol answers: yes for Anthropic, whose prompt cache keeps no
-message across a change to a request's thinking settings, and no elsewhere.
+`[models.entries.<model>.capabilities]`. Where the row sets nothing, the
+answer is yes for a Claude model wherever it is served — on Anthropic, or
+relayed by OpenRouter (`anthropic/claude-…`), Bedrock
+(`anthropic.claude-…`) or another endpoint — since Anthropic's prompt
+cache keeps no message across a change to a request's thinking settings,
+and no for every other model.
 
 When none of these supplies a value, no effort control is sent. A default
 effort is sent only where the model is served an effort control; one the

@@ -1617,10 +1617,16 @@ describe("App", () => {
     };
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([]);
-    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(makeSettings({
-      "default-model": defaultModel,
-      "chosen-model": { ...defaultModel, model_id: "chosen-model", default_effort: "low" },
-    }));
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce({
+      ...makeSettings({
+        "default-model": defaultModel,
+        "chosen-model": { ...defaultModel, model_id: "chosen-model", default_effort: "low" },
+      }),
+      model_effort_choices: {
+        "default-model": { levels: ["low", "high"] },
+        "chosen-model": { levels: ["low", "high"] },
+      },
+    });
     vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
       permission_preset: "workspace",
       id: "conv-with-overrides",

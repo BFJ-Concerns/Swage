@@ -959,6 +959,7 @@ describe("AppLayout shell navigation", () => {
         pendingStart: { topicId: "default", agentId: null },
         onRetry: () => {},
         modelOptions: ["e2e-model"],
+        modelEffortChoices: { "e2e-model": { levels: ["low", "high"] } },
         agentDefinitions: [
           agentDefinition({ id: "researcher", display_name: "Researcher" }),
         ],
