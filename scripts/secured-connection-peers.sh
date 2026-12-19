@@ -28,9 +28,10 @@
 # gateway's log for reading afterwards; the script says where. The gateway and
 # the peers are stopped when it ends.
 #
-# Exit status: 0 when every peer the OpenSSL provides was connected to, and
-# the second and third peers' records show the exchange and certificate the
-# proof ladder asks of them; 1 otherwise; 2 when it cannot start.
+# Exit status: 0 when every peer the OpenSSL provides was started and
+# connected to, and the second and third peers' records show the exchange and
+# certificate the proof ladder asks of them; 1 otherwise, including when the
+# OpenSSL provides no peer at all; 2 when the gateway cannot start.
 
 set -euo pipefail
 
@@ -80,8 +81,9 @@ if groups_offered="$(openssl list -tls-groups 2>/dev/null | tr ':' '\n')" &&
 else
   echo "This OpenSSL does not list its TLS groups; asking it about each group"
   offers_group() {
-    ! openssl s_client -groups "$1" -connect 127.0.0.1:9 </dev/null 2>&1 |
-      grep -q 'SSL_CONF_cmd(-groups'
+    local said
+    said="$(openssl s_client -groups "$1" -connect 127.0.0.1:9 </dev/null 2>&1)" || true
+    ! grep -q 'SSL_CONF_cmd(-groups' <<<"$said"
   }
 fi
 offers_key() { openssl genpkey -algorithm "$1" -out /dev/null >/dev/null 2>&1; }
@@ -161,7 +163,8 @@ else
   peers+=("classical-without-p-384-or-p-521|unavailable: this OpenSSL offers no P-256 key or neither X25519 nor P-256")
 fi
 
-declare -A port_of
+declare -A port_of=()
+declare -A not_started=()
 for peer in "${peers[@]}"; do
   IFS='|' read -r name groups certificate <<<"$peer"
   if [[ "$groups" == unavailable:* ]]; then
@@ -181,13 +184,47 @@ for peer in "${peers[@]}"; do
   echo "peer $name on 127.0.0.1:$port, groups $groups"
 done
 
+for _ in $(seq 50); do
+  ready=1
+  for name in "${!port_of[@]}"; do
+    grep -q ACCEPT "$work/peers/$name.log" 2>/dev/null || ready=0
+  done
+  ((ready)) && break
+  sleep 0.1
+done
+# A peer the OpenSSL was thought to provide that is not listening is named
+# with the last thing its server said, and the gateway is not sent to it.
+for name in "${!port_of[@]}"; do
+  if ! grep -q ACCEPT "$work/peers/$name.log" 2>/dev/null; then
+    not_started[$name]="$(tail -n 1 "$work/peers/$name.log" 2>/dev/null)"
+    unset 'port_of[$name]'
+  fi
+done
+
+# What became of a peer no connection is made to, or nothing.
+unconnected() {
+  local name="$1" groups="$2"
+  if [[ "$groups" == unavailable:* ]]; then
+    echo "$name: not provided, ${groups#unavailable: }"
+  elif [[ -v "not_started[$name]" ]]; then
+    echo "$name: NOT started, its server said: ${not_started[$name]:-nothing}; see $work/peers/$name.log"
+  else
+    return 1
+  fi
+}
+
+if ((${#port_of[@]} == 0)); then
+  for peer in "${peers[@]}"; do
+    IFS='|' read -r name groups _ <<<"$peer"
+    unconnected "$name" "$groups" || true
+  done
+  echo "No peer runs, so the gateway was not started." >&2
+  exit 1
+fi
+
 home="$work/home"
 mkdir -p "$home" "$work/run"
 gateway_port="$(free_port)"
-if ((${#port_of[@]} == 0)); then
-  echo "this OpenSSL provides none of the four peers" >&2
-  exit 1
-fi
 # The default provider is any peer that runs; the listings name each one.
 {
   echo '[providers]'
@@ -197,15 +234,6 @@ fi
       "$name" "${port_of[$name]}"
   done
 } >"$home/config.toml"
-
-for _ in $(seq 50); do
-  ready=1
-  for name in "${!port_of[@]}"; do
-    grep -q ACCEPT "$work/peers/$name.log" 2>/dev/null || ready=0
-  done
-  ((ready)) && break
-  sleep 0.1
-done
 
 env SWAGE_HOME="$home" XDG_RUNTIME_DIR="$work/run" SSL_CERT_FILE="$work/authorities.pem" \
   "$swage" gateway start --foreground --host 127.0.0.1 --port "$gateway_port" \
@@ -220,6 +248,7 @@ echo "gateway on 127.0.0.1:$gateway_port, data root $home"
 
 # The group and signature scheme of each handshake the peer's trace records.
 handshakes() {
+  [[ -f "$1" ]] || return 0
   awk '
     /ServerHello, Length/ { hello = 1 }
     hello && /NamedGroup:/ { sub(/.*NamedGroup: /, ""); group = $1; hello = 0 }
@@ -233,11 +262,11 @@ failed=0
 echo
 for peer in "${peers[@]}"; do
   IFS='|' read -r name groups _ <<<"$peer"
-  if [[ "$groups" == unavailable:* ]]; then
-    echo "$name: not provided, ${groups#unavailable: }"
+  if unconnected "$name" "$groups"; then
+    [[ -v "not_started[$name]" ]] && failed=1
     continue
   fi
-  listing="$(curl -s "http://127.0.0.1:$gateway_port/api/settings/providers/$name/models")"
+  listing="$(curl -s "http://127.0.0.1:$gateway_port/api/settings/providers/$name/models")" || true
   if grep -q "\"$name-model\"" <<<"$listing"; then
     connected="connected, listed $name-model"
   else
