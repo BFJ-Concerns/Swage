@@ -197,11 +197,19 @@ Effort resolves through a three-step fallback:
 
 1. **Per-turn override** — an explicit `effort_override` passed by the
    caller (workflow dispatches, delegated turns).
-2. **Session metadata** — set at session creation via the `effort` field
-   of `CreateConversationRequest` (in the web UI, the draft composer's
-   **Effort** menu, shown only while no conversation is open; its empty
-   option, **Model's default**, sends none). Stored in the session's metadata JSON
-   and read back on each turn.
+2. **Session metadata** — the `effort` key of the session's metadata JSON,
+   read back on each turn (`turn::requested_effort`). Set at session
+   creation via the `effort` field of `CreateConversationRequest`, and
+   changed or cleared at any point by `PUT /api/conversations/{id}/effort`
+   (`SetConversationEffortRequest { effort: Effort | null }`, answered with
+   `ConversationEffortResponse`; `conversation_effort::set`). `null`
+   removes the key (`clear_session_metadata_key`), so turns fall to step 3;
+   a JSON `null` *stored* under the key is a workflow worker's pin to no
+   effort and is distinct from an absent key. A change reaches the next
+   turn, never one already running; each one records a `set_session_effort`
+   config-change audit event with the effort before and after, and
+   announces `session_updated`. `ConversationDetail.effort` carries the
+   chosen effort (a valid level only; absent otherwise).
 3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
    the row's own `default_effort` (`ModelEndpointConfig` in config,
    `ModelSettings` on the wire), else the listing's
@@ -210,10 +218,37 @@ Effort resolves through a three-step fallback:
 
 When none of these supplies a value, the turn sends no effort control.
 
-When direct conversation creation omits `effort`, it stores the model's
-current default effort in force (own, else listed) in session metadata if
-there is one. The saved value takes
-precedence over later changes to the model default.
+Only an effort the person chose is stored: when conversation creation
+omits `effort`, the session keeps none, and each turn takes the default of
+whichever model serves it.
+
+The composer's **Effort** menu (`MessageInput.svelte`) is driven by
+`ConversationModelCatalogue.effort_choices[<key>]` for the model the next
+turn runs on (the composer's choice, else the session's or default model):
+for a switch (`switch_on` set), **Reasoning off** and **On** (value
+`switch_on`; a stored level other than `off` shows as On); otherwise the
+`levels`, `off` among them where the model can switch off; with no levels
+and no switch, no menu. Without a catalogue entry it offers every level.
+**Model's default** is always first. Before a session exists the choice is
+a draft sent with `createConversation`, reset to the default when the
+composer's model does not serve it. With a session open the menu shows
+`ConversationDetail.effort` and applies each choice through the effort
+route. Choosing another model in the composer clears the session's effort
+where the new model does not serve it; opening a session never does, and a
+kept level the model does not serve shows as a disabled `(not offered by
+this model)` option.
+
+Where `EffortChoices.change_costs_cache` is set for that model and a
+session is open, a change waits on an inline confirmation (**Change
+effort** / **Keep …**) before the route is called.
+`change_costs_cache` is `ModelEndpointConfig::effort_change_costs_cache`:
+the row's `capabilities.effort_change_costs_cache`, else
+`Protocol::effort_change_costs_cache()` — `true` for `anthropic` (its
+prompt cache keeps no message across a change to thinking settings),
+`false` for every other protocol. Settings → Providers shows it as
+**Prompt cache after an effort change** (Lost / Kept) on rows that have an
+effort control, with the protocol default in
+`ProviderCapabilitiesResponse.effort_change_costs_cache`.
 
 Settings → Providers shows **Default effort** on a model row only where
 `SettingsResponse.model_effort_choices[<key>].levels` is non-empty or the

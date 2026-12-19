@@ -203,19 +203,42 @@ Effort can be set in three places, checked in this order:
 
 1. **Per-turn override** — passed explicitly by workflow dispatches and
    delegated turns.
-2. **Session level** — the `effort` field in the session-creation request,
-   which the draft composer's **Effort** menu sets before the first message
-   (**Model's default** leaves it unset). Stored in the session's metadata
-   and used for every turn in that session unless overridden.
+2. **Session level** — the effort chosen for the session, stored in its
+   metadata and used for every turn in that session unless overridden. The
+   session-creation request's `effort` field sets it, and
+   `PUT /api/conversations/{id}/effort` changes or clears it at any point;
+   a change reaches the session's next turn, never one already running.
+   The composer's **Effort** menu does both: before the first message it
+   goes with the session's creation, afterwards each choice is applied at
+   once. **Model's default** leaves it unset. Every change is recorded in
+   the audit trail with the effort before and after it.
 3. **Model default** — the `default_effort` field on a model's catalogue
    entry, or, where the entry sets none, the default level the provider's
    [model listing](interfaces-and-tooling.md#what-a-model-listing-declares)
    declares. Used at turn time when neither the call nor the session
    supplies effort.
 
-Direct conversation creation stores the selected model's current default
-in session metadata if the request omits effort and the model has a default.
-Later changes to that default leave the stored session effort in place.
+Only an effort the person chose is stored with the session. A model's
+default effort is read from whichever model serves each turn, so a session
+whose model is replaced takes the new model's default.
+
+The composer's **Effort** menu offers what the composer's chosen model
+takes: **Off** and **On** for a model whose reasoning only switches, the
+model's own levels where it has levels, and no menu where the model takes
+no effort setting. Choosing another model resets a choice the new model
+does not serve to **Model's default**, and for a session already under way
+clears the stored effort the same way.
+
+On some providers a request at another effort than the one before loses
+the provider's prompt cache, so the next request pays for the whole
+conversation again. Where the session's model says so, the composer asks
+before changing the effort of a session that already has messages, and
+changes it only once the person confirms. Whether a model says so is its
+`effort_change_costs_cache` capability, set on the model's row in
+**Settings → Providers** (**Prompt cache after an effort change**) or under
+`[models.entries.<model>.capabilities]`; where the row sets nothing, the
+provider's protocol answers: yes for Anthropic, whose prompt cache keeps no
+message across a change to a request's thinking settings, and no elsewhere.
 
 When none of these supplies a value, no effort control is sent. A default
 effort is sent only where the model is served an effort control; one the

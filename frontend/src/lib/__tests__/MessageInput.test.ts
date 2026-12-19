@@ -12,6 +12,8 @@ import { listSkills } from "../api/skills";
 import * as conversationsApi from "../api/conversations";
 import type { ConversationDetail } from "../types";
 import type { StreamingStore } from "../stores/streaming";
+import type { Effort } from "../protocol/Effort";
+import type { EffortChoices } from "../protocol/EffortChoices";
 
 vi.mock("../api/conversations");
 vi.mock("../api/skills");
@@ -84,6 +86,8 @@ describe("MessageInput", () => {
       modelCatalogueReady?: boolean;
       canSelectAgent?: boolean;
       onNavigate?: (path: string) => void;
+      effortChoices?: Record<string, EffortChoices>;
+      sessionEffort?: Effort | null;
     } = {},
   ): StreamingStore {
     const resolvedStore = store ?? makeStreamingStore();
@@ -649,6 +653,131 @@ describe("MessageInput", () => {
       null,
     );
     input.$destroy();
+  });
+
+  describe("effort", () => {
+    const effortMenu = () => document.querySelector<HTMLSelectElement>('[aria-label="Effort"]');
+    const offered = () => Array.from(effortMenu()!.options).filter((option) => !option.disabled)
+      .map((option) => [option.value, option.textContent]);
+    function choose(select: HTMLSelectElement, value: string): void {
+      flushSync(() => {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+    const choices: Record<string, EffortChoices> = {
+      "levels": { levels: ["off", "low", "high"] },
+      "most": { levels: ["low", "high", "max"] },
+      "switch": { levels: ["off"], switch_on: "medium" },
+      "none": { levels: [] },
+      "cached": { levels: ["low", "high"], change_costs_cache: true },
+    };
+
+    afterEach(() => vi.mocked(conversationsApi.setConversationEffort).mockReset());
+
+    // The session's kept effort reaches the menu once mounting has settled.
+    function mountEffort(...args: Parameters<typeof mountComponent>): StreamingStore {
+      const store = mountComponent(...args);
+      flushSync();
+      return store;
+    }
+
+    it("offers only the levels the chosen model takes", () => {
+      mountEffort(undefined, { modelOptions: ["levels"], modelCatalogueReady: true, canSelectAgent: true, effortChoices: choices });
+      expect(offered()).toEqual([["", "Model's default"], ["off", "Reasoning off"], ["low", "Low"], ["high", "High"]]);
+    });
+
+    it("offers a reasoning switch as off and on, and shows a kept level as on", () => {
+      mountEffort(undefined, {
+        modelOptions: ["switch"], selectedModelId: "switch", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "high", effortChoices: choices,
+      });
+      expect(offered()).toEqual([["", "Model's default"], ["off", "Reasoning off"], ["medium", "On"]]);
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe("On");
+    });
+
+    it("offers no effort menu for a model that takes no effort setting", () => {
+      mountEffort(undefined, { modelOptions: ["none"], modelCatalogueReady: true, canSelectAgent: true, effortChoices: choices });
+      expect(effortMenu()).toBeNull();
+    });
+
+    it("returns a draft choice to the model's default when the chosen model does not serve it", () => {
+      const store = mountEffort(undefined, {
+        modelOptions: ["most", "levels"], modelCatalogueReady: true, canSelectAgent: true, effortChoices: choices,
+      });
+      choose(effortMenu()!, "max");
+      choose(document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!, "levels");
+      expect(effortMenu()!.value).toBe("");
+      setTextareaValue("Go");
+      flushSync(() => button("Send")!.click());
+      expect(store.startTurn).toHaveBeenCalledWith("Go", "levels", null, null);
+    });
+
+    it("changes the effort of a session under way at once, from the menu the session shows", async () => {
+      vi.mocked(conversationsApi.setConversationEffort).mockResolvedValue("high");
+      mountEffort(undefined, {
+        modelOptions: ["levels"], selectedModelId: "levels", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "low", effortChoices: choices,
+      });
+      expect(effortMenu()!.value).toBe("low");
+      choose(effortMenu()!, "high");
+      expect(conversationsApi.setConversationEffort).toHaveBeenCalledWith("session", "high");
+      await vi.waitFor(() => expect(effortMenu()!.value).toBe("high"));
+      choose(effortMenu()!, "");
+      expect(conversationsApi.setConversationEffort).toHaveBeenLastCalledWith("session", null);
+    });
+
+    it("asks before a change that costs the provider's cache, and changes nothing until confirmed", async () => {
+      vi.mocked(conversationsApi.setConversationEffort).mockResolvedValue("high");
+      mountEffort(undefined, {
+        modelOptions: ["cached"], selectedModelId: "cached", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "low", effortChoices: choices,
+      });
+      choose(effortMenu()!, "high");
+      expect(conversationsApi.setConversationEffort).not.toHaveBeenCalled();
+      expect(effortMenu()!.value).toBe("low");
+      expect(document.body.textContent).toContain("loses this model's prompt cache");
+      flushSync(() => button("Keep low")!.click());
+      expect(document.body.textContent).not.toContain("loses this model's prompt cache");
+      expect(conversationsApi.setConversationEffort).not.toHaveBeenCalled();
+
+      choose(effortMenu()!, "high");
+      flushSync(() => button("Change effort")!.click());
+      expect(conversationsApi.setConversationEffort).toHaveBeenCalledWith("session", "high");
+      await vi.waitFor(() => expect(effortMenu()!.value).toBe("high"));
+    });
+
+    it("does not ask before choosing a draft's effort, which costs no cache", () => {
+      mountEffort(undefined, { modelOptions: ["cached"], modelCatalogueReady: true, canSelectAgent: true, effortChoices: choices });
+      choose(effortMenu()!, "high");
+      expect(effortMenu()!.value).toBe("high");
+      expect(document.body.textContent).not.toContain("prompt cache");
+    });
+
+    it("says so when a change is refused, and keeps the session's effort shown", async () => {
+      vi.mocked(conversationsApi.setConversationEffort).mockRejectedValue(new Error("the gateway is away"));
+      mountEffort(undefined, {
+        modelOptions: ["levels"], selectedModelId: "levels", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "low", effortChoices: choices,
+      });
+      choose(effortMenu()!, "high");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
+      expect(effortMenu()!.value).toBe("low");
+    });
+
+    it("clears a session's effort when the person chooses a model that does not serve it, but not on opening it", () => {
+      vi.mocked(conversationsApi.setConversationEffort).mockResolvedValue(null);
+      mountEffort(undefined, {
+        modelOptions: ["levels", "most"], selectedModelId: "levels", modelCatalogueReady: true,
+        sessionId: "session", sessionEffort: "max", effortChoices: choices,
+      });
+      expect(conversationsApi.setConversationEffort).not.toHaveBeenCalled();
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe("Maximum (not offered by this model)");
+      choose(document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!, "most");
+      expect(conversationsApi.setConversationEffort).not.toHaveBeenCalled();
+      choose(document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!, "levels");
+      expect(conversationsApi.setConversationEffort).toHaveBeenCalledWith("session", null);
+    });
   });
 
   it("holds a draft when its explicitly chosen model leaves the catalogue", () => {

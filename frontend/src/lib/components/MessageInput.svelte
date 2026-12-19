@@ -14,6 +14,8 @@
   import type { RefusedSend, StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
+  import type { EffortChoices } from "../protocol/EffortChoices";
+  import { setConversationEffort } from "../api/conversations";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
   import AgentPicker from "./AgentPicker.svelte";
@@ -43,6 +45,10 @@
     threadId?: string | null;
     followDefault?: boolean;
     onRefreshModels?: () => void;
+    /** What each offered model offers someone choosing its effort, by catalogue key. */
+    effortChoices?: Record<string, EffortChoices>;
+    /** The effort chosen for the session in view; null leaves each turn to its model's default. */
+    sessionEffort?: Effort | null;
   }
 
   let {
@@ -65,6 +71,8 @@
     threadId = null,
     followDefault = false,
     onRefreshModels,
+    effortChoices,
+    sessionEffort = null,
   }: Props = $props();
 
   let modelOverride = $state("");
@@ -351,17 +359,103 @@
       void attachFiles(files);
     }
   }
+  // The effort the next turn asks for. Before a session exists it is a
+  // draft that goes with the session's creation; once one does, it mirrors
+  // the session's own effort, and a choice is applied to the session at once.
   let selectedEffort = $state<"" | Effort>("");
   let effortSessionId = $state<string | null | undefined>(undefined);
+  // A change that would cost the provider's prompt cache waits here for the
+  // person to confirm it.
+  let pendingEffort = $state<"" | Effort | null>(null);
+  let effortError = $state<string | null>(null);
 
   $effect(() => {
-    if (effortSessionId === undefined) {
+    const kept = sessionId ? sessionEffort ?? "" : "";
+    if (effortSessionId === undefined || sessionId !== effortSessionId) {
+      selectedEffort = kept;
       effortSessionId = sessionId;
-    } else if (sessionId !== effortSessionId) {
-      selectedEffort = "";
-      effortSessionId = sessionId;
+      pendingEffort = null;
+      effortError = null;
+    } else if (sessionId) {
+      selectedEffort = kept;
     }
   });
+
+  const effortLabels: Record<Effort, string> = {
+    off: "Reasoning off", minimal: "Minimal", low: "Low", medium: "Medium",
+    high: "High", xhigh: "Extra high", max: "Maximum",
+  };
+  // The model the next turn runs on, whose effort control the menu offers.
+  const effortModel = $derived(selectedModel || modelFallback);
+  // What that model offers; unknown where no catalogue describes it, and
+  // then every level is offered and the gateway fits the choice to the model.
+  const choices = $derived<EffortChoices | undefined>(effortChoices?.[effortModel]);
+  function servedBy(model: string, level: Effort): boolean {
+    const offered = effortChoices?.[model];
+    return !offered || Boolean(offered.switch_on) || offered.levels.includes(level);
+  }
+  const switchOn = $derived(choices?.switch_on ?? null);
+  const effortOptions = $derived<{ value: Effort; label: string }[]>(
+    !choices
+      ? (Object.keys(effortLabels) as Effort[]).map((value) => ({ value, label: effortLabels[value] }))
+      : switchOn
+        ? [{ value: "off", label: "Reasoning off" }, { value: switchOn, label: "On" }]
+        : choices.levels.map((value) => ({ value, label: effortLabels[value] })),
+  );
+  const offersEffort = $derived(effortOptions.length > 0);
+  // A switch takes no level: any level but off is shown as On.
+  const shownEffort = $derived(switchOn && selectedEffort && selectedEffort !== "off" ? switchOn : selectedEffort);
+
+  // A draft choice the model now chosen does not serve returns to its
+  // default.
+  $effect(() => {
+    if (!sessionId && selectedEffort && !servedBy(effortModel, selectedEffort)) selectedEffort = "";
+  });
+
+  // Choosing another model for a session under way returns its kept effort
+  // to the default where the new model does not serve it. Only the
+  // person's choice does this: opening a session whose kept effort its
+  // model fits to another level leaves the session as it is.
+  function chooseModel(model: string): void {
+    modelOverride = model;
+    const next = model || modelFallback;
+    if (sessionId && selectedEffort && !servedBy(next, selectedEffort)) void applyEffort("");
+  }
+
+  function chooseEffort(value: "" | Effort): void {
+    effortError = null;
+    pendingEffort = null;
+    if (value === selectedEffort) return;
+    if (!sessionId) {
+      selectedEffort = value;
+      return;
+    }
+    if (choices?.change_costs_cache) {
+      pendingEffort = value;
+      return;
+    }
+    void applyEffort(value);
+  }
+
+  async function applyEffort(value: "" | Effort): Promise<void> {
+    const target = sessionId;
+    if (!target) return;
+    pendingEffort = null;
+    try {
+      const kept = await setConversationEffort(target, value || null);
+      if (sessionId === target) selectedEffort = kept ?? "";
+    } catch (error) {
+      if (sessionId === target) {
+        effortError = error instanceof Error ? error.message : "The effort could not be changed.";
+      }
+    }
+  }
+
+  function effortName(value: "" | Effort): string {
+    if (!value) return "the model's default";
+    if (switchOn) return value === "off" ? "reasoning off" : "reasoning on";
+    return effortLabels[value].toLowerCase();
+  }
 
   $effect(() => {
     if (sessionId !== modelSessionId || (canSelectAgent && selectedAgentId !== modelAgentId)) {
@@ -590,6 +684,19 @@
     {#if pendingReads > 0}<p class="feedback" role="status">Attaching…</p>{/if}
     {#if attachmentNotice}<p class="feedback" role="status">{attachmentNotice}</p>{/if}
     {#if attachmentError}<p class="feedback bad" role="alert">{attachmentError}</p>{/if}
+    {#if pendingEffort !== null}
+      <div class="feedback effort-confirmation">
+        <p role="alert">
+          Changing to {effortName(pendingEffort)} loses this model's prompt cache, so the next reply
+          pays for the whole conversation again.
+        </p>
+        <span class="confirmation-actions">
+          <button type="button" class="text-btn" onclick={() => void applyEffort(pendingEffort ?? "")}>Change effort</button>
+          <button type="button" class="text-btn" onclick={() => (pendingEffort = null)}>Keep {effortName(selectedEffort)}</button>
+        </span>
+      </div>
+    {/if}
+    {#if effortError}<p class="feedback bad" role="alert">The effort was not changed: {effortError}</p>{/if}
     {#if stopError}
       <p class="feedback bad" role="alert">Stop did not reach the turn: {stopError}</p>
     {/if}
@@ -627,17 +734,28 @@
       {@render attachControl("Attach folder", "folder", folderInput, "Its text files stay with the session for the agent to read.")}
       {#if canSelectAgent}
         <AgentPicker definitions={agentDefinitions} bind:selectedAgentId disabled={!store || isStreamingHere} />
+      {/if}
+      {#if offersEffort}
         <label class="choice">
           <span class="choice-name" aria-hidden="true">Effort</span>
-          <select bind:value={selectedEffort} aria-label="Effort" disabled={!store || isStreamingHere}>
+          <select
+            value={shownEffort}
+            onchange={(event) => {
+              const value = event.currentTarget.value as "" | Effort;
+              event.currentTarget.value = shownEffort;
+              chooseEffort(value);
+            }}
+            aria-label="Effort"
+            title={sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}
+            disabled={!store || (!sessionId && isStreamingHere)}
+          >
             <option value="">Model's default</option>
-            <option value="off">Reasoning off</option>
-            <option value="minimal">Minimal</option>
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-            <option value="xhigh">Extra high</option>
-            <option value="max">Maximum</option>
+            {#if selectedEffort && !servedBy(effortModel, selectedEffort)}
+              <option value={selectedEffort} disabled>{effortLabels[selectedEffort]} (not offered by this model)</option>
+            {/if}
+            {#each effortOptions as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
           </select>
         </label>
       {/if}
@@ -647,7 +765,7 @@
           <select
             class="model-select"
             value={selectedModel}
-            onchange={(event) => { modelOverride = event.currentTarget.value; }}
+            onchange={(event) => chooseModel(event.currentTarget.value)}
             aria-label="Model"
             disabled={!store}
           >
