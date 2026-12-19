@@ -26,12 +26,14 @@ one place for each kind of data:
 - **Configuration.** The files the latest release writes beside the store
   are kept as it wrote them under
   `crates/swage-config/tests/release_data_roots/`, and keep loading. A change
-  that refuses something a release accepted is named in `CHANGELOG.md` as a
-  thing to check before upgrading.
+  that refuses something a release accepted is named in the changelog as a
+  thing to check before upgrading, in an entry under
+  `changelog.d/before-upgrading/`.
 - **A break.** Data the new form needs that the old store never recorded, or
   has no place for, may be left behind only by the release that opens a new
-  line. Say so in your report and in `CHANGELOG.md`; everything a break does
-  not name is carried.
+  line. Say so in your report and in a changelog entry under
+  `changelog.d/before-upgrading/`; everything a break does not name is
+  carried.
 
 ## Build and Verification
 
@@ -40,10 +42,11 @@ sequences by hand:
 
 - `just check` for the narrow workspace/frontend type check only.
 - `just check-gate` for the fast, pre-test static gate: tracked-local-state,
-  the generated documentation indexes (`llms-full.txt` and the rest, rebuilt
-  with `shipped/skills/project-docs/scripts/doc-indexes.sh`), formatting, the
-  frontend type check, frontend design-token checking, and
-  clippy over every Rust target, which is also its Rust type check.
+  the changelog entries under `changelog.d/`, the generated documentation
+  indexes (`llms-full.txt` and the rest, rebuilt with
+  `shipped/skills/project-docs/scripts/doc-indexes.sh`), formatting, the
+  frontend type check, frontend design-token checking, and clippy over every
+  Rust target, which is also its Rust type check.
 - `just build-dev-embedded` when the gateway needs the current frontend embedded.
 - `just test` for the full Rust, frontend, and desktop-smoke suite.
 - `just verify` before landing (`just ci` is an alias). It runs `check-gate`,

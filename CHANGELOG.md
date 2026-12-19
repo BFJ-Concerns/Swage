@@ -6,22 +6,10 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
-- A skill name inside code in a message — an inline code span, a fenced or
-  indented code block, in a quote, a list or a table cell too — stays text and loads no
-  skill, and the composer offers no skills there.
-- A message reaches the model exactly as typed, skill commands, indentation
-  and surrounding whitespace included, from the composer, an edited message
-  and `swage run`; a command at its start is no longer removed. **Try
-  again** recognises any failed request, a batch of queued messages
-  included.
-- Choosing a skill from the list keeps a word already in the message that
-  the slash was typed, pasted or joined before, even where the name and the
-  word spell the skill together or the caret left the name and came back.
-- A plugin's reply control can read the files of the conversation's active
-  skills, as the conversation's own tools can.
-- A skill named in a message that waits behind a running reply is loaded by
-  that message's own turn, so it never joins the running reply, and a
-  message refused before its turn loads none.
+- A plugin keeps what its script holds between calls after a call that
+  succeeded. Now and then a plugin started afresh as a call ended, so a
+  provider wrapper stopped a call it was reading with a message that it
+  had started afresh, and lost what it kept about other calls.
 
 ## 0.0.7
 

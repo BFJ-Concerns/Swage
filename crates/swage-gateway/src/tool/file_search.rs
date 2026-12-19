@@ -17,7 +17,8 @@ use swage_tool::context::ToolContext;
 
 use super::{
     file_discovery::{
-        GLOB_DESCRIPTION, SearchControl, file_glob, matches_glob, run_search, walk_files,
+        FileGlob, SearchControl, file_glob, glob_schema, in_scope, matches_glob, run_search,
+        walk_files,
     },
     output_window::{OutputWindow, optional_offset_bytes},
 };
@@ -55,8 +56,8 @@ impl Tool for FileSearchTool {
          lines with paths and line numbers, or one path per matching file with `files_only`. \
          Use `glob` to filter names and `file_list` to find files by name alone. \
          Skip binary files, hidden directories and build and dependency directories such as \
-         `target` and `node_modules`. A cut result gives a `follow_up` call. Narrow `path` \
-         or `glob` if a search times out."
+         `target` and `node_modules`. A cut result gives a `follow_up` call. \
+         `partial` means some paths could not be read or time ran out. Narrow `path` or `glob` to retry."
     }
 
     fn parameters(&self) -> Value {
@@ -69,7 +70,7 @@ impl Tool for FileSearchTool {
                     "type": "string",
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
                 },
-                "glob": {"type":"string", "description": GLOB_DESCRIPTION},
+                "glob": glob_schema("Omit to search files of every name."),
                 "case_sensitive": {
                     "type":"boolean",
                     "description":"Match the exact case of the text. Defaults to ignoring case."
@@ -149,18 +150,20 @@ impl Tool for FileSearchTool {
         };
         let closed = closed_places(ctx, &resolved.root);
         let timeout = call_limits::timeout(&params, self.name(), call_limits::DISCOVERY_TIMEOUT)?;
-        let window = run_search(timeout, move |control| {
-            let mut window = OutputWindow::new(offset_bytes, cap);
-            search_tree(
-                &resolved.path,
-                &resolved.root,
-                &closed,
-                &query,
-                &mut window,
-                &control,
-            )?;
-            Ok(window)
-        })
+        let window = run_search(
+            timeout,
+            OutputWindow::new(offset_bytes, cap),
+            move |control, window| {
+                search_tree(
+                    &resolved.path,
+                    &resolved.root,
+                    &closed,
+                    &query,
+                    window,
+                    control,
+                )
+            },
+        )
         .await
         .map_err(|message| {
             ToolError::ExecutionFailed {
@@ -178,7 +181,7 @@ struct SearchQuery {
     pattern: String,
     case_sensitive: bool,
     files_only: bool,
-    glob: Option<glob::Pattern>,
+    glob: Option<FileGlob>,
     working_directory: PathBuf,
 }
 
@@ -195,9 +198,7 @@ fn search_tree(
     control.check()?;
     let path_error = |error: io::Error| format!("Cannot search {}: {error}", root.display());
     let canonical = root.canonicalize().map_err(path_error)?;
-    if !canonical.starts_with(workspace_root)
-        || closed.iter().any(|place| canonical.starts_with(place))
-    {
+    if !in_scope(&canonical, workspace_root, closed) {
         return Err(format!(
             "Search path is outside the workspace: {}",
             root.display()
@@ -224,17 +225,139 @@ fn search_tree(
             root.display()
         ));
     }
+    // A continuation needs the exact byte count before each file to
+    // retain only the requested slice. Never allocate up to a caller's
+    // arbitrary offset in each reader.
+    if window.offset == 0 {
+        return search_directory(root, workspace_root, closed, query, window, control);
+    }
     walk_files(
         root,
         workspace_root,
         closed,
         query.glob.as_ref(),
         control,
-        |path, canonical| {
-            search_file(path, canonical, query, window, control)?;
+        |path| {
+            search_candidate(path, workspace_root, closed, query, window, control)?;
+            control.publish(window);
             Ok(())
         },
     )
+}
+
+fn search_candidate(
+    path: &Path,
+    workspace_root: &Path,
+    closed: &[PathBuf],
+    query: &SearchQuery,
+    window: &mut OutputWindow,
+    control: &SearchControl,
+) -> Result<(), String> {
+    control.check()?;
+    // A queued path may have changed since the directory was read.
+    match path.canonicalize() {
+        Ok(target) if in_scope(&target, workspace_root, closed) => {
+            if let FileSearchOutcome::Unreadable(error) =
+                search_file(path, &target, query, window, control)?
+            {
+                control.skipped(path, error);
+            }
+        }
+        Ok(_) => (),
+        Err(error) => control.skipped(path, error),
+    }
+    Ok(())
+}
+
+/// Readers work independently, but the collector consumes replies
+/// in walk order. Bounding the queue bounds both open handles and retained
+/// pages, even if the first file is slow.
+fn search_directory(
+    root: &Path,
+    workspace_root: &Path,
+    closed: &[PathBuf],
+    query: &SearchQuery,
+    window: &mut OutputWindow,
+    control: &SearchControl,
+) -> Result<(), String> {
+    use std::{
+        sync::{Mutex, mpsc},
+        thread,
+    };
+    struct Job {
+        path: PathBuf,
+        reply: mpsc::Sender<Result<OutputWindow, String>>,
+    }
+
+    let readers = thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let limit = window.limit;
+    let (jobs, work) = mpsc::sync_channel::<Job>(readers);
+    let work = &Mutex::new(work);
+    let (order, replies) =
+        mpsc::sync_channel::<mpsc::Receiver<Result<OutputWindow, String>>>(readers * 2);
+    thread::scope(move |scope| {
+        for _ in 0..readers {
+            thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    loop {
+                        let job = work.lock().expect("file queue").recv();
+                        let Ok(Job { path, reply }) = job else {
+                            break;
+                        };
+                        let mut page = OutputWindow::new(0, limit);
+                        let result = search_candidate(
+                            &path,
+                            workspace_root,
+                            closed,
+                            query,
+                            &mut page,
+                            control,
+                        )
+                        .map(|()| page);
+                        // The collector can leave on a deadline. Drain already
+                        // queued work so a blocked sender can also observe it.
+                        let _ = reply.send(result);
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        let collector = thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                for reply in replies {
+                    let page = reply.recv().map_err(|e| e.to_string())??;
+                    if page.matches > 0 {
+                        window.entry(&page.output);
+                        window.total_bytes += page.total_bytes - page.output.len();
+                        window.matches += page.matches - 1;
+                        control.publish(window);
+                    }
+                }
+                Ok::<_, String>(())
+            })
+            .map_err(|e| e.to_string())?;
+        let walked = walk_files(
+            root,
+            workspace_root,
+            closed,
+            query.glob.as_ref(),
+            control,
+            |path| {
+                let (reply, result) = mpsc::channel();
+                order.send(result).map_err(|e| e.to_string())?;
+                jobs.send(Job {
+                    path: path.to_owned(),
+                    reply,
+                })
+                .map_err(|e| e.to_string())
+            },
+        );
+        drop(order);
+        drop(jobs);
+        collector
+            .join()
+            .map_err(|_| "File search collector panicked".to_owned())??;
+        walked
+    })
 }
 
 enum FileSearchOutcome {
@@ -549,10 +672,7 @@ fn case_context(ch: char) -> (bool, bool) {
 #[cfg(test)]
 fn search_text(source: impl Read, rel: &str, pattern: &str) -> Option<Vec<String>> {
     let mut window = OutputWindow::new(0, usize::MAX);
-    let control = SearchControl {
-        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
-    };
+    let control = SearchControl::new(std::time::Duration::from_secs(30), OutputWindow::new(0, 0));
     search_into(source, rel, pattern, &mut window, &control).unwrap();
     (window.matches > 0).then(|| window.output.lines().map(str::to_owned).collect())
 }
@@ -712,7 +832,7 @@ mod tests {
     }
 
     /// A directory the search was asked for that cannot be read fails with
-    /// the reason; one inside it that cannot be read is passed over.
+    /// the reason; one inside it that cannot be read makes the result partial.
     #[tokio::test]
     async fn a_requested_directory_that_cannot_be_read_fails() {
         use std::os::unix::fs::PermissionsExt;
@@ -741,7 +861,11 @@ mod tests {
             error.contains("Cannot search") && error.contains("closed"),
             "{error}"
         );
-        let output = walked.unwrap()["output"].as_str().unwrap().to_owned();
+        let walked = walked.unwrap();
+        assert_eq!(walked["partial"], true);
+        assert_eq!(walked["skipped"], 1);
+        assert!(walked["first_error"].as_str().unwrap().contains("closed"));
+        let output = walked["output"].as_str().unwrap();
         assert!(output.contains("open.txt"), "{output}");
     }
 
@@ -941,10 +1065,7 @@ mod tests {
 mod regression_tests {
     use super::*;
     fn control() -> SearchControl {
-        SearchControl {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
-        }
+        SearchControl::new(std::time::Duration::from_secs(2), OutputWindow::new(0, 0))
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -980,10 +1101,10 @@ mod regression_tests {
         let first_line = "needle ".repeat(14_286);
         let text = format!("{first_line}\n{}needle tail\n", "x\n".repeat(LINES));
         let mut window = OutputWindow::new(0, LIMIT);
-        let control = SearchControl {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(86_400),
-        };
+        let control = SearchControl::new(
+            std::time::Duration::from_secs(86_400),
+            OutputWindow::new(0, 0),
+        );
 
         search_into(
             text.as_bytes(),
@@ -1071,28 +1192,31 @@ mod regression_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes"), "needle").unwrap();
         let path = dir.path().to_path_buf();
-        let result = run_search(std::time::Duration::ZERO, move |control| {
-            let mut window = OutputWindow::new(0, 100);
-            search_tree(
-                &path,
-                &path,
-                &[],
-                &SearchQuery {
-                    pattern: "needle".into(),
-                    ..Default::default()
-                },
-                &mut window,
-                &control,
-            )?;
-            Ok(window)
-        })
+        let result = run_search(
+            std::time::Duration::ZERO,
+            OutputWindow::new(0, 100),
+            move |control, window| {
+                search_tree(
+                    &path,
+                    &path,
+                    &[],
+                    &SearchQuery {
+                        pattern: "needle".into(),
+                        ..Default::default()
+                    },
+                    window,
+                    control,
+                )
+            },
+        )
         .await;
-        assert!(
-            result
-                .as_ref()
-                .is_err_and(|error| error.contains("deadline")),
-            "deadline was not enforced"
-        );
+        let page = result
+            .unwrap()
+            .result("file_search", serde_json::json!({}), "No matches".into())
+            .unwrap();
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["timed_out"], true);
+        assert_eq!(page["output"], "");
     }
     #[tokio::test]
     async fn regression_search_cancellation_reaches_worker() {
@@ -1124,11 +1248,11 @@ mod regression_tests {
         let (settled, result) = tokio::sync::oneshot::channel();
         let execution = tokio::spawn(run_search(
             std::time::Duration::from_secs(2),
-            move |control| {
-                let mut window = OutputWindow::new(0, 32);
-                let outcome = search_into(reader, "notes", "needle", &mut window, &control);
+            OutputWindow::new(0, 32),
+            move |control, window| {
+                let outcome = search_into(reader, "notes", "needle", window, control);
                 let _ = settled.send(outcome);
-                Ok(window)
+                Ok(())
             },
         ));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1263,5 +1387,76 @@ mod regression_tests {
             result["output"].as_str().unwrap().contains("No matches"),
             "{result}"
         );
+    }
+}
+
+/// Compare a warm full-tree search with ripgrep on a real checkout. Use a
+/// tree without symlinks (ripgrep does not enforce workspace boundaries).
+/// SEARCH_ROOT=/path/to/checkout cargo test --release -p swage-gateway --lib workspace_search_latency -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "requires rg and a representative workspace"]
+async fn workspace_search_latency() {
+    use std::{process::Command, time::Instant};
+    use swage_tool::context::MockToolContext;
+
+    let mut ctx = MockToolContext::new("agent", "session");
+    ctx.working_directory = PathBuf::from(
+        std::env::var_os("SEARCH_ROOT").expect("set SEARCH_ROOT to the workspace to measure"),
+    )
+    .canonicalize()
+    .unwrap();
+    let tool = FileSearchTool {
+        max_output_bytes: 65536,
+    };
+    let pattern = std::env::var("SEARCH_PATTERN").unwrap_or_else(|_| "FileSearchTool".into());
+    let mut timings = [Vec::new(), Vec::new()];
+    for round in 0..8 {
+        let start = Instant::now();
+        let result = tool
+            .execute(json!({"pattern":pattern}), &ctx)
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(result.get("partial").is_none(), "{result}");
+        let start = Instant::now();
+        let rg = Command::new("rg")
+            .current_dir(&ctx.working_directory)
+            .args([
+                "--no-config",
+                "--hidden",
+                "--no-ignore",
+                "-g",
+                "!.*/",
+                "-g",
+                "!target/",
+                "-g",
+                "!node_modules/",
+                "-g",
+                "!venv/",
+                "-g",
+                "!__pycache__/",
+                "-inF",
+                "-e",
+                &pattern,
+                ".",
+            ])
+            .output()
+            .unwrap();
+        let rg_elapsed = start.elapsed();
+        assert!(matches!(rg.status.code(), Some(0 | 1)), "{:?}", rg.status);
+        if round > 0 {
+            timings[0].push(elapsed);
+            timings[1].push(rg_elapsed);
+        } else {
+            eprintln!(
+                "file_search output bytes: {}, rg output bytes: {}",
+                result["output"].as_str().unwrap().len(),
+                rg.stdout.len()
+            );
+        }
+    }
+    for (name, mut samples) in ["file_search", "rg"].into_iter().zip(timings) {
+        samples.sort();
+        eprintln!("{name} median {:?} over {samples:?}", samples[3]);
     }
 }

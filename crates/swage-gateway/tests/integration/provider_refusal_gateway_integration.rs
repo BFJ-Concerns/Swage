@@ -270,9 +270,11 @@ async fn account_for_response(
     );
     // The socket task relays the notice on its own schedule, after the
     // broadcast above saw it: bound the wait against a hang, not a speed.
+    // The turn's other messages, the model's reply among them, are relayed
+    // on the same socket, so the account is told by its id.
     let received = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = ws_recv_lenient(&mut socket_stream).await {
-            if event["type"] == "message_appended" {
+            if event["type"] == "message_appended" && event["message"]["id"] == notice_id {
                 return Some(event);
             }
         }
