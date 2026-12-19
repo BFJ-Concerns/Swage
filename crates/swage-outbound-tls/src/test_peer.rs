@@ -14,7 +14,9 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
-use rustls::{CipherSuite, NamedGroup, ServerConfig, SignatureAlgorithm, SignatureScheme};
+use rustls::{
+    CipherSuite, HandshakeKind, NamedGroup, ServerConfig, SignatureAlgorithm, SignatureScheme,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -48,6 +50,10 @@ pub fn trusting(roots: &[&[u8]]) -> PeerTrust {
 pub struct PeerRecord {
     pub group: Option<NamedGroup>,
     pub suite: Option<CipherSuite>,
+    /// Whether the peer had to ask the client for another key share
+    /// ([`HandshakeKind::FullWithHelloRetryRequest`]) because the client
+    /// opened with a share for a group the peer did not choose.
+    pub handshake: Option<HandshakeKind>,
     /// The certificate the peer served: `"ML-DSA-87"`, `"ECDSA P-384"`, or
     /// `"none"` where the client asked for a scheme neither can sign with.
     pub certificate: &'static str,
@@ -118,6 +124,7 @@ pub async fn serve_once_answering(
             suite: connection
                 .negotiated_cipher_suite()
                 .map(|suite| suite.suite()),
+            handshake: connection.handshake_kind(),
             certificate: resolver.chosen(),
         }
     });

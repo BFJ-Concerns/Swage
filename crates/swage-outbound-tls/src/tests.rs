@@ -1,6 +1,6 @@
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
-use rustls::{CipherSuite, NamedGroup, SignatureScheme};
+use rustls::{CipherSuite, HandshakeKind, NamedGroup, SignatureScheme};
 
 use crate::provider::{SECP521R1, hash_length};
 use crate::test_peer::{Certificates, ML_DSA_87_CA, P384_CA, serve_once, trusting};
@@ -218,4 +218,53 @@ async fn a_peer_whose_certificate_no_trusted_root_signed_is_refused() {
     assert!(chain.contains("invalid peer certificate"), "{chain}");
     // The peer's own task fails its handshake with the refusal.
     assert!(peer.await.is_err());
+}
+
+#[tokio::test]
+async fn a_client_that_met_a_classical_peer_opens_on_the_hybrid_share_at_the_next() {
+    // Both peers are `localhost`, so a client that remembered the group the
+    // first chose would open its next connection there with that group's
+    // share. A peer that offers both answers a share for a group it did not
+    // choose with a request for another, which it records.
+    let client = http_client_builder(&trusting(&[ML_DSA_87_CA, P384_CA]))
+        .unwrap()
+        .build()
+        .unwrap();
+    let get = |port: u16| {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("https://localhost:{port}/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    };
+
+    let (port, classical) = serve_once(
+        vec![kx_group::X25519, kx_group::SECP384R1],
+        rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES.to_vec(),
+        Certificates::p384_only(),
+    )
+    .await;
+    assert_eq!(get(port).await, "ok");
+    assert_eq!(classical.await.unwrap().group, Some(NamedGroup::secp384r1));
+
+    let (port, mixed) = serve_once(
+        vec![
+            kx_group::X25519,
+            kx_group::SECP384R1,
+            kx_group::X25519MLKEM768,
+        ],
+        rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES.to_vec(),
+        Certificates::both(),
+    )
+    .await;
+    assert_eq!(get(port).await, "ok");
+    let record = mixed.await.unwrap();
+    assert_eq!(record.group, Some(NamedGroup::X25519MLKEM768));
+    assert_eq!(record.handshake, Some(HandshakeKind::Full));
 }
