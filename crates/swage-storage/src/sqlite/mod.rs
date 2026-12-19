@@ -508,6 +508,7 @@ mod tests {
                 own_turn: false,
                 requested_model: None,
                 turn_options: None,
+                skill_names: Vec::new(),
                 delivery_targets: Vec::new(),
                 client_id: None,
                 attended: true,

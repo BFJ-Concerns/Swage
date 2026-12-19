@@ -158,7 +158,7 @@ describe("MessageInput", () => {
       name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
     }]);
     const store = mountComponent();
-    for (const text of ["https://example.org/no", "Open /notes/file", "A/B", "Try `use /no"]) {
+    for (const text of ["https://example.org/no", "Open /notes/file", "A/B", "Try `use /no`"]) {
       setTextareaValue(text);
       expect(document.querySelector('[role="listbox"]')).toBeNull();
     }
@@ -175,7 +175,7 @@ describe("MessageInput", () => {
     expect(store.startTurn).not.toHaveBeenCalled();
   });
 
-  it("replaces the rest of a name at the caret and keeps a word that follows a newly typed slash", async () => {
+  it("replaces the rest of the chosen name after the caret and keeps any other word", async () => {
     vi.mocked(listSkills).mockResolvedValue([{
       name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
     }]);
@@ -186,15 +186,142 @@ describe("MessageInput", () => {
       textarea().setSelectionRange(caret, caret);
       textarea().dispatchEvent(new InputEvent("input", { data: typed, bubbles: true }));
     });
-    edit("Use /note here.", "Use /no".length);
+    const select = (start: number, end: number) => flushSync(() => {
+      textarea().setSelectionRange(start, end);
+      textarea().dispatchEvent(new Event("selectionchange"));
+    });
+    const moveCaret = (caret: number) => select(caret, caret);
+    edit("Use /note here.", "Use /note here.".length);
+    moveCaret("Use /no".length);
     await vi.waitFor(() => expect(option()).not.toBeNull());
     flushSync(() => option()!.click());
     expect(textarea().value).toBe("Use /notes here.");
+    edit("Use for now", "Use ".length);
     edit("Use /for now", "Use /".length, "/");
     edit("Use /nofor now", "Use /no".length, "o");
     await vi.waitFor(() => expect(option()).not.toBeNull());
     flushSync(() => option()!.click());
     expect(textarea().value).toBe("Use /notes for now");
+    // A pasted slash carries no typed data.
+    edit("Paste here", "Paste ".length);
+    edit("Paste /here", "Paste /".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Paste /notes here");
+    // Deleting the space between a slash and the next word joins them.
+    edit("Join / now", "Join /".length);
+    edit("Join /now", "Join /".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Join /notes now");
+    // Leaving the typed name and coming back keeps the word's boundary.
+    edit("Use for now", "Use ".length);
+    edit("Use /for now", "Use /".length, "/");
+    edit("Use /nfor now", "Use /n".length, "n");
+    edit("Use /nofor now", "Use /no".length, "o");
+    moveCaret(0);
+    moveCaret("Use /no".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for now");
+    // Deleting a letter inside a name leaves the rest of it the name's.
+    edit("Use /noxte here", "Use /noxte here".length);
+    moveCaret("Use /no".length);
+    edit("Use /note here", "Use /no".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes here");
+    // A typed slash and name, selected and typed over.
+    edit("Use /nfor now", "Use /nfor now".length);
+    select("Use ".length, "Use /n".length);
+    edit("Use /nofor now", "Use /no".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for now");
+    // The word after the name corrected, then the caret back after the name.
+    edit("Use /nbor now", "Use /nbor now".length);
+    select("Use /n".length, "Use /nb".length);
+    edit("Use /nfor now", "Use /nf".length, "f");
+    moveCaret("Use /n".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for now");
+    // A space put in before a slash that was typed inside a word.
+    edit("Use/nfor now", "Use/nfor now".length);
+    moveCaret("Use".length);
+    edit("Use /nfor now", "Use ".length, " ");
+    moveCaret("Use /n".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for now");
+    // A typed name that shares its first letter with the word.
+    edit("Use now", "Use now".length);
+    moveCaret("Use ".length);
+    edit("Use /now", "Use /".length, "/");
+    edit("Use /nnow", "Use /n".length, "n");
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes now");
+    // A selected letter inside a name, typed over.
+    edit("Use /nxt here", "Use /nxt here".length);
+    select("Use /n".length, "Use /nx".length);
+    edit("Use /not here", "Use /no".length, "o");
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes here");
+    // Two names typed before two words; completing the first keeps both.
+    edit("Use for and then", "Use for and then".length);
+    moveCaret("Use ".length);
+    edit("Use /for and then", "Use /".length, "/");
+    edit("Use /nfor and then", "Use /n".length, "n");
+    moveCaret("Use /nfor and ".length);
+    edit("Use /nfor and /then", "Use /nfor and /".length, "/");
+    moveCaret("Use /n".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for and /then");
+    moveCaret("Use /notes for and /".length);
+    edit("Use /notes for and /nthen", "Use /notes for and /n".length, "n");
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for and /notes then");
+  });
+
+  it("completes a name typed into a restored refused message and keeps the word after it", async () => {
+    vi.mocked(listSkills).mockResolvedValue([{
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+    }]);
+    const refused = { client_id: "refused", content: "Use for now", reason: "Refused.", thread_id: null, attachments: [] };
+    const store = {
+      ...makeStreamingStore(),
+      streamFor: () => ({ refusedSends: [refused], isStreaming: false }),
+      takeRefusedSend: vi.fn(),
+    } as unknown as StreamingStore;
+    mountComponent(store, { sessionId: "session" });
+    flushSync();
+    expect(textarea().value).toBe("Use for now");
+    flushSync(() => {
+      textarea().value = "Use /nfor now";
+      textarea().setSelectionRange("Use /n".length, "Use /n".length);
+      textarea().dispatchEvent(new InputEvent("input", { data: "n", bubbles: true }));
+    });
+    const option = () => document.querySelector<HTMLButtonElement>('[role="option"]');
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for now");
+  });
+
+  it("offers names outside code and none inside it", async () => {
+    vi.mocked(listSkills).mockResolvedValue([{
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+    }]);
+    mountComponent();
+    for (const text of ["Try ``a ` b /no``", "````\n```\n/no", "~~~\n/no", "> ~~~\n> /no", "Example:\n\n    /no"]) {
+      setTextareaValue(text);
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+    }
+    setTextareaValue("Try ``a ` b`` /no");
+    await vi.waitFor(() => expect(document.querySelector('[role="option"]')).not.toBeNull());
   });
 
   it.each(["delegation", "schedule"])("offers Stop for an opened processing %s turn and settles its cancellation", async (origin) => {
@@ -216,18 +343,6 @@ describe("MessageInput", () => {
     expect(conversations.activeConversation?.messages[0].turn_state).toBe("cancelled");
     expect(button("Stop")).toBeUndefined();
     expect(button("Send")).toBeDefined();
-  });
-
-  it("trims whitespace before sending", () => {
-    const store = mountComponent();
-
-    setTextareaValue("   Hello, Swage   ");
-
-    flushSync(() => {
-      button("Send")!.click();
-    });
-
-    expect(store.startTurn).toHaveBeenCalledWith("Hello, Swage", null, null, null);
   });
 
   it("does not send whitespace-only input", () => {
@@ -258,6 +373,15 @@ describe("MessageInput", () => {
     });
 
     expect(store.startTurn).toHaveBeenCalledWith("Send via keyboard", null, null, null);
+  });
+
+  it("sends a message as typed, its indentation and line breaks included", () => {
+    const store = mountComponent();
+    setTextareaValue("    /notes example\n");
+    flushSync(() => {
+      textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(store.startTurn).toHaveBeenCalledWith("    /notes example\n", null, null, null);
   });
 
   it("does not send on Shift+Enter", () => {
@@ -628,7 +752,7 @@ describe("MessageInput", () => {
     setTextareaValue("   Follow up after this turn   ");
     flushSync(() => button("Queue")!.click());
 
-    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("Follow up after this turn", null, null, null);
+    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("   Follow up after this turn   ", null, null, null);
     expect(store.cancelTurn).not.toHaveBeenCalled();
     expect(textarea().value).toBe("");
     expect(button("Queue")).toBeUndefined();

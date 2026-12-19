@@ -1690,9 +1690,12 @@ a call before execution. Only `tool_start` means the call is running and
 supplies its complete arguments. A matching `tool_end` settles it.
 
 The text of a `send_message` frame activates skills by the same slash-name
-rule as `swage run` ([Follow one submission](#follow-one-submission));
-each activation answers with `skill_activated` or `skill_already_active`
-before the turn is submitted. `activate_skill` and `deactivate_skill`
+rule as `swage run` ([Follow one submission](#follow-one-submission)).
+The skills activate in the turn that carries the message, once its
+admission has let the message through, each answered with
+`skill_activated` or `skill_already_active` on that turn's stream: a
+message that waits in the queue activates nothing until its turn, and one
+refused at admission activates nothing. `activate_skill` and `deactivate_skill`
 frames (`name`) change a session's active skills without sending a
 message. `activate_skill` answers as above, or with an `error` of code
 `skill_not_found` for a name the session cannot use; `deactivate_skill`
@@ -1807,10 +1810,13 @@ has no ID to poll. Closing the stream leaves any accepted submission queued
 or running.
 
 `swage run` uses this stream. Each whitespace-separated word of the prompt
-that is `/<name>` outside backticks (optionally after `(` or `[`, with
+that is `/<name>` outside Markdown code (optionally after `(` or `[`, with
 trailing punctuation ignored), where `<name>` is an effective skill of the
-session, activates that skill once. The prompt reaches the model unchanged,
-except that a leading `/<name>` followed by more text is removed. A plain
+session, activates that skill once, in the turn that admits the prompt.
+Code is what a CommonMark reader finds as code: an inline code span, or a
+fenced or indented code block, a block quote's or list item's included. The
+prompt reaches the model exactly as given, its commands, indentation and
+surrounding whitespace included. A plain
 `POST /api/turns` activates no skills. On an incomplete reply, the command
 keeps the partial reply on stdout and reports the failure on stderr. Where the turn
 raises a question still open, the command exits non-zero with the question
@@ -2291,8 +2297,14 @@ turn's grants and installed capabilities.
 | `python_execute` | Run `code` under the turn’s execution policy. |
 
 A filename glob matches at any depth. A glob with a slash matches relative
-to `path` and `**` crosses directories. Recursive listing and content search
-share directory exclusions. Both default to the working directory.
+to `path`, so `./*.rs` selects only direct children. Globs are case-sensitive.
+`**` crosses directories. Brace alternatives are rejected. Recursive listing
+and content search share directory exclusions and include Git-ignored files
+outside those exclusions. Both default to the working directory.
+
+`partial: true` means the result covers only part of the search. Read
+`skipped` and `first_error` for unreadable entries or `timed_out` for a
+deadline. An empty partial page cannot rule out a match.
 
 File listing, search and Python default to 300 seconds, web search and URL
 fetch to 120. `[tools.python_execute].timeout_secs` sets the Python default.

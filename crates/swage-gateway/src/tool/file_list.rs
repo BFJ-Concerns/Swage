@@ -18,7 +18,7 @@ use crate::tool::workspace::{location_approval_error, resolve_context_path};
 // ---------------------------------------------------------------------------
 
 use super::{
-    file_discovery::{GLOB_DESCRIPTION, SearchControl, file_glob, run_search, walk_files},
+    file_discovery::{SearchControl, file_glob, glob_schema, run_search, walk_files},
     output_window::{OutputWindow, optional_offset_bytes},
     workspace::closed_places,
 };
@@ -47,7 +47,8 @@ impl Tool for FileListTool {
         "List one directory, with subdirectories first, file sizes in bytes and links labelled. \
          With `glob`, return matching file paths recursively, skipping hidden, dependency and \
          build directories as `file_search` does. Use `file_search` to match contents. \
-         A cut listing gives a `follow_up` call for the next part."
+         A cut listing gives a `follow_up` call for the next part. \
+         `partial` means some entries could not be inspected or time ran out."
     }
 
     fn parameters(&self) -> Value {
@@ -60,7 +61,10 @@ impl Tool for FileListTool {
                     "type": "string",
                     "description": swage_agent::JUSTIFICATION_DESCRIPTION
                 },
-                "glob": {"type":"string", "description": GLOB_DESCRIPTION},
+                "glob": glob_schema(
+                    "Omit to list the entries directly in `path`, subdirectories among them, \
+                     without descending."
+                ),
                 "offset_bytes": {"type":"integer", "minimum":0, "description":"Use the previous listing’s next_offset_bytes with the same path and glob. Omit to start at the beginning."},
                 "path": {
                     "type": "string",
@@ -97,34 +101,35 @@ impl Tool for FileListTool {
         } else {
             format!("(empty directory: {path})")
         };
-        let mut window = OutputWindow::new(
+        let window = OutputWindow::new(
             offset,
             call_limits::page_size(&params, self.name(), self.max_output_bytes)?,
         );
         let timeout = call_limits::timeout(&params, self.name(), call_limits::DISCOVERY_TIMEOUT)?;
         let requested = path.to_owned();
-        let window = run_search(timeout, move |control| {
+        let window = run_search(timeout, window, move |control, window| {
             if let Some(glob) = glob {
                 walk_files(
                     &resolved.path,
                     &resolved.root,
                     &closed,
                     Some(&glob),
-                    &control,
-                    |path, _| {
+                    control,
+                    |path| {
                         window.entry(
                             &path
                                 .strip_prefix(&working_directory)
                                 .unwrap_or(path)
                                 .to_string_lossy(),
                         );
+                        control.publish(window);
                         Ok(())
                     },
                 )?;
             } else {
-                list_directory(&resolved.path, &requested, &control, &mut window)?;
+                list_directory(&resolved.path, &requested, control, window)?;
             }
-            Ok(window)
+            Ok(())
         })
         .await
         .map_err(|message| {
@@ -152,17 +157,20 @@ fn list_directory(
     let mut lines = Vec::new();
     for entry in std::fs::read_dir(path).map_err(failed)? {
         control.check()?;
-        let entry = entry.map_err(failed)?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                control.skipped(path, error);
+                continue;
+            }
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                return Err(format!(
-                    "Cannot inspect {}: {error}",
-                    entry.path().display()
-                ));
+                control.skipped(&entry.path(), error);
+                continue;
             }
         };
         lines.push(if metadata.is_dir() {

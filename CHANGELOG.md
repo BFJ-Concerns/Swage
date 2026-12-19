@@ -19,6 +19,11 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A plugin keeps what its script holds between calls after a call that
+  succeeded. Now and then a plugin started afresh as a call ended, so a
+  provider wrapper stopped a call it was reading with a message that it
+  had started afresh, and lost what it kept about other calls.
+
 - When a session that keeps hitting walls is diagnosed, the readers now
   share its history by size. A conversation whose few large tool results
   held most of it sent one reader nearly the whole history.

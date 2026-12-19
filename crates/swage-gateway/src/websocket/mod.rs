@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 #[cfg(test)]
 pub(crate) use dispatch::dispatch_client_message;
 pub(crate) use dispatch::dispatch_client_message_on_view;
-pub(crate) use dispatch::{activate_message_skills, classify_gateway_error};
+pub(crate) use dispatch::{activate_named_skills, classify_gateway_error, message_skill_names};
 #[cfg(test)]
 use tokio::sync::{Mutex, mpsc};
 #[cfg(test)]

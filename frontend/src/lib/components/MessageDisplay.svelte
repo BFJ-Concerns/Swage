@@ -530,7 +530,9 @@
     if (!edit || !canContinueOnBranch || !(edit.content.trim() || attachments?.length)) return;
     const submission = new AbortController();
     editSubmission = submission;
-    void branchAt(edit.id, { content: edit.content.trim(), attachments }, edit.id, submission.signal)
+    // An edit is sent as typed, as a new message is.
+    const content = edit.content.trim() ? edit.content : "";
+    void branchAt(edit.id, { content, attachments }, edit.id, submission.signal)
       .finally(() => { editSubmission = undefined; });
   }
 
