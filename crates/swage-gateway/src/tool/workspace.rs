@@ -409,7 +409,7 @@ pub fn location_approval_error(
             ),
         };
     };
-    ToolError::RequiresLocationApproval {
+    ToolError::from(swage_core::LocationRequest {
         name: tool_name.to_string(),
         path: path.to_owned(),
         access,
@@ -417,7 +417,7 @@ pub fn location_approval_error(
         within_private,
         timeout_secs: None,
         timeout_policy: None,
-    }
+    })
 }
 
 /// Resolves a tool path against the current turn's workspace roots.
@@ -1606,10 +1606,10 @@ mod tests {
             },
             false,
         );
-        let ToolError::RequiresLocationApproval { path, .. } = error else {
+        let ToolError::RequiresLocationApproval { request: asked } = error else {
             panic!("location approval expected")
         };
-        ctx.allowed_paths.push(PathBuf::from(path));
+        ctx.allowed_paths.push(PathBuf::from(asked.path));
         let resolved = if write {
             resolve_new_context_path(&ctx, request)
         } else {
@@ -1650,11 +1650,12 @@ mod tests {
         ctx.working_directory = project;
         assert!(resolve_context_path(&ctx, "plan").is_err());
 
-        let ToolError::RequiresLocationApproval { path, .. } =
+        let ToolError::RequiresLocationApproval { request } =
             location_approval_error("file_read", &ctx, "plan", LocationAccess::Read, false)
         else {
             panic!("location approval expected");
         };
+        let path = request.path;
         assert_eq!(Path::new(&path), sibling);
         ctx.allowed_paths.push(path.into());
         assert_eq!(resolve_context_path(&ctx, "plan").unwrap().path, target);
@@ -1879,7 +1880,7 @@ mod tests {
             LocationAccess::Write,
             false,
         ) {
-            ToolError::RequiresLocationApproval { path, .. } => path,
+            ToolError::RequiresLocationApproval { request } => request.path,
             other => panic!("expected location approval, got {other:?}"),
         };
         assert_eq!(root, dir.path().join("missing/deep").to_string_lossy());
@@ -1917,9 +1918,10 @@ mod tests {
                     LocationAccess::Read,
                     directory_target,
                 );
-                let ToolError::RequiresLocationApproval { path, .. } = error else {
+                let ToolError::RequiresLocationApproval { request } = error else {
                     panic!("expected location approval, got {error:?}");
                 };
+                let path = request.path;
                 let expected = if directory_target {
                     target.as_path()
                 } else {
@@ -2089,15 +2091,15 @@ mod private_place_tests {
         }
         .execute(json!({"path": "data/config.toml"}), &ctx)
         .await;
-        let Err(ToolError::RequiresLocationApproval {
+        let Err(ToolError::RequiresLocationApproval { request }) = read else {
+            panic!("a read of the data root must be asked about: {read:?}");
+        };
+        let swage_core::LocationRequest {
             path,
             access,
             holds,
             ..
-        }) = read
-        else {
-            panic!("a read of the data root must be asked about: {read:?}");
-        };
+        } = *request;
         assert_eq!(PathBuf::from(&path), dir.join("data"));
         assert_eq!(access, LocationAccess::Read);
         let holds = holds.expect("the question says what the location holds");
@@ -2324,10 +2326,7 @@ mod regression_tests {
             assert!(
                 matches!(
                     result,
-                    Err(ToolError::RequiresLocationApproval {
-                        access: LocationAccess::Write,
-                        ..
-                    })
+                    Err(ToolError::RequiresLocationApproval { ref request }) if request.access == LocationAccess::Write
                 ),
                 "former scratch requires a separate write grant: {result:?}"
             );
@@ -2373,10 +2372,7 @@ mod regression_tests {
         assert!(
             matches!(
                 outside,
-                Err(ToolError::RequiresLocationApproval {
-                    access: LocationAccess::Read,
-                    ..
-                })
+                Err(ToolError::RequiresLocationApproval { ref request }) if request.access == LocationAccess::Read
             ),
             "output grant exposed earlier scratch content: {outside:?}"
         );

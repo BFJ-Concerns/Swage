@@ -594,13 +594,13 @@ impl ToolDispatcher {
                 let subject = resource.unwrap_or_else(|| {
                     crate::approval_subject::approval_subject(tool.as_ref(), &params)
                 });
-                return Err(ToolError::RequiresApproval {
+                return Err(ToolError::from(swage_core::PausedCall {
                     name: tool_name.to_owned(),
-                    subject: Box::new(subject),
+                    subject,
                     arguments: params,
                     timeout_secs,
                     timeout_policy,
-                });
+                }));
             }
         }
 
@@ -1203,17 +1203,11 @@ mod tests {
             .expect_err("should return RequiresApproval");
 
         match err {
-            ToolError::RequiresApproval {
-                name,
-                arguments,
-                timeout_secs,
-                timeout_policy,
-                ..
-            } => {
-                assert_eq!(name, "echo");
-                assert_eq!(arguments, json!({"text": "hi"}));
-                assert_eq!(timeout_secs, Some(300));
-                assert_eq!(timeout_policy, Some(ApprovalTimeoutPolicy::Interrupt));
+            ToolError::RequiresApproval { call } => {
+                assert_eq!(call.name, "echo");
+                assert_eq!(call.arguments, json!({"text": "hi"}));
+                assert_eq!(call.timeout_secs, Some(300));
+                assert_eq!(call.timeout_policy, Some(ApprovalTimeoutPolicy::Interrupt));
             }
             other => panic!("expected RequiresApproval, got: {other:?}"),
         }
@@ -1708,8 +1702,8 @@ mod tests {
         assert!(
             matches!(
                 gated,
-                ToolError::RequiresApproval { ref name, ref arguments, .. }
-                    if name == "hook_gated" && *arguments == json!({ "from": "hook" })
+                ToolError::RequiresApproval { ref call }
+                    if call.name == "hook_gated" && call.arguments == json!({ "from": "hook" })
             ),
             "{gated:?}"
         );
@@ -1849,15 +1843,16 @@ mod tests {
         // approved dispatch of the call the gate reported, which reports
         // into the same admission.
         let ctx = RaisedCallContext::raised_as("call-gated");
-        let ToolError::RequiresApproval {
-            name, arguments, ..
-        } = dispatcher
+        let ToolError::RequiresApproval { call } = dispatcher
             .dispatch("hook_to_gated", raised.clone(), &ctx, "agent")
             .await
             .expect_err("the rewrite names a gated tool")
         else {
             panic!("the gate pauses the rewrite");
         };
+        let swage_core::PausedCall {
+            name, arguments, ..
+        } = *call;
         assert_eq!(ctx.admission.admitted(), None);
         let ran = dispatcher
             .dispatch_approved(&name, arguments, &ctx, "agent")
@@ -2037,15 +2032,16 @@ mod tests {
         // dispatch runs exactly the arguments the gate reported.
         let gated = labels_dispatcher(PermissionPreset::Workspace, true);
         let ctx = RaisedCallContext::raised_as("call-gated");
-        let ToolError::RequiresApproval {
-            name, arguments, ..
-        } = gated
+        let ToolError::RequiresApproval { call } = gated
             .dispatch("labels", padded.clone(), &ctx, "agent")
             .await
             .expect_err("the gate pauses the call")
         else {
             panic!("the gate pauses the call");
         };
+        let swage_core::PausedCall {
+            name, arguments, ..
+        } = *call;
         assert_eq!(arguments, canonical);
         assert_eq!(ctx.admission.admitted(), None);
         let ran = gated

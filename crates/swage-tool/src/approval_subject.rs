@@ -280,18 +280,17 @@ mod tests {
             .dispatch("page_act", click.clone(), &ctx, "agent")
             .await
             .expect_err("the review pauses the call");
-        let ToolError::RequiresApproval {
+        let ToolError::RequiresApproval { call } = paused else {
+            panic!("the review pauses the call: {paused:?}");
+        };
+        let swage_core::PausedCall {
             name,
             arguments,
             subject,
             ..
-        } = paused
-        else {
-            panic!("the review pauses the call: {paused:?}");
-        };
+        } = *call;
         assert_eq!(name, "page_act");
         assert_eq!(arguments, click);
-        let subject = *subject;
         assert_eq!(subject, action("click"));
 
         // A gate that asks before the dispatcher has the call is given the

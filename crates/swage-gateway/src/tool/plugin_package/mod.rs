@@ -393,20 +393,17 @@ async fn through_remembered_read(
     let gateway = context.as_any().downcast_ref::<GatewayToolContext>()?;
     let state = gateway.app_state()?;
     let session_id = context.session_id().parse::<Uuid>().ok()?;
-    let ToolError::RequiresLocationApproval {
-        path,
-        within_private,
-        ..
-    } = location_approval_error(NAME, context, requested, LocationAccess::Read, true)
+    let ToolError::RequiresLocationApproval { request: asked } =
+        location_approval_error(NAME, context, requested, LocationAccess::Read, true)
     else {
         return None;
     };
     let root = crate::question::remembered_location_root(
         state,
         session_id,
-        std::path::Path::new(&path),
+        std::path::Path::new(&asked.path),
         LocationAccess::Read,
-        within_private.as_deref().map(std::path::Path::new),
+        asked.within_private.as_deref().map(std::path::Path::new),
     )
     .await?;
     resolve_context_path(&gateway.clone().with_allowed_path(root), requested)

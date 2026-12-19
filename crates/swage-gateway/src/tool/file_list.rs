@@ -273,10 +273,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ToolError::RequiresLocationApproval {
-                    access: LocationAccess::Read,
-                    ..
-                }
+                ToolError::RequiresLocationApproval { ref request } if request.access == LocationAccess::Read
             ),
             "got: {err}"
         );

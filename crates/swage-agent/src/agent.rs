@@ -3849,13 +3849,13 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
                 _ => format!("{refused} It gave no reason."),
             }
         }
-        ToolError::RequiresApproval { name, .. } => {
-            format!("Tool error: `{name}` requires approval before it can run.")
-        }
-        ToolError::RequiresLocationApproval {
-            name, path, access, ..
-        } => format!(
-            "Tool error: `{name}` requires {access} approval for `{path}` before it can run."
+        ToolError::RequiresApproval { call } => format!(
+            "Tool error: `{}` requires approval before it can run.",
+            call.name
+        ),
+        ToolError::RequiresLocationApproval { request } => format!(
+            "Tool error: `{}` requires {} approval for `{}` before it can run.",
+            request.name, request.access, request.path
         ),
         ToolError::RequiresDelegation { request } => format!(
             "Tool error: `{}` requires delegation to `{}`, but delegation was not completed.",
@@ -4398,23 +4398,25 @@ impl Agent {
             )
             .await?;
         match result {
-            Err(swage_core::ToolError::RequiresLocationApproval {
-                path,
-                access,
-                holds,
-                within_private,
-                timeout_secs,
-                timeout_policy,
-                ..
-            }) if !reached_ctx.allowed_paths.iter().any(|reached| {
-                use std::path::Path;
-                swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
-                    reached,
-                    Path::new(&path),
-                    within_private.as_deref().map(Path::new),
-                )
-            }) =>
+            Err(swage_core::ToolError::RequiresLocationApproval { request })
+                if !reached_ctx.allowed_paths.iter().any(|reached| {
+                    use std::path::Path;
+                    swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
+                        reached,
+                        Path::new(&request.path),
+                        request.within_private.as_deref().map(Path::new),
+                    )
+                }) =>
             {
+                let swage_core::LocationRequest {
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                    ..
+                } = *request;
                 Box::pin(self.handle_location_approval_and_dispatch(
                     dispatcher,
                     call,
@@ -4683,13 +4685,14 @@ impl Agent {
             .await?
         {
             Ok(output) => tool_dispatch_result(Ok(output)),
-            Err(swage_core::ToolError::RequiresApproval {
-                name: gated_name,
-                arguments: gated_arguments,
-                subject,
-                timeout_secs,
-                timeout_policy,
-            }) => {
+            Err(swage_core::ToolError::RequiresApproval { call: paused }) => {
+                let swage_core::PausedCall {
+                    name: gated_name,
+                    arguments: gated_arguments,
+                    subject,
+                    timeout_secs,
+                    timeout_policy,
+                } = *paused;
                 // Config-driven approval gate. The call the gate paused is
                 // the one the dispatcher's gates saw — a hook may have
                 // rewritten the model's — so the approval, and the approved
@@ -4707,7 +4710,6 @@ impl Agent {
                 };
                 // The question is about the subject the dispatcher gave
                 // the paused call, never one made here from its name.
-                let subject = *subject;
                 if approval_scope.passes_review(&subject) {
                     match self
                         .race_tool_dispatch(
@@ -4726,15 +4728,16 @@ impl Agent {
                         .await?
                     {
                         Ok(output) => return tool_dispatch_result(Ok(output)),
-                        Err(swage_core::ToolError::RequiresLocationApproval {
-                            path,
-                            access,
-                            holds,
-                            within_private,
-                            timeout_secs,
-                            timeout_policy,
-                            ..
-                        }) => {
+                        Err(swage_core::ToolError::RequiresLocationApproval { request }) => {
+                            let swage_core::LocationRequest {
+                                path,
+                                access,
+                                holds,
+                                within_private,
+                                timeout_secs,
+                                timeout_policy,
+                                ..
+                            } = *request;
                             return self
                                 .handle_location_approval_and_dispatch(
                                     dispatcher,
@@ -4812,15 +4815,16 @@ impl Agent {
                             .await?
                         {
                             Ok(output) => tool_dispatch_result(Ok(output)),
-                            Err(swage_core::ToolError::RequiresLocationApproval {
-                                path,
-                                access,
-                                holds,
-                                within_private,
-                                timeout_secs,
-                                timeout_policy,
-                                ..
-                            }) => {
+                            Err(swage_core::ToolError::RequiresLocationApproval { request }) => {
+                                let swage_core::LocationRequest {
+                                    path,
+                                    access,
+                                    holds,
+                                    within_private,
+                                    timeout_secs,
+                                    timeout_policy,
+                                    ..
+                                } = *request;
                                 self.handle_location_approval_and_dispatch(
                                     dispatcher,
                                     call,
@@ -4866,15 +4870,16 @@ impl Agent {
                     ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
                 }
             }
-            Err(swage_core::ToolError::RequiresLocationApproval {
-                path,
-                access,
-                holds,
-                within_private,
-                timeout_secs,
-                timeout_policy,
-                ..
-            }) => {
+            Err(swage_core::ToolError::RequiresLocationApproval { request }) => {
+                let swage_core::LocationRequest {
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                    ..
+                } = *request;
                 // A location is asked for from inside the call's execution,
                 // so the call has already passed the hook and every gate:
                 // what the person is asked about, and what runs once they
@@ -5881,7 +5886,7 @@ mod judge_seam_tests {
             {
                 Ok(json!({ "read": path }))
             } else {
-                Err(ToolError::RequiresLocationApproval {
+                Err(ToolError::from(swage_core::LocationRequest {
                     name: "outside_read".into(),
                     path,
                     access: LocationAccess::Read,
@@ -5889,7 +5894,7 @@ mod judge_seam_tests {
                     within_private: None,
                     timeout_secs: None,
                     timeout_policy: None,
-                })
+                }))
             }
         }
     }
@@ -6131,7 +6136,7 @@ mod judge_seam_tests {
                     .iter()
                     .any(|granted| std::path::Path::new(place).starts_with(granted))
                 {
-                    return Err(ToolError::RequiresLocationApproval {
+                    return Err(ToolError::from(swage_core::LocationRequest {
                         name: "two_place_write".into(),
                         path: place.into(),
                         access: LocationAccess::Write,
@@ -6139,7 +6144,7 @@ mod judge_seam_tests {
                         within_private: None,
                         timeout_secs: None,
                         timeout_policy: None,
-                    });
+                    }));
                 }
             }
             Ok(json!({ "written": [FIRST_PLACE, SECOND_PLACE] }))
