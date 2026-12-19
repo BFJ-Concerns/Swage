@@ -74,6 +74,10 @@ pub enum ClientError {
     #[error("Gateway is not running: {reason}")]
     GatewayNotRunning { reason: String },
 
+    /// A lifecycle command could not establish whether the root is held.
+    #[error("Cannot check gateway data root: {reason}")]
+    DataRootUnavailable { reason: String },
+
     /// The bind host is not an IP address.
     #[error("Invalid gateway host '{host}'. Use an IPv4 or IPv6 address.")]
     InvalidBindHost { host: String },

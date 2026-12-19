@@ -257,6 +257,25 @@ impl Drop for GatewayProbe {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_file_that_cannot_be_opened_is_not_a_running_gateway() {
+    let probe = GatewayProbe::new();
+    fs::create_dir(
+        probe
+            .root
+            .path()
+            .join(swage_gateway::data_root_hold::LOCK_FILE),
+    )
+    .unwrap();
+    for command in ["stop", "restart"] {
+        let output = journey(probe.run(&["gateway", command])).await;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot reserve the data root"), "{stderr}");
+        assert!(!stderr.contains("already running"), "{stderr}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_reports_the_daemons_configuration_error_on_stderr() {
     let probe = GatewayProbe::new();
     fs::write(

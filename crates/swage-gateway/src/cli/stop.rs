@@ -24,6 +24,9 @@ pub async fn run(_args: &StopArgs) -> Result<(), ClientError> {
         return run_with_metadata(&metadata).await;
     }
     if let Err(occupied) = refuse_if_root_in_use(&root) {
+        if !matches!(occupied, ClientError::GatewayAlreadyRunning { .. }) {
+            return Err(occupied);
+        }
         // The launcher can own the hold briefly before its child publishes
         // a record. Give that child time to identify itself for this stop.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -62,7 +65,9 @@ pub(super) fn active_launch(root: &Path) -> Option<Observed> {
 pub(super) fn refuse_if_root_in_use(root: &Path) -> Result<(), ClientError> {
     if !root
         .try_exists()
-        .map_err(|source| ClientError::MetadataIo { source })?
+        .map_err(|error| ClientError::DataRootUnavailable {
+            reason: format!("{}: {error}", root.display()),
+        })?
     {
         return Ok(());
     }
@@ -74,7 +79,7 @@ pub(super) fn refuse_if_root_in_use(root: &Path) -> Result<(), ClientError> {
                 root.display()
             ),
         }),
-        Err(error) => Err(ClientError::GatewayAlreadyRunning {
+        Err(error) => Err(ClientError::DataRootUnavailable {
             reason: error.to_string(),
         }),
     }
@@ -158,6 +163,27 @@ mod tests {
     use crate::test_support::{SwageHomeGuard, XdgRuntimeDirGuard};
 
     use super::*;
+
+    #[test]
+    fn a_failed_reservation_is_distinct_from_a_busy_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let lock = root.join(crate::data_root_hold::LOCK_FILE);
+        std::fs::create_dir(&lock).unwrap();
+        let failure = refuse_if_root_in_use(root).unwrap_err();
+        assert!(matches!(failure, ClientError::DataRootUnavailable { .. }));
+        let message = failure.to_string();
+        assert!(
+            message.contains("cannot reserve") && message.contains(&root.display().to_string()),
+            "{message}"
+        );
+        std::fs::remove_dir(lock).unwrap();
+        let _reservation = DataRootHold::reserve(root).unwrap();
+        assert!(matches!(
+            refuse_if_root_in_use(root),
+            Err(ClientError::GatewayAlreadyRunning { .. })
+        ));
+    }
 
     #[tokio::test]
     async fn stop_with_no_metadata_returns_gateway_not_running() {
