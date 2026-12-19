@@ -1552,6 +1552,25 @@ impl SessionStore for MockStorage {
         Ok(session.clone())
     }
 
+    async fn clear_session_metadata_key(
+        &self,
+        id: Uuid,
+        key: &str,
+    ) -> Result<Session, StorageError> {
+        let mut db = self.db.lock().await;
+        let session = db
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "session".to_string(),
+                id: id.to_string(),
+            })?;
+        if let Some(metadata) = session.metadata.as_mut().and_then(|m| m.as_object_mut()) {
+            metadata.remove(key);
+        }
+        Ok(session.clone())
+    }
+
     async fn set_session_metadata(
         &self,
         id: Uuid,
