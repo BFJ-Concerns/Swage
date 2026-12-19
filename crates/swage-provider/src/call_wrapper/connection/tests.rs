@@ -8,6 +8,7 @@ use bytes::Bytes;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use swage_outbound_tls::test_peer;
 use swage_protocol::plugin::provider_call::{PeerConnection, TlsVersion};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -15,10 +16,9 @@ use tokio::net::TcpListener;
 use super::super::{Admitted, CallStopped, CallWrapper, OutgoingCall, SendError, send};
 use super::{ConnectionStage, PeerTrust};
 
-// Test-only certificates the gateway's outbound TLS tests stand their peers
-// up with, valid for `localhost` and `127.0.0.1`. The key protects nothing.
-const CA: &[u8] =
-    include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/p384-ca.pem");
+// The P-384 leaf the outbound TLS crate's test peer serves, signed by
+// `test_peer::P384_CA` and valid for `localhost` and `127.0.0.1`. The key
+// protects nothing.
 const LEAF: &[u8] =
     include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/p384-leaf.pem");
 const LEAF_KEY: &[u8] =
@@ -128,9 +128,9 @@ struct Checking {
 }
 
 impl Checking {
-    fn trusting(roots: Vec<Bytes>) -> Arc<Self> {
+    fn trusting(trust: PeerTrust) -> Arc<Self> {
         Arc::new(Self {
-            trust: PeerTrust { extra_roots: roots },
+            trust,
             told: Mutex::new(Vec::new()),
         })
     }
@@ -162,7 +162,7 @@ fn request(port: u16) -> reqwest::RequestBuilder {
 #[tokio::test]
 async fn a_wrapper_is_told_the_tls_session_its_request_then_leaves_on() {
     let (port, saw) = tls_peer(&rustls::version::TLS13).await;
-    let checking = Checking::trusting(vec![Bytes::from(der(CA).to_vec())]);
+    let checking = Checking::trusting(test_peer::trusting(&[test_peer::P384_CA]));
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
 
     let reply = send(Some(&wrapper), "hosted", "", request(port))
@@ -214,7 +214,7 @@ async fn a_wrapper_is_told_the_tls_session_its_request_then_leaves_on() {
 #[tokio::test]
 async fn a_tls_1_2_session_is_described_without_a_channel_binding() {
     let (port, _) = tls_peer(&rustls::version::TLS12).await;
-    let checking = Checking::trusting(vec![Bytes::from(der(CA).to_vec())]);
+    let checking = Checking::trusting(test_peer::trusting(&[test_peer::P384_CA]));
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
 
     send(Some(&wrapper), "hosted", "", request(port))
@@ -235,7 +235,7 @@ async fn a_tls_1_2_session_is_described_without_a_channel_binding() {
 #[tokio::test]
 async fn a_peer_the_machine_cannot_verify_is_refused_before_any_wrapper_is_asked() {
     let (port, saw) = tls_peer(&rustls::version::TLS13).await;
-    let checking = Checking::trusting(Vec::new());
+    let checking = Checking::trusting(PeerTrust::machine_store());
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
 
     let error = send(Some(&wrapper), "hosted", "", request(port))

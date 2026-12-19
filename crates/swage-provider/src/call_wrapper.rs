@@ -93,9 +93,10 @@ pub trait CallWrapper: Send + Sync + fmt::Debug {
     async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped>;
 
     /// How the peer of a call under this wrapper is verified: against the
-    /// machine's certificate store unless an implementation says more.
+    /// machine's certificate store unless an implementation says more, as
+    /// a test does to trust its own peer.
     fn peer_trust(&self) -> PeerTrust {
-        PeerTrust::default()
+        PeerTrust::machine_store()
     }
 }
 

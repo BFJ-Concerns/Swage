@@ -62,20 +62,10 @@ const OPENING_TIME_LIMIT: Duration = Duration::from_secs(30);
 /// bound a provider client that streams sets between reads.
 const READ_IDLE_LIMIT: Duration = crate::http::READ_IDLE_LIMIT;
 
-/// How the peer of a wrapped call is verified: against the machine's
-/// certificate store, as every client's peer is, and against `extra_roots`
-/// beside it.
-///
-/// What stands around the calls says which ([`CallWrapper::peer_trust`]
-/// (super::CallWrapper::peer_trust)), and the gateway's own wrapper adds
-/// nothing. The roots are for a peer the machine's store does not know,
-/// which is a test's.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PeerTrust {
-    /// Certificates trusted as roots beside the machine's store, each DER
-    /// encoded.
-    pub extra_roots: Vec<Bytes>,
-}
+/// How the peer of a wrapped call is verified, as every outbound client's
+/// is: what stands around the calls says which
+/// ([`CallWrapper::peer_trust`](super::CallWrapper::peer_trust)).
+pub use swage_outbound_tls::PeerTrust;
 
 /// An open connection to a provider's endpoint that has carried no request
 /// yet: the one the request of this attempt leaves on.

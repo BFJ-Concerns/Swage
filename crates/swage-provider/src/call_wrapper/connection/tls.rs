@@ -1,19 +1,17 @@
 //! The TLS session a held connection runs in, and how it is described to a
 //! wrapper.
 //!
-//! The session is negotiated as a `reqwest` client negotiates its own: with
-//! the process-wide crypto provider where one is installed (the gateway
-//! installs Swage's before anything else runs), and the peer verified by
-//! the platform verifier against the machine's certificate store and any
-//! roots [`PeerTrust`] adds.
+//! The session is negotiated on the configuration every outbound client
+//! takes (`swage_outbound_tls::client_config`): Swage's crypto provider, and
+//! the peer verified by the platform verifier against the machine's
+//! certificate store and any roots [`PeerTrust`] adds.
 //!
-//! Two things differ, each for what a wrapper is told:
+//! Two things are set here, each for what a wrapper is told:
 //!
 //! - No session is resumed. A resumed session's peer proves only that it
 //!   holds a ticket an earlier session issued, not the key its certificate
 //!   names, so every handshake here is a full one and the peer proves its
-//!   key in it. Nothing is remembered between connections either, so no
-//!   group chosen by one peer shapes what the next is offered.
+//!   key in it. Nothing is remembered between connections either.
 //! - HTTP/1.1 is the one protocol offered, since the request is read on it.
 
 use std::fmt::Write as _;
@@ -21,7 +19,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use base64::Engine as _;
 use rustls::client::Resumption;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
 use sha2::{Digest as _, Sha384};
 use swage_protocol::plugin::provider_call::{TlsSession, TlsVersion};
@@ -56,29 +54,7 @@ pub(super) fn client_config(trust: &PeerTrust) -> Result<Arc<ClientConfig>, Stri
 }
 
 fn build(trust: &PeerTrust) -> Result<ClientConfig, String> {
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-    let cannot_verify =
-        |error: &dyn std::fmt::Display| format!("cannot verify its peer on this machine: {error}");
-    let verifier = if trust.extra_roots.is_empty() {
-        rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
-    } else {
-        rustls_platform_verifier::Verifier::new_with_extra_roots(
-            trust
-                .extra_roots
-                .iter()
-                .map(|root| CertificateDer::from(root.to_vec())),
-            Arc::clone(&provider),
-        )
-    }
-    .map_err(|error| cannot_verify(&error))?;
-    let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| cannot_verify(&error))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
+    let mut config = swage_outbound_tls::client_config(trust).map_err(|error| error.to_string())?;
     config.resumption = Resumption::disabled();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)

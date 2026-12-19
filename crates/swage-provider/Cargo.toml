@@ -28,12 +28,12 @@ http = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
+swage-outbound-tls = { path = "../swage-outbound-tls" }
 # A wrapped call's TLS session is opened here, so that its wrapper can be told
-# the peer before the request leaves: verified as reqwest's clients verify
-# theirs, on the same rustls and the process-wide crypto provider.
+# the peer before the request leaves, on the configuration swage-outbound-tls
+# makes for every client.
 rustls = { version = "0.23.43", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
-rustls-platform-verifier = "0.7"
 rustls-webpki = { version = "0.103.14", default-features = false, features = ["aws-lc-rs", "std"] }
 base64 = { workspace = true }
 mime_guess = { workspace = true }
@@ -44,5 +44,6 @@ rand = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+swage-outbound-tls = { path = "../swage-outbound-tls", features = ["test-fixtures"] }
 # start_paused = true in #[tokio::test] requires the test-util feature.
 tokio = { workspace = true, features = ["test-util"] }
