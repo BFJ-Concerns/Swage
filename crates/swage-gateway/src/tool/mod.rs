@@ -30,6 +30,7 @@ pub(crate) mod result_images;
 pub mod run_event;
 pub mod schedule;
 pub mod security_settings;
+pub mod session_effort;
 pub mod session_variable;
 pub mod shell;
 pub mod skill_activate;

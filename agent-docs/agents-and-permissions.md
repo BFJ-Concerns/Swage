@@ -1424,14 +1424,22 @@ diagnosis, regardless of the context's size. Swage checks two triggers across th
 The first trigger is checked first; when both are present, the repeated-call
 signal is reported.
 
-The successor replaces the older history with the ordinary conversation
-summary (written fresh each time under the selected
-`prompts.succession_summary` instructions, so work unrelated to the walls is
-kept) followed by the diagnosis synthesis (`turn/succession.rs`).
+The older history is sent to models once, to the readers: each is given its
+part in `conversation_part`, with the agent's focus in `requested_focus`, and
+reports in two tagged sections, `part_notes` (the user's rules, then what the
+part established) and `part_failures` (`READER_INSTRUCTIONS`). The synthesis
+(`recorded_failures` and every report in its own `part_report` tag, in
+history order) and the notes (the standing context and the same reports,
+under the `from_part_reports` text of the session's
+`prompts.succession_summary` variant) are then written side by side, never
+from the messages. A reply has no output limit of its own; a reader's report
+cut at the provider's limit fails the pass. The successor replaces the older
+history with the notes followed by the synthesis (`turn/succession.rs`).
 
 - **Reuse:** a turn whose recent walls match the set its predecessor's
-  diagnosis answered carries that diagnosis again rather than writing a new
-  one.
+  diagnosis answered carries that diagnosis and its notes again over the same
+  split, with no model call. A recorded diagnosis without notes is written
+  afresh.
 - **Restoration:** once the checks find no wall, the turn uses full history
   unless the ordinary compaction threshold is exceeded.
 
@@ -1439,8 +1447,8 @@ The diagnosis readers and the synthesis are selected by model catalogue entry
 or alias, resolved as ordinary turns resolve a model. When unset, the session's
 own model is used.
 
-If any diagnosis reader or the synthesis fails or returns an empty report, the
-turn falls back to threshold-only compaction and compacts only when its context
+If any reader fails or returns an empty, withheld or cut report, or the
+synthesis or the notes cannot be written, the turn falls back to threshold-only compaction and compacts only when its context
 exceeds the threshold.
 
 Transient provider failures — rate limits, timeouts, HTTP 5xx responses,
@@ -1449,8 +1457,13 @@ A provider refusal sets the turn state to `Refused` and leaves the window
 unchanged.
 
 The compaction record carries strategy `succession-degradation` and includes a
-diagnosis record with the walls answered and each model call's stage, model,
-usage, report, and any failure reason. A reused diagnosis names the turn it
-was originally written for. The assembly report retains compaction decisions
+diagnosis record with the walls answered, the synthesis and the notes, and
+each model call's stage, model, usage, report, duration, and any failure
+reason, with the pass's own
+`duration_ms`: the time the turn spent preparing before its first request.
+The three readers share the older history by size, each slice near a third
+of its tokens and never parting a tool call from its result
+(`reader_slices`). A reused diagnosis names the turn it was originally
+written for. The assembly report retains compaction decisions
 from the first assembly and the successor in pass order, even when their names
 match.

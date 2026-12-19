@@ -766,6 +766,7 @@ fn compaction_record(
         focus: focus.map(str::to_owned),
         diagnosis: None,
         calls,
+        duration_ms: None,
     }
 }
 
@@ -2339,6 +2340,7 @@ mod tests {
                     request: None,
                     response: None,
                     provider_stop_reason: None,
+                    duration_ms: None,
                 }],
             }
         }

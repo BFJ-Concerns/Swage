@@ -11,9 +11,12 @@ export type SuccessionCall = { stage: SuccessionStage,
  */
 model: string, input_tokens?: number | null, output_tokens?: number | null, cost?: number | null,
 /**
- * What a reader reported. A synthesis's output is in
- * `CompactionRecord.diagnosis.synthesis`; summaries are carried in the
- * successor's conversation context.
+ * What a reader reported on its part of the history: what the part
+ * established and where the work went wrong in it. A synthesis's output
+ * is in `CompactionRecord.diagnosis.synthesis` and the notes written
+ * from the reports in `CompactionRecord.diagnosis.notes`; a summary
+ * written from the messages is carried in the successor's conversation
+ * context.
  */
 report?: string | null,
 /**
@@ -36,4 +39,9 @@ response?: string | null,
  * it gave any (a filter's explanation, a blocked prompt's reason),
  * masked of every registered secret value.
  */
-provider_stop_reason?: string | null, };
+provider_stop_reason?: string | null,
+/**
+ * How long the call took, in milliseconds, from its dispatch to its
+ * reply or failure.
+ */
+duration_ms?: number | null, };

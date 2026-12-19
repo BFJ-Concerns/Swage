@@ -113,8 +113,10 @@ async fn stop_during_preparation(preparation: Preparation, answered: usize) {
     }
     let running = state.clone();
     let turn = tokio::spawn(async move { run_continue_turn(&running, session_id).await });
+    // The three readers start together, and once they have all answered
+    // the synthesis and the notes start together.
     let started = if preparation == Preparation::Diagnosis {
-        (answered + 1).max(3)
+        if answered < 3 { 3 } else { 5 }
     } else {
         answered + 1
     };

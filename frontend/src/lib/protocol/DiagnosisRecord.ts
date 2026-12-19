@@ -17,10 +17,18 @@ signal: string,
  */
 walls: Array<string>,
 /**
- * The notes the successor carries in place of the summarised history;
- * absent when the diagnosis could not be written.
+ * The account of what went wrong, written from the readers' reports,
+ * which the successor carries after `notes`; absent when it could not
+ * be written.
  */
 synthesis?: string | null,
+/**
+ * The notes on what the conversation established, written from the
+ * same reports, which the successor carries in place of the summarised
+ * history ahead of `synthesis`; absent when they could not be written.
+ * A turn that carries this diagnosis again carries these notes too.
+ */
+notes?: string | null,
 /**
  * The turn whose recorded diagnosis this successor carries again,
  * when the walls had not changed since.
