@@ -471,6 +471,22 @@ fn test() -> Result<()> {
     run_with_final_sweep("test", run_test_suite)
 }
 
+/// The gate and repeated measurements must schedule the same workspace.
+fn workspace_tests() -> Command {
+    command(
+        "cargo",
+        [
+            "nextest",
+            "run",
+            "--workspace",
+            "--profile",
+            "ci",
+            "--success-output",
+            "immediate",
+        ],
+    )
+}
+
 fn run_test_suite() -> Result<()> {
     setup()?;
 
@@ -484,18 +500,7 @@ fn run_test_suite() -> Result<()> {
             record_stage_result(
                 &mut failures,
                 "Running Rust tests (nextest)",
-                command(
-                    "cargo",
-                    [
-                        "nextest",
-                        "run",
-                        "--workspace",
-                        "--profile",
-                        "ci",
-                        "--success-output",
-                        "immediate",
-                    ],
-                ),
+                workspace_tests(),
             );
             record_stage_result(
                 &mut failures,

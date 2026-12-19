@@ -1,6 +1,13 @@
-//! Repeat a filtered Rust test alongside the gate's SQLite tests, which
-//! exercise concurrent file creation, database writes and task scheduling.
-use std::{collections::BTreeMap, env, num::NonZeroUsize, path::Path, process::Command};
+//! Repeat the gate's Rust workspace tests. Only reporting is filtered, so
+//! a narrow pattern still sees the same neighbours and parallelism.
+use std::{
+    collections::BTreeMap,
+    env,
+    io::{BufRead, BufReader},
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 use super::Result;
 
@@ -19,13 +26,21 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let usage = "usage: just test-repeat <filter> <positive count>";
     let filter = args.next().ok_or(usage)?;
     let count: NonZeroUsize = args.next().ok_or(usage)?.parse().map_err(|_| usage)?;
-    if filter.is_empty() || filter.contains('/') || args.next().is_some() {
+    if filter.is_empty() || args.next().is_some() {
         return Err(usage.into());
     }
+    // Chromium adds a profile directory and SingletonSocket below TMPDIR.
+    // A worktree's target directory can exhaust the Unix socket path limit.
     let disk = env::var_os("SWAGE_TEST_SCRATCH_DIR")
-        .map_or(super::cargo_target_directory()?, std::path::PathBuf::from);
-    let ram = env::var_os("SWAGE_REPEAT_TMPDIR")
-        .map_or_else(|| "/dev/shm".into(), std::path::PathBuf::from);
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        })
+        .or_else(|| env::home_dir().map(|home| home.join(".cache")))
+        .ok_or("set SWAGE_TEST_SCRATCH_DIR to a short writable directory")?;
+    let ram = env::var_os("SWAGE_REPEAT_TMPDIR").map_or_else(|| "/dev/shm".into(), PathBuf::from);
     std::fs::create_dir_all(&disk)?;
     let first = filesystem(&disk)?;
     let second = filesystem(&ram)?;
@@ -36,46 +51,25 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         .into());
     }
     let pattern = regex::Regex::new(&filter)?;
-    // A full nextest queue of ordinary reads and writes keeps the gate's
-    // parallelism without making every sample wait for a store upgrade.
-    let load = "package(=swage-storage) & test(/^sqlite::(turn|thread|session|message|tool_call|approval)::/)";
-    let selection = format!("test(/{filter}/) | ({load})");
+    super::setup()?;
     let mut failed = false;
     for (root, kind) in [(disk, first), (ram, second)] {
         let tmp = tempfile::tempdir_in(&root)?;
         println!("Running {filter} on {kind} under {}", root.display());
-        let output = Command::new("cargo")
-            .args([
-                "nextest",
-                "run",
-                "--workspace",
-                "--profile",
-                "ci",
-                "-E",
-                &selection,
-                "--no-fail-fast",
-                "--retries",
-                "0",
-                "--stress-count",
-                &count.to_string(),
-                "--message-format",
-                "libtest-json",
-                "--status-level",
-                "fail",
-            ])
-            .env("NEXTEST_EXPERIMENTAL_LIBTEST_JSON", "1")
-            .env("TMPDIR", tmp.path())
-            .env("SWAGE_TEST_SCRATCH_DIR", tmp.path())
-            .stderr(std::process::Stdio::inherit())
-            .output()?;
+        let mut child = repeat_command(tmp.path(), count).spawn()?;
+        // A long run emits two or more events for every workspace test
+        // per iteration. Keep only the selected counters in memory.
+        let events = child.stdout.take().expect("piped nextest events");
+        let results = tally(BufReader::new(events), &pattern);
+        let status = child.wait()?;
+        let results = results?;
         // Nextest reserves 100 for failed tests. Build and runner errors
         // cannot be used as observations of a test.
-        match output.status.code() {
+        match status.code() {
             Some(0) => (),
             Some(100) => failed = true,
-            _ => return Err(format!("nextest exited with {}", output.status).into()),
+            _ => return Err(format!("nextest exited with {status}").into()),
         }
-        let results = tally(std::str::from_utf8(&output.stdout)?, &pattern)?;
         if results.is_empty() {
             return Err(format!("no active tests matched {filter}").into());
         }
@@ -92,10 +86,32 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-fn tally(events: &str, pattern: &regex::Regex) -> Result<BTreeMap<String, (usize, usize)>> {
+fn repeat_command(tmp: &Path, count: NonZeroUsize) -> Command {
+    let mut command = super::workspace_tests();
+    command
+        .args([
+            "--no-fail-fast",
+            "--retries",
+            "0",
+            "--stress-count",
+            &count.to_string(),
+            "--message-format",
+            "libtest-json",
+            "--status-level",
+            "fail",
+        ])
+        .env_remove("SWAGE_HOME")
+        .env("NEXTEST_EXPERIMENTAL_LIBTEST_JSON", "1")
+        .env("TMPDIR", tmp)
+        .env("SWAGE_TEST_SCRATCH_DIR", tmp)
+        .stdout(Stdio::piped());
+    command
+}
+
+fn tally(events: impl BufRead, pattern: &regex::Regex) -> Result<BTreeMap<String, (usize, usize)>> {
     let mut counts = BTreeMap::new();
     for line in events.lines() {
-        let event: serde_json::Value = serde_json::from_str(line)?;
+        let event: serde_json::Value = serde_json::from_str(&line?)?;
         if event["type"] != "test" || !matches!(event["event"].as_str(), Some("ok" | "failed")) {
             continue;
         }
@@ -119,6 +135,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeat_schedules_the_entire_gate_without_retries() {
+        let command = repeat_command(Path::new("test-root"), NonZeroUsize::new(3).unwrap());
+        let args: Vec<_> = command.get_args().collect();
+        let gate = crate::workspace_tests();
+        let gate_args: Vec<_> = gate.get_args().collect();
+        assert!(args.starts_with(&gate_args));
+        assert_eq!(
+            &args[gate_args.len()..],
+            [
+                "--no-fail-fast",
+                "--retries",
+                "0",
+                "--stress-count",
+                "3",
+                "--message-format",
+                "libtest-json",
+                "--status-level",
+                "fail"
+            ]
+        );
+    }
+
+    #[test]
     fn repetitions_count_terminal_events_per_binary_without_load_tests() {
         let events = r#"{"type":"suite","event":"started"}
 {"type":"test","event":"started","name":"a@stress-0$chosen"}
@@ -126,8 +165,8 @@ mod tests {
 {"type":"test","event":"ok","name":"a@stress-1$chosen"}
 {"type":"test","event":"ok","name":"b@stress-0$chosen"}
 {"type":"test","event":"ignored","name":"b@stress-1$chosen"}
-{"type":"test","event":"ok","name":"chosen@stress-0$other"}"#;
-        let counts = tally(events, &regex::Regex::new("^chosen$").unwrap()).unwrap();
+{"type":"test","event":"failed","name":"chosen@stress-0$other"}"#;
+        let counts = tally(events.as_bytes(), &regex::Regex::new("^chosen$").unwrap()).unwrap();
         assert_eq!(
             counts,
             BTreeMap::from([("a::chosen".into(), (1, 2)), ("b::chosen".into(), (0, 1))])
