@@ -685,6 +685,31 @@ describe("SettingsPage", () => {
     return settings;
   }
 
+  it("keeps diagnosis models offered by key and alias, even outside the drawn rows", async () => {
+    const settings = providerListing(35);
+    settings.context.diagnosis_reader_model = "proxy/listed-00";
+    settings.context.diagnosis_synthesis_model = "writer";
+    settings.models["proxy/listed-34"].aliases = ["writer"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(offerSwitch("proxy/listed-00")?.disabled).toBe(true);
+    expect(document.body.textContent).toContain("proxy/listed-00 (diagnosis reader)");
+    expect(document.body.textContent).toContain("proxy/listed-34 (diagnosis synthesiser)");
+    const off = switchTogether("Switch off 34 available models for Homelab proxy");
+    off.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(Object.keys(sent.models).filter(key => sent.models[key].offered !== false).sort())
+      .toEqual(["proxy/listed-00", "proxy/listed-34"]);
+    expect(off.disabled).toBe(true);
+    type(document.querySelector<HTMLInputElement>('input[type="search"]')!, "listed-34");
+    await flushUi();
+    expect(offerSwitch("proxy/listed-34")?.disabled).toBe(true);
+    expect(document.body.textContent).not.toContain("diagnosis reader");
+    expect(switchTogether("Switch off 0 available models for Homelab proxy").disabled).toBe(true);
+  });
+
   it("switches all of a provider's models off and on together, the rows not drawn included", async () => {
     const settings = providerListing(35);
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
