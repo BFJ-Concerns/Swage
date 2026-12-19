@@ -803,6 +803,7 @@ aliases = ["local/listed"]
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(!output.status.success(), "{args:?}: {stderr}");
             assert!(stderr.contains(diagnostic), "{args:?}: {stderr}");
+            assert!(!stderr.contains("/proc/self/fd/"), "{args:?}: {stderr}");
             assert_eq!(files_below(&root), before, "{args:?}: {diagnostic}");
         }
         match previous {

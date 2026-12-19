@@ -81,11 +81,13 @@ pub async fn run_gateway(
     }
     let io_root = held.io_root();
     let db_path = io_root.join(STORE_FILE);
-    let display_db_path = root.join(STORE_FILE);
+    let describe = |reason| describe_root_error(&io_root, &root, reason);
+    let store_error =
+        |error: &swage_core::StorageError| describe(storage_open_error(&db_path, error));
     let checked = async {
         launch.reading_store();
         let carry_owed = swage_storage::SqliteStorage::check_known(&db_path)
-            .map_err(|error| storage_open_error(&display_db_path, &error))?;
+            .map_err(|error| store_error(&error))?;
         launch.checking();
         let (config, managed_secret_key) =
             read_launch_config(&root, port, host, carry_owed.is_some(), &stop).await?;
@@ -109,7 +111,7 @@ pub async fn run_gateway(
                 launch.carrying(release);
             },
         )
-        .map_err(|error| storage_open_error(&display_db_path, &error))?;
+        .map_err(|error| store_error(&error))?;
         launch.checking();
         if stop.is_cancelled() {
             return Err("Gateway startup was stopped before the store committed.".into());
@@ -134,7 +136,7 @@ pub async fn run_gateway(
     };
     let commit_error = |error: &CommitRefused| match error {
         CommitRefused::Stopped => "Gateway startup was stopped before the store committed.".into(),
-        CommitRefused::Store(error) => storage_open_error(&display_db_path, error),
+        CommitRefused::Store(error) => store_error(error),
         CommitRefused::Record(error) => format!("Cannot record the gateway commit: {error}"),
     };
     let (mut admitted, committed) = launch
@@ -146,12 +148,11 @@ pub async fn run_gateway(
             let destination = log
                 .strip_prefix(&root)
                 .map_or_else(|_| log.clone(), |name| io_root.join(name));
-            crate::cli::start::publish_detached_output(&directory, &destination)?;
+            crate::cli::start::publish_detached_output(&directory, &destination)
+                .map_err(describe)?;
         }
-        let storage = committed
-            .open()
-            .map_err(|error| storage_open_error(&display_db_path, &error))?;
-        install_managed_secret_key(&io_root, managed_secret_key)?;
+        let storage = committed.open().map_err(|error| store_error(&error))?;
+        install_managed_secret_key(&io_root, managed_secret_key).map_err(describe)?;
         let placement = match opened_placement {
             Some(placement) => placement,
             None => hold_provider_call_placement(held)?,
@@ -1155,6 +1156,19 @@ impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
             ManagedSecretKey::Missing => None,
         })
     }
+}
+
+/// Store and file errors can include several paths beneath the open
+/// directory. Translate them before the launch record outlives the fd.
+fn describe_root_error(
+    io_root: &std::path::Path,
+    root: &std::path::Path,
+    reason: String,
+) -> String {
+    reason.replace(
+        &format!("{}/", io_root.display()),
+        &format!("{}/", root.display()),
+    )
 }
 
 fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) -> String {
@@ -2221,6 +2235,44 @@ mod tests {
     use tokio::net::TcpListener;
 
     use swage_agent::fixtures::TraceRecorder;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_failures_name_the_files_beneath_the_held_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let hold = crate::data_root_hold::DataRootHold::acquire(root.path()).unwrap();
+        let io_root = hold.io_root();
+        let describe = |reason| super::describe_root_error(&io_root, hold.path(), reason);
+        let db = io_root.join(super::STORE_FILE);
+        let cause =
+            swage_core::StorageError::SchemaFailed(format!("cannot carry {}", db.display()));
+        let carry = describe(super::storage_open_error(&db, &cause));
+        assert!(!carry.contains("/proc/self/fd/"), "{carry}");
+        assert!(carry.contains(&format!(
+            "cannot carry {}",
+            hold.path().join(super::STORE_FILE).display()
+        )));
+
+        for name in ["secrets", "gateway.log"] {
+            std::fs::create_dir(hold.path().join(name)).unwrap();
+        }
+        let key = "secrets/managed-secret.key";
+        std::fs::create_dir(hold.path().join(key)).unwrap();
+        let failed_key =
+            super::install_managed_secret_key(&io_root, super::ManagedSecretKey::Missing)
+                .unwrap_err();
+        let failed_log =
+            crate::cli::start::publish_detached_output(root.path(), &io_root.join("gateway.log"))
+                .unwrap_err();
+        for (name, reason) in [(key, failed_key), ("gateway.log", failed_log)] {
+            let message = describe(reason);
+            assert!(
+                message.contains(&hold.path().join(name).display().to_string()),
+                "{message}"
+            );
+            assert!(!message.contains("/proc/self/fd/"));
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

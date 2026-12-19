@@ -257,6 +257,18 @@ impl Drop for GatewayProbe {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_log_write_reports_the_destination_after_the_child_exits() {
+    let probe = GatewayProbe::new();
+    let log = probe.root.path().join("gateway.log");
+    fs::create_dir(&log).unwrap();
+    let output = journey(probe.run(&["gateway", "start", "--port", "0"])).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&log.display().to_string()), "{stderr}");
+    assert!(!stderr.contains("/proc/self/fd/"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lock_file_that_cannot_be_opened_is_not_a_running_gateway() {
     let probe = GatewayProbe::new();
     fs::create_dir(

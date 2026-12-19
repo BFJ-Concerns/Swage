@@ -307,12 +307,15 @@ fn build_all(
     } else {
         original.main
     };
+    // The caller can address the store through an open directory. Log
+    // the resolved name, keeping all I/O relative to that directory.
+    let display_path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
     for (index, release) in carried.iter().enumerate().skip(from) {
         let next = carried
             .get(index + 1)
             .map_or(current, |next| next.definitions);
         tracing::info!(
-            store = %path.display(),
+            store = %display_path.display(),
             release = release.version,
             "carrying the store forward from the schema this release shipped"
         );
