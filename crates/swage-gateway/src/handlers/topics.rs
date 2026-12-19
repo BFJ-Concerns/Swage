@@ -50,7 +50,8 @@ pub async fn get_topic(
     Path(id): Path<Uuid>,
 ) -> Result<Json<TopicResponse>, ApiError> {
     let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
+    let svc =
+        TopicService::new(state.topic_store.clone(), state.config_root.clone()).with_config(config);
     let resp = svc.get_topic(id).await?;
     Ok(Json(resp))
 }

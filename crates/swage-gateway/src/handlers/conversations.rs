@@ -39,9 +39,9 @@ pub async fn create_conversation(
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let config = state.active_config();
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store)
-        .with_broadcast(state.broadcast)
-        .with_config(config, state.config_root);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .with_broadcast(state.broadcast.clone())
+        .with_config(config, state.config_root.clone());
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
     Ok((
@@ -55,8 +55,8 @@ pub async fn create_conversation(
 /// Returns 200 with `{ conversations: [...] }`.
 pub async fn list_conversations(State(state): State<AppState>) -> Result<Response, ApiError> {
     let config = state.active_config();
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store)
-        .with_config(config, state.config_root);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .with_config(config, state.config_root.clone());
     let conversations = svc.list_conversations().await?;
     Ok(typed_response(
         state.storage.as_ref(),
@@ -97,8 +97,8 @@ pub async fn get_conversation(
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let config = state.active_config();
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store)
-        .with_config(config, state.config_root);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .with_config(config, state.config_root.clone());
     let detail = svc.get_conversation(id).await?;
     Ok(typed_response(
         state.storage.as_ref(),
@@ -163,7 +163,7 @@ pub async fn list_topic_sessions(
     State(state): State<AppState>,
     Path(topic_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
     let conversations = svc.list_sessions_by_topic(topic_id).await?;
     Ok(typed_response(
         state.storage.as_ref(),
@@ -181,9 +181,9 @@ pub async fn create_topic_session(
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let config = state.active_config();
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store)
-        .with_broadcast(state.broadcast)
-        .with_config(config, state.config_root);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .with_broadcast(state.broadcast.clone())
+        .with_config(config, state.config_root.clone());
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp = svc
         .create_session_in_topic_from_request(topic_id, request)
@@ -212,8 +212,8 @@ pub async fn delete_conversation(
     {
         state.plugins.stop_session(id).await;
     }
-    let svc =
-        ConversationService::new(state.storage, state.topic_store).with_broadcast(state.broadcast);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .with_broadcast(state.broadcast.clone());
     svc.delete_conversation(id).await?;
     state.turn_ownership.forget_stopped(id);
     Ok(StatusCode::NO_CONTENT)
@@ -225,7 +225,7 @@ pub async fn create_conversation_branch(
     Path(session_id): Path<Uuid>,
     Json(req): Json<CreateConversationBranchRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store)
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .with_turn_ownership(state.turn_ownership.clone());
     let resp = svc.create_branch(session_id, req).await?;
     Ok((
@@ -239,7 +239,7 @@ pub async fn list_conversation_branches(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
     let resp = svc.list_branches(session_id).await?;
     Ok(typed_response(
         state.storage.as_ref(),
@@ -254,7 +254,7 @@ pub async fn abandon_thread(
     State(state): State<AppState>,
     Path(thread_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
     let resp = svc.abandon_thread(thread_id).await?;
     Ok(typed_response(
         state.storage.as_ref(),
@@ -268,7 +268,7 @@ pub async fn get_thread_detail(
     State(state): State<AppState>,
     Path(thread_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
     let resp = svc.get_thread_detail(thread_id).await?;
     Ok(typed_response(
         state.storage.as_ref(),
