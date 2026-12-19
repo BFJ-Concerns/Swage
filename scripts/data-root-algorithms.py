@@ -19,7 +19,9 @@ the same lines.
 
 Exit status: 0 when every algorithm read is allowed, 1 when one is not, 2
 when the data root cannot be read. A digest that cannot be read either way is
-reported and does not fail the check.
+reported and does not fail the check, nor does one the data root keeps only as
+a record and checks nothing against: a managed secret's fingerprint marked
+unconfirmed when its store was carried forward, and a settled question's.
 """
 
 import base64
@@ -63,12 +65,15 @@ class Report:
         self.allowed = 0
         self.refused = 0
         self.unread = 0
+        self.kept = 0
 
     def line(self, verdict, what, algorithm, how):
         if verdict == "allowed":
             self.allowed += 1
         elif verdict == "refused":
             self.refused += 1
+        elif verdict == "kept":
+            self.kept += 1
         else:
             self.unread += 1
         print(f"{verdict:8} {what}: {algorithm} ({how})")
@@ -158,6 +163,20 @@ def check_managed_secrets(conn, root, report):
         )
         fingerprint = key_source.removeprefix(UNCONFIRMED_PREFIX).rsplit(":", 1)[-1]
         what = f"managed secret {secret} key fingerprint"
+        if key_source.startswith(UNCONFIRMED_PREFIX):
+            # A row carried forward without its key keeps the release's
+            # fingerprint as a record; the store reads it with the current
+            # key, which the cipher accepts or refuses, and checks nothing
+            # against the fingerprint.
+            algorithm = taken_again(fingerprint, [key], truncate=len(fingerprint)) if key else None
+            named = HASH_NAMES[algorithm] if algorithm else "unknown"
+            report.line(
+                "kept",
+                what,
+                named,
+                "the release's record of the key, unconfirmed when carried; it protects nothing",
+            )
+            continue
         if key is None:
             report.digest(what, None, "no managed secret key in the data root to take it from")
             continue
@@ -297,17 +316,31 @@ def bundle_digest(directory, algorithm):
         return None
 
 
-def check_skill_answers(conn, report):
-    if not table_exists(conn, "remembered_answers"):
-        return
-    rows = conn.execute(
-        "SELECT id, subject FROM remembered_answers "
-        "WHERE json_extract(subject, '$.kind') = 'skill' ORDER BY id"
-    ).fetchall()
-    for answer, subject in rows:
+def check_skill_digests(conn, report):
+    """Skill bundle digests that a remembered answer covers, and those of a
+    question still open, whose answer is checked against the bundle before
+    the skill runs. A settled question's subject is a record only."""
+    rows = []
+    if table_exists(conn, "remembered_answers"):
+        rows += [
+            (f"remembered answer {answer}", subject)
+            for answer, subject in conn.execute(
+                "SELECT id, subject FROM remembered_answers "
+                "WHERE json_extract(subject, '$.kind') = 'skill' ORDER BY id"
+            )
+        ]
+    if table_exists(conn, "approval_requests"):
+        rows += [
+            (f"open question {question}", subject)
+            for question, subject in conn.execute(
+                "SELECT id, subject FROM approval_requests "
+                "WHERE state = 'pending' AND json_extract(subject, '$.kind') = 'skill' ORDER BY id"
+            )
+        ]
+    for holder, subject in rows:
         subject = json.loads(subject)
         digest = subject.get("digest", "")
-        what = f"remembered answer {answer} for skill {subject.get('name')} bundle digest"
+        what = f"{holder} for skill {subject.get('name')} bundle digest"
         directory = Path(subject.get("directory", ""))
         algorithm = None
         if (directory / "SKILL.md").is_file():
@@ -381,7 +414,7 @@ def main(argv):
             check_managed_secrets(conn, root, report)
             check_replay_digests(conn, report)
             check_journal_hashes(conn, report)
-            check_skill_answers(conn, report)
+            check_skill_digests(conn, report)
         conn.close()
         check_own_key_material(root, report)
     except (sqlite3.Error, OSError) as error:
@@ -392,7 +425,7 @@ def main(argv):
         return 2
     print(
         f"\n{report.allowed} allowed, {report.refused} not allowed, "
-        f"{report.unread} not read either way."
+        f"{report.unread} not read either way, {report.kept} kept as records only."
     )
     return 1 if report.refused else 0
 
