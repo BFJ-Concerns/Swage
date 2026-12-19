@@ -41,6 +41,8 @@ describe("slashContext", () => {
   it.each([
     ["a table cell", "| Example |\n| --- |\n| `try /notes now` |"],
     ["a table header", "| `try /notes now` |\n| --- |\n| cell |"],
+    ["a cell beside a lone backtick", "| Character | Example |\n| --- | --- |\n| ` | `try /notes now` |"],
+    ["an indented line after a table", "| Example |\n| --- |\n| sample |\n    /notes example"],
     ["a link's text", "[`try /notes now`](https://example.org)"],
     ["emphasis", "*see `try /notes now`*"],
   ])("offers nothing inside code in %s", (_, text) => {

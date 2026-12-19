@@ -186,10 +186,11 @@ describe("MessageInput", () => {
       textarea().setSelectionRange(caret, caret);
       textarea().dispatchEvent(new InputEvent("input", { data: typed, bubbles: true }));
     });
-    const moveCaret = (caret: number) => flushSync(() => {
-      textarea().setSelectionRange(caret, caret);
+    const select = (start: number, end: number) => flushSync(() => {
+      textarea().setSelectionRange(start, end);
       textarea().dispatchEvent(new Event("selectionchange"));
     });
+    const moveCaret = (caret: number) => select(caret, caret);
     edit("Use /note here.", "Use /note here.".length);
     moveCaret("Use /no".length);
     await vi.waitFor(() => expect(option()).not.toBeNull());
@@ -247,6 +248,37 @@ describe("MessageInput", () => {
     await vi.waitFor(() => expect(option()).not.toBeNull());
     flushSync(() => option()!.click());
     expect(textarea().value).toBe("Use /notes here");
+    // A typed name that shares its first letter with the word.
+    edit("Use now", "Use now".length);
+    moveCaret("Use ".length);
+    edit("Use /now", "Use /".length, "/");
+    edit("Use /nnow", "Use /n".length, "n");
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes now");
+    // A selected letter inside a name, typed over.
+    edit("Use /nxt here", "Use /nxt here".length);
+    select("Use /n".length, "Use /nx".length);
+    edit("Use /not here", "Use /no".length, "o");
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes here");
+    // Two names typed before two words; completing the first keeps both.
+    edit("Use for and then", "Use for and then".length);
+    moveCaret("Use ".length);
+    edit("Use /for and then", "Use /".length, "/");
+    edit("Use /nfor and then", "Use /n".length, "n");
+    moveCaret("Use /nfor and ".length);
+    edit("Use /nfor and /then", "Use /nfor and /".length, "/");
+    moveCaret("Use /n".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for and /then");
+    moveCaret("Use /notes for and /".length);
+    edit("Use /notes for and /nthen", "Use /notes for and /n".length, "n");
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for and /notes then");
   });
 
   it("offers names outside code and none inside it", async () => {
