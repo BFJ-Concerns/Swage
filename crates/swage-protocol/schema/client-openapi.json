@@ -1027,6 +1027,15 @@
             ],
             "description": "The walls a successor built for a stalled session answers and the\ndiagnosis it carries."
           },
+          "duration_ms": {
+            "description": "How long a succession pass took, in milliseconds, from its start to\nits successor or its failure: the time a turn spent preparing before\nits first request. Readers run side by side, so this can be less\nthan the sum of the calls' own durations. Absent for a reduction\nother than a succession pass.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "element": {
             "type": "string"
           },
@@ -11102,6 +11111,15 @@
             "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "description": "How long the call took, in milliseconds, from its dispatch to its\nreply or failure.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },

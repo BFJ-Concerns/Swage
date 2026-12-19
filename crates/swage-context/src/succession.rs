@@ -254,6 +254,7 @@ pub async fn complete_summary(
 ) -> Result<String, SuccessionError> {
     let model = request.model.clone();
     let capture = SummaryCapture::default();
+    let started = std::time::Instant::now();
     let response = provider
         .complete_reporting(request, &|observation| capture.observe(observation))
         .await;
@@ -263,6 +264,7 @@ pub async fn complete_summary(
         model.as_deref(),
         &response,
     );
+    call.duration_ms = Some(elapsed_ms(started));
     capture.apply(&mut call);
     let unusable = response.as_ref().ok().and_then(|response| {
         if let Some(model) = &response.model {
@@ -352,8 +354,14 @@ impl SummaryCapture {
     }
 }
 
+/// The milliseconds since `started`, for a call's or a pass's record.
+pub fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Record a completion's destination, usage and provider failure. The caller
-/// records any stage-specific failure and any reader report afterwards.
+/// records any stage-specific failure, any reader report and how long the
+/// call took afterwards.
 pub fn recorded_call(
     provider: &dyn LlmProvider,
     stage: SuccessionStage,
@@ -373,6 +381,7 @@ pub fn recorded_call(
             request: None,
             response: None,
             provider_stop_reason: None,
+            duration_ms: None,
         },
         Err(error) => SuccessionCall {
             stage,
@@ -385,6 +394,7 @@ pub fn recorded_call(
             request: None,
             response: None,
             provider_stop_reason: None,
+            duration_ms: None,
         },
     }
 }
@@ -499,6 +509,7 @@ pub fn successor_after(
         focus: request.focus.map(str::to_owned),
         diagnosis: None,
         calls: Vec::new(),
+        duration_ms: None,
     };
     Ok(Succession {
         element,
@@ -530,6 +541,7 @@ pub fn failure_record(
         focus: focus.map(str::to_owned),
         diagnosis: None,
         calls: Vec::new(),
+        duration_ms: None,
     }
 }
 

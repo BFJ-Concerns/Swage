@@ -216,6 +216,7 @@ mod tests {
             focus: None,
             diagnosis: None,
             calls: Vec::new(),
+            duration_ms: None,
         };
         let json = serde_json::to_string(&record).unwrap();
         let decoded: CompactionRecord = serde_json::from_str(&json).unwrap();
@@ -261,6 +262,7 @@ mod tests {
             focus: None,
             diagnosis: None,
             calls: Vec::new(),
+            duration_ms: None,
         };
         let json = serde_json::to_string(&record).unwrap();
         let decoded: CompactionRecord = serde_json::from_str(&json).unwrap();
@@ -288,6 +290,7 @@ mod tests {
             focus: None,
             diagnosis: None,
             calls: Vec::new(),
+            duration_ms: None,
         };
         let json = serde_json::to_string(&record).unwrap();
         let decoded: CompactionRecord = serde_json::from_str(&json).unwrap();
@@ -311,6 +314,7 @@ mod tests {
             focus: Some("Preserve dates and named decisions".to_string()),
             diagnosis: None,
             calls: Vec::new(),
+            duration_ms: None,
         };
 
         let persisted = serde_json::to_string(&record).expect("record should serialise");

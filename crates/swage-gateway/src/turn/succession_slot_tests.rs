@@ -384,6 +384,7 @@ fn the_summariser_served_only_where_the_succession_step_requested_the_compaction
         focus: None,
         calls: Vec::new(),
         diagnosis: None,
+        duration_ms: None,
     };
     assert!(!super::succession_ran(&[]));
     assert!(!super::succession_ran(&[record(

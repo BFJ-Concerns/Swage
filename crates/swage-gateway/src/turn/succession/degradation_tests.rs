@@ -195,6 +195,7 @@ async fn seed_diagnosed_report(
             synthesis: Some(PRIOR_DIAGNOSIS.to_string()),
             reused_from_turn: None,
         }),
+        duration_ms: None,
     };
     storage
         .store_snapshot(

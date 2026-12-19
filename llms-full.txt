@@ -1399,8 +1399,12 @@ unchanged.
 
 The compaction record carries strategy `succession-degradation` and includes a
 diagnosis record with the walls answered and each model call's stage, model,
-usage, report, and any failure reason. A reused diagnosis names the turn it
-was originally written for. The assembly report retains compaction decisions
+usage, report, duration, and any failure reason, with the pass's own
+`duration_ms`: the time the turn spent preparing before its first request.
+The three readers share the older history by size, each slice near a third
+of its tokens and never parting a tool call from its result
+(`reader_slices`). A reused diagnosis names the turn it was originally
+written for. The assembly report retains compaction decisions
 from the first assembly and the successor in pass order, even when their names
 match.
 
@@ -1784,7 +1788,7 @@ The inspector panel displays:
 | Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); permissions and workspace root where recorded |
 | Elements | Always | Table: element name, source (with optional preview and `full_text`), token count |
 | Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
-| Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, each call's stage, model, usage, stop or failure reason, request and reply |
+| Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
 | Declared omissions | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |

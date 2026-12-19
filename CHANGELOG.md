@@ -4,6 +4,18 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- A turn's context view says how long preparing a long conversation took,
+  for the whole pass and for each model call in it, beside the tokens each
+  call was sent.
+
+### Fixed
+
+- When a session that keeps hitting walls is diagnosed, the readers now
+  share its history by size. A conversation whose few large tool results
+  held most of it sent one reader nearly the whole history.
+
 ## 0.0.7
 
 ### Before upgrading

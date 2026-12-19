@@ -147,3 +147,64 @@ impl LlmProvider for SummarisingCapturingProvider {
         Box::pin(stream::iter(provider_witness_chunks()))
     }
 }
+
+/// A long session of tool use as the history element hands it to a pass: a
+/// person's request, `rounds` tool rounds, and the person's newest message.
+/// Each round is a call and its result, the result `result_words(round)`
+/// words long, so a test chooses where the size sits — in a real session a
+/// few large results hold most of it. Every message carries a marker of its
+/// own, returned beside the history, for [`times_sent`] to find it by.
+pub(super) fn tool_round_history(
+    rounds: usize,
+    result_words: impl Fn(usize) -> usize,
+) -> (Vec<swage_core::ChatMessage>, Vec<String>) {
+    use swage_core::tool::{ToolCall, ToolResult, build_tool_round_messages};
+    use swage_core::{ChatMessage, Role};
+
+    let mut history = vec![ChatMessage::new(
+        Role::User,
+        "[request] look through the notes",
+    )];
+    let mut markers = vec!["[request]".to_owned()];
+    for round in 0..rounds {
+        let call = format!("[call-{round:04}]");
+        let result = format!("[result-{round:04}]");
+        history.extend(build_tool_round_messages(
+            &[ToolCall {
+                call_id: format!("call-{round}"),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": format!("notes/{round}.md")}),
+            }],
+            &[ToolResult {
+                call_id: format!("call-{round}"),
+                content: format!("{result} {}", "word ".repeat(result_words(round))),
+                is_error: false,
+            }],
+            &call,
+        ));
+        markers.extend([call, result]);
+    }
+    history.push(ChatMessage::new(Role::User, "[newest] and now?"));
+    markers.push("[newest]".to_owned());
+    (history, markers)
+}
+
+/// How many of `requests` carry each of `markers`: what the completions a
+/// pass made were sent of a [`tool_round_history`], message by message.
+pub(super) fn times_sent(requests: &[CompletionRequest], markers: &[String]) -> Vec<usize> {
+    let texts: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            request
+                .messages
+                .iter()
+                .map(swage_core::ChatMessage::text_content)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect();
+    markers
+        .iter()
+        .map(|marker| texts.iter().filter(|text| text.contains(marker)).count())
+        .collect()
+}

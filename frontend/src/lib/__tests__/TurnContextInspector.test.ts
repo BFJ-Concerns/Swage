@@ -453,6 +453,22 @@ it("opens a succession summary's request and reply, with why it failed", async (
   expect(calls).toContain("Provider said: Provider policy: summaries withheld.");
 });
 
+it("says how long a succession pass and each of its calls took", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    compaction_applied: [{
+      element: "history", requested_strategy: "succession-degradation", actual_strategy: "succession",
+      messages_removed: 74, tokens_before: 852850, tokens_after: 1337, source_message_range: [0, 74], budget: null,
+      failure_reason: null, duration_ms: 466000,
+      calls: [{ stage: "reader" as const, model: "reader-model", input_tokens: 930783, output_tokens: 813,
+        duration_ms: 231400 }],
+    }],
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "timed", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector(".calls")).not.toBeNull());
+  expect(document.querySelector(".calls")!.closest("li")!.textContent).toContain("(74 messages removed), in 466 s");
+  expect(document.querySelector(".calls")!.textContent).toContain("930783 in, 813 out · 231.4 s");
+});
+
 it("says why a compaction failed before it made any call", async () => {
   const reason = "experimentation location 'prompts.succession_summary' forced unknown variant 'missing-variant'";
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),

@@ -1398,7 +1398,11 @@ unchanged.
 
 The compaction record carries strategy `succession-degradation` and includes a
 diagnosis record with the walls answered and each model call's stage, model,
-usage, report, and any failure reason. A reused diagnosis names the turn it
-was originally written for. The assembly report retains compaction decisions
+usage, report, duration, and any failure reason, with the pass's own
+`duration_ms`: the time the turn spent preparing before its first request.
+The three readers share the older history by size, each slice near a third
+of its tokens and never parting a tool call from its result
+(`reader_slices`). A reused diagnosis names the turn it was originally
+written for. The assembly report retains compaction decisions
 from the first assembly and the successor in pass order, even when their names
 match.

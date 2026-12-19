@@ -1269,6 +1269,8 @@ The first trigger takes precedence when both are present.
 
 When walls trigger succession, separate readers each examine part of the
 history to locate what went wrong, and a synthesis combines their reports.
+The readers share the history by size, so a few large tool results do not
+leave one reader with nearly all of it.
 The successor carries the ordinary summary of the older conversation, so what
 it established is kept, followed by that diagnosis.
 

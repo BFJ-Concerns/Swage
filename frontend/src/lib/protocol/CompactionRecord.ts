@@ -13,4 +13,12 @@ calls: Array<SuccessionCall>,
  * The walls a successor built for a stalled session answers and the
  * diagnosis it carries.
  */
-diagnosis?: DiagnosisRecord | null, };
+diagnosis?: DiagnosisRecord | null,
+/**
+ * How long a succession pass took, in milliseconds, from its start to
+ * its successor or its failure: the time a turn spent preparing before
+ * its first request. Readers run side by side, so this can be less
+ * than the sum of the calls' own durations. Absent for a reduction
+ * other than a succession pass.
+ */
+duration_ms?: number | null, };

@@ -60,7 +60,7 @@ use swage_context::succession::{
     self, DEGRADATION_STRATEGY, SUMMARY_INSTRUCTIONS, SuccessionError, SuccessionRequest,
     THRESHOLD_STRATEGY,
 };
-use swage_context::tokeniser::TiktokenTokeniser;
+use swage_context::tokeniser::{TiktokenTokeniser, Tokeniser};
 use swage_core::ChatMessage;
 use swage_provider::LlmProvider;
 
@@ -450,6 +450,7 @@ pub(super) async fn succeed_over_threshold(
         if let Some(visit) = &site.graph_visit {
             visit.compacting(true).await;
         }
+        let started = std::time::Instant::now();
         let (outcome, diagnosis, mut calls) =
             succeed_on_degradation(&site, degradation, &history).await;
         let carried = carried_context(&elements, &output, site.variables);
@@ -502,6 +503,7 @@ pub(super) async fn succeed_over_threshold(
             Ok(mut succession) => {
                 succession.record.calls = calls;
                 succession.record.diagnosis = Some(diagnosis);
+                succession.record.duration_ms = Some(succession::elapsed_ms(started));
                 return reassemble(
                     elements,
                     succession,
@@ -521,6 +523,7 @@ pub(super) async fn succeed_over_threshold(
                 );
                 record.calls = calls;
                 record.diagnosis = Some(diagnosis);
+                record.duration_ms = Some(succession::elapsed_ms(started));
                 output.report.compaction_applied.push(record);
             }
         }
@@ -566,6 +569,7 @@ pub(super) async fn succeed_over_threshold(
         retain_at_most,
     };
     let mut calls = Vec::new();
+    let started = std::time::Instant::now();
     // A history too short to split asks for no summary, so it selects no
     // instruction either.
     let outcome = async {
@@ -624,6 +628,7 @@ pub(super) async fn succeed_over_threshold(
     match outcome {
         Ok(mut succession) => {
             succession.record.calls = calls;
+            succession.record.duration_ms = Some(succession::elapsed_ms(started));
             reassemble(
                 elements,
                 succession,
@@ -648,6 +653,7 @@ pub(super) async fn succeed_over_threshold(
                 &error,
             );
             record.calls = calls;
+            record.duration_ms = Some(succession::elapsed_ms(started));
             output.report.compaction_applied.push(record);
             Ok(output)
         }
@@ -1173,29 +1179,38 @@ async fn diagnose(
     };
     let summarised = succession::split_point(&request)?;
     let older = &history[..summarised];
-    let slice_len = older.len().div_ceil(LOCATOR_COUNT).max(1);
+    let weights: Vec<usize> = older
+        .iter()
+        .map(|message| site.tokeniser.count_messages(std::slice::from_ref(message)))
+        .collect();
     let reader_model = models.reader.as_deref();
-    let slices = reader_slices(older, slice_len)?;
-    let findings = futures::future::join_all(slices.iter().map(|slice| {
+    let slices = reader_slices(older, &weights)?;
+    let findings = futures::future::join_all(slices.iter().map(|slice| async {
         // Race each reader separately so the record keeps completed
         // reports even when Stop drops another reader in the same batch.
-        site.prepare(site.diagnosis_providers.reader.complete(diagnosis_request(
-            LOCATOR_INSTRUCTIONS,
-            succession::transcript(slice),
-            reader_model,
-        )))
+        let started = std::time::Instant::now();
+        let finding = site
+            .prepare(site.diagnosis_providers.reader.complete(diagnosis_request(
+                LOCATOR_INSTRUCTIONS,
+                succession::transcript(slice),
+                reader_model,
+            )))
+            .await;
+        (finding, succession::elapsed_ms(started))
     }))
     .await;
     let mut reports = Vec::new();
     let mut failed_reader = false;
-    let stopped = findings.iter().any(Result::is_err);
-    for finding in findings.into_iter().flatten() {
+    let stopped = findings.iter().any(|(finding, _)| finding.is_err());
+    for (finding, duration_ms) in findings {
+        let Ok(finding) = finding else { continue };
         let mut call = succession::recorded_call(
             site.diagnosis_providers.reader,
             SuccessionStage::Reader,
             reader_model,
             &finding,
         );
+        call.duration_ms = Some(duration_ms);
         match finding {
             Ok(response) => {
                 if let Some(why) = withheld(&response.finish_reason) {
@@ -1242,6 +1257,7 @@ async fn diagnose(
         .collect::<Vec<_>>()
         .join("\n\n");
     let synthesis_model = models.synthesis.as_deref();
+    let started = std::time::Instant::now();
     let synthesis = site
         .prepare(
             site.diagnosis_providers
@@ -1256,12 +1272,14 @@ async fn diagnose(
                 )),
         )
         .await?;
-    calls.push(succession::recorded_call(
+    let mut call = succession::recorded_call(
         site.diagnosis_providers.synthesis,
         SuccessionStage::Synthesis,
         synthesis_model,
         &synthesis,
-    ));
+    );
+    call.duration_ms = Some(succession::elapsed_ms(started));
+    calls.push(call);
     let synthesis = synthesis?;
     if let Some(why) = withheld(&synthesis.finish_reason) {
         let reason = format!("the diagnosis synthesis was withheld: {why}");
@@ -1297,18 +1315,24 @@ async fn diagnose(
     Ok(succession)
 }
 
-fn reader_slices(
-    history: &[ChatMessage],
-    slice_len: usize,
-) -> Result<Vec<&[ChatMessage]>, SuccessionError> {
+/// The history divided between the readers by size: each slice is near an
+/// equal share of what is left of `weights`, each message's token count, so
+/// a few large tool results do not leave one reader nearly the whole
+/// history. A call stays in one slice with its results.
+fn reader_slices<'h>(
+    history: &'h [ChatMessage],
+    weights: &[usize],
+) -> Result<Vec<&'h [ChatMessage]>, SuccessionError> {
+    debug_assert_eq!(history.len(), weights.len());
     let mut slices = Vec::new();
     let mut start = 0;
     while start < history.len() {
-        if slices.len() == LOCATOR_COUNT - 1 {
+        let readers_left = LOCATOR_COUNT - slices.len();
+        if readers_left == 1 {
             slices.push(&history[start..]);
             break;
         }
-        let proposed = (start + slice_len).min(history.len());
+        let proposed = share_end(&weights[start..], readers_left) + start;
         let end = if proposed == history.len() {
             proposed
         } else {
@@ -1328,6 +1352,27 @@ fn reader_slices(
         start = end;
     }
     Ok(slices)
+}
+
+/// How many of `weights` make the first of `readers` near-equal shares:
+/// the end nearer the share of the two either side of where it is reached,
+/// and never none.
+fn share_end(weights: &[usize], readers: usize) -> usize {
+    let share = weights.iter().sum::<usize>().div_ceil(readers);
+    let mut taken = 0;
+    for (index, weight) in weights.iter().enumerate() {
+        if taken + weight >= share {
+            let short_by = share - taken;
+            let over_by = taken + weight - share;
+            return if index > 0 && short_by < over_by {
+                index
+            } else {
+                index + 1
+            };
+        }
+        taken += weight;
+    }
+    weights.len()
 }
 
 fn diagnosis_request(
@@ -1571,7 +1616,8 @@ mod tests {
         ));
         history
             .extend((4..8).map(|index| ChatMessage::new(Role::User, format!("message {index}"))));
-        let slices = reader_slices(&history, 3).expect("history can be chunked");
+        let slices =
+            reader_slices(&history, &vec![1; history.len()]).expect("history can be chunked");
         assert_eq!(slices.iter().map(|slice| slice.len()).sum::<usize>(), 8);
         assert_eq!(
             slices
@@ -1606,7 +1652,8 @@ mod tests {
         ));
         history
             .extend((7..9).map(|index| ChatMessage::new(Role::User, format!("message {index}"))));
-        let slices = reader_slices(&history, 3).expect("history can be chunked");
+        let slices =
+            reader_slices(&history, &vec![1; history.len()]).expect("history can be chunked");
         assert_eq!(slices.len(), LOCATOR_COUNT);
         assert_eq!(slices.iter().map(|slice| slice.len()).sum::<usize>(), 9);
         assert!(slices.iter().any(|slice| {
@@ -2111,8 +2158,16 @@ mod tests {
             request: None,
             response: None,
             provider_stop_reason: None,
+            duration_ms: None,
         };
         let reader = call(SuccessionStage::Reader, "reader-model", Some(reply));
+        let calls: Vec<SuccessionCall> = calls
+            .into_iter()
+            .map(|mut call| {
+                assert!(call.duration_ms.take().is_some(), "{call:?}");
+                call
+            })
+            .collect();
         assert_eq!(
             calls,
             [
@@ -2126,6 +2181,76 @@ mod tests {
         assert_eq!(diagnosis.synthesis.as_deref(), Some(reply));
         assert_eq!(diagnosis.walls, ["tool_call:a"]);
         assert_eq!(diagnosis.reused_from_turn, None);
+    }
+
+    /// The readers share a long history by its size: where a few tool
+    /// results hold most of it, no reader is sent the bulk of it while the
+    /// others read little, and each message still reaches exactly one.
+    #[tokio::test]
+    async fn readers_share_a_long_tool_history_by_size() {
+        // The last four of 36 results hold most of the history, as the
+        // large reads of a long session do.
+        let (history, markers) =
+            super::test_support::tool_round_history(
+                36,
+                |round| {
+                    if round >= 32 { 3000 } else { 20 }
+                },
+            );
+        let provider = RecordingProvider::default();
+        let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
+        let variables = BTreeMap::new();
+        let threshold = CompactionThreshold::MessageCount(100);
+        let site = SuccessionSite {
+            provider: &provider,
+            diagnosis_providers: DiagnosisProviders::both(&provider),
+            threshold: &threshold,
+            model: None,
+            model_key: None,
+            focus: None,
+            variables: &variables,
+            tokeniser: &tokeniser,
+            degradation: None,
+            diagnosis_models: Ok(DiagnosisModels::default()),
+            summariser: Summariser::Builtin,
+            graph_visit: None,
+            shadows: Vec::new(),
+            summary_instructions: &AUTHORED_INSTRUCTIONS,
+        };
+        let degradation = Degradation {
+            signal: WallSignal::RepeatedFailures {
+                failed_calls: 5,
+                failed_turns: 0,
+            },
+            walls: vec!["tool_call:a".to_string()],
+            previous: None,
+        };
+
+        let (outcome, _, calls) = succeed_on_degradation(&site, &degradation, &history).await;
+        outcome.expect("the diagnosis runs");
+
+        let requests = provider.requests.lock().expect("requests");
+        let readers = &requests[..LOCATOR_COUNT];
+        let (older, newest) = markers.split_at(markers.len() - 1);
+        assert_eq!(
+            super::test_support::times_sent(readers, older),
+            vec![1; older.len()],
+            "each summarised message reaches exactly one reader"
+        );
+        assert_eq!(super::test_support::times_sent(readers, newest), [0]);
+        let sizes: Vec<usize> = readers
+            .iter()
+            .map(|request| tokeniser.count_messages(&request.messages[1..]))
+            .collect();
+        let total: usize = sizes.iter().sum();
+        assert!(
+            sizes.iter().all(|size| size * 2 < total),
+            "no reader is sent half of what the readers share: {sizes:?}"
+        );
+        assert!(
+            calls.iter().all(|call| call.duration_ms.is_some()),
+            "every call records how long it took: {calls:?}"
+        );
     }
 
     #[tokio::test]
@@ -2219,6 +2344,7 @@ mod tests {
                 focus: None,
                 diagnosis: None,
                 calls: Vec::new(),
+                duration_ms: None,
             });
             AssemblyOutput::new_unchecked(
                 elements
@@ -2432,6 +2558,15 @@ mod tests {
             let records = &result.report.compaction_applied;
             assert_eq!(records.len(), 1, "{mode}");
             let record = &records[0];
+            assert!(
+                record.duration_ms.is_some(),
+                "{mode}: the pass records how long the turn spent on it"
+            );
+            assert!(
+                record.calls.iter().all(|call| call.duration_ms.is_some()),
+                "{mode}: every call records how long it took: {:?}",
+                record.calls
+            );
             let expected_stages = if degradation {
                 vec![
                     SuccessionStage::Reader,

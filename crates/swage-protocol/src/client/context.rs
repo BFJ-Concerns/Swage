@@ -146,6 +146,14 @@ pub struct CompactionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub diagnosis: Option<DiagnosisRecord>,
+    /// How long a succession pass took, in milliseconds, from its start to
+    /// its successor or its failure: the time a turn spent preparing before
+    /// its first request. Readers run side by side, so this can be less
+    /// than the sum of the calls' own durations. Absent for a reduction
+    /// other than a succession pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub duration_ms: Option<u64>,
 }
 
 /// The diagnosis behind a degradation-triggered successor, recorded so the
@@ -212,6 +220,11 @@ pub struct SuccessionCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub provider_stop_reason: Option<String>,
+    /// How long the call took, in milliseconds, from its dispatch to its
+    /// reply or failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Which part of succession a model call was.

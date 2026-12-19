@@ -5,6 +5,11 @@ export function formatRunTime(stamp: string): string {
 
 /** Elapsed provider time, in seconds, from the recorded start and end. */
 export function formatRunDuration(start: string, end: string): string {
-  const seconds = (new Date(end).getTime() - new Date(start).getTime()) / 1000;
+  return formatElapsed(new Date(end).getTime() - new Date(start).getTime());
+}
+
+/** A recorded duration in milliseconds, in seconds. */
+export function formatElapsed(milliseconds: number): string {
+  const seconds = milliseconds / 1000;
   return `${seconds.toLocaleString(undefined, { maximumFractionDigits: 1 })} s`;
 }

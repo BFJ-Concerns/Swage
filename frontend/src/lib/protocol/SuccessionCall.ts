@@ -36,4 +36,9 @@ response?: string | null,
  * it gave any (a filter's explanation, a blocked prompt's reason),
  * masked of every registered secret value.
  */
-provider_stop_reason?: string | null, };
+provider_stop_reason?: string | null,
+/**
+ * How long the call took, in milliseconds, from its dispatch to its
+ * reply or failure.
+ */
+duration_ms?: number | null, };
