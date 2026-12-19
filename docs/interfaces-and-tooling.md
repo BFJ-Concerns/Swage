@@ -769,7 +769,11 @@ passes through it, so its `reply` handler can hold the listing's body until
 `end` and hand on the listing with a `swage` object written on each entry,
 from whatever the endpoint gives. A listing read is a `GET`, where a turn's
 round is a `POST`, which is how the `request` handler tells which calls to
-follow.
+follow. Hold the body as bytes: a part whose bytes end part-way through a
+character arrives as `{ base64 }`, so a listing pieced together from the
+`text` of its parts alone can lose some of it. Where an entry already has a
+`swage` object, fill only the fields it leaves unset, so that what the
+endpoint already says stands.
 
 Each value a model is served with comes from, in order:
 

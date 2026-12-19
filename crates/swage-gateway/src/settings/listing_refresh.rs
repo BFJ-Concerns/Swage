@@ -379,6 +379,9 @@ mod tests {
             name = "notes"
         "#;
         const SCRIPT: &str = r#"
+            // The endpoint's listing is ASCII sent in one piece, so every
+            // part arrives as `text`; a wrapper for an endpoint whose
+            // listing may split a character keeps `base64` parts as bytes.
             const listings = Object.create(null);
             swage.provide.providerWrapper("notes", {
                 request(call) {
