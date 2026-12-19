@@ -172,7 +172,7 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
         // an agent's standing-schedule powers without touching the rest of its
         // permissions.
         bundle("scheduling", &["schedule", "wake_me_later"]),
-        bundle("session-authoring", &["session_values"]),
+        bundle("session-authoring", &["session_values", "session_effort"]),
         // Authoring the durable definitions — the agents a person can pick
         // and the task contracts a child runs under — as one grantable
         // power, so an agent can be kept from reshaping who runs with what.

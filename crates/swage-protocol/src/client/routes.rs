@@ -27,9 +27,9 @@ use super::{
     context::TurnContextResponse,
     conversation::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
-        ConversationListResponse, ConversationResponse, ConversationThreadDetail,
-        CreateConversationBranchRequest, CreateConversationRequest, RecentSessionsQuery,
-        RecentSessionsResponse,
+        ConversationEffortResponse, ConversationListResponse, ConversationResponse,
+        ConversationThreadDetail, CreateConversationBranchRequest, CreateConversationRequest,
+        RecentSessionsQuery, RecentSessionsResponse, SetConversationEffortRequest,
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
@@ -606,6 +606,42 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PermissionPresetResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_conversation_effort",
+            method: Method::Get,
+            path: "/api/conversations/{id}/effort",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read the effort a conversation's next turn asks for.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<ConversationEffortResponse>(),
+            },
+        },
+        Route {
+            operation_id: "set_conversation_effort",
+            method: Method::Put,
+            path: "/api/conversations/{id}/effort",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Set the effort a conversation's turns ask for, from its next turn on.",
+            request_optional: false,
+
+            request: schema::<SetConversationEffortRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ConversationEffortResponse>(),
             },
         },
         Route {

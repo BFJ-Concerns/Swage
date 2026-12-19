@@ -27,6 +27,7 @@ import type { ProviderCallPlacement } from "../protocol/ProviderCallPlacement";
 const protocolDefaults = {
   accepts_supplied_reasoning: { answer: false, grounds: "the protocol's grounds for supplied reasoning" },
   drops_earlier_reasoning: { answer: true, grounds: "the protocol's grounds for earlier reasoning" },
+  effort_change_costs_cache: {},
   carries_images: true,
   reads_images: { answer: true, grounds: "the protocol's grounds for images" },
   supports_tools: { answer: true, grounds: "the protocol's grounds for tools" },
@@ -34,11 +35,14 @@ const protocolDefaults = {
 };
 
 vi.mock("../api/settings", () => ({
-  describeProviderCapabilities: vi.fn(async (request: { protocol: string }) => ({
+  describeProviderCapabilities: vi.fn(async (request: { protocol: string; models?: Record<string, unknown> }) => ({
     sends_earlier_reasoning: request.protocol !== "plugin" && request.protocol !== "codex",
     effort_choices: {},
     accepts_supplied_reasoning: { answer: request.protocol === "openai", grounds: "the protocol's grounds for supplied reasoning" },
     drops_earlier_reasoning: { answer: request.protocol !== "anthropic", grounds: "the protocol's grounds for earlier reasoning" },
+    effort_change_costs_cache: Object.fromEntries(Object.keys(request.models ?? {}).map((key) => [
+      key, { answer: request.protocol === "anthropic", grounds: "the protocol's grounds for the cache" },
+    ])),
     carries_images: request.protocol !== "plugin" && request.protocol !== "codex",
     reads_images: { answer: request.protocol !== "plugin" && request.protocol !== "codex", grounds: "the protocol's grounds for images" },
     supports_tools: { answer: true, grounds: "the protocol's grounds for tools" },
@@ -462,6 +466,30 @@ describe("SettingsPage", () => {
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
     expect(sent.models[model].default_effort).toBe("xhigh");
     expect(sent).not.toHaveProperty("model_effort_choices");
+  });
+
+  it("asks of a model with an effort control whether a change of effort loses its provider's cache, and saves the answer", async () => {
+    const settings = configuredProvider("stored");
+    const model = "proxy:MixedCase-Model";
+    settings.model_effort_choices[model] = { levels: ["low", "high"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const cache = modelSetting(model, "Prompt cache after an effort change");
+    await vi.waitFor(() => expect(cache.options[0].textContent).toBe("Protocol default (Kept)"));
+    expect(descriptionOf(cache)).toContain("the protocol's grounds for the cache");
+    choose(cache, "true");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[model];
+    expect(sent.capabilities).toMatchObject({ effort_change_costs_cache: true });
+  });
+
+  it("does not ask about the cache of a model that takes no effort setting", async () => {
+    const settings = configuredProvider("stored");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(modelSetting("proxy:MixedCase-Model", "Prompt cache after an effort change")).toBeNull();
   });
 
   it("offers a reasoning switch as off and on, and keeps a level saved for on", async () => {

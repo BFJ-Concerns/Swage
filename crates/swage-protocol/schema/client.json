@@ -1392,6 +1392,17 @@
           "format": "date-time",
           "type": "string"
         },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The effort chosen for the conversation, which its next turn asks\nfor; absent, each turn takes its model's default effort."
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -1456,6 +1467,23 @@
       ],
       "type": "object"
     },
+    "ConversationEffortResponse": {
+      "description": "The effort a conversation's next turn asks for, as it now stands.",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The chosen effort; absent, each turn takes its model's default."
+        }
+      },
+      "type": "object"
+    },
     "ConversationListResponse": {
       "properties": {
         "conversations": {
@@ -1483,6 +1511,17 @@
         "created_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The effort chosen for the session, which its turns ask for; absent,\neach turn takes its model's default effort."
         },
         "id": {
           "format": "uuid",
@@ -2738,6 +2777,10 @@
     "EffortChoices": {
       "description": "What a model's effort control offers someone choosing an effort for it.\nA choice is always an [`Effort`]: a model whose reasoning only switches\non or off gets no word of its own, and is told apart by `switch_on`.\nWhatever offers a model's effort, describes it, or checks a level\nagainst it reads these choices and not the capability behind them, so\nthat a switch is offered the same way wherever it is met.",
       "properties": {
+        "change_costs_cache": {
+          "description": "Whether a request at another effort than the conversation's last\none loses the provider's prompt cache, so that the next request\npays for the whole context again\n([`ModelCapabilitiesConfig::effort_change_costs_cache`]).",
+          "type": "boolean"
+        },
         "levels": {
           "description": "The levels the model is served at as asked, lowest first, `off`\namong them where its reasoning can be switched off. With\n`switch_on` unset, a level outside the list is clamped to one in\nit, and an empty list means the model takes no effort setting.",
           "items": {
@@ -4521,6 +4564,13 @@
           ],
           "description": "The model's effort control, when the catalogue declares one; absent,\nthe provider adapter's declaration for the models it serves applies."
         },
+        "effort_change_costs_cache": {
+          "description": "Whether a request at another effort than the one before it loses\nthe provider's prompt cache, so that the next request pays for the\nwhole context again; absent, the default for the provider's\nprotocol applies. A person changing a conversation's effort is\nwarned first where it does.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "effort_parameters": {
           "anyOf": [
             {
@@ -6290,6 +6340,13 @@
           "$ref": "#/$defs/ProtocolDefault",
           "description": "Whether the provider drops reasoning from replies before the latest\nuser message, where a row sets nothing."
         },
+        "effort_change_costs_cache": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ProtocolDefault"
+          },
+          "description": "Whether a change of effort loses the provider's prompt cache, where\na row sets nothing, for each row: the answer turns on the model as\nwell as the protocol, since a Claude model relayed by another\nendpoint reads Anthropic's cache.",
+          "type": "object"
+        },
         "effort_choices": {
           "additionalProperties": {
             "$ref": "#/$defs/EffortChoices"
@@ -6315,6 +6372,7 @@
         "effort_choices",
         "accepts_supplied_reasoning",
         "drops_earlier_reasoning",
+        "effort_change_costs_cache",
         "carries_images",
         "reads_images",
         "supports_tools",
@@ -10439,6 +10497,23 @@
       "type": "object",
       "x-settings-panel": "automation",
       "x-settings-save-route": "general"
+    },
+    "SetConversationEffortRequest": {
+      "additionalProperties": false,
+      "description": "Request body for `PUT /api/conversations/{id}/effort`: the effort the\nconversation's turns ask for from its next turn on. `null` leaves each\nturn to its model's default effort.",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
     },
     "SetDefaultAgentRequest": {
       "additionalProperties": false,
@@ -16433,6 +16508,9 @@
     "conversation_detail": {
       "$ref": "#/$defs/ConversationDetail"
     },
+    "conversation_effort": {
+      "$ref": "#/$defs/ConversationEffortResponse"
+    },
     "conversation_list": {
       "$ref": "#/$defs/ConversationListResponse"
     },
@@ -16691,6 +16769,9 @@
     "server_event": {
       "$ref": "#/$defs/ServerEvent"
     },
+    "set_conversation_effort": {
+      "$ref": "#/$defs/SetConversationEffortRequest"
+    },
     "set_default_agent": {
       "$ref": "#/$defs/SetDefaultAgentRequest"
     },
@@ -16948,6 +17029,8 @@
     "security_settings",
     "remembered_answers",
     "switch_permission_preset",
+    "set_conversation_effort",
+    "conversation_effort",
     "permission_preset",
     "access_status",
     "host_sandbox",

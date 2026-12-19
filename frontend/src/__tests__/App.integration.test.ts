@@ -28,6 +28,7 @@ import {
   makeConversationSummary,
 } from "../lib/__tests__/fixtures/conversations";
 import type { EffectiveAgentDefinitionResponse } from "../lib/protocol/EffectiveAgentDefinitionResponse";
+import type { Effort } from "../lib/protocol/Effort";
 import type { RecentSessionsEntry } from "../lib/protocol/RecentSessionsEntry";
 import type {
   ClientEvent,
@@ -151,6 +152,8 @@ vi.mock("../lib/api/conversations", () => ({
   createBranch: vi.fn(),
   getThread: vi.fn(),
   abandonThread: vi.fn(),
+  getConversationEffort: vi.fn(),
+  setConversationEffort: vi.fn(),
 }));
 
 vi.mock("../lib/api/agent-definitions", () => ({
@@ -775,6 +778,58 @@ describe("App", () => {
     expect(window.location.pathname).toBe("/conversations/conv-tides");
   });
 
+  it("sends nothing, to either conversation, from a send refused while an effort change was on its way", async () => {
+    const topic = makeTopic({ effective_default_model: "levels-model" });
+    const first = makeConversationSummary({ id: "conv-first", message_preview: "First session" });
+    const second = makeConversationSummary({ id: "conv-second", message_preview: "Second session" });
+    vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
+    vi.mocked(conversationsApi.listConversations).mockResolvedValue([first, second]);
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      recentSession(first.id, "First session", topic),
+      recentSession(second.id, "Second session", topic),
+    ]);
+    vi.mocked(conversationsApi.getConversation).mockImplementation(async (id) =>
+      makeConversationDetail({ id, topic_id: topic.id, selected_model_id: "levels-model", effort: "low" }));
+    vi.mocked(conversationsApi.getConversationEffort).mockResolvedValue("low");
+    let land!: (effort: Effort | null) => void;
+    vi.mocked(conversationsApi.setConversationEffort).mockReturnValue(new Promise((resolve) => { land = resolve; }));
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({
+      ...makeSettings({
+        "levels-model": {
+          provider_id: "local", model_id: "levels-model", aliases: [], generation_preset: null, default_effort: null,
+        },
+      }),
+      model_effort_choices: { "levels-model": { levels: ["low", "high"] } },
+    });
+
+    window.history.pushState(null, "", `/conversations/${first.id}`);
+    component = mount(App, { target: document.body });
+    await settleUi();
+    const effort = document.querySelector<HTMLSelectElement>('select[aria-label="Effort"]')!;
+    flushSync(() => {
+      effort.value = "high";
+      effort.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const textarea = document.querySelector<HTMLTextAreaElement>("textarea")!;
+    flushSync(() => {
+      textarea.value = "Only for first";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+
+    flushSync(() => sessionRow("Second session")!.click());
+    await settleUi();
+    expect(window.location.pathname).toBe(`/conversations/${second.id}`);
+    land("high");
+    await settleUi();
+
+    for (const id of [first.id, second.id]) {
+      expect(websocketHarness.clientFor(id)?.send ?? vi.fn()).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "send_message" }),
+      );
+    }
+  });
+
   it("keeps a superseded creation and its unsent prompt out of the destination conversation", async () => {
     const topic = makeTopic();
     const destination = makeConversationSummary({ id: "destination", message_preview: "Existing session" });
@@ -1317,6 +1372,157 @@ describe("App", () => {
     expect(websocketHarness.client.disconnect).not.toHaveBeenCalled();
   });
 
+  it("keeps an effort changed in a conversation across a visit to Settings and browser Back", async () => {
+    let popstateHandler: EventListener | null = null;
+    const addEventListener = window.addEventListener.bind(window);
+    const addEventListenerSpy = vi
+      .spyOn(window, "addEventListener")
+      .mockImplementation(
+        (
+          type: string,
+          listener: EventListenerOrEventListenerObject,
+          options?: boolean | AddEventListenerOptions,
+        ) => {
+          if (type === "popstate") {
+            popstateHandler =
+              typeof listener === "function"
+                ? listener
+                : (event) => listener.handleEvent(event);
+            return;
+          }
+          addEventListener(type, listener, options);
+        },
+      );
+    const topic = makeTopic({ effective_default_model: "levels-model" });
+    const conversation = makeConversationSummary({ id: "conv-effort" });
+    // The gateway's own record of the conversation's effort.
+    let stored: Effort | null = "low";
+    vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
+    vi.mocked(conversationsApi.listConversations).mockResolvedValue([conversation]);
+    vi.mocked(conversationsApi.getConversation).mockImplementation(async () =>
+      makeConversationDetail({
+        id: conversation.id, topic_id: topic.id, selected_model_id: "levels-model", effort: stored,
+      }));
+    vi.mocked(conversationsApi.getConversationEffort).mockImplementation(async () => stored);
+    vi.mocked(conversationsApi.setConversationEffort).mockImplementation(async (_id, effort) => {
+      stored = effort;
+      return stored;
+    });
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({
+      ...makeSettings({
+        "levels-model": {
+          provider_id: "local", model_id: "levels-model", aliases: [], generation_preset: null, default_effort: null,
+        },
+      }),
+      model_effort_choices: { "levels-model": { levels: ["low", "high"] } },
+    });
+
+    window.history.pushState(null, "", `/conversations/${conversation.id}`);
+    component = mount(App, { target: document.body });
+    await settleUi();
+    const effort = () => document.querySelector<HTMLSelectElement>('select[aria-label="Effort"]')!;
+    expect(effort().value).toBe("low");
+
+    for (const [chosen, shown] of [["high", "high"], ["", ""]] as const) {
+      flushSync(() => {
+        effort().value = chosen;
+        effort().dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await settleUi();
+      expect(effort().value).toBe(shown);
+
+      flushSync(() => placeButton("Settings")!.click());
+      await settleUi();
+      expect(window.location.pathname).toBe("/settings/providers");
+      setPath(`/conversations/${conversation.id}`);
+      popstateHandler!(new PopStateEvent("popstate"));
+      await settleUi();
+      expect(effort().value).toBe(shown);
+    }
+    addEventListenerSpy.mockRestore();
+  });
+
+  it("shows the end of an effort change made before a visit to Settings once it lands after browser Back", async () => {
+    for (const outcome of ["land", "refuse"] as const) {
+      let popstateHandler: EventListener | null = null;
+      const addEventListener = window.addEventListener.bind(window);
+      const addEventListenerSpy = vi
+        .spyOn(window, "addEventListener")
+        .mockImplementation(
+          (
+            type: string,
+            listener: EventListenerOrEventListenerObject,
+            options?: boolean | AddEventListenerOptions,
+          ) => {
+            if (type === "popstate") {
+              popstateHandler =
+                typeof listener === "function"
+                  ? listener
+                  : (event) => listener.handleEvent(event);
+              return;
+            }
+            addEventListener(type, listener, options);
+          },
+        );
+      const topic = makeTopic({ effective_default_model: "levels-model" });
+      const conversation = makeConversationSummary({ id: `conv-held-${outcome}` });
+      // The gateway's own record of the conversation's effort.
+      let stored: Effort | null = "low";
+      vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
+      vi.mocked(conversationsApi.listConversations).mockResolvedValue([conversation]);
+      vi.mocked(conversationsApi.getConversation).mockImplementation(async () =>
+        makeConversationDetail({
+          id: conversation.id, topic_id: topic.id, selected_model_id: "levels-model", effort: stored,
+        }));
+      vi.mocked(conversationsApi.getConversationEffort).mockImplementation(async () => stored);
+      let land!: () => void;
+      let refuse!: () => void;
+      vi.mocked(conversationsApi.setConversationEffort).mockImplementation((_id, effort) =>
+        new Promise((resolve, reject) => {
+          land = () => { stored = effort; resolve(effort); };
+          refuse = () => reject(new Error("gateway away"));
+        }));
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue({
+        ...makeSettings({
+          "levels-model": {
+            provider_id: "local", model_id: "levels-model", aliases: [], generation_preset: null, default_effort: null,
+          },
+        }),
+        model_effort_choices: { "levels-model": { levels: ["low", "high"] } },
+      });
+
+      window.history.pushState(null, "", `/conversations/${conversation.id}`);
+      component = mount(App, { target: document.body });
+      await settleUi();
+      const effort = () => document.querySelector<HTMLSelectElement>('select[aria-label="Effort"]')!;
+      flushSync(() => {
+        effort().value = "high";
+        effort().dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      flushSync(() => placeButton("Settings")!.click());
+      await settleUi();
+      setPath(`/conversations/${conversation.id}`);
+      popstateHandler!(new PopStateEvent("popstate"));
+      await settleUi();
+      expect(effort().value).toBe("low");
+
+      if (outcome === "land") land();
+      else refuse();
+      await settleUi();
+      if (outcome === "land") {
+        expect(effort().value).toBe("high");
+        expect(document.body.textContent).not.toContain("The effort was not changed");
+      } else {
+        expect(effort().value).toBe("low");
+        expect(document.body.textContent).toContain("The effort was not changed: gateway away");
+      }
+      expect(document.body.textContent).not.toContain("Changing the effort…");
+      unmount(component);
+      component = undefined;
+      addEventListenerSpy.mockRestore();
+    }
+  });
+
   it("renders the conversation and removes Settings after browser Back", async () => {
     let popstateHandler: EventListener | null = null;
     const addEventListener = window.addEventListener.bind(window);
@@ -1623,10 +1829,16 @@ describe("App", () => {
     };
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([]);
-    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(makeSettings({
-      "default-model": defaultModel,
-      "chosen-model": { ...defaultModel, model_id: "chosen-model", default_effort: "low" },
-    }));
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce({
+      ...makeSettings({
+        "default-model": defaultModel,
+        "chosen-model": { ...defaultModel, model_id: "chosen-model", default_effort: "low" },
+      }),
+      model_effort_choices: {
+        "default-model": { levels: ["low", "high"] },
+        "chosen-model": { levels: ["low", "high"] },
+      },
+    });
     vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
       permission_preset: "workspace",
       id: "conv-with-overrides",

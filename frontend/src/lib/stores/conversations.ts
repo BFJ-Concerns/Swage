@@ -14,7 +14,9 @@ import type {
 } from "../types";
 import type { MessageView as WireMessageView } from "../protocol/MessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "../protocol/QueuedMessageView";
+import type { Effort } from "../protocol/Effort";
 import * as api from "../api/conversations";
+import { askSessionEffort, forgetSessionEffort } from "./session-effort";
 import { isPersonsMessage } from "../message-authorship";
 import { textThenCalls, type MessagePart, type RunEntry } from "../message-parts";
 
@@ -56,7 +58,7 @@ export interface ConversationStore {
     topicId?: string | null,
     selectedModelId?: string | null,
     agentId?: string | null,
-    effort?: import("../protocol/Effort").Effort | null,
+    effort?: Effort | null,
     shouldInstall?: () => boolean,
   ): Promise<void>;
   deleteConversation(id: string): Promise<void>;
@@ -221,6 +223,16 @@ export function createConversationStore(
   const activeThreadIdState = fromStore(activeThreadIdStore);
   const branchesState = fromStore(branchesStore);
 
+  // Read a conversation, recording the effort it holds for every composer
+  // that shows it.
+  function readConversation(id: string): Promise<ConversationDetail> {
+    const recordEffort = askSessionEffort(id);
+    return api.getConversation(id).then((detail) => {
+      recordEffort(detail.effort ?? null);
+      return detail;
+    });
+  }
+
   // Load a conversation's root view and its branches together, so the
   // thread switcher never shows a stale set beside a fresh history.
   async function loadConversationDetail(
@@ -230,7 +242,7 @@ export function createConversationStore(
   ): Promise<void> {
     const checkMissing = waitingSendsToCheck?.(id, null);
     const [detail, branches] = await Promise.all([
-      api.getConversation(id),
+      readConversation(id),
       api.listBranches(id),
     ]);
     if (!shouldInstall()) return;
@@ -364,7 +376,7 @@ export function createConversationStore(
     let threadProcessing = false;
     try {
       const [root, thread] = await Promise.all([
-        knownConversation ?? api.getConversation(id),
+        knownConversation ?? readConversation(id),
         // For a missing-send check, read the queue first. A send drained
         // between the reads can then appear in the queue or in the transcript.
         !checkingMissing && branchId !== null && (knownConversation || rootThreads.has(id))
@@ -667,13 +679,14 @@ export function createConversationStore(
       // No topic means the general scope: the gateway creates the session
       // there and reports no topic on it.
       const resp = await api.createConversation(topicId ?? null, selectedModelId, agentId, effort);
+      askSessionEffort(resp.id)(resp.effort ?? null);
       if (shouldInstall && !shouldInstall()) return;
 
       // Creation omits the root thread ID. Resolve Main before joining
       // the socket, where even a turn from another tab names its thread.
       // Failure to read the transcript does not undo creation. Keep the
       // session selected and offer the usual history retry in that case.
-      const detail = await api.getConversation(resp.id).catch(() => {
+      const detail = await readConversation(resp.id).catch(() => {
         markIncomplete(conversationViewKey(resp.id, null), true);
         return { ...resp, topic_id: resp.topic_id ?? undefined, messages: [] };
       });
@@ -704,6 +717,7 @@ export function createConversationStore(
 
     async deleteConversation(id) {
       await api.deleteConversation(id);
+      forgetSessionEffort(id);
 
       conversationsStore.update((conversations) => conversations.filter((conversation) => conversation.id !== id));
       if (get(activeConversationStore)?.id === id) clearActiveConversation();
@@ -931,7 +945,7 @@ export function createConversationStore(
       const sameView = () => !signal?.aborted && sameConversation() && threadSelection === selected;
       let parentThreadId = selectedThread ?? root_thread_id ?? rootThreads.get(id);
       if (!parentThreadId) {
-        const detail = await api.getConversation(id);
+        const detail = await readConversation(id);
         rememberRoot(detail);
         parentThreadId = detail.root_thread_id;
       }

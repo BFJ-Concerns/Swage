@@ -9,6 +9,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createStreamingStore } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
 import * as api from "../api/conversations";
+import { forgetSessionEffort, sessionEfforts } from "../stores/session-effort";
+import { get } from "svelte/store";
 
 // ---------------------------------------------------------------------------
 // Module mock
@@ -106,6 +108,23 @@ describe("loadConversations", () => {
       "conv-mid",
       "conv-old",
     ]);
+  });
+
+  it("records the effort a conversation holds each time it is opened, for every composer that shows it", async () => {
+    const store = createConversationStore();
+    const held = () => get(sessionEfforts).get("conv-1")?.held;
+    try {
+      vi.mocked(api.getConversation).mockResolvedValueOnce({ ...makeDetail("conv-1"), effort: "low" });
+      await store.selectConversation("conv-1");
+      expect(held()).toBe("low");
+      store.clearActiveConversation();
+      // Another client changed it while the conversation was closed here.
+      vi.mocked(api.getConversation).mockResolvedValueOnce({ ...makeDetail("conv-1"), effort: "high" });
+      await store.selectConversation("conv-1");
+      expect(held()).toBe("high");
+    } finally {
+      forgetSessionEffort("conv-1");
+    }
   });
 
   it("updates the open conversation when the gateway records its first model", async () => {
@@ -274,6 +293,24 @@ describe("createConversation", () => {
     }, resp.id);
     expect(store.activeConversation?.agent_display_name).toBe(resp.agent_display_name);
     expect(store.activeConversation?.messages).toEqual([]);
+  });
+
+  it("keeps the effort the gateway stored with a new conversation in its detail", async () => {
+    const store = createConversationStore();
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+      id: "new-conv",
+      agent_id: "gateway",
+      agent_display_name: "Swage default",
+      effort: "high",
+      created_at: "2026-01-05T00:00:00Z",
+      last_activity: "2026-01-05T00:00:00Z",
+    });
+
+    vi.mocked(api.getConversation).mockResolvedValueOnce({ ...makeDetail("new-conv"), effort: "high" });
+
+    await store.createConversation("proj-1", null, null, "high");
+
+    expect(store.activeConversation?.effort).toBe("high");
   });
 
   it("keeps the created session and offers recovery if its first read fails", async () => {

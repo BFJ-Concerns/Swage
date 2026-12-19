@@ -658,15 +658,16 @@ async fn coordinate_turn(
     // is a distinct journalled agent call. Refresh the capture retry identity
     // only after the active-turn guard so a refused concurrent continuation
     // cannot change the scope underneath the turn that is already running.
+    // Only that key is written, so a change to any other key made since the
+    // session was read, such as its effort, stands.
     if let Some(agent_call_scope) = agent_call_scope {
-        let metadata = session
-            .metadata
-            .get_or_insert_with(|| serde_json::json!({}));
-        metadata[AGENT_CALL_SCOPE_METADATA_KEY] =
-            serde_json::Value::String(agent_call_scope.to_string());
         session = state
             .storage
-            .set_session_metadata(session.id, session.metadata.clone())
+            .set_session_metadata_key(
+                session.id,
+                AGENT_CALL_SCOPE_METADATA_KEY,
+                serde_json::Value::String(agent_call_scope.to_string()),
+            )
             .await?;
     }
 
@@ -726,8 +727,15 @@ async fn coordinate_turn(
             {
                 session = state
                     .storage
-                    .set_session_selected_model(session_id, Some(key))
+                    .set_session_selected_model(session_id, Some(key.clone()))
                     .await?;
+                session = crate::conversation_effort::fit_to_selected_model(
+                    state,
+                    session.clone(),
+                    &config,
+                    &key,
+                )
+                .await?;
                 crate::service::announce_session_updated(&state.broadcast, session_id);
             }
         }

@@ -324,6 +324,36 @@ fn insert_session(
     )
 }
 
+/// The JSON path of one top-level metadata key, refused unless the key is a
+/// plain identifier that needs no quoting in the path.
+fn metadata_key_path(key: &str) -> Result<String, StorageError> {
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(StorageError::QueryFailed(format!(
+            "metadata key '{key}' is not a plain identifier"
+        )));
+    }
+    Ok(format!("$.{key}"))
+}
+
+impl SqliteStorage {
+    /// The session a metadata write left, or not-found where the write
+    /// touched no row.
+    async fn session_after_metadata_write(
+        &self,
+        id: Uuid,
+        affected: usize,
+    ) -> Result<Session, StorageError> {
+        let not_found = || StorageError::NotFound {
+            entity: "session".into(),
+            id: id.to_string(),
+        };
+        if affected == 0 {
+            return Err(not_found());
+        }
+        self.get_session(id).await?.ok_or_else(not_found)
+    }
+}
+
 #[async_trait]
 impl SessionStore for SqliteStorage {
     async fn create_session_with_runtime(
@@ -543,12 +573,7 @@ impl SessionStore for SqliteStorage {
         key: &str,
         value: serde_json::Value,
     ) -> Result<Session, StorageError> {
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(StorageError::QueryFailed(format!(
-                "metadata key '{key}' is not a plain identifier"
-            )));
-        }
-        let path = format!("$.{key}");
+        let path = metadata_key_path(key)?;
         let value_json = serde_json::to_string(&value)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         let affected = self
@@ -563,18 +588,29 @@ impl SessionStore for SqliteStorage {
                 )
             })
             .await?;
-        if affected == 0 {
-            return Err(StorageError::NotFound {
-                entity: "session".into(),
-                id: id.to_string(),
-            });
-        }
-        self.get_session(id)
-            .await?
-            .ok_or_else(|| StorageError::NotFound {
-                entity: "session".into(),
-                id: id.to_string(),
+        self.session_after_metadata_write(id, affected).await
+    }
+
+    async fn clear_session_metadata_key(
+        &self,
+        id: Uuid,
+        key: &str,
+    ) -> Result<Session, StorageError> {
+        let path = metadata_key_path(key)?;
+        let affected = self
+            .with_conn(move |conn| {
+                let now_str = Utc::now().to_rfc3339();
+                conn.execute(
+                    "UPDATE sessions
+                     SET metadata_json = CASE WHEN metadata_json IS NULL THEN NULL
+                                              ELSE json_remove(metadata_json, ?2) END,
+                         updated_at = ?3
+                     WHERE id = ?1",
+                    params![id.to_string(), path, now_str],
+                )
             })
+            .await?;
+        self.session_after_metadata_write(id, affected).await
     }
 
     async fn set_session_metadata(
@@ -1416,6 +1452,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.metadata, Some(json!({"effort": "low"})));
+    }
+
+    /// Clearing one metadata key leaves every other as the row holds it,
+    /// and clearing a key the metadata lacks, or metadata the session never
+    /// had, leaves the row as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clearing_a_metadata_key_leaves_the_others() {
+        use serde_json::json;
+
+        let (storage, topic_id) = make_storage_with_topic().await;
+        let created = storage
+            .create_session(NewSession {
+                metadata: Some(json!({"effort": "high", "kept": 1})),
+                ..new_session(topic_id)
+            })
+            .await
+            .unwrap();
+        let cleared = storage
+            .clear_session_metadata_key(created.id, "effort")
+            .await
+            .unwrap();
+        assert_eq!(cleared.metadata, Some(json!({"kept": 1})));
+        let again = storage
+            .clear_session_metadata_key(created.id, "effort")
+            .await
+            .unwrap();
+        assert_eq!(again.metadata, Some(json!({"kept": 1})));
+
+        let bare = storage.create_session(new_session(topic_id)).await.unwrap();
+        let bare = storage
+            .clear_session_metadata_key(bare.id, "effort")
+            .await
+            .unwrap();
+        assert_eq!(bare.metadata, None);
+        assert!(
+            storage
+                .clear_session_metadata_key(Uuid::new_v4(), "effort")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

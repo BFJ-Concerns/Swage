@@ -26,6 +26,7 @@
   import { openSharedWorkSurfaceChannel } from "./lib/api/work-surface";
   import { listEffectiveAgentDefinitions } from "./lib/api/agent-definitions";
   import type { EffectiveAgentDefinitionResponse } from "./lib/protocol/EffectiveAgentDefinitionResponse";
+  import type { EffortChoices } from "./lib/protocol/EffortChoices";
   import type { ConversationStore } from "./lib/stores/conversations";
   import type { ConversationDetail, MessageView } from "./lib/types";
   import { ApiError } from "./lib/api/error";
@@ -546,6 +547,8 @@
   let globalModelOptions = $state<string[]>([]);
   // The name each offered model's listing gives it, by catalogue key.
   let modelNames = $state<Record<string, string>>({});
+  // What each model offers someone choosing its effort, by catalogue key.
+  let modelEffortChoices = $state<Record<string, EffortChoices>>({});
   let switchedOffModels = $state<string[]>([]);
   let modelCatalogueReady = $state(false);
   let globalDefaultModelId = $state<string | null>(null);
@@ -575,6 +578,7 @@
       const name = settings.models[id].listed?.name;
       return name ? [[id, name]] : [];
     }));
+    modelEffortChoices = settings.model_effort_choices;
     globalDefaultModelId = settings.default_model;
     modelCatalogueReady = true;
   }
@@ -811,6 +815,7 @@
     {displayPreferences}
     {modelOptions}
     {modelNames}
+    {modelEffortChoices}
     {switchedOffModels}
     {modelCatalogueReady}
     {topicConfigurationError}

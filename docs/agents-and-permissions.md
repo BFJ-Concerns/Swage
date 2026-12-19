@@ -157,7 +157,7 @@ tools can also be granted individually in **Settings → Tools**.
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
-| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
+| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics and their current settings. A topic's security checks are listed only for an agent that could read them with `security_settings` without waiting for you to approve; an agent whose read needs your approval asks for it through `security_settings`. It can change a topic's name, description and tags. |
 | `security_settings` | The running session’s permission preset and the installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
 
@@ -203,19 +203,66 @@ Effort can be set in three places, checked in this order:
 
 1. **Per-turn override** — passed explicitly by workflow dispatches and
    delegated turns.
-2. **Session level** — the `effort` field in the session-creation request,
-   which the draft composer's **Effort** menu sets before the first message
-   (**Model's default** leaves it unset). Stored in the session's metadata
-   and used for every turn in that session unless overridden.
+2. **Session level** — the effort chosen for the session, stored in its
+   metadata and used for every turn in that session unless overridden. The
+   session-creation request's `effort` field sets it,
+   `GET /api/conversations/{id}/effort` reads it, and
+   `PUT /api/conversations/{id}/effort` changes or clears it at any point;
+   a change reaches the session's next turn, never one already running.
+   The composer's **Effort** menu does both: before the first message it
+   goes with the session's creation, afterwards each choice is applied at
+   once. **Model's default** leaves it unset. An agent granted
+   `session_effort` can read and change its own session's effort the same
+   way, and tells you first where the change costs the prompt cache. Every
+   change is recorded in the audit trail with the effort before and after
+   it.
 3. **Model default** — the `default_effort` field on a model's catalogue
    entry, or, where the entry sets none, the default level the provider's
    [model listing](interfaces-and-tooling.md#what-a-model-listing-declares)
    declares. Used at turn time when neither the call nor the session
    supplies effort.
 
-Direct conversation creation stores the selected model's current default
-in session metadata if the request omits effort and the model has a default.
-Later changes to that default leave the stored session effort in place.
+Only an effort the person chose is stored with the session. A model's
+default effort is read from whichever model serves each turn, so a session
+whose model is replaced takes the new model's default.
+
+The composer's **Effort** menu offers what the composer's chosen model
+takes: **Off** and **On** for a model whose reasoning only switches, the
+model's own levels where it has levels, and no menu where the model takes
+no effort setting or nothing describes the model. A session's effort that
+its model does not offer, or whose model nothing describes, is still shown
+so that it can be cleared. Before a session exists, choosing another model
+returns a choice the new model does not take to **Model's default**. For a
+session under way, choosing another model in the composer changes nothing
+yet: the message sent with it makes that model the session's, and the
+gateway then returns a stored effort the new model does not take to the
+model's default, in the audit trail like any other change. Choosing the
+session's own model again keeps its effort, shown as not offered where
+that model lacks it, so that it can be cleared. A session open in more
+than one place follows a change made in any of them, and a change still on
+its way when you leave and return to the session shows how it ended.
+
+On some providers a request at another effort than the one before loses
+the provider's prompt cache, so the next request pays for the whole
+conversation again. Where the session's model says so, or nothing
+describes the model, the composer asks before changing the effort of a
+session under way, and changes it only once the person confirms; choosing
+another model drops a question still open. With another model chosen in
+the composer but not yet sent, the change still reaches the session at
+once, on the model it is on, so the composer asks where that model's cache
+would be lost. While a change is on its way the composer shows **Changing
+the effort…** and holds the message until it has landed, so a reply never
+starts at the effort you have just changed; if the change fails, the
+message stays in the composer unsent. Whether a model says so is its
+`effort_change_costs_cache` capability, set on the model's row in
+**Settings → Providers** (**Prompt cache after an effort change**) or under
+`[models.entries.<model>.capabilities]`. Where the row sets nothing, the
+answer is yes for a Claude model wherever it is served — on Anthropic, or
+relayed by OpenRouter (`anthropic/claude-…`), Bedrock
+(`anthropic.claude-…`, or a regional profile such as
+`us.anthropic.claude-…`), Vertex AI or any other endpoint, whichever API
+it speaks — since Anthropic's prompt cache keeps no message across a
+change to a request's thinking settings, and no for every other model.
 
 When none of these supplies a value, no effort control is sent. A default
 effort is sent only where the model is served an effort control; one the

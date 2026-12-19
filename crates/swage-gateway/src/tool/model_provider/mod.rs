@@ -51,6 +51,8 @@ enum Request {
         #[serde(default)]
         drops_earlier_reasoning: Given<bool>,
         #[serde(default)]
+        effort_change_costs_cache: Given<bool>,
+        #[serde(default)]
         reads_images: Given<bool>,
         #[serde(default)]
         supports_tools: Given<bool>,
@@ -105,6 +107,8 @@ struct InForce {
     accepts_supplied_reasoning_source: CapabilitySource,
     drops_earlier_reasoning: bool,
     drops_earlier_reasoning_source: CapabilitySource,
+    effort_change_costs_cache: bool,
+    effort_change_costs_cache_source: CapabilitySource,
     reads_images: bool,
     reads_images_source: CapabilitySource,
     supports_tools: bool,
@@ -176,6 +180,7 @@ impl InForce {
         let replay = entry.reasoning_replay_in_force(&protocol, None);
         let accepts = entry.accepts_supplied_reasoning(&protocol);
         let drops = entry.drops_earlier_reasoning(&protocol);
+        let costs_cache = entry.effort_change_costs_cache(&protocol);
         let reads_images = entry.reads_images(&protocol);
         let supports_tools = entry.supports_tools(&protocol);
         Ok(Self {
@@ -192,6 +197,8 @@ impl InForce {
             accepts_supplied_reasoning_source: accepts.source,
             drops_earlier_reasoning: drops.answer,
             drops_earlier_reasoning_source: drops.source,
+            effort_change_costs_cache: costs_cache.answer,
+            effort_change_costs_cache_source: costs_cache.source,
             reads_images: reads_images.answer,
             reads_images_source: reads_images.source,
             supports_tools: supports_tools.answer,
@@ -204,7 +211,7 @@ impl InForce {
 /// beside the source that holds it: a level the model lacks as the level it
 /// is clamped to, null where no request carries it, and for a reasoning
 /// switch the level asked, which reads as on unless it is `off`.
-fn served_default_effort(
+pub(super) fn served_default_effort(
     default: Option<Sourced<Effort>>,
     served: &swage_core::EffortCapability,
 ) -> (Option<Effort>, Option<CapabilitySource>) {
@@ -321,6 +328,7 @@ impl super::Tool for ModelProviderTool {
                 reasoning_replay,
                 accepts_supplied_reasoning,
                 drops_earlier_reasoning,
+                effort_change_costs_cache,
                 reads_images,
                 supports_tools,
                 make_default,
@@ -330,6 +338,7 @@ impl super::Tool for ModelProviderTool {
                     && reasoning_replay == Given::Absent
                     && accepts_supplied_reasoning == Given::Absent
                     && drops_earlier_reasoning == Given::Absent
+                    && effort_change_costs_cache == Given::Absent
                     && reads_images == Given::Absent
                     && supports_tools == Given::Absent
                 {
@@ -411,6 +420,16 @@ impl super::Tool for ModelProviderTool {
                                 None => format!("Reasoning before the last message of model {model} returned to the protocol default"),
                             });
                             actions.push("set_model_drops_earlier_reasoning");
+                        }
+                        if effort_change_costs_cache != Given::Absent {
+                            let answer = effort_change_costs_cache.into_option();
+                            entry.capabilities.effort_change_costs_cache = answer;
+                            summary.push(match answer {
+                                Some(true) => format!("Prompt cache after an effort change of model {model} set to lost"),
+                                Some(false) => format!("Prompt cache after an effort change of model {model} set to kept"),
+                                None => format!("Prompt cache after an effort change of model {model} returned to the model's default"),
+                            });
+                            actions.push("set_model_effort_change_costs_cache");
                         }
                         if reads_images != Given::Absent {
                             let answer = reads_images.into_option();
@@ -1047,6 +1066,79 @@ mod tests {
                 .iter()
                 .any(|change| change.metadata["action"] == "set_model_accepts_supplied_reasoning")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whether_an_effort_change_costs_the_cache_is_listed_with_its_source_and_set_or_cleared()
+    {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let in_force = |listing: &Value| {
+            let model = &listing["providers"]["local"]["models"]["local:plain"];
+            (
+                model["effort_change_costs_cache"].clone(),
+                model["effort_change_costs_cache_source"].clone(),
+            )
+        };
+        let list = || ModelProviderTool.execute(json!({"action": "list"}), &context);
+        let update = |answer: Value| {
+            ModelProviderTool.execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain",
+                    "effort_change_costs_cache": answer,
+                }),
+                &context,
+            )
+        };
+
+        // `plain-wire` on a Chat Completions endpoint names no Claude model,
+        // so its default is that the cache outlasts a change of effort.
+        assert_eq!(
+            in_force(&list().await.unwrap()),
+            (json!(false), json!("protocol_default"))
+        );
+
+        let changed = update(json!(true)).await.unwrap();
+        assert_eq!(changed["effort_change_costs_cache"], true);
+        assert_eq!(changed["effort_change_costs_cache_source"], "model");
+        assert_eq!(
+            state.active_config().models.entries["local:plain"]
+                .capabilities
+                .effort_change_costs_cache,
+            Some(true)
+        );
+        assert_eq!(
+            in_force(&list().await.unwrap()),
+            (json!(true), json!("model"))
+        );
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            changes[0].metadata["action"],
+            "set_model_effort_change_costs_cache"
+        );
+        assert_eq!(
+            changes[0].metadata["changes"],
+            json!([{
+                "path": ["models", "local:plain", "capabilities", "effort_change_costs_cache"],
+                "label": "Models › local:plain › Prompt cache after an effort change",
+                "prior": null,
+                "new": true,
+            }])
+        );
+
+        let cleared = update(Value::Null).await.unwrap();
+        assert_eq!(cleared["effort_change_costs_cache"], false);
+        assert_eq!(
+            cleared["effort_change_costs_cache_source"],
+            "protocol_default"
+        );
+        assert_eq!(
+            state.active_config().models.entries["local:plain"]
+                .capabilities
+                .effort_change_costs_cache,
+            None
+        );
+        assert_eq!(provider_changes(&state).await.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]

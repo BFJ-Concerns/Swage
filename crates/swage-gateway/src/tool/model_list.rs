@@ -100,7 +100,8 @@ impl Tool for ModelListTool {
          uses no provider credential, calls no provider and changes nothing, so a listed \
          model can still be unavailable when a call is made. The providers behind these \
          models, each model's default effort and whether its earlier reasoning is sent back \
-         to it are read and changed with `model_provider`."
+         to it are read and changed with `model_provider`, and the effort of this session \
+         with `session_effort`."
     }
 
     fn parameters(&self) -> Value {

@@ -14,6 +14,10 @@
   import type { RefusedSend, StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
+  import type { EffortChoices } from "../protocol/EffortChoices";
+  import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
+  import { fromStore, get } from "svelte/store";
+  import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
   import AgentPicker from "./AgentPicker.svelte";
@@ -43,6 +47,12 @@
     threadId?: string | null;
     followDefault?: boolean;
     onRefreshModels?: () => void;
+    /** What each offered model offers someone choosing its effort, by catalogue key. */
+    effortChoices?: Record<string, EffortChoices>;
+    /** The effort chosen for the session in view; null leaves each turn to its model's default. */
+    sessionEffort?: Effort | null;
+    /** The gateway's session signal; the shared one unless a test supplies its own. */
+    openChannel?: () => WorkSurfaceChannel;
   }
 
   let {
@@ -65,6 +75,9 @@
     threadId = null,
     followDefault = false,
     onRefreshModels,
+    effortChoices,
+    sessionEffort = null,
+    openChannel = openSharedWorkSurfaceChannel,
   }: Props = $props();
 
   let modelOverride = $state("");
@@ -351,17 +364,163 @@
       void attachFiles(files);
     }
   }
-  let selectedEffort = $state<"" | Effort>("");
+  // A session's effort as this browser knows it, shared by every composer
+  // that shows the session: the effort the gateway last said it holds, the
+  // changes on their way to it, and why the last one to end was refused.
+  // Until the gateway has said, the effort the conversation was opened with.
+  const knownEfforts = fromStore(sessionEfforts);
+  const known = $derived(sessionId ? knownEfforts.current.get(sessionId) : undefined);
+  // Nothing is sent while a change is on its way, so a turn never starts at
+  // an effort the person has already changed.
+  const effortChanging = $derived(Boolean(known?.changing));
+  const effortError = $derived(known?.failure ?? null);
+  // Before a session exists the effort is a draft that goes with the
+  // session's creation.
+  let draftEffort = $state<"" | Effort>("");
+  // The effort the next turn asks for.
+  const selectedEffort = $derived<"" | Effort>(
+    sessionId ? ((known?.held !== undefined ? known.held : sessionEffort) ?? "") : draftEffort,
+  );
   let effortSessionId = $state<string | null | undefined>(undefined);
+  // A change that may cost a provider's prompt cache waits here for the
+  // person to confirm it, with the model it was chosen for and the model
+  // whose cache it may cost.
+  let pendingEffort = $state<{ value: "" | Effort; model: string; cacheModel: string } | null>(null);
 
   $effect(() => {
-    if (effortSessionId === undefined) {
+    if (sessionId !== effortSessionId) {
       effortSessionId = sessionId;
-    } else if (sessionId !== effortSessionId) {
-      selectedEffort = "";
-      effortSessionId = sessionId;
+      draftEffort = "";
+      pendingEffort = null;
     }
   });
+
+  // A change made anywhere else — another tab, another client, the gateway
+  // itself — reaches the open session through the gateway's session signal.
+  $effect(() => {
+    const id = sessionId;
+    if (!id) return;
+    const channel = openChannel();
+    const reread = () => void readSessionEffort(id);
+    channel.onSignal((event) => {
+      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") reread();
+    });
+    channel.onReconnect(reread);
+    // The effort may have changed while nothing here was listening.
+    reread();
+    return () => channel.close();
+  });
+
+  const effortLabels: Record<Effort, string> = {
+    off: "Reasoning off", minimal: "Minimal", low: "Low", medium: "Medium",
+    high: "High", xhigh: "Extra high", max: "Maximum",
+  };
+  // The model the next turn runs on, whose effort control the menu offers.
+  const effortModel = $derived(selectedModel || modelFallback);
+  // What that model offers; unknown where no catalogue describes it.
+  const choices = $derived<EffortChoices | undefined>(effortChoices?.[effortModel]);
+  function servedBy(model: string, level: Effort): boolean {
+    const offered = effortChoices?.[model];
+    return Boolean(offered) && (Boolean(offered!.switch_on) || offered!.levels.includes(level));
+  }
+  const switchOn = $derived(choices?.switch_on ?? null);
+  const effortOptions = $derived<{ value: Effort; label: string }[]>(
+    !choices
+      ? []
+      : switchOn
+        ? [{ value: "off", label: "Reasoning off" }, { value: switchOn, label: "On" }]
+        : choices.levels.map((value) => ({ value, label: effortLabels[value] })),
+  );
+  // Whether sending makes the model chosen in the composer the session's
+  // own, as the gateway does where the message names a model other than the
+  // one the session has chosen, or the session's choice was one it could
+  // not match. Choosing the session's own model again changes nothing.
+  const sessionsOwnModel = $derived(followDefault ? null : selectedModelId);
+  const sendingSwitchesModel = $derived(
+    Boolean(sessionId && offeredOverride && (offeredOverride !== sessionsOwnModel || unmatchedModel !== null)),
+  );
+  // The effort the next turn will ask for. Where sending makes another
+  // model the session's own and that model does not take the session's
+  // effort, the gateway returns the effort to that model's default as the
+  // model becomes the session's, so the menu shows that default now.
+  // Otherwise the session's effort stands, offered or not.
+  const nextEffort = $derived<"" | Effort>(
+    sendingSwitchesModel && choices && selectedEffort && !servedBy(effortModel, selectedEffort)
+      ? ""
+      : selectedEffort,
+  );
+  // A kept effort the model does not offer, or one no catalogue describes,
+  // is still shown so that it can be seen and cleared.
+  const unofferedEffort = $derived(nextEffort && !servedBy(effortModel, nextEffort) ? nextEffort : null);
+  const offersEffort = $derived(effortOptions.length > 0 || unofferedEffort !== null);
+  // A switch takes no level: any level but off is shown as On.
+  const shownEffort = $derived(switchOn && nextEffort && nextEffort !== "off" ? switchOn : nextEffort);
+
+  // A select whose chosen option is replaced falls back to its first, even
+  // where the value it shows is unchanged, so the shown effort is chosen
+  // again whenever the options under it change.
+  let effortMenu = $state<HTMLSelectElement | undefined>(undefined);
+  $effect(() => {
+    const value = shownEffort;
+    void effortOptions;
+    void unofferedEffort;
+    if (effortMenu) effortMenu.value = value;
+  });
+
+  // A draft choice the model now chosen does not serve returns to its
+  // default.
+  $effect(() => {
+    if (!sessionId && draftEffort && !servedBy(effortModel, draftEffort)) draftEffort = "";
+  });
+
+  function chooseModel(model: string): void {
+    modelOverride = model;
+    pendingEffort = null;
+  }
+
+  function chooseEffort(value: "" | Effort): void {
+    pendingEffort = null;
+    if (value === nextEffort) return;
+    if (!sessionId) {
+      draftEffort = value;
+      return;
+    }
+    // The change is written to the session at once, while the session is
+    // still on its own model: a model chosen in the composer becomes the
+    // session's only when the message goes. So the session's model's cache
+    // is at stake too, and where no catalogue says, a change may cost it.
+    const costsCache = (model: string) => !effortChoices?.[model] || effortChoices[model].change_costs_cache;
+    const cacheModel = costsCache(effortModel)
+      ? effortModel
+      : modelFallback && modelFallback !== effortModel && costsCache(modelFallback)
+        ? modelFallback
+        : null;
+    if (cacheModel !== null) {
+      pendingEffort = { value, model: effortModel, cacheModel };
+      return;
+    }
+    applyEffort(value);
+  }
+
+  function confirmEffort(): void {
+    const pending = pendingEffort;
+    pendingEffort = null;
+    if (!pending || pending.model !== effortModel) return;
+    if (pending.value && !servedBy(effortModel, pending.value)) return;
+    applyEffort(pending.value);
+  }
+
+  // The change's outcome is the shared record's, so it reaches whichever
+  // composer shows the session when the change ends.
+  function applyEffort(value: "" | Effort): void {
+    if (sessionId) void changeSessionEffort(sessionId, value || null);
+  }
+
+  function effortName(value: "" | Effort): string {
+    if (!value) return "the model's default";
+    if (switchOn) return value === "off" ? "reasoning off" : "reasoning on";
+    return effortLabels[value].toLowerCase();
+  }
 
   $effect(() => {
     if (sessionId !== modelSessionId || (canSelectAgent && selectedAgentId !== modelAgentId)) {
@@ -405,10 +564,13 @@
     }
   });
 
+  const EFFORT_CHANGING = "The effort is still changing. Send again once it has.";
+
   export function sendBlockedReason(): string | null {
     if (topicConfigurationError) return topicConfigurationError;
     if (hasNoConfiguredModels) return "Offer a model in Settings before sending.";
     if (modelChoiceNeeded) return "Choose another model in the composer, then send again.";
+    if (effortChanging) return EFFORT_CHANGING;
     return null;
   }
 
@@ -418,13 +580,20 @@
     const model = offeredOverride || null;
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;
-    return (text: TurnPrompt, attachments?: MessageAttachment[]) => attachments?.length
-      ? store?.startTurn(text, model, agent, effort, attachments)
-      : store?.startTurn(text, model, agent, effort);
+    const target = sessionId;
+    return (text: TurnPrompt, attachments?: MessageAttachment[]) => {
+      // A send prepared ahead of its use, as a branch's is while the branch
+      // opens, is refused if a change of the session's effort has begun
+      // since, and has not yet landed.
+      if (target && get(sessionEfforts).get(target)?.changing) throw new Error(EFFORT_CHANGING);
+      return attachments?.length
+        ? store?.startTurn(text, model, agent, effort, attachments)
+        : store?.startTurn(text, model, agent, effort);
+    };
   }
 
   export function sendRequest(text: TurnPrompt, attachments?: MessageAttachment[]) {
-    if (!modelUnavailable) return prepareSendRequest()(text, attachments);
+    if (!modelUnavailable && !effortChanging) return prepareSendRequest()(text, attachments);
   }
 
   function send() {
@@ -434,7 +603,7 @@
     const text = typed.trim() ? typed : "";
     // Guard: no-op when there is nothing to send. A turn in progress is not
     // a reason to refuse: the gateway queues the message for the next turn.
-    if (!store || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || sending) return;
+    if (!store || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || effortChanging || sending) return;
 
     // At session start the gateway resolves the agent's current preference
     // unless the person explicitly chose a model in the composer.
@@ -588,8 +757,32 @@
       </ul>
     {/if}
     {#if pendingReads > 0}<p class="feedback" role="status">Attaching…</p>{/if}
+    {#if effortChanging}<p class="feedback" role="status">Changing the effort…</p>{/if}
     {#if attachmentNotice}<p class="feedback" role="status">{attachmentNotice}</p>{/if}
     {#if attachmentError}<p class="feedback bad" role="alert">{attachmentError}</p>{/if}
+    {#if pendingEffort !== null && pendingEffort.model === effortModel}
+      <div class="feedback effort-confirmation">
+        <p role="alert">
+          {#if pendingEffort.cacheModel !== effortModel}
+            This conversation stays on {modelLabels[pendingEffort.cacheModel] ?? pendingEffort.cacheModel} until
+            your message goes, and changing to {effortName(pendingEffort.value)} now
+            {effortChoices?.[pendingEffort.cacheModel] ? "loses" : "may lose"} its prompt cache, so a reply on it
+            would pay for the whole conversation again.
+          {:else if choices}
+            Changing to {effortName(pendingEffort.value)} loses this model's prompt cache, so the next reply
+            pays for the whole conversation again.
+          {:else}
+            Swage cannot tell whether changing to {effortName(pendingEffort.value)} keeps this model's prompt
+            cache. If it does not, the next reply pays for the whole conversation again.
+          {/if}
+        </p>
+        <span class="confirmation-actions">
+          <button type="button" class="text-btn" onclick={confirmEffort}>Change effort</button>
+          <button type="button" class="text-btn" onclick={() => (pendingEffort = null)}>Keep {effortName(nextEffort)}</button>
+        </span>
+      </div>
+    {/if}
+    {#if effortError}<p class="feedback bad" role="alert">The effort was not changed: {effortError}</p>{/if}
     {#if stopError}
       <p class="feedback bad" role="alert">Stop did not reach the turn: {stopError}</p>
     {/if}
@@ -627,17 +820,29 @@
       {@render attachControl("Attach folder", "folder", folderInput, "Its text files stay with the session for the agent to read.")}
       {#if canSelectAgent}
         <AgentPicker definitions={agentDefinitions} bind:selectedAgentId disabled={!store || isStreamingHere} />
+      {/if}
+      {#if offersEffort}
         <label class="choice">
           <span class="choice-name" aria-hidden="true">Effort</span>
-          <select bind:value={selectedEffort} aria-label="Effort" disabled={!store || isStreamingHere}>
+          <select
+            bind:this={effortMenu}
+            value={shownEffort}
+            onchange={(event) => {
+              const value = event.currentTarget.value as "" | Effort;
+              event.currentTarget.value = shownEffort;
+              chooseEffort(value);
+            }}
+            aria-label="Effort"
+            title={sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}
+            disabled={!store || (!sessionId && isStreamingHere)}
+          >
             <option value="">Model's default</option>
-            <option value="off">Reasoning off</option>
-            <option value="minimal">Minimal</option>
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-            <option value="xhigh">Extra high</option>
-            <option value="max">Maximum</option>
+            {#if unofferedEffort}
+              <option value={unofferedEffort} disabled>{effortLabels[unofferedEffort]} ({choices ? "not offered by this model" : "this model's levels are unknown"})</option>
+            {/if}
+            {#each effortOptions as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
           </select>
         </label>
       {/if}
@@ -647,7 +852,7 @@
           <select
             class="model-select"
             value={selectedModel}
-            onchange={(event) => { modelOverride = event.currentTarget.value; }}
+            onchange={(event) => chooseModel(event.currentTarget.value)}
             aria-label="Model"
             disabled={!store}
           >
@@ -672,7 +877,7 @@
               type="button"
               class="btn small primary reactive action queue"
               onclick={send}
-              disabled={!store || modelUnavailable || pendingReads > 0 || sending}
+              disabled={!store || modelUnavailable || pendingReads > 0 || effortChanging || sending}
               title="Hold this message and send it when the turn ends"
             ><span>Queue</span><Icon name="send" /></button>
           {/if}
@@ -681,7 +886,7 @@
             type="button"
             class="btn small primary reactive action send"
             onclick={send}
-            disabled={(!content.trim() && images.length === 0) || !store || modelUnavailable || pendingReads > 0 || sending}
+            disabled={(!content.trim() && images.length === 0) || !store || modelUnavailable || pendingReads > 0 || effortChanging || sending}
           ><span>Send</span><Icon name="send" /></button>
         {/if}
       </span>

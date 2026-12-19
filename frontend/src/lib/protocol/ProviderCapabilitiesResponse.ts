@@ -29,6 +29,13 @@ accepts_supplied_reasoning: ProtocolDefault,
  */
 drops_earlier_reasoning: ProtocolDefault,
 /**
+ * Whether a change of effort loses the provider's prompt cache, where
+ * a row sets nothing, for each row: the answer turns on the model as
+ * well as the protocol, since a Claude model relayed by another
+ * endpoint reads Anthropic's cache.
+ */
+effort_change_costs_cache: { [key in string]: ProtocolDefault },
+/**
  * Whether the provider's adapter can carry images at all, and so
  * whether a row may be set to read them.
  */

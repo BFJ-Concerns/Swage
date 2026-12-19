@@ -15,6 +15,7 @@
   import MessageInput from "./MessageInput.svelte";
   import PermissionPresetControl from "./PermissionPresetControl.svelte";
   import type { DisplayPreferences } from "../display-preferences";
+  import type { EffortChoices } from "../protocol/EffortChoices";
   import type { ConnectionStore } from "../stores/connection";
   import type { ConversationStore } from "../stores/conversations";
   import type { StreamingStore } from "../stores/streaming";
@@ -34,6 +35,8 @@
     modelOptions?: string[];
     /** The name each model's listing gives it, by catalogue key. */
     modelNames?: Record<string, string>;
+    /** What each model offers someone choosing its effort, by catalogue key, from the settings catalogue the model list falls back to. */
+    modelEffortChoices?: Record<string, EffortChoices>;
     switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
@@ -67,6 +70,7 @@
     displayPreferences,
     modelOptions = [],
     modelNames = {},
+    modelEffortChoices = {},
     switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
@@ -222,6 +226,7 @@
   const catalogue = $derived(composerAgent?.model_catalogue);
   const offeredModels = $derived(scopedCatalogueError ? [] : catalogue ? Object.keys(catalogue.offered) : modelOptions);
   const composerModelNames = $derived(catalogue?.offered ?? modelNames);
+  const composerEffortChoices = $derived(catalogue ? catalogue.effort_choices ?? {} : modelEffortChoices);
   const configuredModel = $derived(
     catalogue ? catalogue.default_model ?? null : composerAgent?.model_id ?? defaultModelId,
   );
@@ -406,7 +411,7 @@
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned and takes no more messages. Switch to the main thread or another branch to carry on.</p>
     {:else}
-      <MessageInput bind:this={composer} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
+      <MessageInput bind:this={composer} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>

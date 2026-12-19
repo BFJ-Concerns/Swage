@@ -145,11 +145,13 @@ impl EffortCapability {
                 levels: self.levels_served_as_asked(),
                 switch_on: Some(Effort::SWITCH_ON),
                 listed_default: None,
+                change_costs_cache: false,
             },
             Self::Levels { .. } | Self::Budget { .. } | Self::None => EffortChoices {
                 levels: self.levels_served_as_asked(),
                 switch_on: None,
                 listed_default: None,
+                change_costs_cache: false,
             },
         }
     }
@@ -223,6 +225,13 @@ pub struct EffortChoices {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub listed_default: Option<Effort>,
+    /// Whether a request at another effort than the conversation's last
+    /// one loses the provider's prompt cache, so that the next request
+    /// pays for the whole context again
+    /// ([`ModelCapabilitiesConfig::effort_change_costs_cache`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub change_costs_cache: bool,
 }
 
 impl EffortChoices {
@@ -623,6 +632,14 @@ pub struct ModelCapabilitiesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub short_replies: Option<bool>,
+    /// Whether a request at another effort than the one before it loses
+    /// the provider's prompt cache, so that the next request pays for the
+    /// whole context again; absent, the default for the provider's
+    /// protocol applies. A person changing a conversation's effort is
+    /// warned first where it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort_change_costs_cache: Option<bool>,
 }
 impl ModelCapabilitiesConfig {
     pub fn is_empty(&self) -> bool {
@@ -1063,6 +1080,11 @@ pub struct ProviderCapabilitiesResponse {
     /// Whether the provider drops reasoning from replies before the latest
     /// user message, where a row sets nothing.
     pub drops_earlier_reasoning: ProtocolDefault,
+    /// Whether a change of effort loses the provider's prompt cache, where
+    /// a row sets nothing, for each row: the answer turns on the model as
+    /// well as the protocol, since a Claude model relayed by another
+    /// endpoint reads Anthropic's cache.
+    pub effort_change_costs_cache: BTreeMap<String, ProtocolDefault>,
     /// Whether the provider's adapter can carry images at all, and so
     /// whether a row may be set to read them.
     pub carries_images: bool,

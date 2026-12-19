@@ -812,6 +812,47 @@ async fn a_model_chosen_with_a_message_serves_it_and_stays() {
     assert_eq!(session.selected_model_id.as_deref(), Some("chosen"));
 }
 
+/// A model chosen with a message that does not take the conversation's
+/// chosen effort returns it to the model's default as the turn takes the
+/// model, so the turn does not ask the new model for a level it lacks.
+#[tokio::test]
+async fn a_model_chosen_with_a_message_clears_an_effort_it_does_not_take() {
+    let (storage, session_id) = make_storage_with_session().await;
+    storage
+        .set_session_metadata_key(session_id, "effort", serde_json::json!("max"))
+        .await
+        .unwrap();
+    let mut config = catalogue_with_switched_off_model();
+    config.models.entries.insert(
+        "chosen".to_string(),
+        swage_config::ModelEndpointConfig {
+            model_id: "chosen-wire".to_string(),
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                effort: Some(swage_core::EffortCapability::Levels {
+                    levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                    can_disable: false,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let (outcome, _) = send_input_under(
+        Arc::clone(&storage),
+        session_id,
+        config,
+        TurnInput::from("hello").with_model_choice(Some("chosen".into())),
+    )
+    .await;
+
+    outcome.expect("the turn runs on the chosen model");
+    let session = storage.get_session(session_id).await.unwrap().unwrap();
+    assert_eq!(session.selected_model_id.as_deref(), Some("chosen"));
+    let metadata = session.metadata.unwrap_or_default();
+    assert!(metadata.get("effort").is_none(), "{metadata}");
+}
+
 /// A key chosen for the conversation names the model it named when it was
 /// chosen: once that model has gone and another answers to the key as an
 /// alias, the message is refused rather than sent to the other model.

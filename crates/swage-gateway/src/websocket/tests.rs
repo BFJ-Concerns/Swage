@@ -1681,6 +1681,113 @@ fn session_updated_is_a_list_signal_and_not_a_conversation_event() {
     ));
 }
 
+/// A message that waits takes its model as the conversation's at once, and
+/// with it returns a chosen effort that model does not take to the model's
+/// default; an effort it takes stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_model_choice_clears_only_an_effort_the_model_does_not_take() {
+    let mut config = crate::test_support::sandboxed_turn_config();
+    for (key, levels) in [
+        (
+            "low-and-high",
+            vec![swage_core::Effort::Low, swage_core::Effort::High],
+        ),
+        (
+            "up-to-max",
+            vec![swage_core::Effort::High, swage_core::Effort::Max],
+        ),
+    ] {
+        config.models.entries.insert(
+            key.to_string(),
+            swage_config::ModelEndpointConfig {
+                model_id: format!("{key}-wire"),
+                capabilities: swage_config::ModelCapabilitiesConfig {
+                    effort: Some(swage_core::EffortCapability::Levels {
+                        levels,
+                        can_disable: false,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    let (state, session_id) = crate::test_support::make_state_with_config(
+        vec![],
+        crate::test_support::with_mock_provider_entries(config),
+    )
+    .await;
+    state
+        .storage
+        .set_session_metadata_key(session_id, "effort", serde_json::json!("max"))
+        .await
+        .unwrap();
+    crate::automated_turn::create_placeholder_turn(&state, session_id, "gateway", "busy")
+        .await
+        .unwrap();
+    state
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
+    let (listener, mut session_events) = tokio::sync::mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let mut efforts = Vec::new();
+    // The last message names the model the conversation already has, after
+    // an effort it does not take is chosen again: nothing changes, as when
+    // the message runs at once.
+    for (model, choose_max) in [
+        ("up-to-max", false),
+        ("low-and-high", false),
+        ("low-and-high", true),
+    ] {
+        if choose_max {
+            state
+                .storage
+                .set_session_metadata_key(session_id, "effort", serde_json::json!("max"))
+                .await
+                .unwrap();
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_client_message(
+            &serde_json::json!({
+                "type": "send_message",
+                "content": "carry on",
+                "selected_model_id": model,
+            })
+            .to_string(),
+            &state,
+            session_id,
+            tx,
+            Arc::new(tokio::sync::Mutex::new(
+                crate::subscription::SubscriptionState::new(false),
+            )),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !matches!(
+                session_events.recv().await.unwrap(),
+                ServerEvent::MessageQueued { .. }
+            ) {}
+        })
+        .await
+        .unwrap();
+        let session = state
+            .storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        efforts.push(session.metadata.unwrap_or_default().get("effort").cloned());
+    }
+    assert_eq!(
+        efforts,
+        vec![
+            Some(serde_json::json!("max")),
+            None,
+            Some(serde_json::json!("max"))
+        ]
+    );
+}
+
 /// Messages that wait while a turn runs each keep the model chosen with
 /// them: a later message's choice does not move an earlier one.
 #[tokio::test(flavor = "multi_thread")]

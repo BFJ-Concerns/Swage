@@ -33,4 +33,11 @@ switch_on?: Effort | null,
  * serving the model does not take; a reader of the listing's own value
  * would otherwise show a level the listing never named.
  */
-listed_default?: Effort | null, };
+listed_default?: Effort | null,
+/**
+ * Whether a request at another effort than the conversation's last
+ * one loses the provider's prompt cache, so that the next request
+ * pays for the whole context again
+ * ([`ModelCapabilitiesConfig::effort_change_costs_cache`]).
+ */
+change_costs_cache?: boolean, };

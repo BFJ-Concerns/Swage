@@ -252,6 +252,14 @@ pub trait SessionStore: Send + Sync {
         key: &str,
         value: serde_json::Value,
     ) -> Result<Session, StorageError>;
+    /// Remove one top-level key from the session's metadata, leaving every
+    /// other key as the row holds it now. A key the metadata lacks is
+    /// already removed.
+    async fn clear_session_metadata_key(
+        &self,
+        id: Uuid,
+        key: &str,
+    ) -> Result<Session, StorageError>;
     async fn set_session_active_workspace(
         &self,
         id: Uuid,
@@ -2606,6 +2614,13 @@ mod tests {
             _: Uuid,
             _: &str,
             _: serde_json::Value,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
+        async fn clear_session_metadata_key(
+            &self,
+            _: Uuid,
+            _: &str,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }

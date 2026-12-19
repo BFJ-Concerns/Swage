@@ -11,6 +11,9 @@ use axum::{
 use uuid::Uuid;
 
 use swage_core::GatewayError;
+use swage_protocol::client::conversation::{
+    ConversationEffortResponse, SetConversationEffortRequest,
+};
 use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
 use crate::{
@@ -122,6 +125,34 @@ pub async fn switch_permission_preset(
 ) -> Result<Json<PermissionPresetResponse>, ApiError> {
     Ok(Json(
         crate::permission_preset::switch(&state, id, request).await?,
+    ))
+}
+
+/// `GET /api/conversations/:id/effort` — the effort the conversation's next
+/// turn asks for.
+pub async fn get_conversation_effort(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ConversationEffortResponse>, ApiError> {
+    Ok(Json(crate::conversation_effort::read(&state, id).await?))
+}
+
+/// `PUT /api/conversations/:id/effort` — set the effort the conversation's
+/// turns ask for from its next turn on, or `null` for each turn's model
+/// default.
+pub async fn set_conversation_effort(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<SetConversationEffortRequest>,
+) -> Result<Json<ConversationEffortResponse>, ApiError> {
+    Ok(Json(
+        crate::conversation_effort::set(
+            &state,
+            id,
+            request,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await?,
     ))
 }
 

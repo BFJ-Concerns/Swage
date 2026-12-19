@@ -208,9 +208,26 @@ fn conversation_model_catalogue(
 ) -> ConversationModelCatalogue {
     match config {
         Ok(config) => {
-            let mut switched_off: Vec<_> = config.models.withheld.into_keys().collect();
+            let mut switched_off: Vec<_> = config.models.withheld.keys().cloned().collect();
             switched_off.sort_unstable();
+            let effort_choices = config
+                .models
+                .entries
+                .iter()
+                .map(|(key, model)| {
+                    let choices = config
+                        .providers
+                        .entries
+                        .get(&model.provider_id)
+                        .map_or_else(
+                            || swage_core::EffortCapability::None.choices(),
+                            |provider| model.effort_choices(&provider.protocol),
+                        );
+                    (key.clone(), choices)
+                })
+                .collect();
             ConversationModelCatalogue {
+                effort_choices,
                 offered: config
                     .models
                     .entries
@@ -227,6 +244,7 @@ fn conversation_model_catalogue(
         }
         Err(error) => ConversationModelCatalogue {
             offered: Default::default(),
+            effort_choices: Default::default(),
             switched_off: Vec::new(),
             default_model: None,
             configuration_error: Some(error.to_string()),

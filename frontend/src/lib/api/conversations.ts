@@ -81,6 +81,20 @@ export async function stopConversationTurn(id: string): Promise<void> {
   await generated.cancelConversationTurn(id);
 }
 
+/** The effort the conversation's next turn asks for; null leaves it to the model's default. */
+export async function getConversationEffort(id: string): Promise<Effort | null> {
+  return (await generated.getConversationEffort(id)).effort ?? null;
+}
+
+/**
+ * Set the effort the conversation's turns ask for from its next turn on, or
+ * `null` to leave each turn to its model's default. Returns the effort as it
+ * now stands.
+ */
+export async function setConversationEffort(id: string, effort: Effort | null): Promise<Effort | null> {
+  return (await generated.setConversationEffort(id, { effort })).effort ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // Branches — sibling threads taken from an earlier message
 // ---------------------------------------------------------------------------

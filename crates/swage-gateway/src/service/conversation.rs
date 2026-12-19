@@ -678,6 +678,7 @@ impl ConversationService {
                 session.topic_id,
             )
             .await?,
+            effort: crate::conversation_effort::chosen_effort(&session),
             selected_model_id: session.selected_model_id,
             permission_preset,
             created_at: session.created_at,
@@ -788,6 +789,7 @@ impl ConversationService {
             .map(crate::turn_queue::queued_message_view)
             .collect::<Result<Vec<_>, _>>()?;
         let permission_preset = self.session_permission_preset(&session).await?;
+        let effort = crate::conversation_effort::chosen_effort(&session);
         Ok(ConversationDetail {
             queued,
             id: session.id,
@@ -802,6 +804,7 @@ impl ConversationService {
             selected_model_id: session.selected_model_id,
             unmatched_model_choice: session.unmatched_model_choice,
             permission_preset,
+            effort,
             created_at: session.created_at,
             last_activity: session.updated_at,
             root_thread_id: root_thread.id,
@@ -951,6 +954,7 @@ impl ConversationService {
                 session.topic_id,
             )
             .await?,
+            effort: crate::conversation_effort::chosen_effort(&session),
             selected_model_id: session.selected_model_id,
             permission_preset,
             created_at: session.created_at,
