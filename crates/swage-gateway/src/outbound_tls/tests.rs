@@ -296,6 +296,62 @@ async fn a_peer_whose_certificate_no_trusted_root_signed_is_refused() {
     assert!(peer.await.is_err());
 }
 
+#[tokio::test]
+async fn a_secure_websocket_refuses_a_peer_the_system_store_did_not_sign() {
+    install().unwrap();
+    // The peer's chain is signed by the P-384 test root, which no system
+    // store holds; a secure WebSocket link verifies against the system's.
+    let (port, peer) = serve_once(
+        vec![kx_group::X25519MLKEM768, kx_group::SECP384R1],
+        rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES.to_vec(),
+        Certificates::p384_only(),
+    )
+    .await;
+    let refused = swage_client::websocket::GatewayWebSocket::connect(
+        &format!("https://localhost:{port}"),
+        uuid::Uuid::nil(),
+    )
+    .await
+    .err()
+    .expect("an unverifiable peer is refused");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("invalid peer certificate") && refused.contains("UnknownIssuer"),
+        "{refused}"
+    );
+    assert!(peer.await.is_err(), "the peer's handshake failed too");
+}
+
+#[tokio::test]
+async fn a_devices_link_refuses_a_peer_the_system_store_did_not_sign() {
+    install().unwrap();
+    let (port, peer) = serve_once(
+        vec![kx_group::X25519MLKEM768, kx_group::SECP384R1],
+        rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES.to_vec(),
+        Certificates::p384_only(),
+    )
+    .await;
+    let device = swage_device::DeviceConnection {
+        gateway_url: format!("https://localhost:{port}"),
+        device_id: "device-a".into(),
+        shared_token: "token-a".into(),
+        label: None,
+        dispatcher: Arc::new(swage_tool::dispatch::ToolDispatcher::allow_all(vec![])),
+        workspace_roots: Vec::new(),
+        reconnect_delay: std::time::Duration::from_millis(10),
+    };
+    let refused = device
+        .connect_once(&tokio_util::sync::CancellationToken::new())
+        .await
+        .expect_err("an unverifiable peer is refused")
+        .to_string();
+    assert!(
+        refused.contains("invalid peer certificate") && refused.contains("UnknownIssuer"),
+        "{refused}"
+    );
+    assert!(peer.await.is_err(), "the peer's handshake failed too");
+}
+
 /// The certificates a test peer holds, served by the first signature
 /// scheme in the client's order that one of them can sign with.
 #[derive(Debug)]
