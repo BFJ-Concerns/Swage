@@ -79,7 +79,7 @@
   // settles and when a run starts, parks or ends; signals come in bursts, so
   // one read answers each.
   const SIGNAL_COALESCE_MS = 100;
-  const WATCHED_SIGNALS = new Set(["session_updated", "workflow_run_updated", "settings_changed", "lagged"]);
+  const WATCHED_SIGNALS = new Set(["session_updated", "workflow_run_updated", "schedules_changed", "settings_changed", "lagged"]);
   let signalTimer: ReturnType<typeof setTimeout> | null = null;
 
   function reloadOnSignal(): void {

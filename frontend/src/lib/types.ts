@@ -250,6 +250,7 @@ const serverEventKinds = {
   surface_updated: true,
   library_updated: true,
   session_updated: true,
+  schedules_changed: true,
   workflow_run_updated: true,
   agent_definitions_changed: true,
   settings_changed: true,

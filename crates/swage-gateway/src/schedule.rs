@@ -242,6 +242,12 @@ impl From<ScheduleChangeError> for GatewayError {
     }
 }
 
+fn notify_schedules_changed(state: &AppState) {
+    let _ = state
+        .broadcast
+        .send(swage_protocol::client::websocket::ServerEvent::SchedulesChanged);
+}
+
 pub async fn create_schedule(
     state: &AppState,
     request: wire::CreateScheduleRequest,
@@ -273,6 +279,7 @@ pub(crate) async fn create_schedule_change(
     let schedule_id = intended.id;
     let summary = format!("created schedule '{}'", intended.message);
     state.storage.create_schedule(intended).await?;
+    notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -381,6 +388,7 @@ pub(crate) async fn update_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("updated schedule '{}'", intended.message);
     state.storage.update_schedule(schedule_id, update).await?;
+    notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -494,6 +502,7 @@ pub(crate) async fn pause_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("paused schedule '{}'", intended.message);
     apply_schedule_pause(state, &intended).await?;
+    notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -556,6 +565,7 @@ pub(crate) async fn resume_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("resumed schedule '{}'", intended.message);
     apply_schedule_resume(state, &intended).await?;
+    notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -724,6 +734,7 @@ pub(crate) async fn delete_schedule_change(
     if !state.storage.delete_schedule(schedule_id).await? {
         return Ok(false);
     }
+    notify_schedules_changed(state);
     let summary = format!("deleted schedule {schedule_id}");
 
     record_config_change(
@@ -1180,6 +1191,7 @@ async fn execute_schedule(
         Err(error) => return Err(error.into()),
     };
 
+    notify_schedules_changed(state);
     let outcome = match run_body(state, schedule, &run).await {
         Ok(result) => result,
         Err(RunFailure {
@@ -1404,6 +1416,7 @@ async fn record_overlap_skip(
             MESSAGE,
         ))
         .await?;
+    notify_schedules_changed(state);
     record_overlap_audit(state, schedule, run.id, MESSAGE).await?;
     crate::channel_gateway::record_no_delivery(state, run.id, MESSAGE).await?;
     tracing::info!(
@@ -1502,6 +1515,7 @@ async fn complete_run(
             },
         )
         .await?;
+    notify_schedules_changed(state);
     fetch_run(state, run_id).await
 }
 
@@ -1529,6 +1543,7 @@ async fn fail_run(
             },
         )
         .await?;
+    notify_schedules_changed(state);
     if !delivery_attempted {
         crate::channel_gateway::record_no_delivery(state, run_id, &message).await?;
     }
@@ -1590,6 +1605,7 @@ async fn skip_run(
             },
         )
         .await?;
+    notify_schedules_changed(state);
     let reason = message.as_deref().unwrap_or(match reason {
         SkipReason::Gate => "schedule gate decided no work was needed",
         SkipReason::Overlap => "schedule run overlapped an in-flight run",

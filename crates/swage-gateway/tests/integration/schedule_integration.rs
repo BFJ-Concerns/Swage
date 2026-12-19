@@ -1303,6 +1303,13 @@ async fn gate_skip_verdict_records_the_run_without_waking_the_main_model() {
     );
     let topic = state.topic_store.general_scope().await.unwrap();
 
+    let mut signals = state.broadcast.subscribe();
+    let mut changed = || {
+        matches!(
+            signals.try_recv(),
+            Ok(swage_protocol::client::websocket::ServerEvent::SchedulesChanged)
+        )
+    };
     let created = schedule::create_schedule(
         &state,
         CreateScheduleRequest {
@@ -1326,10 +1333,14 @@ async fn gate_skip_verdict_records_the_run_without_waking_the_main_model() {
     .await
     .unwrap();
 
+    assert!(changed(), "creation refreshes other clients");
     let run = schedule::trigger_schedule(&state, created.id)
         .await
         .unwrap()
         .run;
+
+    assert!(changed(), "the pending run is visible");
+    assert!(changed(), "the skip refreshes history without a session");
 
     // The run is recorded, not silent: skipped, reason gate, verdict and
     // reasoning attached.

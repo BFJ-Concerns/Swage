@@ -378,6 +378,69 @@ describe("SchedulesPage", () => {
     expect(runs?.textContent).toContain("The agent finished without writing a reply.");
   });
 
+  it("distinguishes reading, a failed read and an empty history, then follows a gate skip", async () => {
+    const read = Promise.withResolvers<{ runs: ScheduleRun[] }>();
+    vi.mocked(operatorApi.fetchScheduleRuns).mockReturnValueOnce(read.promise).mockResolvedValueOnce({ runs: [] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+    expect(item.textContent).toContain("Reading runs");
+    expect(item.textContent).not.toContain("It has not run yet");
+    read.reject(new Error("History unavailable"));
+    await flushUi();
+    expect(item.textContent).toContain("History unavailable");
+    expect(item.textContent).not.toContain("It has not run yet");
+    buttonIn(item, "Read runs again")!.click();
+    await flushUi();
+    expect(item.textContent).toContain("It has not run yet");
+    expect(item.textContent).not.toContain("History unavailable");
+
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, status: "paused" }] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [{ ...RUN, state: "skipped", skip_reason: "gate" }] });
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    expect(statusOf(item)).toBe("Paused");
+    expect(item.querySelector("ol")?.textContent).toContain("Skipped");
+  });
+
+  it("ignores an older history response that arrives after a schedule signal", async () => {
+    const earlier = Promise.withResolvers<{ runs: ScheduleRun[] }>();
+    vi.mocked(operatorApi.fetchScheduleRuns).mockReturnValueOnce(earlier.promise);
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show its runs")!.click();
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    expect(item.textContent).toContain("did the thing");
+    earlier.resolve({ runs: [] });
+    await flushUi();
+    expect(item.textContent).toContain("did the thing");
+  });
+
+  it("keeps following the run below an overlap skip", async () => {
+    vi.useFakeTimers();
+    try {
+      const skip = { ...RUN, id: "newer", state: "skipped", skip_reason: "overlap" } as const;
+      vi.mocked(operatorApi.fetchScheduleRuns)
+        .mockResolvedValueOnce({ runs: [{ ...RUN, state: "running", output_text: null }, skip] })
+        .mockResolvedValue({ runs: [RUN, skip] });
+      render();
+      await vi.advanceTimersByTimeAsync(0);
+      const item = scheduleItem(SCHEDULE.message);
+      buttonIn(item, "Show its runs")!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(item.textContent).toContain("Running");
+      await vi.advanceTimersByTimeAsync(UNSETTLED_RUN_REFRESH_MS);
+      expect(item.textContent).toContain("did the thing");
+      expect(item.textContent).not.toContain("Running");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("says when a schedule has not run yet", async () => {
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [] });
     render();
@@ -647,6 +710,27 @@ describe("SchedulesPage", () => {
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, { spec: { kind: "interval", every: "every 3 hours" } });
   });
 
+  it("names a schedule in its own topic while the form uses another topic", async () => {
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockImplementation(async (scope) => [
+      makeAgentDefinition("gateway", "topic", { display_name: scope === "topic-1" ? "Writer" : "Reader" }),
+    ]);
+    render({ topicId: "topic-2" });
+    await flushUi();
+    buttonContaining("New schedule").click();
+    await flushUi();
+    expect(document.querySelector("form")?.textContent).toContain("Reader");
+    expect(fact(scheduleItem(SCHEDULE.message), "Where")).toContain("Writer");
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    expect(agentDefinitionsApi.listEffectiveAgentDefinitions).toHaveBeenCalledTimes(2);
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
+      makeAgentDefinition("gateway", "topic", { display_name: "Editor" }),
+    ]);
+    for (const signal of gatewaySignals) signal({ type: "agent_definitions_changed" });
+    await flushUi();
+    expect(fact(scheduleItem(SCHEDULE.message), "Where")).toContain("Editor");
+  });
+
   it("changes a schedule from a form filled with what it does now", async () => {
     render();
     await flushUi();
@@ -719,9 +803,33 @@ describe("SchedulesPage", () => {
     expect(choices.map((choice) => [choice.value, choice.textContent])).toEqual([
       ["", "Choose a session"],
       ["conversation", "Plan the release · General"],
-      ["delegated", "Delegated · Check the changelog · General"],
-      ["scheduled", "Scheduled run · General"],
+      ["delegated", `Delegated · Check the changelog · General · ${momentWords(session({}).created_at)}`],
+      ["scheduled", `Scheduled run · General · ${momentWords(session({}).created_at)}`],
     ]);
+
+    const repeated = (id: string) => session({
+      id, origin: { kind: "schedule_run", schedule_id: "schedule-1" }, opening_message: null, message_preview: "Done",
+    });
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([{
+      source: { kind: "conversation", session: session({}) },
+      last_activity: session({}).last_activity,
+      automated: [
+        repeated("run-a"), repeated("run-b"),
+        session({ id: "curator", origin: { kind: "memory_curation", attended_session_id: "conversation" } }),
+      ],
+    }]);
+    for (const signal of gatewaySignals) signal({ type: "session_updated", session_id: "run-b" });
+    await flushUi();
+    const refreshed = [...document.querySelectorAll<HTMLOptionElement>('select[aria-label="Session to continue"] option')];
+    expect(refreshed.map((choice) => choice.value)).toEqual(["", "conversation", "run-a", "run-b"]);
+    expect(refreshed[2].textContent).not.toBe(refreshed[3].textContent);
+
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([]);
+    buttonContaining("A new session each time").click();
+    await flushUi();
+    buttonContaining("Continue a session").click();
+    await flushUi();
+    expect(document.querySelectorAll('select[aria-label="Session to continue"] option')).toHaveLength(1);
   });
 
   it("closes the form without saving when cancelled", async () => {
