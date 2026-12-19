@@ -4,6 +4,21 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- A skill name inside code in a message — a span in double backticks, a
+  fence of four backticks or of tildes — stays text and loads no skill, and
+  the composer offers no skills there.
+- A message that opens with skill commands keeps the rest exactly as typed,
+  the indentation of its next line included, and **Try again** recognises a
+  request that opened with more than one command.
+- Choosing a skill from the list for a slash pasted or joined to a word
+  already in the message keeps that word.
+- A plugin's reply control can read the files of the conversation's active
+  skills, as the conversation's own tools can.
+- A follow-up message whose skill could not be loaded is given back to the
+  composer with the reason, and the running reply carries on.
+
 ## 0.0.7
 
 ### Before upgrading

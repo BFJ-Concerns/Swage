@@ -384,7 +384,7 @@ it. Add your request if you have one, then send the message. Escape closes
 the list and keeps what you typed. You can use several skills in one message.
 For example, “Please use /research for the comparison” loads the research
 skill and sends the whole sentence. Unknown names, paths, URLs and examples
-inside backticks pass through as ordinary text.
+in inline code or a fenced code block pass through as ordinary text.
 
 The agent sees skill names and descriptions. When a task fits, it can call
 `skill_activate` to read the instructions. A skill loaded by either of you

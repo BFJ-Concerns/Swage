@@ -3322,10 +3322,15 @@ has no ID to poll. Closing the stream leaves any accepted submission queued
 or running.
 
 `swage run` uses this stream. Each whitespace-separated word of the prompt
-that is `/<name>` outside backticks (optionally after `(` or `[`, with
+that is `/<name>` outside Markdown code (optionally after `(` or `[`, with
 trailing punctuation ignored), where `<name>` is an effective skill of the
-session, activates that skill once. The prompt reaches the model unchanged,
-except that a leading `/<name>` followed by more text is removed. A plain
+session, activates that skill once. Code is a CommonMark code span or fenced
+code block: a span closes at the next backtick run of the same length in its
+paragraph, and a fence of three or more backticks or tildes runs to a line
+of at least as many of the same character. The prompt reaches the model
+unchanged, except that `/<name>` commands opening it and followed by more
+text are removed, with the spaces after them and the line break ending their
+line. A plain
 `POST /api/turns` activates no skills. On an incomplete reply, the command
 keeps the partial reply on stdout and reports the failure on stderr. Where the turn
 raises a question still open, the command exits non-zero with the question
