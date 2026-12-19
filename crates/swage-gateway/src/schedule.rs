@@ -796,12 +796,43 @@ async fn get_schedule(state: &AppState, schedule_id: Uuid) -> Result<Schedule, G
         .ok_or_else(|| GatewayError::ValidationError(format!("schedule {schedule_id} not found")))
 }
 
+fn validate_schedule_agent(agent_id: &str) -> Result<(), GatewayError> {
+    if agent_id == crate::memory::MEMORY_CURATOR_AGENT_ID {
+        return Err(GatewayError::ValidationError(
+            "A schedule cannot run as the memory curator.".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn continuation_session(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<swage_storage::Session, GatewayError> {
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    if matches!(
+        session.origin,
+        swage_storage::SessionOrigin::MemoryCuration { .. }
+    ) {
+        return Err(GatewayError::ValidationError(
+            "A schedule cannot continue a memory curation session.".into(),
+        ));
+    }
+    validate_schedule_agent(&session.agent_id)?;
+    Ok(session)
+}
+
 async fn validate_session_policy(
     state: &AppState,
     policy: &SessionPolicy,
 ) -> Result<(), GatewayError> {
     match policy {
         SessionPolicy::Fresh { topic_id, agent_id } => {
+            validate_schedule_agent(agent_id)?;
             if agent_id.trim().is_empty() {
                 return Err(GatewayError::ValidationError(
                     "fresh session policy needs a target agent".into(),
@@ -815,11 +846,7 @@ async fn validate_session_policy(
                 .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
         }
         SessionPolicy::Continuation { session_id } => {
-            state
-                .storage
-                .get_session(*session_id)
-                .await?
-                .ok_or(GatewayError::ConversationNotFound { id: *session_id })?;
+            continuation_session(state, *session_id).await?;
         }
     }
     Ok(())
@@ -1204,6 +1231,9 @@ async fn run_body(
     schedule: &Schedule,
     run: &ScheduleRun,
 ) -> Result<RunOutcome, RunFailure> {
+    // Stored schedules also need admission before a gate can observe
+    // their target. A continuation resolves its agent again after the gate.
+    validate_session_policy(state, &schedule.session_policy).await?;
     // The previous outcome feeds both the gate and fresh-session context.
     let previous_outcome = previous_run_outcome(state, schedule.id).await?;
 
@@ -1262,11 +1292,7 @@ async fn run_body(
             (conversation.id, agent_id.clone(), input)
         }
         SessionPolicy::Continuation { session_id } => {
-            let session = state
-                .storage
-                .get_session(*session_id)
-                .await?
-                .ok_or(GatewayError::ConversationNotFound { id: *session_id })?;
+            let session = continuation_session(state, *session_id).await?;
             (
                 session.id,
                 session.agent_id,

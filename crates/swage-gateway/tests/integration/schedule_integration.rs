@@ -1169,6 +1169,69 @@ async fn fresh_policy_creates_a_session_per_run_and_seeds_previous_outcome() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn memory_curation_is_unavailable_to_new_and_stored_schedules() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(&dir.path().join("curator.db"), MockProvider::new(vec![]));
+    let topic = state.topic_store.general_scope().await.unwrap();
+    let agent_id = swage_gateway::memory::MEMORY_CURATOR_AGENT_ID;
+    let session = state
+        .storage
+        .create_session(swage_storage::NewSession {
+            topic_id: topic.id,
+            agent_id: agent_id.into(),
+            origin: swage_storage::SessionOrigin::MemoryCuration {
+                attended_session_id: None,
+            },
+            metadata: None,
+            active_workspace_attachment_id: None,
+        })
+        .await
+        .unwrap();
+    for policy in [
+        continuation(session.id),
+        SessionPolicy::Fresh {
+            topic_id: None,
+            agent_id: agent_id.into(),
+        },
+    ] {
+        let request = create_request(
+            "Check",
+            ScheduleSpec::Interval {
+                every: "every 1 hour".into(),
+            },
+            policy,
+        );
+        let error = schedule::create_schedule(&state, request, ScheduleCreator::User)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("memory curat"), "{error}");
+    }
+
+    let id = Uuid::new_v4();
+    state
+        .storage
+        .create_schedule(swage_storage::NewSchedule {
+            id,
+            message: "Check".into(),
+            status: ScheduleStatus::Active,
+            kind: swage_storage::ScheduleKind::Interval,
+            expression: "every 1 hour".into(),
+            session_policy: continuation(session.id),
+            creator: ScheduleCreator::User,
+            delivery_routing: serde_json::to_value(DeliveryRoutingRequest::local_only()).unwrap(),
+            gate: None,
+            next_run_at: None,
+            last_run_at: None,
+        })
+        .await
+        .unwrap();
+    let run = schedule::trigger_schedule(&state, id).await.unwrap().run;
+    assert_eq!(run.state, ScheduleRunState::Failed);
+    assert!(run.error_message.unwrap().contains("memory curation"));
+    assert!(run.turn_id.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn continuation_policy_reuses_the_named_session() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
