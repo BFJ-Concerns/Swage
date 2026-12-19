@@ -808,7 +808,7 @@ async fn a_queued_message_activates_its_skill_in_its_own_turn() {
     )
     .await;
     let queued = ws_wait_for_event(&mut stream, "message_queued", WEBSOCKET_EVENT_DEADLINE).await;
-    assert_eq!(queued["queued"]["content"], "what next?");
+    assert_eq!(queued["queued"]["content"], "/debug-helper what next?");
     assert!(
         storage
             .list_active_skills(conversation_id)

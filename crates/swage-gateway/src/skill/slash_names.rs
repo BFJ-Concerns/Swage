@@ -26,42 +26,6 @@ fn command_name(word: &str) -> Option<&str> {
     swage_core::is_lowercase_identifier(name).then_some(name)
 }
 
-/// How much of a message its leading commands take: the `/name` it opens
-/// with and each after it, on that line or the next, that `names_skill`
-/// accepts, with the spaces after the last and the line break ending its
-/// line. Zero when only commands and whitespace remain, so a bare command
-/// still reaches the model as its message. Everything after the prefix,
-/// the next line's indentation included, is left as typed, and holds no
-/// opening command of its own, so the prefix of what remains is empty.
-pub(crate) fn leading_commands_len(input: &str, names_skill: impl Fn(&str) -> bool) -> usize {
-    let command = |text: &str| -> Option<usize> {
-        let name = text.strip_prefix('/')?;
-        let end = name.find(char::is_whitespace).unwrap_or(name.len());
-        names_skill(&name[..end]).then_some(end + 1)
-    };
-    let Some(mut taken) = command(input) else {
-        return 0;
-    };
-    loop {
-        let after = &input[taken..];
-        let next = after.trim_start();
-        match command(next) {
-            Some(length) => taken += after.len() - next.len() + length,
-            None => break,
-        }
-    }
-    let rest = input[taken..].trim_start_matches([' ', '\t']);
-    let rest = rest
-        .strip_prefix("\r\n")
-        .or_else(|| rest.strip_prefix('\n'))
-        .unwrap_or(rest);
-    if rest.trim().is_empty() {
-        0
-    } else {
-        input.len() - rest.len()
-    }
-}
-
 /// Whitespace-separated words with their byte offsets.
 fn words(input: &str) -> impl Iterator<Item = (usize, &str)> {
     input
@@ -149,29 +113,5 @@ mod tests {
             slash_skill_names("    ```\n/notes").collect::<Vec<_>>(),
             vec!["notes"]
         );
-    }
-
-    #[test]
-    fn leading_commands_leave_the_rest_as_typed() {
-        let skill = |name: &str| ["research", "commission"].contains(&name);
-        for (text, kept) in [
-            ("/research compare these", "compare these"),
-            ("/research\nCheck /commission too", "Check /commission too"),
-            ("/research\n    let x = 1;", "    let x = 1;"),
-            ("/research\r\n\tindented", "\tindented"),
-            ("/research /commission do both", "do both"),
-            ("/research\n/commission compare", "compare"),
-            ("/research\n\n  /commission\n  indented", "  indented"),
-            ("/research /unknown do it", "/unknown do it"),
-            ("/research\n\nsecond paragraph", "\nsecond paragraph"),
-            ("/research", "/research"),
-            ("/research /commission", "/research /commission"),
-            ("/research \n ", "/research \n "),
-            ("/research, then this", "/research, then this"),
-            ("/unknown do it", "/unknown do it"),
-            (" /research indented", " /research indented"),
-        ] {
-            assert_eq!(&text[leading_commands_len(text, skill)..], kept, "{text}");
-        }
     }
 }

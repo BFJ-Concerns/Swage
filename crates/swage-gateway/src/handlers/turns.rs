@@ -116,7 +116,7 @@ pub async fn submit_turn(
 
 pub(crate) async fn accept_submission(
     state: AppState,
-    mut req: SubmitTurnRequest,
+    req: SubmitTurnRequest,
     id: Uuid,
     activate_named_skill: bool,
 ) -> Result<(SubmitTurnResponse, Uuid), ApiError> {
@@ -172,7 +172,7 @@ pub(crate) async fn accept_submission(
     .map_err(ApiError::from)?;
     // The turn that admits the submission activates the skills it names.
     let skill_names = if activate_named_skill {
-        crate::websocket::message_skill_names(&state, req.conversation_id, &mut req.message)
+        crate::websocket::message_skill_names(&state, req.conversation_id, &req.message)
             .await
             .map_err(|(_, message)| ApiError::internal(message))?
     } else {

@@ -462,11 +462,7 @@ async fn inline_skills_load_once_in_message_order_and_preserve_the_request() {
     let root = tempfile::tempdir().unwrap();
     let (state, session) = sqlite_session(root.path()).await;
     let request = "Use /unknown and /research, then /commission. Repeat /research";
-    let mut message = request.to_owned();
-    let names = message_skill_names(&state, session, &mut message)
-        .await
-        .unwrap();
-    assert_eq!(message, request);
+    let names = message_skill_names(&state, session, request).await.unwrap();
     assert_eq!(names, ["research", "commission"]);
     assert!(
         state
@@ -484,18 +480,11 @@ async fn inline_skills_load_once_in_message_order_and_preserve_the_request() {
         ServerEvent::SkillActivated { name: first, .. },
         ServerEvent::SkillActivated { name: second, .. },
     ] if first == "research" && second == "commission"));
-    let mut leading = "/research\n/commission\n    indented code".to_owned();
-    let names = message_skill_names(&state, session, &mut leading)
-        .await
-        .unwrap();
-    assert_eq!(leading, "    indented code");
-    assert_eq!(names, ["research", "commission"]);
-    // A retry resends the recorded text, which must read the same again.
-    let recorded = leading.clone();
-    message_skill_names(&state, session, &mut leading)
-        .await
-        .unwrap();
-    assert_eq!(leading, recorded);
+    let opening = "/research\n/commission\n\n    /notes example";
+    assert_eq!(
+        message_skill_names(&state, session, opening).await.unwrap(),
+        ["research", "commission"]
+    );
 }
 
 /// ActivateSkill for an unknown skill name sends a skill_not_found error event.

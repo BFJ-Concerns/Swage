@@ -9,7 +9,7 @@ mod files;
 mod slash_names;
 mod trust;
 pub(crate) use files::TurnSkillFiles;
-pub(crate) use slash_names::{leading_commands_len, slash_skill_names};
+pub(crate) use slash_names::slash_skill_names;
 
 use std::{collections::HashSet, path::Path};
 use swage_core::ScopeLocation;

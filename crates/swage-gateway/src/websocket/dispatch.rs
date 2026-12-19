@@ -32,17 +32,15 @@ fn activation_event(result: crate::skill::SkillActivationResult, name: &str) -> 
 }
 
 /// The skills a person's message names, in message order and each once,
-/// resolved against the session's catalogue. Inline mentions stay in the
-/// prose so the agent knows which part of the request each applies to;
-/// commands that open a message with a request after them pass just the
-/// request on, as typed from the line or word after them. Nothing is
-/// activated here: the turn that admits the message activates the names
-/// ([`activate_named_skills`]), so a message that waits, or is refused,
-/// changes no other turn's skills.
+/// resolved against the session's catalogue. The message itself reaches the
+/// model as typed, commands included, so the agent sees which part of the
+/// request each skill applies to. Nothing is activated here: the turn that
+/// admits the message activates the names ([`activate_named_skills`]), so
+/// a message that waits, or is refused, changes no other turn's skills.
 pub(crate) async fn message_skill_names(
     state: &AppState,
     session_id: Uuid,
-    content: &mut String,
+    content: &str,
 ) -> Result<Vec<String>, (String, String)> {
     if crate::skill::slash_skill_names(content).next().is_none() {
         return Ok(Vec::new());
@@ -50,15 +48,14 @@ pub(crate) async fn message_skill_names(
     let available = discover_available_for_session(state, session_id)
         .await
         .map_err(|message| (error_codes::INTERNAL_ERROR.to_owned(), message))?;
-    let offered = |name: &str| available.iter().any(|skill| skill.name == name);
     let mut names: Vec<String> = Vec::new();
     for name in crate::skill::slash_skill_names(content) {
-        if offered(name) && !names.iter().any(|known| known == name) {
+        if available.iter().any(|skill| skill.name == name)
+            && !names.iter().any(|known| known == name)
+        {
             names.push(name.to_owned());
         }
     }
-    let prefix = crate::skill::leading_commands_len(content, offered);
-    content.drain(..prefix);
     Ok(names)
 }
 
@@ -253,10 +250,9 @@ pub(crate) async fn dispatch_client_message(
         } => {
             let model_choice = normalise_selected_model_id(selected_model_id);
 
-            let mut content = content;
             // The send fails and nothing else does: a turn already
             // running carries on, and the client keeps what was typed.
-            let skill_names = match message_skill_names(state, session_id, &mut content).await {
+            let skill_names = match message_skill_names(state, session_id, &content).await {
                 Ok(names) => names,
                 Err((code, message)) => {
                     let _ = tx.send(ServerEvent::MessageRefused {
