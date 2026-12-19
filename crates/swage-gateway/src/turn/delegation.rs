@@ -108,7 +108,9 @@ async fn resolve_named_child(
 }
 
 /// Record a freshly opened child under the name the caller gave it, so a later
-/// delegate call naming it returns to this child.
+/// delegate call naming it returns to this child. Only the parent's
+/// `delegated_children` key is written, so a change to any other key made
+/// meanwhile, such as the conversation's effort, stands.
 async fn record_named_child(
     state: &AppState,
     parent_session_id: Uuid,
@@ -122,18 +124,21 @@ async fn record_named_child(
         .get_session(parent_session_id)
         .await?
         .ok_or(AgentError::SessionNotFound(parent_session_id))?;
-    let mut metadata = session.metadata.unwrap_or_else(|| serde_json::json!({}));
-    if !metadata[DELEGATED_CHILDREN_METADATA_KEY].is_object() {
-        metadata[DELEGATED_CHILDREN_METADATA_KEY] = serde_json::json!({});
-    }
-    metadata[DELEGATED_CHILDREN_METADATA_KEY][name] = serde_json::json!({
+    let mut children = session
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(DELEGATED_CHILDREN_METADATA_KEY))
+        .filter(|children| children.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    children[name] = serde_json::json!({
         "agent_id": target_agent_id,
         "session_id": child_session_id,
         "thread_id": child_thread_id,
     });
     state
         .storage
-        .set_session_metadata(parent_session_id, Some(metadata))
+        .set_session_metadata_key(parent_session_id, DELEGATED_CHILDREN_METADATA_KEY, children)
         .await?;
     Ok(())
 }

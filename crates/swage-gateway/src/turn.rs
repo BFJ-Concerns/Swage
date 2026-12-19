@@ -658,15 +658,16 @@ async fn coordinate_turn(
     // is a distinct journalled agent call. Refresh the capture retry identity
     // only after the active-turn guard so a refused concurrent continuation
     // cannot change the scope underneath the turn that is already running.
+    // Only that key is written, so a change to any other key made since the
+    // session was read, such as its effort, stands.
     if let Some(agent_call_scope) = agent_call_scope {
-        let metadata = session
-            .metadata
-            .get_or_insert_with(|| serde_json::json!({}));
-        metadata[AGENT_CALL_SCOPE_METADATA_KEY] =
-            serde_json::Value::String(agent_call_scope.to_string());
         session = state
             .storage
-            .set_session_metadata(session.id, session.metadata.clone())
+            .set_session_metadata_key(
+                session.id,
+                AGENT_CALL_SCOPE_METADATA_KEY,
+                serde_json::Value::String(agent_call_scope.to_string()),
+            )
             .await?;
     }
 
