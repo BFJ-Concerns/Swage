@@ -1341,6 +1341,9 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(KnowledgeCurateOrientationTool),
     ]);
 
+    // The resources whose tools are made from the routes their screens call.
+    base_tools.extend(crate::tool::resource::resource_tools());
+
     let base_tools = if include_browser {
         let mut tools = base_tools;
         tools.extend(browser_tools(None));
