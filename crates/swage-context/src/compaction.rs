@@ -67,6 +67,7 @@ impl TruncationCompactor {
                     focus: None,
                     diagnosis: None,
                     calls: Vec::new(),
+                    duration_ms: None,
                 },
             );
         }
@@ -137,6 +138,7 @@ impl TruncationCompactor {
                 focus: None,
                 diagnosis: None,
                 calls: Vec::new(),
+                duration_ms: None,
             },
         )
     }

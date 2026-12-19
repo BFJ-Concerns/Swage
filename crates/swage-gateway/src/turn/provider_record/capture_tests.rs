@@ -223,8 +223,10 @@ async fn provider_reply_texts_are_masked_or_left_out() {
                 request: Some(serde_json::json!({ "messages": [{ "content": secret }] })),
                 response: Some(format!("echo {secret}")),
                 provider_stop_reason: Some(format!("blocked because of {secret}")),
+                duration_ms: None,
             }],
             diagnosis: None,
+            duration_ms: None,
         });
         report
     };

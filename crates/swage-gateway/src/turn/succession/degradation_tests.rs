@@ -165,15 +165,17 @@ pub(super) async fn seed_three_failed_reads(storage: &MockStorage, thread_id: Uu
 }
 
 const PRIOR_DIAGNOSIS: &str = "Reading notes/missing.md fails because the file does not exist.";
+const PRIOR_NOTES: &str = "You were asked to tidy the notes folder.";
 
 /// Record in `turn_id`'s assembly report that it ran on a degradation
-/// successor answering `walls` with `PRIOR_DIAGNOSIS`, over the first
-/// `summarised` messages.
+/// successor answering `walls` with `PRIOR_DIAGNOSIS`, after `PRIOR_NOTES`
+/// when `with_notes`, over the first `summarised` messages.
 async fn seed_diagnosed_report(
     storage: &MockStorage,
     turn_id: Uuid,
     walls: Vec<String>,
     summarised: usize,
+    with_notes: bool,
 ) {
     use swage_protocol::client::context::{CompactionRecord, DiagnosisRecord};
     use swage_storage::ContextSnapshotStore;
@@ -193,8 +195,10 @@ async fn seed_diagnosed_report(
             signal: "The `file_read` tool failed three times.".to_string(),
             walls,
             synthesis: Some(PRIOR_DIAGNOSIS.to_string()),
+            notes: with_notes.then(|| PRIOR_NOTES.to_string()),
             reused_from_turn: None,
         }),
+        duration_ms: None,
     };
     storage
         .store_snapshot(
@@ -250,14 +254,14 @@ async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again()
         false,
     )
     .await;
-    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 6).await;
+    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 6, true).await;
 
     run_continue_turn(&state, session_id).await;
 
     assert_eq!(
         provider.completions.load(Ordering::SeqCst),
-        1,
-        "only the established-work summary runs; the diagnosis is reused"
+        0,
+        "the diagnosis and its notes are carried again; nothing is sent"
     );
     let records = records_of_the_turn_after(&*storage.db.lock().await, diagnosed);
     assert_eq!(records.len(), 1, "{records:?}");
@@ -267,17 +271,55 @@ async fn a_turn_whose_walls_are_unchanged_carries_the_previous_diagnosis_again()
     let diagnosis = &records[0]["diagnosis"];
     assert_eq!(diagnosis["reused_from_turn"], diagnosed.to_string());
     assert_eq!(diagnosis["synthesis"], PRIOR_DIAGNOSIS);
-    let calls = records[0]["calls"].as_array().expect("succession calls");
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["stage"], "summary");
+    assert_eq!(diagnosis["notes"], PRIOR_NOTES);
+    assert_eq!(records[0]["calls"], serde_json::json!([]));
     assert!(diagnosis.get("calls").is_none());
     assert_eq!(diagnosis["walls"], serde_json::json!(walls));
     let text = streamed_text(&provider);
-    assert!(text.contains(PRIOR_DIAGNOSIS), "the successor: {text}");
+    assert!(
+        text.contains(&format!("{PRIOR_NOTES}\n\n{PRIOR_DIAGNOSIS}")),
+        "the successor carries the notes, then the diagnosis: {text}"
+    );
     assert!(
         text.contains("history message 6") && !text.contains("history message 5"),
         "everything since the previous split is kept: {text}"
     );
+}
+
+/// A diagnosis recorded without the notes written beside it cannot be
+/// carried whole, so the turn reads its history afresh.
+#[tokio::test]
+async fn a_diagnosis_recorded_without_its_notes_is_written_afresh() {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    let thread_id = seed_history(&storage, session_id, 8).await;
+    let walls = seed_three_failed_reads(&storage, thread_id).await;
+    let (diagnosed, _) = seed_finished_turn(
+        &storage,
+        thread_id,
+        swage_storage::TurnState::Completed,
+        &[],
+        false,
+    )
+    .await;
+    seed_diagnosed_report(&storage, diagnosed, walls, 6, false).await;
+
+    run_continue_turn(&state, session_id).await;
+
+    assert_eq!(
+        provider.completions.load(Ordering::SeqCst),
+        5,
+        "three readers, the synthesis and the notes"
+    );
+    let records = records_of_the_turn_after(&*storage.db.lock().await, diagnosed);
+    assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
+    assert!(records[0]["diagnosis"]["reused_from_turn"].is_null());
 }
 
 #[tokio::test]
@@ -326,7 +368,7 @@ async fn a_turn_whose_walls_changed_is_diagnosed_afresh_on_the_configured_models
         false,
     )
     .await;
-    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 6).await;
+    seed_diagnosed_report(&storage, diagnosed, walls.clone(), 6, true).await;
 
     run_continue_turn(&state, session_id).await;
 
@@ -390,7 +432,7 @@ async fn a_turn_whose_window_no_longer_shows_a_wall_gets_its_full_history() {
         false,
     )
     .await;
-    seed_diagnosed_report(&storage, diagnosed, walls, 6).await;
+    seed_diagnosed_report(&storage, diagnosed, walls, 6, true).await;
     // Three clean turns later the first failed read has left the window of
     // six, and two identical failures are not a wall.
     for _ in 0..3 {
@@ -435,8 +477,10 @@ async fn a_turn_whose_window_no_longer_shows_a_wall_gets_its_full_history() {
     );
 }
 
-/// The summary is derived from the actual transcript sent by the product;
-/// readers and synthesis deliberately return no established facts.
+/// Each writer passes on what it was sent in place of notes, so what reaches
+/// the successor is what the product sent: a reader reports its part
+/// whole, the notes are every report, and a summary from the messages is
+/// those messages. The synthesis names the failure and nothing else.
 #[derive(Default)]
 struct TranscriptSummarisingProvider(SummarisingCapturingProvider);
 
@@ -455,13 +499,25 @@ impl LlmProvider for TranscriptSummarisingProvider {
             .map(ChatMessage::text_content)
             .collect::<Vec<_>>()
             .join("\n");
-        // A summary request carries the history in its own tags; echoing it
-        // back stands in for notes that keep what the conversation settled.
-        let summary = material
-            .split_once("<conversation_to_summarise>\n")
-            .and_then(|(_, rest)| rest.split_once("\n</conversation_to_summarise>"))
-            .map(|(history, _)| history.to_owned())
-            .unwrap_or_else(|| "The missing-file reads failed repeatedly.".into());
+        let between = |open: &str, close: &str| {
+            material
+                .split_once(open)
+                .and_then(|(_, rest)| rest.rsplit_once(close))
+                .map(|(inner, _)| inner.to_owned())
+        };
+        let summary = if material.contains("<recorded_failures>") {
+            "The missing-file reads failed repeatedly.".to_owned()
+        } else {
+            between("<conversation_part>\n", "\n</conversation_part>")
+                .or_else(|| between("<part_report>\n", "\n</part_report>"))
+                .or_else(|| {
+                    between(
+                        "<conversation_to_summarise>\n",
+                        "\n</conversation_to_summarise>",
+                    )
+                })
+                .expect("a reader's, the notes' or a summary's request")
+        };
         Ok(CompletionResponse {
             content: summary,
             input_tokens: 10,
@@ -761,4 +817,128 @@ async fn turns_that_failed_on_their_own_are_walls() {
     let records = only_snapshot_records(&db);
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["requested_strategy"], "succession-degradation");
+}
+
+/// What a turn sends about a stored session of 935 tool calls, grouped by
+/// the gateway's own history builder into one message pair per provider
+/// round, before and in its first request: every completion its
+/// preparation made, then the turn's own request.
+async fn sent_for_a_935_call_session(
+    stalled: bool,
+) -> (
+    Vec<CompletionRequest>,
+    CompletionRequest,
+    Vec<String>,
+    Vec<serde_json::Value>,
+) {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    // Nine turns of three rounds hold the 935 calls; two turns' reads are
+    // large and hold most of the history's size.
+    let (thread_id, markers) =
+        super::test_support::seed_tool_heavy_session(&storage, session_id, 9, 3, 935, |turn| {
+            if matches!(turn, 6 | 7) { 100 } else { 3 }
+        })
+        .await;
+    if stalled {
+        seed_three_failed_reads(&storage, thread_id).await;
+    } else {
+        let mut config = state.active_config();
+        config.runtime.context.compaction_threshold =
+            Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(40));
+        state.replace_runtime(
+            config,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+    }
+
+    run_continue_turn(&state, session_id).await;
+
+    let asked = provider.asked.lock().expect("asked").clone();
+    let streamed = provider.streamed.lock().expect("streamed")[0].clone();
+    let records = only_snapshot_records(&*storage.db.lock().await);
+    (asked, streamed, markers, records)
+}
+
+/// A stalled session of 935 calls is read once: each stored request,
+/// result and reply reaches exactly one of the pass's five completions —
+/// a reader — and the turn's own request carries the notes, not the
+/// messages. The readers share it by size, though a round's calls and
+/// results cannot be parted, and the pass records each call's and its own
+/// duration.
+#[tokio::test]
+async fn a_stalled_935_call_session_is_sent_once_and_shared_by_size() {
+    let (asked, streamed, markers, records) = sent_for_a_935_call_session(true).await;
+
+    assert_eq!(asked.len(), READER_COUNT + 2, "readers, synthesis, notes");
+    let instruction = |request: &CompletionRequest| request.messages[0].text_content();
+    let (readers, writers): (Vec<_>, Vec<_>) = asked
+        .iter()
+        .cloned()
+        .partition(|request| instruction(request) == READER_INSTRUCTIONS);
+    assert_eq!(readers.len(), READER_COUNT);
+    assert_eq!(
+        super::test_support::times_sent(&readers, &markers),
+        vec![1; markers.len()],
+        "every stored message reaches exactly one reader"
+    );
+    assert_eq!(
+        super::test_support::times_sent(&writers, &markers),
+        vec![0; markers.len()],
+        "the synthesis and the notes are written from the reports alone"
+    );
+    assert_eq!(
+        super::test_support::times_sent(std::slice::from_ref(&streamed), &markers),
+        vec![0; markers.len()],
+        "the turn continues from the notes, not the messages"
+    );
+    let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
+    let sizes: Vec<usize> = readers
+        .iter()
+        .map(|request| tokeniser.count_messages(&request.messages[1..]))
+        .collect();
+    let total: usize = sizes.iter().sum();
+    assert!(
+        sizes.iter().all(|size| size * 2 < total),
+        "no reader is sent half of what the readers share: {sizes:?}"
+    );
+
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["actual_strategy"], "succession");
+    assert!(records[0]["duration_ms"].is_u64());
+    let calls = records[0]["calls"].as_array().expect("calls");
+    assert_eq!(calls.len(), READER_COUNT + 2);
+    assert!(
+        calls.iter().all(|call| call["duration_ms"].is_u64()),
+        "{calls:?}"
+    );
+}
+
+/// The same session over an ordinary message-count threshold is sent once
+/// as well: each stored message reaches either the one summary or the
+/// turn's own request, never both.
+#[tokio::test]
+async fn a_935_call_session_over_its_threshold_is_sent_once() {
+    let (asked, streamed, markers, records) = sent_for_a_935_call_session(false).await;
+
+    assert_eq!(asked.len(), 1, "one summary");
+    let summarised = super::test_support::times_sent(&asked, &markers);
+    let kept = super::test_support::times_sent(std::slice::from_ref(&streamed), &markers);
+    assert!(
+        summarised
+            .iter()
+            .zip(&kept)
+            .all(|(summary, turn)| summary + turn == 1),
+        "each stored message is sent once, to the summary or the turn: {summarised:?} {kept:?}"
+    );
+    assert!(summarised.contains(&1) && kept.contains(&1));
+    assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
+    assert!(records[0]["duration_ms"].is_u64());
 }

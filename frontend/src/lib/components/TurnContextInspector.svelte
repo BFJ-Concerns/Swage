@@ -22,6 +22,7 @@
     type TurnContextReport,
   } from "../api/turns";
   import Icon from "./Icon.svelte";
+  import { formatElapsed } from "../run-times";
 
   interface Props {
     turnId: string;
@@ -407,7 +408,9 @@
               record.requested_strategy
                 ? ` (requested ${record.requested_strategy})`
                 : ""}: {record.tokens_before} → {record.tokens_after} tokens
-              ({record.messages_removed} messages removed)
+              ({record.messages_removed} messages removed){record.duration_ms != null
+                ? `, in ${formatElapsed(record.duration_ms)}`
+                : ""}
               <!-- Why the pass failed, unless a call below already says it. -->
               {#if record.failure_reason && !record.calls.some((call) => call.failure_reason === record.failure_reason)}
                 <div class="error">{record.failure_reason}</div>
@@ -418,7 +421,7 @@
                     <li>
                       {call.stage} · {call.model} · {call.input_tokens != null && call.output_tokens != null
                         ? `${call.input_tokens} in, ${call.output_tokens} out`
-                        : "usage not reported"}
+                        : "usage not reported"}{call.duration_ms != null ? ` · ${formatElapsed(call.duration_ms)}` : ""}
                       {#if call.failure_reason}<div class="error">{call.failure_reason}</div>{/if}
                       {#if call.provider_stop_reason}<div>Provider said: {call.provider_stop_reason}</div>{/if}
                       {#if call.request != null}

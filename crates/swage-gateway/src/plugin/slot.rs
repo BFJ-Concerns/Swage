@@ -70,10 +70,12 @@ impl PluginHost for CompletionRecorder {
             .or_else(|| self.model.clone());
         let capture = Arc::new(succession::SummaryCapture::default());
         let completion = SUMMARY_CAPTURE.scope(Arc::clone(&capture), self.inner.complete(request));
+        let started = std::time::Instant::now();
         let reply = match self.attribution {
             Some(attribution) => COMPLETION_ATTRIBUTION.scope(attribution, completion).await,
             None => completion.await,
         };
+        let duration_ms = succession::elapsed_ms(started);
         let mut recorded = match &reply {
             Ok(reply) => summary_call(reply),
             Err(error) => RecordedSummaryCall {
@@ -88,10 +90,12 @@ impl PluginHost for CompletionRecorder {
                     request: None,
                     response: None,
                     provider_stop_reason: None,
+                    duration_ms: None,
                 },
                 fails_pass: None,
             },
         };
+        recorded.call.duration_ms = Some(duration_ms);
         capture.apply(&mut recorded.call);
         self.completions
             .lock()
@@ -205,6 +209,7 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
                 .get("provider_stop_reason")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            duration_ms: None,
         },
         fails_pass: unusable
             .filter(|unusable| *unusable != UnusableSummary::Empty)
@@ -1950,6 +1955,10 @@ mod tests {
         let asked = host.completions.lock().unwrap().clone();
         assert_eq!(asked[0]["model"], "catalogue-model");
         assert_eq!(asked[0]["messages"][1]["content"], "one");
+        assert!(
+            calls[0].duration_ms.take().is_some(),
+            "the call records how long it took"
+        );
         assert_eq!(
             calls,
             vec![SuccessionCall {
@@ -1963,6 +1972,7 @@ mod tests {
                 request: None,
                 response: Some("the gist".into()),
                 provider_stop_reason: None,
+                duration_ms: None,
             }],
             "the plugin's completion is the pass's summary call"
         );
