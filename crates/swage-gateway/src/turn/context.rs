@@ -225,6 +225,7 @@ pub(crate) fn build_session_environment(
         // assembled prefix stable.
         started_at: session.created_at,
         channel,
+        sandboxed_ssh: None,
     }
 }
 

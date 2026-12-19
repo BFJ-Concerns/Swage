@@ -4545,6 +4545,7 @@ mod tests {
                 ),
                 started_at: chrono::Utc::now(),
                 channel: None,
+                sandboxed_ssh: None,
             },
             vec![],
             offered.names.clone(),
