@@ -80,14 +80,17 @@ impl GatewayService {
         &self,
         args: &RestartArgs,
         previous: u32,
+        from_metadata: bool,
     ) -> Result<(), ClientError> {
-        self.restart_with(args, previous, &Systemd).await
+        self.restart_with(args, previous, from_metadata, &Systemd)
+            .await
     }
 
     async fn restart_with(
         &self,
         args: &RestartArgs,
         previous: u32,
+        from_metadata: bool,
         manager: &impl ServiceManager,
     ) -> Result<(), ClientError> {
         if args.port.is_some() || args.host.is_some() || args.foreground || args.log_file.is_some()
@@ -104,7 +107,9 @@ impl GatewayService {
             ))
         })?;
         let root = environment.swage_home();
-        super::restart::refuse_unknown_store(root)?;
+        // systemd opens the directory itself. Release the reservation
+        // immediately before asking it to start so the new process can hold it.
+        drop(super::restart::preflight(root, previous, from_metadata)?);
         let began_after = chrono::Utc::now();
         let output = manager
             .output(self, &["restart", "--", &self.unit])
@@ -703,6 +708,61 @@ XDG_RUNTIME_DIR="/run/my session""#
     }
 
     #[tokio::test]
+    async fn a_service_cannot_restart_on_a_retargeted_root_or_bad_placement() {
+        use crate::data_root_hold::DataRootHold;
+        use std::os::unix::fs::symlink;
+
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: true,
+        };
+        let args = RestartArgs {
+            force: false,
+            port: None,
+            host: None,
+            foreground: false,
+            log_file: None,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        let alias = directory.path().join("alias");
+        let other = directory.path().join("other");
+        let _hold = DataRootHold::acquire(&root).unwrap();
+        let manager = user_unit(&format!(
+            "SWAGE_HOME={} XDG_RUNTIME_DIR=/run/operator",
+            alias.display()
+        ));
+        symlink(&root, &alias).unwrap();
+        let placement = swage_config::ProviderCallPlacement::path(&root);
+        std::fs::write(&placement, "[").unwrap();
+        let restart = async || {
+            service
+                .restart_with(&args, std::process::id(), false, &manager)
+                .await
+                .unwrap_err()
+        };
+        let error = restart().await.to_string();
+        assert!(error.contains(&placement.display().to_string()), "{error}");
+        assert!(!error.contains("/proc/self/fd/"));
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&other, &alias).unwrap();
+        let error = restart().await.to_string();
+        assert!(error.contains("cannot open the data root"), "{error}");
+        assert!(!other.exists());
+        std::fs::create_dir(&other).unwrap();
+        let error = restart().await.to_string();
+        assert!(error.contains("does not hold the data root"), "{error}");
+        assert!(
+            manager
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| call[0] != "restart")
+        );
+    }
+
+    #[tokio::test]
     async fn an_unreadable_service_environment_never_issues_restart() {
         let service = GatewayService {
             unit: "swage.service".into(),
@@ -716,7 +776,10 @@ XDG_RUNTIME_DIR="/run/my session""#
             foreground: false,
             log_file: None,
         };
-        let error = service.restart_with(&args, 22, &manager).await.unwrap_err();
+        let error = service
+            .restart_with(&args, 22, false, &manager)
+            .await
+            .unwrap_err();
         assert!(matches!(error, ClientError::GatewayRestartRefused { .. }));
         let calls = manager.calls.borrow();
         assert_eq!(calls.len(), 1);

@@ -196,9 +196,11 @@ The CLI finds the running gateway through a metadata file: under
 the same environment you started with. When
 the gateway is the main process of a systemd service, `gateway restart`
 restarts that service and waits for the new process to answer its health
-endpoint. It first checks that it can establish the data root the service
-will start on and that this build opens the store there, and leaves the
-service running if not; it refuses `--host`, `--port`, `--foreground` and
+endpoint. Before stopping the gateway, a restart checks that the next
+start points to the directory the running gateway holds, recognises the
+store and can read any provider placement file. Keep the path and service
+configuration stable while systemd starts the replacement. A service
+restart refuses `--host`, `--port`, `--foreground` and
 `--log-file`, which belong in the service's own configuration. It waits
 longer while the restarted gateway carries its store forward.
 

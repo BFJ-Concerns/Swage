@@ -1180,6 +1180,19 @@ fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) 
     }
 }
 
+/// Check the files a restart can validate while the gateway still holds
+/// its root. An absent placement stays absent until startup commits.
+pub(crate) fn check_restart_files(
+    reservation: &crate::data_root_hold::Reserved,
+) -> Result<(), String> {
+    let root = reservation.io_root();
+    let describe = |reason| describe_root_error(&root, reservation.path(), reason);
+    check_data_root_store(&root).map_err(describe)?;
+    swage_config::ProviderCallPlacement::load(&root)
+        .map(|_| ())
+        .map_err(|problem| describe(problem.to_string()))
+}
+
 /// Classify the store's schema without writing to the database. If it
 /// needs carrying, return the release that introduced its schema. The
 /// carry itself still needs readable configuration and a usable store.

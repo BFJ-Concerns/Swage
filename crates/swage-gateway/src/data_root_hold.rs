@@ -179,6 +179,10 @@ struct Locks {
 }
 
 impl Locks {
+    fn io_root(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.root.descriptor()))
+    }
+
     fn of(root: OpenedRoot, account: AccountLock) -> Self {
         Self {
             root,
@@ -219,6 +223,18 @@ pub struct DataRootHold {
 }
 
 impl Reserved {
+    /// Read the directory reserved for restart even through a rename.
+    pub(crate) fn io_root(&self) -> PathBuf {
+        self.locks.io_root()
+    }
+
+    /// Recheck the service's original path, including any links in it.
+    pub(crate) fn named_by(&self, path: &Path) -> bool {
+        self.locks.root.directory().metadata().is_ok_and(|held| {
+            std::fs::metadata(path).is_ok_and(|named| opened_root::same_file(&held, &named))
+        })
+    }
+
     /// The root's path with every link in it resolved, as it stood when the
     /// reservation opened the root.
     pub fn path(&self) -> &Path {
@@ -339,6 +355,12 @@ impl DataRootHold {
                 root.display()
             ))
         })?;
+        Self::reserve_existing(root)
+    }
+
+    /// A restart must find the running gateway's directory, even if a
+    /// missing ancestor could be created at the configured path.
+    pub(crate) fn reserve_existing(root: &Path) -> Result<Reserved, HoldRefused> {
         let root = OpenedRoot::open(root)?;
         let account = AccountLock::reserve(&root).map_err(|refused| match refused {
             ReserveRefused::Reserved => HoldRefused::Taken(format!(
@@ -372,7 +394,7 @@ impl DataRootHold {
     /// opened directory through a rename. The caller retains this hold for
     /// every use of the path; externally visible paths use [`Self::path`].
     pub(crate) fn io_root(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.locks.root.descriptor()))
+        self.locks.io_root()
     }
 
     /// Whether [`Self::path`] still names the held directory.

@@ -5,7 +5,7 @@ use std::path::Path;
 use swage_client::{error::ClientError, runtime::RuntimeMetadata};
 
 use crate::cli::{RestartArgs, StartArgs};
-use crate::data_root_hold::DataRootHold;
+use crate::data_root_hold::{DataRootHold, Reserved};
 
 pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     let mut start = StartArgs {
@@ -36,7 +36,7 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
         return super::start::run(&start).await;
     };
     if let Some(service) = super::supervisor::gateway_service(pid).await? {
-        return service.restart(args, pid).await;
+        return service.restart(args, pid, metadata.is_some()).await;
     }
     let environment = super::recovery::recover_gateway_lifecycle_environment(pid).map_err(
         |reason| ClientError::GatewayRestartRefused {
@@ -45,7 +45,30 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
             ),
         },
     )?;
-    let reservation = DataRootHold::reserve(environment.swage_home()).map_err(|reason| {
+    let reservation = preflight(environment.swage_home(), pid, metadata.is_some())?;
+    let bind = super::recovery::recover_explicit_bind(pid);
+    start.port = start.port.or(bind.port);
+    start.host = start.host.or(bind.host);
+    if let Some(launch) = &launch {
+        super::stop::stop_launch(launch).await?;
+    } else if let Some(metadata) = &metadata {
+        super::stop::run_with_metadata(metadata).await?;
+    }
+    let hold = reservation
+        .hold_once_released(super::stop::SHUTDOWN_TIMEOUT)
+        .await
+        .map_err(super::start::hold_error)?;
+    super::start::run_holding(&start, Some(&environment), hold).await
+}
+
+/// Both restart routes must validate the very directory they identified
+/// on the process before they stop it.
+pub(super) fn preflight(
+    root: &Path,
+    pid: u32,
+    from_metadata: bool,
+) -> Result<Reserved, ClientError> {
+    let reservation = DataRootHold::reserve_existing(root).map_err(|reason| {
         ClientError::GatewayRestartRefused {
             reason: reason.to_string(),
         }
@@ -62,7 +85,7 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     // directory lock. Identify that file on the process itself before
     // relying on its metadata to stop it.
     let holds_legacy_store =
-        holders.is_empty() && metadata.is_some() && reservation.process_has_store_open(pid);
+        holders.is_empty() && from_metadata && reservation.process_has_store_open(pid);
     if !holders.contains(&pid) && !holds_legacy_store {
         return Err(ClientError::GatewayRestartRefused {
             reason: format!(
@@ -71,26 +94,17 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
             ),
         });
     }
-    refuse_unknown_store(reservation.path())?;
-    let bind = super::recovery::recover_explicit_bind(pid);
-    start.port = start.port.or(bind.port);
-    start.host = start.host.or(bind.host);
-    if let Some(launch) = &launch {
-        super::stop::stop_launch(launch).await?;
-    } else if let Some(metadata) = &metadata {
-        super::stop::run_with_metadata(metadata).await?;
+    crate::startup::check_restart_files(&reservation)
+        .map_err(|reason| ClientError::GatewayRestartRefused { reason })?;
+    if !reservation.named_by(root) {
+        return Err(ClientError::GatewayRestartRefused {
+            reason: format!(
+                "The data root {} changed during restart checks.",
+                root.display()
+            ),
+        });
     }
-    let hold = reservation
-        .hold_once_released(super::stop::SHUTDOWN_TIMEOUT)
-        .await
-        .map_err(super::start::hold_error)?;
-    super::start::run_holding(&start, Some(&environment), hold).await
-}
-
-pub(super) fn refuse_unknown_store(root: &Path) -> Result<(), ClientError> {
-    crate::startup::check_data_root_store(root)
-        .map(|_| ())
-        .map_err(|reason| ClientError::GatewayRestartRefused { reason })
+    Ok(reservation)
 }
 
 #[cfg(test)]

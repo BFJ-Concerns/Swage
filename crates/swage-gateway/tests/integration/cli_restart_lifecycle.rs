@@ -269,6 +269,28 @@ async fn a_failed_log_write_reports_the_destination_after_the_child_exits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_provider_placement_leaves_the_running_gateway_serving() {
+    GatewayProbe::new()
+        .journey(async |probe| {
+            probe.start().await;
+            let running = RuntimeMetadata::load_from(&probe.metadata_path()).unwrap();
+            let placement = swage_config::ProviderCallPlacement::path(probe.root.path());
+            fs::write(&placement, "[").unwrap();
+            let refused = probe.run(&["gateway", "restart"]).await;
+            assert!(!refused.status.success());
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(
+                stderr.contains(&placement.display().to_string()),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("/proc/self/fd/"), "{stderr}");
+            assert_eq!(probe.pid(), running.pid);
+            GatewayClient::new(&running.address).health().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lock_file_that_cannot_be_opened_is_not_a_running_gateway() {
     let probe = GatewayProbe::new();
     fs::create_dir(
