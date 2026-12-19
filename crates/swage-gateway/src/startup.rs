@@ -70,9 +70,18 @@ pub async fn run_gateway(
         }
     };
     check_root()?;
-    let directory = crate::launch::directory(&root).map_err(|error| error.to_string())?;
-    let mut launch = Launch::begin(&directory, &root, stop.clone())
-        .map_err(|error| format!("Cannot record gateway startup: {error}"))?;
+    let directory = crate::launch::directory(&root).map_err(|error| {
+        format!(
+            "Cannot locate the launch directory for {}: {error}",
+            root.display()
+        )
+    })?;
+    let mut launch = Launch::begin(&directory, &root, stop.clone()).map_err(|error| {
+        format!(
+            "Cannot record gateway startup in {}: {error}",
+            directory.display()
+        )
+    })?;
     if !held.holds_directory_lock() {
         eprintln!(
             "The account's hold on {} is active. Another account holds the directory lock used by Swage 0.0.3.",
@@ -137,7 +146,10 @@ pub async fn run_gateway(
     let commit_error = |error: &CommitRefused| match error {
         CommitRefused::Stopped => "Gateway startup was stopped before the store committed.".into(),
         CommitRefused::Store(error) => store_error(error),
-        CommitRefused::Record(error) => format!("Cannot record the gateway commit: {error}"),
+        CommitRefused::Record(error) => format!(
+            "Cannot record the gateway commit in {}: {error}",
+            directory.display()
+        ),
     };
     let (mut admitted, committed) = launch
         .commit(prepared, commit_error)
@@ -551,7 +563,14 @@ async fn run_admitted(
     }
     metadata.save_to(&metadata_path).map_err(|error| {
         state.shutdown_signal.cancel();
-        format!("Failed to write runtime metadata: {error}")
+        describe_root_error(
+            &io_root,
+            held.path(),
+            format!(
+                "Failed to write runtime metadata to {}: {error}",
+                metadata_path.display()
+            ),
+        )
     })?;
     state.start_agent_message_expiry();
     let router = crate::server::build_router(state.clone());

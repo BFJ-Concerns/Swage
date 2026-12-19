@@ -114,7 +114,12 @@ impl GatewayService {
         let output = manager
             .output(self, &["restart", "--", &self.unit])
             .await
-            .map_err(|error| refused(error.to_string()))?;
+            .map_err(|error| {
+                refused(format!(
+                    "Cannot run systemctl restart for {}: {error}",
+                    self.unit
+                ))
+            })?;
         if !output.status.success() {
             return Err(ClientError::GatewayRestartFailed {
                 reason: format!(
@@ -129,7 +134,12 @@ impl GatewayService {
             let directory = match environment.launch_directory() {
                 Ok(directory) => directory,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.to_string()),
+                Err(error) => {
+                    return Err(format!(
+                        "Cannot locate the launch directory for {}: {error}",
+                        root.display()
+                    ));
+                }
             };
             let Some(entry) = super::recovery::observe_launch(
                 &directory,
@@ -203,7 +213,7 @@ impl GatewayService {
         let output = manager
             .output(self, args)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("Cannot query systemctl for {}: {error}", self.unit))?;
         if !output.status.success() {
             return Err(format!(
                 "systemd query failed: {}",
@@ -352,9 +362,10 @@ async fn account_home(user: &str, user_service: bool) -> Result<String, String> 
             .output(),
     )
     .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
-    let output_text = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
+    .map_err(|error| format!("Service account lookup with getent timed out: {error}"))?
+    .map_err(|error| format!("Cannot run getent for the service account: {error}"))?;
+    let output_text = std::str::from_utf8(&output.stdout)
+        .map_err(|error| format!("Cannot read the service account returned by getent: {error}"))?;
     let fields: Vec<_> = output_text.trim_end().split(':').collect();
     if !output.status.success() || fields.len() != 7 || fields[2] != account {
         return Err("Cannot inspect a service running under another or an unknown account".into());
@@ -504,8 +515,11 @@ fn words(text: &str) -> Result<Vec<String>, String> {
 pub(super) async fn gateway_service(pid: u32) -> Result<Option<GatewayService>, ClientError> {
     #[cfg(target_os = "linux")]
     {
-        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-            .map_err(|error| refused(format!("cannot determine gateway supervision: {error}")))?;
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|error| {
+            refused(format!(
+                "cannot read /proc/{pid}/cgroup to determine gateway supervision: {error}"
+            ))
+        })?;
         service_for_cgroup(pid, &cgroup, &Systemd).await
     }
     #[cfg(not(target_os = "linux"))]
@@ -530,7 +544,12 @@ async fn service_for_cgroup(
             &["show", "--property=MainPID", "--value", "--", &service.unit],
         )
         .await
-        .map_err(|error| refused(format!("cannot inspect gateway supervisor: {error}")))?;
+        .map_err(|error| {
+            refused(format!(
+                "cannot inspect gateway supervisor {} with systemctl: {error}",
+                service.unit
+            ))
+        })?;
     if !output.status.success() {
         return Err(refused(format!(
             "cannot inspect gateway service {}: {}",

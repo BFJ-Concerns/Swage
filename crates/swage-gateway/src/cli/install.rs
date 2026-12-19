@@ -22,17 +22,25 @@ pub fn install_config_path() -> PathBuf {
         .join("service.json")
 }
 
+fn defaults_error(
+    operation: &'static str,
+    path: &std::path::Path,
+    source: std::io::Error,
+) -> ClientError {
+    ClientError::LocalFile {
+        operation,
+        path: path.to_owned(),
+        source,
+    }
+}
+
 fn load_install_config_at_path(path: PathBuf) -> Result<Option<ServiceInstallConfig>, ClientError> {
     match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            serde_json::from_str(&content)
-                .map(Some)
-                .map_err(|source| ClientError::MetadataIo {
-                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, source),
-                })
-        }
+        Ok(content) => serde_json::from_str(&content)
+            .map(Some)
+            .map_err(|error| defaults_error("parse gateway defaults in", &path, error.into())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(ClientError::MetadataIo { source }),
+        Err(source) => Err(defaults_error("read gateway defaults from", &path, source)),
     }
 }
 
@@ -63,7 +71,9 @@ pub async fn install(args: &InstallArgs) -> Result<(), ClientError> {
 
 async fn install_at_path(args: &InstallArgs, path: PathBuf) -> Result<(), ClientError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ClientError::MetadataIo { source })?;
+        std::fs::create_dir_all(parent).map_err(|source| {
+            defaults_error("create gateway defaults directory", parent, source)
+        })?;
     }
     let saved = load_install_config_at_path(path.clone())?.unwrap_or_default();
     let config = ServiceInstallConfig {
@@ -73,10 +83,10 @@ async fn install_at_path(args: &InstallArgs, path: PathBuf) -> Result<(), Client
     if let Some(host) = &config.host {
         crate::startup::gateway_bind_address(host, config.port.unwrap_or_default())?;
     }
-    let json = serde_json::to_string_pretty(&config).map_err(|source| ClientError::MetadataIo {
-        source: std::io::Error::new(std::io::ErrorKind::InvalidData, source),
-    })?;
-    std::fs::write(&path, json).map_err(|source| ClientError::MetadataIo { source })?;
+    let json = serde_json::to_string_pretty(&config)
+        .map_err(|source| defaults_error("encode gateway defaults for", &path, source.into()))?;
+    std::fs::write(&path, json)
+        .map_err(|source| defaults_error("write gateway defaults to", &path, source))?;
     println!("Gateway lifecycle defaults saved at {}", path.display());
     Ok(())
 }
@@ -95,7 +105,11 @@ async fn uninstall_at_path(path: PathBuf) -> Result<(), ClientError> {
             println!("Gateway lifecycle defaults were not set");
             Ok(())
         }
-        Err(source) => Err(ClientError::MetadataIo { source }),
+        Err(source) => Err(defaults_error(
+            "remove gateway defaults from",
+            &path,
+            source,
+        )),
     }
 }
 

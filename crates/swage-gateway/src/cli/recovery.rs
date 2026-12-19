@@ -249,7 +249,11 @@ pub(super) fn live_metadata(
             && metadata_belongs_to(meta.pid, path))
         .then_some(meta)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(swage_client::error::ClientError::MetadataIo { source }),
+        Err(source) => Err(swage_client::error::ClientError::LocalFile {
+            operation: "read gateway metadata from",
+            path: path.to_owned(),
+            source,
+        }),
     }
 }
 
@@ -281,7 +285,12 @@ pub(super) fn observe_launch(
 ) -> Result<Option<crate::launch::Observed>, String> {
     use crate::launch::{Boundary, LaunchRecord, Observed, Phase, ProcessIdentity};
     let mut observed = LaunchRecord::observe(directory)
-        .map_err(|error| error.to_string())?
+        .map_err(|error| {
+            format!(
+                "Cannot read the launch record in {}: {error}",
+                directory.display()
+            )
+        })?
         .filter(|entry| matches(&entry.record));
     if observed
         .as_ref()

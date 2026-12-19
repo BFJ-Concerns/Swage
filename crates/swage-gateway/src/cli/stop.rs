@@ -50,7 +50,13 @@ pub async fn run(_args: &StopArgs) -> Result<(), ClientError> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 "No running gateway and no metadata file found.".into()
             }
-            Err(source) => return Err(ClientError::MetadataIo { source }),
+            Err(source) => {
+                return Err(ClientError::LocalFile {
+                    operation: "read gateway metadata from",
+                    path: metadata_path,
+                    source,
+                });
+            }
         },
     })
 }
@@ -97,7 +103,12 @@ pub(super) async fn stop_launch(launch: &Observed) -> Result<(), ClientError> {
 
 pub(super) async fn run_with_metadata(meta: &RuntimeMetadata) -> Result<(), ClientError> {
     let process =
-        ProcessIdentity::of(meta.pid).map_err(|source| ClientError::MetadataIo { source })?;
+        ProcessIdentity::of(meta.pid).map_err(|error| ClientError::GatewayStopFailed {
+            reason: format!(
+                "Cannot read the identity of PID {} from /proc/{}/stat: {error}",
+                meta.pid, meta.pid
+            ),
+        })?;
     if !super::recovery::is_gateway_process(meta.pid)
         || !super::recovery::owns_gateway_listener(meta)
     {
@@ -112,13 +123,17 @@ pub(super) async fn run_with_metadata(meta: &RuntimeMetadata) -> Result<(), Clie
 }
 
 async fn stop_process(process: ProcessIdentity) -> Result<(), ClientError> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{FromRawFd, OwnedFd};
 
     // The pidfd is bound to the process even if the kernel later reuses its PID.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, process.pid, 0) };
     if fd < 0 {
-        return Err(ClientError::MetadataIo {
-            source: std::io::Error::last_os_error(),
+        let error = std::io::Error::last_os_error();
+        return Err(ClientError::GatewayStopFailed {
+            reason: format!(
+                "Cannot open a process handle for PID {}: {error}",
+                process.pid
+            ),
         });
     }
     // SAFETY: pidfd_open returned a new descriptor and ownership.
@@ -126,6 +141,25 @@ async fn stop_process(process: ProcessIdentity) -> Result<(), ClientError> {
     if !process.is_running() {
         return Ok(());
     }
+    send_stop_signal(&fd, process.pid)?;
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+    while process.is_running() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ClientError::GatewayStopFailed {
+                reason: format!(
+                    "PID {} is still settling its work. Wait for it to exit before restarting.",
+                    process.pid
+                ),
+            });
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    println!("Gateway stopped");
+    Ok(())
+}
+
+fn send_stop_signal(fd: &std::os::fd::OwnedFd, pid: u32) -> Result<(), ClientError> {
+    use std::os::fd::AsRawFd;
     // SAFETY: the fd is live and a null siginfo requests a regular signal.
     let result = unsafe {
         libc::syscall(
@@ -139,22 +173,11 @@ async fn stop_process(process: ProcessIdentity) -> Result<(), ClientError> {
     if result < 0 {
         let source = std::io::Error::last_os_error();
         if source.raw_os_error() != Some(libc::ESRCH) {
-            return Err(ClientError::MetadataIo { source });
-        }
-    }
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
-    while process.is_running() {
-        if tokio::time::Instant::now() >= deadline {
-            return Err(ClientError::GatewayAlreadyRunning {
-                reason: format!(
-                    "PID {} is still settling its work. Wait for it to exit before restarting.",
-                    process.pid
-                ),
+            return Err(ClientError::GatewayStopFailed {
+                reason: format!("Cannot send SIGTERM to PID {pid}: {source}"),
             });
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
     }
-    println!("Gateway stopped");
     Ok(())
 }
 
@@ -163,6 +186,31 @@ mod tests {
     use crate::test_support::{SwageHomeGuard, XdgRuntimeDirGuard};
 
     use super::*;
+
+    #[tokio::test]
+    async fn stop_failures_identify_the_operation_and_pid() {
+        let pid = 4_194_304; // Linux PID limit, never assigned.
+        let meta = RuntimeMetadata::new(pid, "http://127.0.0.1:9".into());
+        let identity = run_with_metadata(&meta).await.unwrap_err();
+        let handle = stop_process(ProcessIdentity { pid, started: 0 })
+            .await
+            .unwrap_err();
+        // A regular file cannot address a process, so no signal is delivered.
+        let file = tempfile::tempfile().unwrap();
+        let signal = send_stop_signal(&file.into(), pid).unwrap_err();
+        for (error, operation) in [
+            (identity, "identity"),
+            (handle, "process handle"),
+            (signal, "SIGTERM"),
+        ] {
+            let message = error.to_string();
+            assert!(matches!(error, ClientError::GatewayStopFailed { .. }));
+            assert!(
+                message.contains(operation) && message.contains(&format!("PID {pid}")),
+                "{message}"
+            );
+        }
+    }
 
     #[test]
     fn a_failed_reservation_is_distinct_from_a_busy_root() {

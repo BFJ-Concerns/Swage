@@ -63,7 +63,16 @@ pub enum ClientError {
         source: serde_json::Error,
     },
 
-    /// Reading or writing the runtime metadata file failed.
+    /// A local file operation failed before or during a gateway command.
+    #[error("Cannot {operation} {}: {source}", path.display())]
+    LocalFile {
+        operation: &'static str,
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Reading the runtime metadata file failed.
     #[error("Failed to read gateway metadata: {source}")]
     MetadataIo {
         #[source]
@@ -85,6 +94,10 @@ pub enum ClientError {
     /// The daemon exited during startup or did not become ready.
     #[error("Gateway start failed: {reason}")]
     GatewayStartFailed { reason: String },
+
+    /// The gateway could not be identified, signalled or stopped in time.
+    #[error("Gateway stop failed: {reason}")]
+    GatewayStopFailed { reason: String },
 
     /// The requested CLI run could not complete.
     #[error("{reason}")]

@@ -256,6 +256,75 @@ impl Drop for GatewayProbe {
     }
 }
 
+#[tokio::test]
+async fn start_names_the_launch_directory_and_temporary_output_on_failure() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let probe = GatewayProbe::new();
+    let launches = probe.runtime.path().join("swage-launches");
+    let check = async |operation: &str, path: &Path| {
+        let output = journey(probe.run(&["gateway", "start", "--port", "0"])).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(operation) && stderr.contains(&path.display().to_string()),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("read gateway metadata"), "{stderr}");
+    };
+    symlink(&launches, &launches).unwrap();
+    check("locate the launch directory", &launches).await;
+    fs::remove_file(&launches).unwrap();
+    let directory =
+        swage_gateway::launch::directory_in(Some(probe.runtime.path()), None, probe.root.path())
+            .unwrap();
+    fs::create_dir(&launches).unwrap();
+    fs::set_permissions(&launches, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&directory, "").unwrap();
+    check("prepare launch directory", &directory).await;
+    fs::remove_file(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = swage_gateway::launch::output_file(&directory);
+    fs::create_dir(&output).unwrap();
+    check("open detached startup output", &output).await;
+}
+
+#[tokio::test]
+async fn lifecycle_and_run_name_the_file_that_could_not_be_read() {
+    let probe = GatewayProbe::new();
+    let defaults = probe.root.path().join("service.json");
+    fs::write(&defaults, "{").unwrap();
+    for command in ["start", "stop", "restart"] {
+        let output = journey(probe.run(&["gateway", command])).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("parse gateway defaults")
+                && stderr.contains(&defaults.display().to_string()),
+            "{stderr}"
+        );
+    }
+    let pairings = probe.root.path().join("client-pairings.json");
+    fs::write(&pairings, "{").unwrap();
+    let output = journey(probe.run(&["run", "hello"])).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("read gateway pairings")
+            && stderr.contains(&pairings.display().to_string()),
+        "{stderr}"
+    );
+    fs::write(probe.metadata_path(), "{").unwrap();
+    let output = journey(probe.run(&["gateway", "stop"])).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("read gateway metadata")
+            && stderr.contains(&probe.metadata_path().display().to_string()),
+        "{stderr}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_log_write_reports_the_destination_after_the_child_exits() {
     let probe = GatewayProbe::new();

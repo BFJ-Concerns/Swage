@@ -50,7 +50,12 @@ pub fn directory_in(
     let explicit = runtime_dir.map(|path| path.join("swage-launches"));
     let session = session.is_dir().then(|| session.join("swage-launches"));
     for launches in explicit.into_iter().chain(session).chain(fallback) {
-        let path = prospective_path(&launches)?;
+        let path = prospective_path(&launches).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot resolve {}: {error}", launches.display()),
+            )
+        })?;
         if !path.starts_with(&canonical_root) {
             return Ok(path.join(format!("{:x}-{:x}", identity.dev(), identity.ino())));
         }

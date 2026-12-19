@@ -60,9 +60,18 @@ pub(super) async fn run_holding(
         Some(environment) => environment.launch_directory(),
         None => crate::launch::directory(&root),
     }
-    .map_err(|source| ClientError::MetadataIo { source })?;
-    crate::launch::make_launch_directory(&directory)
-        .map_err(|source| ClientError::MetadataIo { source })?;
+    .map_err(|source| {
+        failed(format!(
+            "Cannot locate the launch directory for {}: {source}",
+            root.display()
+        ))
+    })?;
+    crate::launch::make_launch_directory(&directory).map_err(|source| {
+        failed(format!(
+            "Cannot prepare launch directory {}: {source}",
+            directory.display()
+        ))
+    })?;
     let metadata_path =
         environment.map_or_else(RuntimeMetadata::metadata_path, |env| env.metadata_path());
     if let Some(metadata) =
@@ -77,8 +86,9 @@ pub(super) async fn run_holding(
         });
     }
 
-    let binary = std::env::current_exe().map_err(|source| ClientError::MetadataIo { source })?;
-    let mut command = std::process::Command::new(binary);
+    let binary = std::env::current_exe()
+        .map_err(|source| failed(format!("Cannot locate the Swage executable: {source}")))?;
+    let mut command = std::process::Command::new(&binary);
     command.args(build_spawn_args(args.port, args.host.clone()));
     if let Some(environment) = environment {
         environment.apply_to_command(&mut command);
@@ -89,17 +99,22 @@ pub(super) async fn run_holding(
         let error = command.exec();
         hold.not_passed();
         return Err(failed(format!(
-            "Cannot execute foreground gateway: {error}"
+            "Cannot execute foreground gateway {}: {error}",
+            binary.display()
         )));
     }
 
     let stop = CancellationToken::new();
-    let signals = crate::shutdown::watch_startup_signals(stop.clone())
-        .map_err(|error| failed(error.to_string()))?;
     let log = gateway_log_path(args.log_file.as_deref(), &root);
     let output = crate::launch::output_file(&directory);
-    let (stdout, stderr) = open_detached_output(&output, false)
-        .map_err(|source| ClientError::MetadataIo { source })?;
+    let (stdout, stderr) = open_detached_output(&output, false).map_err(|source| {
+        failed(format!(
+            "Cannot open detached startup output {}: {source}",
+            output.display()
+        ))
+    })?;
+    let signals = crate::shutdown::watch_startup_signals(stop.clone())
+        .map_err(|error| failed(format!("Cannot watch gateway shutdown signals: {error}")))?;
     command.arg("--log-file").arg(&log);
     command
         .stdout(stdout)
@@ -112,7 +127,10 @@ pub(super) async fn run_holding(
         Err(source) => {
             hold.not_passed();
             signals.abort();
-            return Err(ClientError::MetadataIo { source });
+            return Err(failed(format!(
+                "Cannot start detached gateway {}: {source}",
+                binary.display()
+            )));
         }
     };
     drop(hold);
@@ -208,7 +226,10 @@ fn read_startup_output(path: &Path) -> String {
     match read() {
         Ok(output) if !output.is_empty() => format!("Gateway exited during startup: {output}"),
         Ok(_) => "Gateway exited during startup without reporting a reason.".into(),
-        Err(error) => format!("Gateway exited during startup. Cannot read startup output: {error}"),
+        Err(error) => format!(
+            "Gateway exited during startup. Cannot read startup output {}: {error}",
+            path.display()
+        ),
     }
 }
 
@@ -546,6 +567,29 @@ mod tests {
             "127.0.0.1",
         ];
         assert_eq!(args, expected);
+    }
+
+    #[tokio::test]
+    async fn an_unexecutable_command_names_the_binary_and_launch_mode() {
+        let _runtime_dir = XdgRuntimeDirGuard::new();
+        let _swage_home = SwageHomeGuard::new();
+        let binary = std::env::current_exe().unwrap();
+        for (foreground, mode) in [(false, "detached"), (true, "foreground")] {
+            // exec cannot accept a NUL in an argument. No child can run.
+            let args = StartArgs {
+                host: Some("invalid\0host".into()),
+                port: None,
+                foreground,
+                log_file: None,
+            };
+            let error = run(&args).await.unwrap_err();
+            let message = error.to_string();
+            assert!(matches!(error, ClientError::GatewayStartFailed { .. }));
+            assert!(
+                message.contains(mode) && message.contains(&binary.display().to_string()),
+                "{message}"
+            );
+        }
     }
 
     #[tokio::test]
