@@ -3582,6 +3582,7 @@ name = "swage-provider"
 version = "0.0.7"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "http",
@@ -3592,6 +3593,9 @@ dependencies = [
  "percent-encoding",
  "rand 0.10.2",
  "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",
@@ -3600,6 +3604,7 @@ dependencies = [
  "swage-protocol",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tower-layer",
  "tower-service",

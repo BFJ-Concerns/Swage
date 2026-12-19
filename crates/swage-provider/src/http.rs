@@ -11,11 +11,15 @@ use crate::call_wrapper::{
 };
 use crate::provider::spawn_stream_forwarder;
 
+/// The longest a provider client that streams waits between one read of a
+/// reply and the next.
+pub(crate) const READ_IDLE_LIMIT: Duration = Duration::from_secs(300);
+
 pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder();
     if stream {
         // Bound the idle time between reads throughout the response.
-        builder.read_timeout(Duration::from_secs(300))
+        builder.read_timeout(READ_IDLE_LIMIT)
     } else {
         builder
     }

@@ -20,9 +20,14 @@
 //! # What does not reach a held connection
 //!
 //! A held connection takes nothing from the client the request was built
-//! with: its timeouts, and a proxy the environment names, bind only a
-//! request the client sends itself. The reply is read on HTTP/1.1, as every
-//! provider client's is.
+//! with. It keeps bounds of its own in their place: a connection made and
+//! secured within [`OPENING_TIME_LIMIT`], no read of the reply waiting
+//! longer than [`READ_IDLE_LIMIT`], the bound a streaming provider client
+//! sets, and the whole reply within a timeout set on the request itself.
+//! A timeout set on the client alone binds only what that client sends, and
+//! so does a proxy the environment names: a wrapped call goes to its
+//! endpoint directly. The reply is read on HTTP/1.1, as every provider
+//! client's is.
 
 use std::fmt;
 use std::sync::Arc;
@@ -35,6 +40,10 @@ use reqwest::header::{ACCEPT, HOST, HeaderMap, HeaderValue};
 use swage_protocol::plugin::provider_call::PeerConnection;
 use tokio::net::TcpStream;
 
+#[cfg(test)]
+mod tests;
+mod tls;
+
 /// The longest the transport waits for an endpoint's answer to one
 /// [`HeldConnection::read`].
 const EVIDENCE_TIME_LIMIT: Duration = Duration::from_secs(10);
@@ -42,6 +51,16 @@ const EVIDENCE_TIME_LIMIT: Duration = Duration::from_secs(10);
 /// The longest answer [`HeldConnection::read`] hands on; a longer one fails
 /// the read.
 const EVIDENCE_BYTE_LIMIT: usize = 1024 * 1024;
+
+/// The longest the transport waits for a connection to be made and, over
+/// TLS, secured. A client the request was built with sets no such bound,
+/// and the system's own for an unanswered connection is longer than any
+/// person waits for a reply to start.
+const OPENING_TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// The longest a held connection waits for the next of a reply's bytes, the
+/// bound a provider client that streams sets between reads.
+const READ_IDLE_LIMIT: Duration = crate::http::READ_IDLE_LIMIT;
 
 /// How the peer of a wrapped call is verified: against the machine's
 /// certificate store, as every client's peer is, and against `extra_roots`
@@ -141,17 +160,15 @@ impl HeldConnection {
     /// its peer verified as `trust` says, and nothing sent on it.
     ///
     /// A plain `http` endpoint is connected to and described by the address
-    /// reached alone. An `https` endpoint's handshake, and the description
-    /// of its session, are not written yet, so `_trust` is not yet read
-    /// and such an endpoint is refused. Each value of the description is
+    /// reached alone. An `https` endpoint's session is negotiated with the
+    /// process-wide TLS provider, as every `reqwest` client's is, offering
+    /// HTTP/1.1 alone, and its peer is verified for the endpoint's host name
+    /// as a client's is ([`PeerTrust`]). Each value of its description is
     /// specified where it is declared
-    /// (`swage_protocol::plugin::provider_call::TlsSession`); the session
-    /// is negotiated with the process-wide TLS provider, offering HTTP/1.1,
-    /// and its peer verified for the endpoint's host name as `reqwest`
-    /// verifies a client's.
+    /// (`swage_protocol::plugin::provider_call::TlsSession`).
     pub(super) async fn open(
         endpoint: &reqwest::Url,
-        _trust: &PeerTrust,
+        trust: &PeerTrust,
     ) -> Result<Self, ConnectionError> {
         let authority = authority(endpoint);
         let failed = |what: &dyn fmt::Display| {
@@ -161,32 +178,56 @@ impl HeldConnection {
         else {
             return Err(failed(&"has no host to be made to"));
         };
-        let stream = TcpStream::connect((host.trim_matches(['[', ']']), port))
-            .await
-            .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
-        let address = stream
-            .peer_addr()
-            .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
-        if endpoint.scheme() != "http" {
-            return Err(failed(
-                &"is to a TLS endpoint, whose peer a wrapper placed around provider calls cannot be told of yet",
-            ));
-        }
-        let (sender, driver) =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+        let host = host.trim_matches(['[', ']']);
+        let secured = match endpoint.scheme() {
+            "http" => false,
+            "https" => true,
+            other => return Err(failed(&format_args!("cannot be made over '{other}'"))),
+        };
+        // The configuration first: a machine that cannot verify a peer
+        // opens no connection to one.
+        let tls = if secured {
+            Some(tls::client_config(trust).map_err(|error| failed(&error))?)
+        } else {
+            None
+        };
+        let opening = async {
+            let stream = TcpStream::connect((host, port))
                 .await
                 .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
-        // The connection's reading and writing run on a task of their own,
-        // which ends when the sender is dropped and the exchange is over.
-        tokio::spawn(async move {
-            if let Err(error) = driver.await {
-                tracing::debug!(%error, "a held provider connection ended on an error");
+            let address = stream
+                .peer_addr()
+                .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
+            match tls {
+                None => {
+                    let sender = drive(stream)
+                        .await
+                        .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
+                    Ok((sender, address, None))
+                }
+                Some(config) => {
+                    let (stream, session) = tls::handshake(config, host, stream)
+                        .await
+                        .map_err(|error| failed(&format_args!("could not be secured: {error}")))?;
+                    let sender = drive(stream)
+                        .await
+                        .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
+                    Ok((sender, address, Some(session)))
+                }
             }
-        });
+        };
+        let (sender, address, tls) = tokio::time::timeout(OPENING_TIME_LIMIT, opening)
+            .await
+            .map_err(|_| {
+                failed(&format_args!(
+                    "was not made within {} seconds",
+                    OPENING_TIME_LIMIT.as_secs()
+                ))
+            })??;
         Ok(Self {
             peer: Arc::new(PeerConnection {
                 address: address.to_string(),
-                tls: None,
+                tls,
             }),
             authority,
             sender: Arc::new(tokio::sync::Mutex::new(Some(sender))),
@@ -259,6 +300,7 @@ impl HeldConnection {
         let Some(mut sender) = self.sender.lock().await.take() else {
             return Err(unsent(&"has already carried its request"));
         };
+        let bounds = ReadBounds::new(request.timeout().copied());
         let request = self
             .on_the_wire(request)
             .map_err(|error| unsent(&format_args!("cannot carry the request: {error}")))?;
@@ -268,18 +310,30 @@ impl HeldConnection {
             ))
         })?;
         handed();
-        let reply = sender.send_request(request).await.map_err(|error| {
-            failed(
-                ConnectionStage::Exchange,
-                &format_args!("failed before a reply arrived: {error}"),
-            )
-        })?;
+        let reply = tokio::time::timeout_at(bounds.next_read(), sender.send_request(request))
+            .await
+            .map_err(|_| {
+                failed(
+                    ConnectionStage::Exchange,
+                    &format_args!("{} before a reply arrived", bounds.why()),
+                )
+            })?
+            .map_err(|error| {
+                failed(
+                    ConnectionStage::Exchange,
+                    &format_args!("failed before a reply arrived: {error}"),
+                )
+            })?;
         // The sender stays until the reply has been read or dropped, so
         // the connection is not closed under a reply still arriving.
         tokio::spawn(async move {
             let _ = sender.ready().await;
         });
-        Ok(reqwest::Response::from(reply.map(reqwest::Body::wrap)))
+        let (head, body) = reply.into_parts();
+        Ok(reqwest::Response::from(http::Response::from_parts(
+            head,
+            reqwest::Body::wrap_stream(bounds.over(body)),
+        )))
     }
 
     /// `request` as HTTP/1.1 puts it to the endpoint itself: its target the
@@ -302,6 +356,90 @@ impl HeldConnection {
         }
         Ok(request)
     }
+}
+
+/// How long a reply on a held connection may take: no more than
+/// [`READ_IDLE_LIMIT`] between one read and the next, as every provider
+/// client that streams is bound, and no more in all than a timeout the
+/// request was built with.
+#[derive(Clone, Copy)]
+struct ReadBounds {
+    deadline: Option<tokio::time::Instant>,
+    timeout: Option<Duration>,
+}
+
+impl ReadBounds {
+    fn new(timeout: Option<Duration>) -> Self {
+        Self {
+            deadline: timeout.map(|timeout| tokio::time::Instant::now() + timeout),
+            timeout,
+        }
+    }
+
+    /// When the next read gives up.
+    fn next_read(&self) -> tokio::time::Instant {
+        let idle = tokio::time::Instant::now() + READ_IDLE_LIMIT;
+        self.deadline.map_or(idle, |deadline| deadline.min(idle))
+    }
+
+    /// Why a read gave up, in words that follow a connection's name.
+    fn why(&self) -> String {
+        match (self.deadline, self.timeout) {
+            (Some(deadline), Some(timeout)) if tokio::time::Instant::now() >= deadline => {
+                format!(
+                    "did not carry the reply within the request's {} seconds",
+                    timeout.as_secs()
+                )
+            }
+            _ => format!("carried nothing for {} seconds", READ_IDLE_LIMIT.as_secs()),
+        }
+    }
+
+    /// `body`'s bytes, each run of them read within these bounds, and the
+    /// reply failed where one is not.
+    fn over(
+        self,
+        body: hyper::body::Incoming,
+    ) -> impl futures::Stream<Item = Result<Bytes, Box<dyn std::error::Error + Send + Sync>>>
+    + Send
+    + 'static {
+        futures::stream::unfold(Some(body), move |body| async move {
+            let mut body = body?;
+            loop {
+                match tokio::time::timeout_at(self.next_read(), body.frame()).await {
+                    Err(_) => {
+                        let error: Box<dyn std::error::Error + Send + Sync> =
+                            format!("the reply's connection {}", self.why()).into();
+                        return Some((Err(error), None));
+                    }
+                    Ok(None) => return None,
+                    Ok(Some(Err(error))) => return Some((Err(error.into()), None)),
+                    Ok(Some(Ok(frame))) => {
+                        // Trailers carry nothing an adapter reads.
+                        if let Ok(data) = frame.into_data() {
+                            return Some((Ok(data), Some(body)));
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// HTTP/1.1 over `stream`, whose reading and writing run on a task of their
+/// own that ends when the sender is dropped and the exchange is over.
+async fn drive<S>(stream: S) -> Result<SendRequest<reqwest::Body>, hyper::Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let (sender, driver) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        if let Err(error) = driver.await {
+            tracing::debug!(%error, "a held provider connection ended on an error");
+        }
+    });
+    Ok(sender)
 }
 
 /// Why a read gave no answer, in words.
