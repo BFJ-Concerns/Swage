@@ -1092,6 +1092,7 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
         admitted_secrets: Arc::default(),
         delivered_secrets: Arc::default(),
         reply_actor: Mutex::new(None),
+        evidence_origins: Mutex::new(Vec::new()),
         settled: std::sync::atomic::AtomicBool::new(false),
         last_write: Mutex::new(None),
     };
@@ -2372,6 +2373,35 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     );
+
+    // Each decision names the read every answer it was handed came from:
+    // the second call's kept keys are the first call's read.
+    let decided = events(&storage, REWRITTEN_EVENT).await;
+    assert_eq!(decided.len(), 2, "{decided:?}");
+    let origin = |call: usize, name: &str| {
+        let origin = &decided[call].metadata["evidence"][name];
+        (
+            origin["read_event"].as_str().unwrap().to_owned(),
+            origin["kept"].as_bool().unwrap(),
+            origin["sha384"].clone(),
+        )
+    };
+    for (call, name, read, kept) in [
+        (0, "report", 0, false),
+        (0, "keys", 1, false),
+        (1, "report", 2, false),
+        (1, "keys", 1, true),
+    ] {
+        assert_eq!(
+            origin(call, name),
+            (
+                reads[read].id.clone(),
+                kept,
+                reads[read].metadata["sha384"].clone()
+            ),
+            "call {call}, {name}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2407,6 +2437,12 @@ async fn a_wrapper_refuses_a_call_whose_endpoint_publishes_no_evidence() {
     assert_eq!(
         reads[0].metadata["status"], 404,
         "an answer of any status is read"
+    );
+    // The refusal names the read it was made on.
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(
+        stopped[0].metadata["evidence"]["report"]["read_event"].as_str(),
+        Some(reads[0].id.as_str())
     );
 }
 

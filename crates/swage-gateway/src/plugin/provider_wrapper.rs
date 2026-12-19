@@ -494,6 +494,9 @@ struct CallRecord {
     admitted_secrets: Arc<Vec<String>>,
     delivered_secrets: Arc<Mutex<Vec<String>>>,
     reply_actor: Mutex<Option<PlacedWrapper>>,
+    /// For each wrapper handed evidence, the read each answer came from,
+    /// which every record of its decision names.
+    evidence_origins: Mutex<Vec<(PlacedWrapper, serde_json::Map<String, serde_json::Value>)>>,
     /// Set once a record of the call's end — a stop or an abandonment —
     /// is written, or the reply was read to its end.
     settled: AtomicBool,
@@ -531,9 +534,17 @@ impl CallRecord {
     }
 
     fn of<'a>(&'a self, placed: &'a PlacedWrapper) -> WrappedCall<'a> {
+        let evidence = self
+            .evidence_origins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(handed, _)| handed == placed)
+            .map(|(_, origins)| origins.clone());
         WrappedCall {
             scope: &self.scope,
             placed,
+            evidence,
         }
     }
 
@@ -668,6 +679,7 @@ impl CallWrapper for InstallCallWrapper {
                 admitted_secrets: serving.storage.registered_secret_values().current(),
                 delivered_secrets: Arc::default(),
                 reply_actor: Mutex::new(None),
+                evidence_origins: Mutex::new(Vec::new()),
                 settled: AtomicBool::new(false),
                 last_write: Mutex::new(None),
             }),
@@ -701,6 +713,13 @@ impl CallWrapper for InstallCallWrapper {
                 Err(reason) => return Err(wrapped.stop_request(placed, reason).await),
             };
             request.evidence = gathered.evidence;
+            if !gathered.origins.is_empty() {
+                record
+                    .evidence_origins
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((placed.clone(), gathered.origins));
+            }
             let entered = Arc::new(AtomicU64::new(0));
             wrapped.deciding = Some((placed.clone(), Arc::clone(&entered)));
             let host = match wrapper_host(&record, &wrapper) {
@@ -1673,6 +1692,9 @@ impl StoppedAt {
 struct WrappedCall<'a> {
     scope: &'a CallScope,
     placed: &'a PlacedWrapper,
+    /// The read each answer this wrapper was handed came from, where it
+    /// declares evidence.
+    evidence: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl WrappedCall<'_> {
@@ -1795,15 +1817,19 @@ impl WrappedCall<'_> {
         )
     }
 
-    /// `outcome`, with the connection the request leaves on where it is
-    /// recorded before the request is sent: what the wrapper was told when
-    /// it decided. A record made later concerns a call whose connection an
-    /// earlier record of it already holds.
+    /// `outcome`, where it is recorded before the request is sent, with
+    /// what the wrapper was told when it decided: the connection the
+    /// request leaves on, and for each answer it was handed, the read that
+    /// fetched it (`evidence`). A record made later concerns a call whose
+    /// earlier records already hold both.
     fn with_connection(&self, at: StoppedAt, mut outcome: serde_json::Value) -> serde_json::Value {
         if matches!(at, StoppedAt::Request)
             && let Some(outcome) = outcome.as_object_mut()
         {
             outcome.insert("connection".to_owned(), json!(self.scope.connection));
+            if let Some(evidence) = &self.evidence {
+                outcome.insert("evidence".to_owned(), json!(evidence));
+            }
         }
         outcome
     }

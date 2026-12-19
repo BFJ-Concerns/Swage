@@ -3029,7 +3029,10 @@ Each stop records `provider_call_stopped` (`stopped_at` `request`,
 `provider_call_admitted`, `provider_call_rewritten` and
 `provider_call_rewrite_proposed`, also holds `connection`, the
 `PeerConnection` the wrapper was handed (`CallScope::connection`, added by
-`WrappedCall::with_connection`). `AttemptWatch::over` is told once how
+`WrappedCall::with_connection`), and for a wrapper that declares evidence,
+`evidence`: each source's `read_event`, `read_at`, `sha384` and `kept`
+(`evidence::ReadRecord`, carried in the cache with each kept answer and
+held per wrapper in `CallRecord::evidence_origins`). `AttemptWatch::over` is told once how
 the attempt ended (`EndCause`): a rewrite `send` refused (a protected
 header set, masked bytes changed: `Refused` with its `RewriteTarget`) is
 recorded as a stop against the wrapper that made the refused change — the

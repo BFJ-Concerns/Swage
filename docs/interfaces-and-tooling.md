@@ -2622,7 +2622,8 @@ wrapper finishes another call.
 Each read is recorded as a `provider_evidence_read` event naming the
 source, its path, the peer's address and public key digest, the answer's
 status and size, and the SHA-384 of its body. A kept answer handed on is
-not recorded again. A source that gives no answer within ten seconds, or
+not read or recorded again; the record of the wrapper's decision names
+the read it came from instead. A source that gives no answer within ten seconds, or
 an answer of more than 1 MiB, stops the call. A wrapper stands around
 every provider's calls, so its paths are read from each provider's
 endpoint, and one that publishes nothing there answers so. An endpoint
@@ -2773,8 +2774,12 @@ request is not sent. A request a wrapper let go unchanged leaves a
 around is recorded against the revision that decided it. Every record made
 before the request leaves (the let-go, the rewrite, the proposed rewrite,
 and a stop or an abandonment at `request`) also holds `connection`, the
-connection the wrapper was told of, its TLS session included, so the
-record shows what each decision was made on.
+connection the wrapper was told of, its TLS session included, and, for a
+wrapper that declares evidence, `evidence`: for each source, the
+`provider_evidence_read` event its answer came from (`read_event`), when
+that read was made (`read_at`), the SHA-384 of the answer's body, and
+whether it was kept from an earlier call (`kept`). So the record shows
+what each decision was made on.
 
 A `provider_call_stopped` event records each stop a wrapper or its
 placement makes, with whether it came before the request was sent, as it

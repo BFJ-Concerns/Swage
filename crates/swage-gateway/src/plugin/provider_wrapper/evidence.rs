@@ -60,11 +60,31 @@ struct Source {
 }
 
 struct Kept {
-    read: Instant,
+    answer: Answer,
     /// When the answer's age is up; `None` where that is past what the
     /// clock can count.
     until: Option<Instant>,
+}
+
+/// One answer to a read of a declared source.
+#[derive(Clone)]
+struct Answer {
     published: Published,
+    /// When it arrived, which its age is taken from.
+    read: Instant,
+    /// The record of the read that fetched it, which every decision made on
+    /// it names.
+    origin: ReadRecord,
+}
+
+/// The read an answer came from, as a decision made on it records it.
+#[derive(Clone, serde::Serialize)]
+struct ReadRecord {
+    /// The id of the read's `provider_evidence_read` event.
+    read_event: String,
+    read_at: chrono::DateTime<chrono::Utc>,
+    /// The SHA-384 of the answer's body, in lower-case hexadecimal.
+    sha384: String,
 }
 
 /// What a wrapper's `request` handler is handed of the evidence it declares,
@@ -73,6 +93,10 @@ struct Kept {
 pub(super) struct Gathered {
     pub(super) evidence: BTreeMap<String, ProviderEvidence>,
     pub(super) read: BTreeMap<String, Instant>,
+    /// For each source, the read its answer came from and whether it was
+    /// kept from an earlier call, as a record of the wrapper's decision
+    /// holds it.
+    pub(super) origins: serde_json::Map<String, serde_json::Value>,
 }
 
 impl KeptEvidence {
@@ -96,11 +120,12 @@ impl KeptEvidence {
         for declared in &wrapper.evidence {
             let source = source(wrapper, declared, connection, record);
             let answer = match self.kept(&source) {
-                Some(kept) => kept,
-                None => {
+                Some(kept) => (kept, true),
+                None => (
                     self.read(wrapper, declared, source, connection, record)
-                        .await?
-                }
+                        .await?,
+                    false,
+                ),
             };
             answers.insert(declared.name.clone(), answer);
         }
@@ -114,24 +139,36 @@ impl KeptEvidence {
             !read_again.contains(&declared.name)
                 && answers
                     .get(&declared.name)
-                    .is_some_and(|(_, read)| !keeps.is_zero() && read.elapsed() >= keeps)
+                    .is_some_and(|(answer, _)| !keeps.is_zero() && answer.read.elapsed() >= keeps)
         }) {
             let source = source(wrapper, declared, connection, record);
             let answer = self
                 .read(wrapper, declared, source, connection, record)
                 .await?;
-            answers.insert(declared.name.clone(), answer);
+            answers.insert(declared.name.clone(), (answer, false));
             read_again.insert(declared.name.clone());
         }
         let mut gathered = Gathered {
             evidence: BTreeMap::new(),
             read: BTreeMap::new(),
+            origins: serde_json::Map::new(),
         };
         for declared in &wrapper.evidence {
-            let Some((published, read)) = answers.remove(&declared.name) else {
+            let Some((
+                Answer {
+                    published,
+                    read,
+                    origin,
+                },
+                kept,
+            )) = answers.remove(&declared.name)
+            else {
                 continue;
             };
             gathered.read.insert(declared.name.clone(), read);
+            let mut handed = json!(origin);
+            handed["kept"] = json!(kept);
+            gathered.origins.insert(declared.name.clone(), handed);
             gathered.evidence.insert(
                 declared.name.clone(),
                 ProviderEvidence {
@@ -149,7 +186,7 @@ impl KeptEvidence {
 
     /// Read `declared` from the call's endpoint over `connection`, record
     /// the read, and keep the answer for `source` where its declaration
-    /// allows: the answer and when it arrived.
+    /// allows: the answer, when it arrived and the record of the read.
     async fn read(
         &self,
         wrapper: &ServingWrapper,
@@ -157,7 +194,7 @@ impl KeptEvidence {
         source: Source,
         connection: &HeldConnection,
         record: &CallRecord,
-    ) -> Result<(Published, Instant), String> {
+    ) -> Result<Answer, String> {
         let peer = connection.peer();
         let published = connection.read(&declared.path).await.map_err(|error| {
             // The caller is told that the evidence is missing, never the
@@ -178,6 +215,11 @@ impl KeptEvidence {
             )
         })?;
         let arrived = Instant::now();
+        let read_at = chrono::Utc::now();
+        let sha384 = Sha384::digest(&published.body)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let event = record.of(&wrapper.placed).event(
             EVIDENCE_READ_EVENT,
             format!(
@@ -194,52 +236,60 @@ impl KeptEvidence {
                     .map(|session| &session.public_key_sha384),
                 "status": published.status.as_u16(),
                 "bytes": published.body.len(),
-                "sha384": Sha384::digest(&published.body)
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>(),
+                "sha384": sha384,
             }),
             &record.secret_values(),
         );
+        let answer = Answer {
+            published,
+            read: arrived,
+            origin: ReadRecord {
+                read_event: event.id.clone(),
+                read_at,
+                sha384,
+            },
+        };
         if !record.write(vec![event]).await {
             return Err(audit_failure());
         }
         let keeps = Duration::from_secs(declared.max_age_seconds);
         if !keeps.is_zero() {
-            self.keep(source, &published, arrived, keeps);
+            self.keep(source, &answer, keeps);
         }
-        Ok((published, arrived))
+        Ok(answer)
     }
 
-    /// The answer held for `source` and when it was read, while its age
-    /// is not up.
-    fn kept(&self, source: &Source) -> Option<(Published, Instant)> {
+    /// The answer held for `source`, while its age is not up.
+    fn kept(&self, source: &Source) -> Option<Answer> {
         let now = Instant::now();
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(source)
             .filter(|kept| kept.until.is_none_or(|until| now < until))
-            .map(|kept| (kept.published.clone(), kept.read))
+            .map(|kept| kept.answer.clone())
     }
 
-    /// Hold `published`, read at `read`, for `source` for `keeps`, letting
-    /// go of every answer whose age is up. An answer read later for the
-    /// same source, by a call whose record was written first, is kept in
-    /// its place. A `keeps` too long for the clock to count holds the
-    /// answer until the gateway stops.
-    fn keep(&self, source: Source, published: &Published, read: Instant, keeps: Duration) {
+    /// Hold `answer` for `source` for `keeps`, letting go of every answer
+    /// whose age is up. An answer read later for the same source, by a call
+    /// whose record was written first, is kept in its place. A `keeps` too
+    /// long for the clock to count holds the answer until the gateway
+    /// stops.
+    fn keep(&self, source: Source, answer: &Answer, keeps: Duration) {
+        let read = answer.read;
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         held.retain(|_, kept| kept.until.is_none_or(|until| read < until));
-        if held.get(&source).is_some_and(|kept| kept.read > read) {
+        if held
+            .get(&source)
+            .is_some_and(|kept| kept.answer.read > read)
+        {
             return;
         }
         held.insert(
             source,
             Kept {
-                read,
+                answer: answer.clone(),
                 until: read.checked_add(keeps),
-                published: published.clone(),
             },
         );
     }
@@ -282,11 +332,19 @@ mod tests {
         }
     }
 
-    fn published(body: &'static str) -> Published {
-        Published {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
-            body: bytes::Bytes::from_static(body.as_bytes()),
+    fn answer(body: &'static str, read: Instant) -> Answer {
+        Answer {
+            published: Published {
+                status: reqwest::StatusCode::OK,
+                headers: reqwest::header::HeaderMap::new(),
+                body: bytes::Bytes::from_static(body.as_bytes()),
+            },
+            read,
+            origin: ReadRecord {
+                read_event: body.to_owned(),
+                read_at: chrono::Utc::now(),
+                sha384: String::new(),
+            },
         }
     }
 
@@ -295,12 +353,11 @@ mod tests {
         let kept = KeptEvidence::default();
         kept.keep(
             source(),
-            &published("report"),
-            Instant::now(),
+            &answer("report", Instant::now()),
             Duration::from_secs(u64::MAX),
         );
-        let (answer, _) = kept.kept(&source()).expect("held");
-        assert_eq!(answer.body, "report");
+        let answer = kept.kept(&source()).expect("held");
+        assert_eq!(answer.published.body, "report");
     }
 
     #[test]
@@ -309,9 +366,12 @@ mod tests {
         let earlier = Instant::now();
         let later = earlier + Duration::from_millis(5);
         let keeps = Duration::from_secs(60);
-        kept.keep(source(), &published("newer"), later, keeps);
-        kept.keep(source(), &published("older"), earlier, keeps);
-        let (answer, read) = kept.kept(&source()).expect("held");
-        assert_eq!((answer.body.as_ref(), read), (b"newer".as_ref(), later));
+        kept.keep(source(), &answer("newer", later), keeps);
+        kept.keep(source(), &answer("older", earlier), keeps);
+        let answer = kept.kept(&source()).expect("held");
+        assert_eq!(
+            (answer.published.body.as_ref(), answer.read),
+            (b"newer".as_ref(), later)
+        );
     }
 }
