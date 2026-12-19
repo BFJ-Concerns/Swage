@@ -2125,7 +2125,7 @@ async fn discover_openai_compatible_models(
         reqwest::Client::builder,
         reqwest::redirect::Policy::default,
     )?;
-    let mut request = client.get(url).timeout(std::time::Duration::from_secs(30));
+    let mut request = client.get(url);
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }

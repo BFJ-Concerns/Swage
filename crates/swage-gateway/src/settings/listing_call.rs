@@ -9,6 +9,9 @@ use swage_provider::call_wrapper::{SendError, stopped_in};
 
 use crate::error::ApiError;
 
+/// The longest one request of a model listing may take.
+const LISTING_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Where a listing goes and what stands around it.
 pub(super) struct ListingCall {
     provider_id: String,
@@ -76,7 +79,10 @@ impl ListingCall {
         })
     }
 
-    /// Send one request of the listing.
+    /// Send one request of the listing, which gives up once
+    /// [`LISTING_TIME_LIMIT`] has passed without its reply read to the end.
+    /// The limit is set on the request, not its client, so that it also
+    /// binds a request a wrapper sends on a connection of its own.
     pub(super) async fn send(
         &self,
         request: reqwest::RequestBuilder,
@@ -85,7 +91,7 @@ impl ListingCall {
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.address,
-            request,
+            request.timeout(LISTING_TIME_LIMIT),
         )
         .await
         .map_err(|error| match error {

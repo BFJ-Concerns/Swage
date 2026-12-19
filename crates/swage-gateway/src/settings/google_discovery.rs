@@ -6,7 +6,6 @@
 //! input and output token limits.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -74,7 +73,7 @@ pub(super) async fn discover_models(
     // A redirect can carry the credential header to another origin.
     let client = call.client(
         &url,
-        || reqwest::Client::builder().timeout(Duration::from_secs(30)),
+        reqwest::Client::builder,
         reqwest::redirect::Policy::none,
     )?;
     let mut models = Vec::new();
