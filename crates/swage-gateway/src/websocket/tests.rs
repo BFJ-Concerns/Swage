@@ -427,12 +427,12 @@ async fn slash_command_with_missing_session_surfaces_discovery_error() {
 
     let event = rx.recv().await.expect("should receive an event");
     match event {
-        ServerEvent::Error { code, message } => {
+        ServerEvent::MessageRefused { code, message, .. } => {
             assert_eq!(code, error_codes::INTERNAL_ERROR);
             assert!(message.contains("skill discovery failed"));
             assert!(message.contains("session"));
         }
-        other => panic!("expected Error event, got: {other:?}"),
+        other => panic!("expected the send refused, got: {other:?}"),
     }
 }
 
@@ -471,11 +471,17 @@ async fn inline_skills_load_once_in_message_order_and_preserve_the_request() {
         ServerEvent::SkillActivated { name: first, .. },
         ServerEvent::SkillActivated { name: second, .. },
     ] if first == "research" && second == "commission"));
-    let mut leading = "/research\nCheck /commission too".to_owned();
+    let mut leading = "/research /commission\n    indented code".to_owned();
     let events = activate_message_skills(&state, session, &mut leading)
         .await
         .unwrap();
-    assert_eq!(leading, "Check /commission too");
+    assert_eq!(leading, "    indented code");
+    // A retry resends the recorded text, which must read the same again.
+    let recorded = leading.clone();
+    activate_message_skills(&state, session, &mut leading)
+        .await
+        .unwrap();
+    assert_eq!(leading, recorded);
     assert!(matches!(
         &events[..],
         [
@@ -486,7 +492,7 @@ async fn inline_skills_load_once_in_message_order_and_preserve_the_request() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn failed_bare_skill_activation_emits_only_the_activation_error() {
+async fn failed_skill_activation_refuses_only_its_send() {
     let (state, session_id, storage) = make_state_with_session_and_storage().await;
     let skill_root = tempfile::TempDir::new().expect("skill root");
     let skill_dir = skill_root.path().join("skills/code-review");
@@ -505,7 +511,7 @@ async fn failed_bare_skill_activation_emits_only_the_activation_error() {
     )));
 
     dispatch_client_message(
-        r#"{"type":"send_message","content":"/code-review"}"#,
+        r#"{"type":"send_message","content":"/code-review","client_id":"6f1c3a52-0d6e-4c0e-9a51-2f0b6f3f9a10"}"#,
         &state,
         session_id,
         tx,
@@ -513,11 +519,13 @@ async fn failed_bare_skill_activation_emits_only_the_activation_error() {
     )
     .await;
 
-    let event = rx.recv().await.expect("activation error");
+    let event = rx.recv().await.expect("activation refusal");
     assert!(matches!(
         event,
-        ServerEvent::Error { code, message }
-            if code == error_codes::INTERNAL_ERROR && message == "skill activation failed"
+        ServerEvent::MessageRefused { client_id: Some(client_id), code, message }
+            if client_id.to_string() == "6f1c3a52-0d6e-4c0e-9a51-2f0b6f3f9a10"
+                && code == error_codes::INTERNAL_ERROR
+                && message == "skill activation failed"
     ));
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(

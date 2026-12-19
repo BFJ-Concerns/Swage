@@ -33,7 +33,8 @@ fn activation_event(result: crate::skill::SkillActivationResult, name: &str) -> 
 
 /// Resolve all names against the same catalogue. Keep inline mentions in
 /// the prose so the agent knows which part of the request each applies to.
-/// A leading command with arguments still passes just its arguments on.
+/// Commands that open a message with a request after them pass just the
+/// request on, as typed from the line or word after them.
 pub(crate) async fn activate_message_skills(
     state: &AppState,
     session_id: Uuid,
@@ -53,7 +54,6 @@ pub(crate) async fn activate_message_skills(
     let mut events = Vec::new();
     let config = state.active_config();
     let mut tokeniser = None;
-    let mut prefix = 0;
     for name in names {
         if !available.iter().any(|skill| skill.name == name) || !seen.insert(name) {
             continue;
@@ -74,15 +74,10 @@ pub(crate) async fn activate_message_skills(
             )
         })?;
         events.push(activation_event(result, name));
-        if let Some(tail) = content
-            .strip_prefix('/')
-            .and_then(|text| text.strip_prefix(name))
-            && tail.starts_with(char::is_whitespace)
-            && !tail.trim_start().is_empty()
-        {
-            prefix = content.len() - tail.trim_start().len();
-        }
     }
+    let prefix = crate::skill::leading_commands_len(content, |name| {
+        available.iter().any(|skill| skill.name == name)
+    });
     content.drain(..prefix);
     Ok(events)
 }
@@ -244,8 +239,14 @@ pub(crate) async fn dispatch_client_message(
                         let _ = tx.send(event);
                     }
                 }
+                // The send fails and nothing else does: a turn already
+                // running carries on, and the client keeps what was typed.
                 Err((code, message)) => {
-                    let _ = tx.send(ServerEvent::Error { code, message });
+                    let _ = tx.send(ServerEvent::MessageRefused {
+                        client_id,
+                        code,
+                        message,
+                    });
                     return;
                 }
             }
