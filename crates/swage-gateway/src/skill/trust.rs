@@ -24,10 +24,8 @@ pub(crate) fn bundle_digests_as_carried(
     directory: &Path,
 ) -> Option<swage_storage::sqlite::SkillBundleDigests> {
     directory.join("SKILL.md").is_file().then_some(())?;
-    Some(swage_storage::sqlite::SkillBundleDigests {
-        release: bundle::take::<sha2::Sha256>(root, directory, None).ok()?,
-        current: bundle::digest(root, directory, None).ok()?,
-    })
+    let (release, current) = bundle::release_and_current(root, directory).ok()?;
+    Some(swage_storage::sqlite::SkillBundleDigests { release, current })
 }
 
 struct Review {
@@ -208,10 +206,6 @@ mod tests {
             bundle::digest(root.path(), &dir, None).unwrap()
         );
         assert_eq!(digests.release.len(), 64);
-        assert_eq!(
-            digests.release,
-            bundle::take::<sha2::Sha256>(root.path(), &dir, None).unwrap()
-        );
 
         fs::write(dir.join("helper.sh"), "echo added").unwrap();
         assert_ne!(

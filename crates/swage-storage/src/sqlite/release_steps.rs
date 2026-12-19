@@ -157,7 +157,9 @@ pub trait DataRoot {
 }
 
 /// A skill bundle's digest under the algorithm a release took it with and
-/// under the one this build takes it with, each in lowercase hex.
+/// under the one this build takes it with, each in lowercase hex and both of
+/// the same bytes, so a bundle the first shows unchanged is the one the
+/// second describes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillBundleDigests {
     /// SHA-256, as 0.0.7 and the releases before it took it.
