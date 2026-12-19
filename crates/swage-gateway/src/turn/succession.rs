@@ -2307,13 +2307,15 @@ mod tests {
     /// the newest message, kept as it was, is sent to none.
     #[tokio::test]
     async fn a_long_tool_history_is_sent_once_and_shared_by_size() {
-        // The last four of 36 results hold most of the history, as the
-        // large reads of a long session do.
+        // 936 calls in 36 rounds of 26, each round one message pair; the
+        // last four rounds' results hold most of the history, as the large
+        // reads of a long session do.
         let (history, markers) =
             super::test_support::tool_round_history(
                 36,
+                26,
                 |round| {
-                    if round >= 32 { 3000 } else { 20 }
+                    if round >= 32 { 120 } else { 2 }
                 },
             );
         let provider = RecordingProvider::default();

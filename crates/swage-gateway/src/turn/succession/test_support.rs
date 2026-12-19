@@ -86,6 +86,8 @@ pub(super) struct SummarisingCapturingProvider {
     /// receiver tells the test when it was answered or dropped.
     pub(super) hold: Option<mpsc::UnboundedSender<mpsc::Sender<()>>>,
     pub(super) streamed: std::sync::Mutex<Vec<CompletionRequest>>,
+    /// Each plain completion's request, in the order asked.
+    pub(super) asked: std::sync::Mutex<Vec<CompletionRequest>>,
 }
 
 pub(super) const SUCCESSOR_SUMMARY: &str = "The plot is twelve metres by eight.";
@@ -113,9 +115,10 @@ impl LlmProvider for SummarisingCapturingProvider {
 
     async fn complete(
         &self,
-        _request: CompletionRequest,
+        request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
         self.completions.fetch_add(1, Ordering::SeqCst);
+        self.asked.lock().expect("asked requests").push(request);
         self.hold_request().await;
         Ok(CompletionResponse {
             content: SUCCESSOR_SUMMARY.into(),
@@ -149,13 +152,18 @@ impl LlmProvider for SummarisingCapturingProvider {
 }
 
 /// A long session of tool use as the history element hands it to a pass: a
-/// person's request, `rounds` tool rounds, and the person's newest message.
-/// Each round is a call and its result, the result `result_words(round)`
-/// words long, so a test chooses where the size sits — in a real session a
-/// few large results hold most of it. Every message carries a marker of its
-/// own, returned beside the history, for [`times_sent`] to find it by.
+/// person's request, `rounds` provider rounds of `calls_per_round` calls
+/// each, and the person's newest message. A round is one message pair, as
+/// the gateway replays it: the calls together, then their results together,
+/// so a pass can divide the history between rounds and never within one.
+/// Each result in a round is `result_words(round)` words long, so a test
+/// chooses where the size sits — in a real session a few rounds of large
+/// reads hold most of it. Every round's call message and every result
+/// carries a marker of its own, returned beside the history, for
+/// [`times_sent`] to find it by.
 pub(super) fn tool_round_history(
     rounds: usize,
+    calls_per_round: usize,
     result_words: impl Fn(usize) -> usize,
 ) -> (Vec<swage_core::ChatMessage>, Vec<String>) {
     use swage_core::tool::{ToolCall, ToolResult, build_tool_round_messages};
@@ -167,41 +175,136 @@ pub(super) fn tool_round_history(
     )];
     let mut markers = vec!["[request]".to_owned()];
     for round in 0..rounds {
-        let call = format!("[call-{round:04}]");
-        let result = format!("[result-{round:04}]");
-        history.extend(build_tool_round_messages(
-            &[ToolCall {
-                call_id: format!("call-{round}"),
+        let text = format!("[round-{round:04}]");
+        let calls: Vec<ToolCall> = (0..calls_per_round)
+            .map(|call| ToolCall {
+                call_id: format!("call-{round}-{call}"),
                 name: "file_read".into(),
-                arguments: serde_json::json!({"path": format!("notes/{round}.md")}),
-            }],
-            &[ToolResult {
-                call_id: format!("call-{round}"),
-                content: format!("{result} {}", "word ".repeat(result_words(round))),
-                is_error: false,
-            }],
-            &call,
-        ));
-        markers.extend([call, result]);
+                arguments: serde_json::json!({"path": format!("notes/{round}/{call}.md")}),
+            })
+            .collect();
+        let results: Vec<ToolResult> = (0..calls_per_round)
+            .map(|call| {
+                let marker = format!("[result-{round:04}-{call:03}]");
+                let content = format!("{marker} {}", "word ".repeat(result_words(round)));
+                markers.push(marker);
+                ToolResult {
+                    call_id: format!("call-{round}-{call}"),
+                    content,
+                    is_error: false,
+                }
+            })
+            .collect();
+        history.extend(build_tool_round_messages(&calls, &results, &text));
+        markers.push(text);
     }
     history.push(ChatMessage::new(Role::User, "[newest] and now?"));
     markers.push("[newest]".to_owned());
     (history, markers)
 }
 
+/// A stored session of tool use at the scale a person meets: `turns`
+/// finished turns, each a person's request, `rounds_per_turn` provider
+/// rounds sharing the turn's calls and the agent's reply, with `calls`
+/// calls in all, spread as evenly as they go. The gateway's own history
+/// builder groups them into one message pair per round. Every result and
+/// every request carries a marker of its own, returned with the thread for
+/// [`times_sent`]; a result is `result_words(turn)` words long.
+pub(super) async fn seed_tool_heavy_session(
+    storage: &MockStorage,
+    session_id: Uuid,
+    turns: usize,
+    rounds_per_turn: usize,
+    calls: usize,
+    result_words: impl Fn(usize) -> usize,
+) -> (Uuid, Vec<String>) {
+    use swage_storage::{NewToolCall, NewTurn, ToolCallStore, TurnState, TurnStore};
+    let thread_id = seed_history(storage, session_id, 0).await;
+    let rounds = turns * rounds_per_turn;
+    let mut markers = Vec::new();
+    let mut placed = 0;
+    for turn_index in 0..turns {
+        let request = format!("[asked-{turn_index:03}]");
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id,
+                agent_id: "gateway".to_string(),
+                state: TurnState::Completed,
+                user_input: Some(request.clone()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("seed a turn");
+        storage
+            .append_message(swage_storage::model::AppendMessage {
+                turn_id: Some(turn.id),
+                ..swage_storage::fixtures::append_message(
+                    thread_id,
+                    swage_core::Role::User,
+                    format!("{request} read the next batch of notes"),
+                )
+            })
+            .await
+            .expect("seed the turn's request");
+        markers.push(request);
+        for round_in_turn in 0..rounds_per_turn {
+            let round = turn_index * rounds_per_turn + round_in_turn;
+            let in_round = calls * (round + 1) / rounds - calls * round / rounds;
+            for position in 0..in_round {
+                let marker = format!("[result-{placed:04}]");
+                let result = format!("{marker} {}", "word ".repeat(result_words(turn_index)));
+                storage
+                    .create_tool_call(NewToolCall {
+                        execution: None,
+                        turn_id: turn.id,
+                        agent_id: "gateway".to_string(),
+                        call_id: format!("call-{placed}"),
+                        tool: "file_read".to_string(),
+                        arguments: serde_json::json!({"path": format!("notes/{placed}.md")})
+                            .to_string(),
+                        result: Some(result.clone()),
+                        model_result: Some(result),
+                        status: Some("success".to_string()),
+                        duration_ms: Some(1),
+                        truncated: false,
+                        total_bytes: None,
+                        provider_round: i32::try_from(round_in_turn + 1).expect("round"),
+                        position: i32::try_from(position).expect("position"),
+                        parent_call_id: None,
+                        display_summary: None,
+                    })
+                    .await
+                    .expect("seed a tool call");
+                markers.push(marker);
+                placed += 1;
+            }
+        }
+        storage
+            .append_message(swage_storage::model::AppendMessage {
+                turn_id: Some(turn.id),
+                origin: swage_storage::MessageOrigin::Assistant,
+                ..swage_storage::fixtures::append_message(
+                    thread_id,
+                    swage_core::Role::Assistant,
+                    format!("[replied-{turn_index:03}] done with this batch"),
+                )
+            })
+            .await
+            .expect("seed the turn's reply");
+        markers.push(format!("[replied-{turn_index:03}]"));
+    }
+    assert_eq!(placed, calls);
+    (thread_id, markers)
+}
+
 /// How many of `requests` carry each of `markers`: what the completions a
 /// pass made were sent of a [`tool_round_history`], message by message.
 pub(super) fn times_sent(requests: &[CompletionRequest], markers: &[String]) -> Vec<usize> {
+    // Rendered as a model reads it, so a request that carries tool calls
+    // and results as parts of its messages is counted with them.
     let texts: Vec<String> = requests
         .iter()
-        .map(|request| {
-            request
-                .messages
-                .iter()
-                .map(swage_core::ChatMessage::text_content)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+        .map(|request| swage_core::transcript_for_model_context(&request.messages))
         .collect();
     markers
         .iter()

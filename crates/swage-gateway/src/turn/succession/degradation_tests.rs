@@ -818,3 +818,127 @@ async fn turns_that_failed_on_their_own_are_walls() {
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["requested_strategy"], "succession-degradation");
 }
+
+/// What a turn sends about a stored session of 935 tool calls, grouped by
+/// the gateway's own history builder into one message pair per provider
+/// round, before and in its first request: every completion its
+/// preparation made, then the turn's own request.
+async fn sent_for_a_935_call_session(
+    stalled: bool,
+) -> (
+    Vec<CompletionRequest>,
+    CompletionRequest,
+    Vec<String>,
+    Vec<serde_json::Value>,
+) {
+    let storage = Arc::new(MockStorage::new());
+    let provider = Arc::new(SummarisingCapturingProvider::default());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::clone(&provider) as Arc<dyn LlmProvider>,
+        Arc::clone(&storage),
+        None,
+    )
+    .await;
+    // Nine turns of three rounds hold the 935 calls; two turns' reads are
+    // large and hold most of the history's size.
+    let (thread_id, markers) =
+        super::test_support::seed_tool_heavy_session(&storage, session_id, 9, 3, 935, |turn| {
+            if matches!(turn, 6 | 7) { 100 } else { 3 }
+        })
+        .await;
+    if stalled {
+        seed_three_failed_reads(&storage, thread_id).await;
+    } else {
+        let mut config = state.active_config();
+        config.runtime.context.compaction_threshold =
+            Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(40));
+        state.replace_runtime(
+            config,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+    }
+
+    run_continue_turn(&state, session_id).await;
+
+    let asked = provider.asked.lock().expect("asked").clone();
+    let streamed = provider.streamed.lock().expect("streamed")[0].clone();
+    let records = only_snapshot_records(&*storage.db.lock().await);
+    (asked, streamed, markers, records)
+}
+
+/// A stalled session of 935 calls is read once: each stored request,
+/// result and reply reaches exactly one of the pass's five completions —
+/// a reader — and the turn's own request carries the notes, not the
+/// messages. The readers share it by size, though a round's calls and
+/// results cannot be parted, and the pass records each call's and its own
+/// duration.
+#[tokio::test]
+async fn a_stalled_935_call_session_is_sent_once_and_shared_by_size() {
+    let (asked, streamed, markers, records) = sent_for_a_935_call_session(true).await;
+
+    assert_eq!(asked.len(), READER_COUNT + 2, "readers, synthesis, notes");
+    let instruction = |request: &CompletionRequest| request.messages[0].text_content();
+    let (readers, writers): (Vec<_>, Vec<_>) = asked
+        .iter()
+        .cloned()
+        .partition(|request| instruction(request) == READER_INSTRUCTIONS);
+    assert_eq!(readers.len(), READER_COUNT);
+    assert_eq!(
+        super::test_support::times_sent(&readers, &markers),
+        vec![1; markers.len()],
+        "every stored message reaches exactly one reader"
+    );
+    assert_eq!(
+        super::test_support::times_sent(&writers, &markers),
+        vec![0; markers.len()],
+        "the synthesis and the notes are written from the reports alone"
+    );
+    assert_eq!(
+        super::test_support::times_sent(std::slice::from_ref(&streamed), &markers),
+        vec![0; markers.len()],
+        "the turn continues from the notes, not the messages"
+    );
+    let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
+    let sizes: Vec<usize> = readers
+        .iter()
+        .map(|request| tokeniser.count_messages(&request.messages[1..]))
+        .collect();
+    let total: usize = sizes.iter().sum();
+    assert!(
+        sizes.iter().all(|size| size * 2 < total),
+        "no reader is sent half of what the readers share: {sizes:?}"
+    );
+
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["actual_strategy"], "succession");
+    assert!(records[0]["duration_ms"].is_u64());
+    let calls = records[0]["calls"].as_array().expect("calls");
+    assert_eq!(calls.len(), READER_COUNT + 2);
+    assert!(
+        calls.iter().all(|call| call["duration_ms"].is_u64()),
+        "{calls:?}"
+    );
+}
+
+/// The same session over an ordinary message-count threshold is sent once
+/// as well: each stored message reaches either the one summary or the
+/// turn's own request, never both.
+#[tokio::test]
+async fn a_935_call_session_over_its_threshold_is_sent_once() {
+    let (asked, streamed, markers, records) = sent_for_a_935_call_session(false).await;
+
+    assert_eq!(asked.len(), 1, "one summary");
+    let summarised = super::test_support::times_sent(&asked, &markers);
+    let kept = super::test_support::times_sent(std::slice::from_ref(&streamed), &markers);
+    assert!(
+        summarised
+            .iter()
+            .zip(&kept)
+            .all(|(summary, turn)| summary + turn == 1),
+        "each stored message is sent once, to the summary or the turn: {summarised:?} {kept:?}"
+    );
+    assert!(summarised.contains(&1) && kept.contains(&1));
+    assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
+    assert!(records[0]["duration_ms"].is_u64());
+}
