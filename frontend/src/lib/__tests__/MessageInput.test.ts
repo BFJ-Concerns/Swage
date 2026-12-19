@@ -230,6 +230,23 @@ describe("MessageInput", () => {
     await vi.waitFor(() => expect(option()).not.toBeNull());
     flushSync(() => option()!.click());
     expect(textarea().value).toBe("Use /notes for now");
+    // Leaving the typed name and coming back keeps the word's boundary.
+    edit("Use for now", "Use ".length);
+    edit("Use /for now", "Use /".length, "/");
+    edit("Use /nfor now", "Use /n".length, "n");
+    edit("Use /nofor now", "Use /no".length, "o");
+    moveCaret(0);
+    moveCaret("Use /no".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for now");
+    // Deleting a letter inside a name leaves the rest of it the name's.
+    edit("Use /noxte here", "Use /noxte here".length);
+    moveCaret("Use /no".length);
+    edit("Use /note here", "Use /no".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes here");
   });
 
   it("offers names outside code and none inside it", async () => {
@@ -266,18 +283,6 @@ describe("MessageInput", () => {
     expect(button("Send")).toBeDefined();
   });
 
-  it("trims whitespace before sending", () => {
-    const store = mountComponent();
-
-    setTextareaValue("   Hello, Swage   ");
-
-    flushSync(() => {
-      button("Send")!.click();
-    });
-
-    expect(store.startTurn).toHaveBeenCalledWith("Hello, Swage", null, null, null);
-  });
-
   it("does not send whitespace-only input", () => {
     const store = mountComponent();
 
@@ -306,6 +311,15 @@ describe("MessageInput", () => {
     });
 
     expect(store.startTurn).toHaveBeenCalledWith("Send via keyboard", null, null, null);
+  });
+
+  it("sends a message as typed, its indentation and line breaks included", () => {
+    const store = mountComponent();
+    setTextareaValue("    /notes example\n");
+    flushSync(() => {
+      textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(store.startTurn).toHaveBeenCalledWith("    /notes example\n", null, null, null);
   });
 
   it("does not send on Shift+Enter", () => {
@@ -676,7 +690,7 @@ describe("MessageInput", () => {
     setTextareaValue("   Follow up after this turn   ");
     flushSync(() => button("Queue")!.click());
 
-    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("Follow up after this turn", null, null, null);
+    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("   Follow up after this turn   ", null, null, null);
     expect(store.cancelTurn).not.toHaveBeenCalled();
     expect(textarea().value).toBe("");
     expect(button("Queue")).toBeUndefined();

@@ -37,13 +37,12 @@ export function inCode(text: string, start: number, end: number): boolean {
   return holdsProbeAsCode(marked.lexer(probed));
 }
 
-function holdsProbeAsCode(tokens: Token[]): boolean {
-  return tokens.some((token) => {
-    if ((token.type === "code" || token.type === "codespan") && token.text.includes(PROBE)) return true;
-    const nested = [
-      ...("tokens" in token && Array.isArray(token.tokens) ? token.tokens : []),
-      ...("items" in token && Array.isArray(token.items) ? token.items as Token[] : []),
-    ];
-    return holdsProbeAsCode(nested);
-  });
+// Every token the reader produced, at any depth: block children, list
+// items, table header and row cells, and inline runs within them.
+function holdsProbeAsCode(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(holdsProbeAsCode);
+  if (!value || typeof value !== "object") return false;
+  const token = value as Partial<Token> & Record<string, unknown>;
+  if ((token.type === "code" || token.type === "codespan") && String(token.text).includes(PROBE)) return true;
+  return ["tokens", "items", "header", "rows"].some((key) => holdsProbeAsCode(token[key]));
 }

@@ -38,6 +38,15 @@ describe("slashContext", () => {
     expect(at(text)?.query).toBe("no");
   });
 
+  it.each([
+    ["a table cell", "| Example |\n| --- |\n| `try /notes now` |"],
+    ["a table header", "| `try /notes now` |\n| --- |\n| cell |"],
+    ["a link's text", "[`try /notes now`](https://example.org)"],
+    ["emphasis", "*see `try /notes now`*"],
+  ])("offers nothing inside code in %s", (_, text) => {
+    expect(slashContext(text, text.indexOf("/no") + 3)).toBeNull();
+  });
+
   it("offers nothing for a path", () => {
     expect(slashContext("a/no", 4)).toBeNull();
   });
