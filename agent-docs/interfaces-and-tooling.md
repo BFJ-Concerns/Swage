@@ -2320,10 +2320,16 @@ Pass `timeout_secs` (1–3,600) to override one of these calls.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
-page, which can repeat a search or fetch. Python’s follow-up reads the saved
-printout. The Python `swage` module accepts the same options as keyword
-arguments on `read_file`, `list_files`, `search_files`, `fetch_url` and
-`web_search`, plus `append` on `write_file`.
+page, which can repeat a search or fetch.
+
+Python keeps `output` on failure (`success: false`), with `traceback`
+for exceptions. Stop and time limits set `partial`, and a time limit
+also sets `timed_out`. Waiting for a nested tool does not count towards
+that limit. A long printout saved at `stdout_artifact_path` has a
+`follow_up` to read the remaining text unless the file is binary.
+The Python `swage` functions take the direct tools’ optional arguments
+by name, including `justification` for file operations. A failed nested
+call raises `swage.ToolError`, whose `result` holds any returned data.
 
 ### Browser
 
@@ -2556,11 +2562,12 @@ Each call runs a fresh non-interactive `sh -c` in the working directory.
 `output` holds stdout followed by labelled stderr. On failure, check
 `diagnostic` and `working_directory`. A non-zero `exit_code` is a command
 failure. A signal or timeout leaves `exit_code` null and supplies `signal`
-or `timed_out` and `timeout_secs`. A timeout stops the process group,
-preserves captured output and leaves prior changes in place. Check state
-before repeating. A truncated stream has a `file_read` follow-up when
-saved, otherwise `stdout_artifact_error` or `stderr_artifact_error` says
-why it is unavailable.
+or `timed_out` and `timeout_secs`. Stop and timeout end the process group
+and mark the captured output `partial`. Check for changes before repeating.
+A truncated text stream saved at `stdout_artifact_path` or
+`stderr_artifact_path` has a `stdout_follow_up` or `stderr_follow_up` call
+to `file_read`. Binary streams keep their paths without a text follow-up.
+If saving fails, `stdout_artifact_error` or `stderr_artifact_error` says why.
 
 ### Workspace tool output
 

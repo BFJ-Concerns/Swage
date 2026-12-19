@@ -1810,7 +1810,8 @@ a partial page. An empty partial page cannot rule out a match. Narrow
 
 Use `file_read` with `start_line` (counting from 1) and `line_count` to read
 a passage around a search hit. The returned text keeps the file’s line
-endings so it can be used directly in an edit.
+endings so it can be used directly in an edit. Starting at line 1 of an
+empty file returns empty text.
 
 `python_execute` runs each program in a fresh interpreter with Python's standard
 built-ins and standard-library imports. It starts in the session's working
@@ -1821,7 +1822,13 @@ calls is checked as the model's own call would be, apart from the answer
 given for the `python_execute` call: a tool on the approval list, or a
 location outside the turn's grants, asks its own question in an attended
 turn; a tool the turn is denied stays refused, and every call keeps the
-turn's grants and sandbox.
+turn's grants and sandbox. The file functions accept `justification` to
+explain why the program needs access.
+
+Open a failed Python call to see what the program printed before it
+stopped. An exception also gives the traceback. Python and shell calls
+mark output collected before Stop or a time limit as `partial`. A time
+limit also sets `timed_out`. Changes the program made can still be on disk.
 
 The interpreter is the one `runtime_path` names under `[tools.python_execute]`
 when it is set. Otherwise the gateway looks for a bundled runtime — a `python`
@@ -1944,8 +1951,10 @@ The setting limits the text, excluding metadata. One complete
 UTF-8 character always fits on a text page. Use the returned `follow_up`
 to continue. File searches run again and web pages are requested again,
 so results may shift if the source changes. For HTML, use the saved raw
-body. Python saves a long printout and returns a file read for the rest.
-That read needs the usual `file_read` grant.
+body. Python saves a long printout and offers a file read for the
+rest when it is text. That read needs the usual `file_read` grant. For
+binary output, Python and shell report the path of the saved file so a
+command can inspect it.
 
 ### Workspace tool output
 
