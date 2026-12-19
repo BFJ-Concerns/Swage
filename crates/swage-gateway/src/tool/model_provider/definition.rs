@@ -4,8 +4,9 @@ use swage_tool::normalisation::IgnoredArguments;
 pub(super) const DESCRIPTION: &str = "List the model providers this installation is configured with and the models under each, \
      or change one model's settings: its default reasoning effort, how far its earlier \
      reasoning is sent back to it, whether it takes reasoning a plugin supplies, whether its \
-     provider drops reasoning from earlier replies, whether it reads images, whether it takes \
-     tools, and whether it is the installation's default model.\n\n\
+     provider drops reasoning from earlier replies, whether a change of effort loses its \
+     provider's prompt cache, whether it reads images, whether it takes tools, and whether it \
+     is the installation's default model.\n\n\
      `list` returns every provider under its id with its display name, protocol, endpoint and \
      whether a credential is stored for it, and under each provider its models: every model the \
      person has set up on it and every model named by the provider's own model listing, which \
@@ -24,11 +25,14 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      wins over the listing, and clearing it returns the model to what the listing declares. \
      These values are `context_window`, `output_limit` and `default_effort`, each null with a \
      null source where nothing gives one; `reasoning_replay`, how far its earlier reasoning is \
-     sent back, in the values the argument of that name takes; and four answers, each true or \
+     sent back, in the values the argument of that name takes; and five answers, each true or \
      false: `accepts_supplied_reasoning`, whether the model takes reasoning it did not produce, \
      which a plugin can put on an assistant message; `drops_earlier_reasoning`, whether its \
-     provider drops reasoning from replies before the latest user message; `reads_images`, \
-     whether it reads images; and `supports_tools`, whether it takes tools. `output_limit` alone \
+     provider drops reasoning from replies before the latest user message; \
+     `effort_change_costs_cache`, whether a request to the model at a different effort from the \
+     request before it loses the provider's prompt cache, where `protocol_default` goes by \
+     which model it is as well as by its provider's `protocol`; `reads_images`, whether it \
+     reads images; and `supports_tools`, whether it takes tools. `output_limit` alone \
      has a fourth source, `provider`: the model's endpoint has itself stated the limit, in \
      refusing a request that asked for more output than it allows, and that limit is the one a \
      request to the model now carries. It is given where neither the model's settings nor the \
@@ -53,7 +57,7 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      use by default. No provider is a default in its own right: a session on the installation's \
      default model is served by the provider that model belongs to.\n\n\
      `update` changes one model's default effort, changes how far its earlier reasoning is sent \
-     back, sets any of the four answers or clears the model's own, makes the model the \
+     back, sets any of the five answers or clears the model's own, makes the model the \
      installation's default model, or does any of these in one call. It returns the values the \
      model is then served with, each with its source as `list` gives them, and the \
      installation's default model as it then stands. An `update` is refused whole, changing \
@@ -91,19 +95,25 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      left out, or that the endpoint refuses requests that carry it. `drops_earlier_reasoning` \
      neither sends nor withholds anything: it is what a plugin is told about the provider, and \
      is the one to change when the listed answer is wrong about whether the provider keeps \
-     reasoning from before the latest user message. `reads_images` is the one to change when \
+     reasoning from before the latest user message. `effort_change_costs_cache` likewise sends \
+     and withholds nothing: it settles whether the person is asked before the effort of a \
+     session on the model is changed part-way through, and what `session_effort` says such a \
+     change costs, and is the one to change when the listed answer is wrong about whether the \
+     provider's prompt cache outlasts a change of effort. `reads_images` is the one to change when \
      the person says a model reads no images, or that images sent to it are refused, or that a \
      model listed as reading none does read them. `supports_tools` is the one to change when \
      the person says a model's endpoint refuses requests that offer tools, or that a model \
      listed as taking none does take them: a turn on a model that takes no tools runs with none \
      offered. For the model ids an agent definition or a workflow call may name, and the effort \
      levels each model is served at, use `model_list`; to give one agent its own model, use \
-     `agent_definition`.\n\n\
+     `agent_definition`; to read or change the effort of this session alone, use \
+     `session_effort`.\n\n\
      An `update` changes Settings for the whole installation, not only this session. It is in \
-     force for turns that start after it: a session whose model or effort was chosen when it \
-     started keeps that choice, while a change to `reasoning_replay`, \
-     `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` or \
-     `supports_tools` reaches every session on the model from its next turn. It is written to \
+     force for turns that start after it: a session keeps a model or an effort chosen for it, \
+     while a change to `reasoning_replay`, `accepts_supplied_reasoning`, \
+     `drops_earlier_reasoning`, `reads_images` or `supports_tools` reaches every session on the \
+     model from its next turn, and a change to `effort_change_costs_cache` governs every change \
+     of effort made after it. It is written to \
      the audit trail against the calling session and the provider, naming each setting it \
      changed with the value before and after. The person sees the new value in Settings. Adding \
      or removing a provider or a model, switching a model on or off, changing an endpoint and \
@@ -119,6 +129,7 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "reasoning_replay",
         "accepts_supplied_reasoning",
         "drops_earlier_reasoning",
+        "effort_change_costs_cache",
         "reads_images",
         "supports_tools",
         "make_default",
@@ -132,7 +143,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider with its models, switched-off ones included, and the installation's default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images`, `supports_tools` and `make_default`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`, sets `reads_images` to true for such a model, carries `make_default` for a switched-off model, or sets or changes a `default_effort` level on a model that is served no effort control."
+                "description": "Use list alone to read every provider with its models, switched-off ones included, and the installation's default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images`, `supports_tools` and `make_default`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`, sets `reads_images` to true for such a model, carries `make_default` for a switched-off model, or sets or changes a `default_effort` level on a model that is served no effort control."
             },
             "provider": {
                 "type": "string",
@@ -145,7 +156,7 @@ pub(super) fn parameters() -> Value {
             "default_effort": {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
-                "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. On a model that list gives with `effort_switches_reasoning: true`, which takes no level, `off` starts sessions with reasoning off and every other level starts them with it on, at a depth the model chooses. A model whose list is empty is served no effort control: going by its own effort setting, or, where it has none, by its provider's listing, or, where the listing says nothing of effort, by what its provider's `protocol` gives the model, no request to it would carry an effort setting. An update that sets a level on such a model, `off` included, or changes the level it has, is refused with nothing else in the call applied, and the error names the model and says to remove the setting. Call again without this argument to change that model's other settings; this tool cannot give a model an effort control. A level already saved is kept when the model's listing later stops serving it an effort control, and its requests then carry none. Null clears the model's own default and is never refused. The default its provider's listing declares then applies, if it declares one, with one exception. A listing that gives a model only a reasoning switch declares its default as on or off and names no level, so that default applies only where the switch is the control the model is served, which list shows as `effort_switches_reasoning: true`. Where the model is served named levels instead, because its own effort setting or its provider's `protocol` gives them, the listing has named none of them and gives the model no default. With no default from the model or its listing, the result gives `default_effort` as null with a null source, and requests to the model carry no effort setting unless one is chosen when the session starts."
+                "description": "For update: the reasoning effort a session on that model runs at while no effort is chosen for the session itself, as the person can when starting it or at any point after. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. On a model that list gives with `effort_switches_reasoning: true`, which takes no level, `off` starts sessions with reasoning off and every other level starts them with it on, at a depth the model chooses. A model whose list is empty is served no effort control: going by its own effort setting, or, where it has none, by its provider's listing, or, where the listing says nothing of effort, by what its provider's `protocol` gives the model, no request to it would carry an effort setting. An update that sets a level on such a model, `off` included, or changes the level it has, is refused with nothing else in the call applied, and the error names the model and says to remove the setting. Call again without this argument to change that model's other settings; this tool cannot give a model an effort control. A level already saved is kept when the model's listing later stops serving it an effort control, and its requests then carry none. Null clears the model's own default and is never refused. The default its provider's listing declares then applies, if it declares one, with one exception. A listing that gives a model only a reasoning switch declares its default as on or off and names no level, so that default applies only where the switch is the control the model is served, which list shows as `effort_switches_reasoning: true`. Where the model is served named levels instead, because its own effort setting or its provider's `protocol` gives them, the listing has named none of them and gives the model no default. With no default from the model or its listing, the result gives `default_effort` as null with a null source, and requests to the model carry no effort setting unless one is chosen for the session."
             },
             "reasoning_replay": {
                 "type": ["string", "null"],
@@ -159,6 +170,10 @@ pub(super) fn parameters() -> Value {
             "drops_earlier_reasoning": {
                 "type": ["boolean", "null"],
                 "description": "For update: whether the model's provider drops reasoning from replies before the latest user message, so that the model no longer sees it. True says the provider drops it, false that the provider keeps it. This records a fact about the provider and changes nothing in what is sent: a plugin reads the answer to decide whether to supply that reasoning again, and what it supplies reaches the model only where `accepts_supplied_reasoning` is true. Null clears the model's own answer, so that the default for its provider's `protocol` applies; the result names the answer then in force and its source. Where what a provider keeps is not known, that default is true. No protocol refuses this argument. Give a value where the person says the provider behaves otherwise than the listed answer."
+            },
+            "effort_change_costs_cache": {
+                "type": ["boolean", "null"],
+                "description": "For update: whether a request to the model at a different reasoning effort from the request before it loses the provider's prompt cache, so that the request pays for the whole conversation again where it would have read most of it from the cache. True says the cache is lost, false that it is kept. This records a fact about the provider and changes nothing in what is sent: where the answer is true, the person is asked before the effort of a session on the model is changed part-way through, and `session_effort` reports such a change as one that costs the cache. Null clears the model's own answer, so that the default for the model applies; the result names the answer then in force and its source. That default is true for a Claude model on any provider, since a Claude model reads Anthropic's prompt cache wherever it is served and that cache keeps nothing across a change to a request's thinking settings, and false for every other model. No protocol refuses this argument. Give a value where the person says the provider behaves otherwise than the listed answer."
             },
             "reads_images": {
                 "type": ["boolean", "null"],
@@ -185,6 +200,7 @@ pub(super) fn parameters() -> Value {
                     { "required": ["reasoning_replay"] },
                     { "required": ["accepts_supplied_reasoning"] },
                     { "required": ["drops_earlier_reasoning"] },
+                    { "required": ["effort_change_costs_cache"] },
                     { "required": ["reads_images"] },
                     { "required": ["supports_tools"] },
                     { "required": ["make_default"] }
