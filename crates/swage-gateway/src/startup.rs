@@ -217,6 +217,28 @@ async fn read_launch_config(
     }
 }
 
+/// Keep the file startup read alive for every sandbox derived from this state.
+pub(crate) fn gateway_state(
+    storage: Arc<swage_storage::SqliteStorage>,
+    provider: Arc<dyn swage_provider::LlmProvider>,
+    config: swage_config::ResolvedConfig,
+    tool_dispatcher: crate::tool::ToolDispatcher,
+    root: PathBuf,
+    placement_file: swage_sandbox::HeldFile,
+) -> crate::state::AppState {
+    let mut state = crate::state::AppState::new_with_config_root(
+        storage.clone(),
+        storage,
+        provider,
+        config,
+        tool_dispatcher,
+        None,
+        root,
+    );
+    state.provider_call_placement_file = Some(Arc::new(placement_file));
+    state
+}
+
 async fn run_admitted(
     (placement, placement_file): (swage_config::ProviderCallPlacement, swage_sandbox::HeldFile),
     config: swage_config::ResolvedConfig,
@@ -289,19 +311,14 @@ async fn run_admitted(
 
     // Step 7: Assemble application state, including the message router
     // and hooks that startup recovery and live turns share. No work starts yet.
-    let storage: Arc<dyn swage_storage::store::Storage> =
-        Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>;
-    let topic_store: Arc<dyn swage_storage::store::TopicStore> = raw_storage.clone();
-    let mut state = crate::state::AppState::new_with_config_root(
-        storage,
-        topic_store,
+    let mut state = gateway_state(
+        raw_storage.clone(),
         provider,
         config.clone(),
         tool_dispatcher,
-        None,
         root,
+        placement_file,
     );
-    state.provider_call_placement_file = Some(Arc::new(placement_file));
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
     // The wrappers are served from the plugins this state holds, loaded

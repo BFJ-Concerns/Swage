@@ -941,16 +941,22 @@ pub(super) fn build_sandbox_config_with_placement(
     if shipped_skills.is_dir() {
         builder = builder.read_only_path(sandbox_path(&shipped_skills));
     }
-    // A write grant reaching the placement needs a read-only mount over
-    // its entry. The running gateway holds the file it read at startup.
-    let placement = swage_config::ProviderCallPlacement::path(&roots.data_root);
+    // Both sorts of grant see the placement the gateway read. A write
+    // grant also needs the file to have no second name around the mount.
+    use swage_config::ProviderCallPlacement;
+    let placement = ProviderCallPlacement::path(&roots.data_root);
     let placement_path = held_placement.map_or(placement.as_path(), swage_sandbox::HeldFile::path);
-    if authority.sandbox_access(placement_path, preset) == Some(LocationAccess::Write) {
-        if held_placement.is_none() {
-            swage_config::ProviderCallPlacement::holdable(&roots.data_root)
-                .map_err(|message| swage_core::SandboxError::SpawnFailed { message })?;
+    if let Some(access) = authority.sandbox_access(placement_path, preset) {
+        if access == LocationAccess::Write {
+            match held_placement {
+                Some(held) => ProviderCallPlacement::check_held_file(held.path(), held.file()),
+                None => ProviderCallPlacement::holdable(&roots.data_root),
+            }
+            .map_err(|message| swage_core::SandboxError::SpawnFailed { message })?;
         }
-        builder = builder.read_only_path(placement_path);
+        if held_placement.is_some() || access == LocationAccess::Write {
+            builder = builder.read_only_path(placement_path);
+        }
     }
     let mut policy = builder
         .build()

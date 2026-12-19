@@ -556,6 +556,93 @@ mod tests {
         (state, topic.id)
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_dispatcher_mounts_the_placement_read_from_the_held_root() {
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let root =
+            crate::data_root_hold::DataRootHold::acquire(&scratch.path().join("data")).unwrap();
+        let path = swage_config::ProviderCallPlacement::path(root.path());
+        let original = "wrappers = []\n# placement read at startup\n";
+        std::fs::write(&path, original).unwrap();
+        let (_, held) = crate::startup::hold_provider_call_placement(&root).unwrap();
+        let config = sandboxed_turn_config();
+        let state = crate::startup::gateway_state(
+            Arc::new(swage_storage::SqliteStorage::in_memory().unwrap()),
+            Arc::new(MockProvider::new(Vec::new())),
+            config.clone(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            root.path().to_owned(),
+            held,
+        );
+        let credentials = crate::git_credential::CredentialServer::start(
+            state.storage.clone(),
+            None,
+            None,
+            Some(root.path().to_owned()),
+        )
+        .unwrap();
+        let mut source = PolicySource {
+            state,
+            config,
+            credentials,
+            agent_config: AgentConfig::new("worker").with_tool_root(
+                root.path(),
+                vec![root.path().to_owned()],
+                crate::turn::ToolRootSource::ManagedScratch,
+            ),
+            skill_files: Default::default(),
+            session_metadata: None,
+            topic_id: None,
+            active_workspace_attachment_id: None,
+            session_id: None,
+            turn_id: None,
+        };
+
+        // The name changes after the read. Only the descriptor the state
+        // retained can detect another link to the file it actually read.
+        let previous = root.path().join("previous.toml");
+        std::fs::rename(&path, &previous).unwrap();
+        let replacement = "wrappers = []\n# later placement\n";
+        std::fs::write(&path, replacement).unwrap();
+        let alias = root.path().join("alias.toml");
+        std::fs::hard_link(&previous, &alias).unwrap();
+        source.config.permission_preset = PermissionPreset::Workspace;
+        let error = source.reach().await.expect_err("a second name");
+        assert!(error.to_string().contains("has another name"), "{error}");
+        std::fs::remove_file(alias).unwrap();
+
+        for preset in [PermissionPreset::ReadOnly, PermissionPreset::Workspace] {
+            source.config.permission_preset = preset;
+            let policy = source.reach().await.unwrap();
+            assert!(policy.read_only_paths.contains(&path), "{preset:?}");
+            assert_eq!(
+                policy.working_directory_is_writable(),
+                preset.allows_changes()
+            );
+            if swage_sandbox::probe_host().is_err() {
+                continue;
+            }
+            let bwrap = swage_sandbox::find_bwrap().unwrap();
+            let output = swage_sandbox::policy_command(&bwrap, &policy, &[], &[], None)
+                .unwrap()
+                .args(["--", "cat"])
+                .arg(&path)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, original.as_bytes());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+        }
+    }
+
     /// The two rules of this module's header, end to end. The policy's
     /// source is the record (here, the topic's working folder and its
     /// access); the code that changes the record says so (the attachment
