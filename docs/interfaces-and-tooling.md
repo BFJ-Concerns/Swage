@@ -2473,9 +2473,10 @@ not enabled fails with an error naming the plugin, and nothing is sent.
 #### Around every provider call
 
 A plugin can stand around the requests the gateway sends to its model
-providers: it sees each request's endpoint origin, can stop the call
-with a reason, can change the bytes sent, and reads the reply before the
-gateway does. A wrapper placed by the install stands around every request
+providers: it sees each request's endpoint origin and the connection the
+request will leave on, with what the provider publishes about itself
+where the plugin asks for it, can stop the call with a reason, can change
+the bytes sent, and reads the reply before the gateway does. A wrapper placed by the install stands around every request
 to every provider, one added in **Settings → Providers** included: a turn's
 rounds, a completion a plugin asks for with `swage.complete`, a summary, a
 model listing read for Settings, and speech and transcription. A retried
@@ -2500,10 +2501,12 @@ name = "sealed"
 
 | Handler | Receives | Answers |
 |---|---|---|
-| `request` | `call_id`, `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, and the `session_id` and `turn_id` the call serves where it serves one | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
+| `request` | `call_id`, `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, the `session_id` and `turn_id` the call serves where it serves one, `connection` (the peer the request will reach), and `evidence` (what the endpoint published at each path the package declares) | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
 | `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then the `body` in parts, then `end`; a call that ends any other way is handed `unfinished` instead, where the wrapper is still reading it | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more; the answer to `unfinished` is not read |
 
-The endpoint origin gives the scheme, host and port. The gateway keeps
+The endpoint origin is a URL that ends in `/`: the scheme, the host, and
+the port where it is not the scheme's own, such as
+`https://api.example.com/` or `http://127.0.0.1:8080/`. The gateway keeps
 the path, query and any user information private. The address and method
 are fixed. A rewrite that sets a protected header stops the request
 before sending. This includes credential headers such as `authorization`,
@@ -2529,6 +2532,79 @@ travels in and is not looked for anywhere else. Continuing, or returning
 the visible body bytes unchanged, passes the original bytes. Changing a
 masked request body or reply part stops the call. To change only request
 headers, omit `body` from the rewrite.
+
+Before any wrapper is asked, the gateway opens the connection the request
+will leave on, and every handler is handed who it reached in
+`connection`. `address` is the IP address and port, as `203.0.113.7:443`.
+`tls` describes the session over an `https` endpoint, and is `null` over
+plain `http`, where nothing vouches for the peer:
+
+| Field | Holds |
+|---|---|
+| `version` | `"1.2"` or `"1.3"` |
+| `group`, `cipher_suite` | The key exchange group and cipher suite by their IANA names, such as `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384` |
+| `certificates` | The chain the peer presented, its own certificate first, each the base64 of its DER encoding |
+| `public_key_sha384` | The SHA-384 digest of the peer certificate's SubjectPublicKeyInfo, in lower-case hexadecimal |
+| `exporter` | On TLS 1.3, the RFC 9266 `tls-exporter` channel binding (label `EXPORTER-Channel-Binding`, empty context, 32 bytes) in lower-case hexadecimal, which only the two ends of this connection can derive; `null` on TLS 1.2 |
+
+The peer has already been verified against the machine's certificate store
+for the endpoint's host, and no TLS session is resumed, so the peer proved
+it holds the key in this handshake. An endpoint that cannot be reached, or
+whose peer cannot be verified, fails the attempt before any wrapper is
+asked. A request the wrappers let go leaves on that connection and on no
+other. The connection carries the one request and follows no redirect. If
+it closes before the request can be written, the attempt fails with
+nothing sent. A retry opens a connection of its own and asks the wrappers
+again.
+
+A wrapper that judges a provider by what the provider publishes about
+itself, such as attestation evidence, declares where it is published, and
+the gateway reads it. The package's handlers reach no network themselves:
+
+```toml
+[[provides.provider_wrappers]]
+name = "attested"
+
+[[provides.provider_wrappers.evidence]]
+name = "report"
+path = "/v1/attestation/report"
+max_age_seconds = 0
+```
+
+Before the wrapper's `request` handler is entered, the gateway reads each
+declared `path` from the call's own endpoint. It reads with a `GET` that
+carries no credential and none of the request's headers, over the
+connection the request will leave on. The answer is handed under
+`evidence.<name>` as `path`, `status`, `headers`, `body` (as bytes cross)
+and `age_seconds`, whatever its status. A `name` is a lower-case
+identifier, and a `path` begins with a single `/` and may carry a query.
+
+A source whose `max_age_seconds` is left out or zero is read afresh for
+every call, on that call's connection, which is what evidence bound to the
+connection needs. With a positive `max_age_seconds`, an answer is kept
+that long. It is handed, with its age, to later calls whose connection
+reached the same peer: the same public key over TLS, the same address
+without it.
+
+Each read is recorded as a `provider_evidence_read` event naming the
+source, its path, the peer's address and public key digest, the answer's
+status and size, and the SHA-384 of its body. A kept answer handed on is
+not recorded again. A source that gives no answer within ten seconds, or
+an answer of more than 1 MiB, stops the call. A wrapper stands around
+every provider's calls, so its paths are read from each provider's
+endpoint, and one that publishes nothing there answers so. An endpoint
+that closes the connection after one answer cannot serve its evidence and
+the request on the same connection, so its calls fail with nothing sent.
+
+A wrapped request goes out on HTTP/1.1, on a connection the gateway opens
+for it alone, and takes none of the settings of the client it was built
+with. The connection is made and secured within 30 seconds, and the reply
+waits no more than 300 seconds between reads, as a streaming reply does
+unwrapped. A model listing read for Settings gives up after 30 seconds,
+wrapped or not. A proxy the environment names, such as `HTTPS_PROXY`, is
+not used: a wrapped call goes straight to its endpoint. No connection is
+kept for the next call, so each wrapped attempt to a hosted provider pays
+for a full TLS handshake.
 
 Bytes cross as `{ text }` where they are UTF-8 and `{ base64 }` where they
 are not; a wrapper may answer in either form. The parts of several calls

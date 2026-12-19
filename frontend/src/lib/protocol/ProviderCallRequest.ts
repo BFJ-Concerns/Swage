@@ -25,8 +25,10 @@ provider: string,
  */
 method: string,
 /**
- * The endpoint origin, consisting of the scheme, host and port.
- * The path, query, user information and fragment are withheld.
+ * The endpoint origin as a URL that ends in `/`: the scheme, the host,
+ * and the port where it is not the scheme's own, as
+ * `https://api.example.com/` or `http://127.0.0.1:8080/`. The path,
+ * query, user information and fragment are withheld.
  */
 url: string,
 /**

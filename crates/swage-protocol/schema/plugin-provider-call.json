@@ -125,7 +125,7 @@
           ]
         },
         "url": {
-          "description": "The endpoint origin, consisting of the scheme, host and port.\nThe path, query, user information and fragment are withheld.",
+          "description": "The endpoint origin as a URL that ends in `/`: the scheme, the host,\nand the port where it is not the scheme's own, as\n`https://api.example.com/` or `http://127.0.0.1:8080/`. The path,\nquery, user information and fragment are withheld.",
           "type": "string"
         }
       },
