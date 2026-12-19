@@ -83,20 +83,20 @@ def _make_python_execute_module(connection, reader, request_id):
             {key: value for key, value in arguments.items() if value is not None},
         )
 
-    module.read_file = lambda path, *, start_line=None, line_count=None, offset_bytes=None, max_output_bytes=None: call(
-        "file_read", path=path, start_line=start_line, line_count=line_count, offset_bytes=offset_bytes,
+    module.read_file = lambda path, *, start_line=None, line_count=None, offset_bytes=None, max_output_bytes=None, justification=None: call(
+        "file_read", justification=justification, path=path, start_line=start_line, line_count=line_count, offset_bytes=offset_bytes,
         max_output_bytes=max_output_bytes
     )
-    module.write_file = lambda path, content, *, append=None: call(
-        "file_write", path=path, content=content, append=append
+    module.write_file = lambda path, content, *, append=None, justification=None: call(
+        "file_write", justification=justification, path=path, content=content, append=append
     )
-    module.edit_files = lambda changes: call("file_edit", changes=changes)
-    module.list_files = lambda path=".", *, glob=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None: call(
-        "file_list", path=path, glob=glob, offset_bytes=offset_bytes,
+    module.edit_files = lambda changes, *, justification=None: call("file_edit", justification=justification, changes=changes)
+    module.list_files = lambda path=".", *, glob=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None, justification=None: call(
+        "file_list", justification=justification, path=path, glob=glob, offset_bytes=offset_bytes,
         max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
     )
-    module.search_files = lambda pattern, path=".", *, glob=None, case_sensitive=None, files_only=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None: call(
-        "file_search", pattern=pattern, path=path, glob=glob,
+    module.search_files = lambda pattern, path=".", *, glob=None, case_sensitive=None, files_only=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None, justification=None: call(
+        "file_search", justification=justification, pattern=pattern, path=path, glob=glob,
         case_sensitive=case_sensitive, files_only=files_only, offset_bytes=offset_bytes,
         max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
     )
