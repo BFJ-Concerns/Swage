@@ -53,8 +53,10 @@ pub enum IpcMessage {
 
     /// Host asks the child to stop an in-flight tool invocation.
     ///
-    /// The child drops a matching execution and returns a `ToolCallResult`
-    /// with the error "tool call cancelled". Processes that left the
+    /// A tool attending Stop has a bounded time to return its result,
+    /// which can include partial output. Otherwise the child drops the
+    /// execution and returns a `ToolCallResult` with the error
+    /// "tool call cancelled". Processes that left the
     /// execution's process group may survive. The child ignores a cancel
     /// for a call already answered. A host still waiting for the call
     /// takes its reply. A host that abandoned the call discards the reply.

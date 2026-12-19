@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tempfile::TempDir;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::task::{JoinHandle, JoinSet};
@@ -58,13 +58,17 @@ pub enum PythonWorkerError {
     StartupTimeout(u64),
     #[error("worker execution timed out after {0}s")]
     ExecutionTimeout(u64),
+    #[error("Python program stopped before it finished")]
+    Stopped,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 pub struct PythonExecutionResult {
     pub stdout: String,
     pub exception_type: Option<String>,
     pub traceback: Option<String>,
+    /// Why the program or its output collection ended early.
+    pub interruption: Option<PythonWorkerError>,
 }
 
 #[async_trait]
@@ -197,7 +201,7 @@ impl PythonWorkerRuntime {
         if let Some(bridge) = &bridge {
             command.envs(bridge.endpoint.environment());
         }
-        command.stdin(Stdio::piped());
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
         let mut child = ChildProcessManager::spawn(command).map_err(|error| {
             PythonWorkerError::SpawnFailed(format!("child spawn failed: {error}"))
         })?;
@@ -220,21 +224,24 @@ impl PythonWorkerRuntime {
         }
 
         let startup_result = async {
-            let stream = tokio::time::timeout(
-                Duration::from_secs(self.config.startup_timeout_secs),
-                listener.accept(),
-            )
-            .await
-            .map_err(|_| PythonWorkerError::StartupTimeout(self.config.startup_timeout_secs))?
-            .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))?
-            .0;
-
-            let mut transport = WorkerTransport::new(stream);
+            // Each worker has its own listener. The bootstrap connects
+            // the control socket first and stdout second, before user code.
+            let accept = async || {
+                tokio::time::timeout(
+                    Duration::from_secs(self.config.startup_timeout_secs),
+                    listener.accept(),
+                )
+                .await
+                .map_err(|_| PythonWorkerError::StartupTimeout(self.config.startup_timeout_secs))?
+                .map(|(stream, _)| stream)
+                .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))
+            };
+            let mut transport = WorkerTransport::new(accept().await?);
             match transport
                 .receive_timeout(Duration::from_secs(self.config.startup_timeout_secs))
                 .await?
             {
-                WorkerToHostMessage::Ready => Ok(transport),
+                WorkerToHostMessage::Ready => Ok((transport, accept().await?)),
                 WorkerToHostMessage::Error { message } => Err(PythonWorkerError::Protocol(message)),
                 other => Err(PythonWorkerError::Protocol(format!(
                     "expected ready message, got {other:?}"
@@ -244,7 +251,8 @@ impl PythonWorkerRuntime {
         .await;
 
         match startup_result {
-            Ok(transport) => Ok(ReadyWorker {
+            Ok((transport, stdout)) => Ok(ReadyWorker {
+                stdout: Some(stdout),
                 child,
                 transport,
                 sandboxed,
@@ -273,6 +281,7 @@ impl PythonWorkerRuntime {
             logical_working_directory,
             tool_host,
             Duration::from_secs(self.config.timeout_secs),
+            std::future::pending(),
         )
         .await
     }
@@ -284,6 +293,7 @@ impl PythonWorkerRuntime {
         logical_working_directory: &Path,
         tool_host: &dyn NestedToolHost,
         timeout: Duration,
+        stop: impl Future<Output = ()>,
     ) -> Result<PythonExecutionResult, PythonWorkerError> {
         let execution_working_directory =
             worker.execution_working_directory(logical_working_directory);
@@ -291,7 +301,7 @@ impl PythonWorkerRuntime {
             code: code.to_string(),
             working_directory: execution_working_directory.display().to_string(),
         };
-        self.run_payload_with_timeout(worker, payload, timeout, Some(tool_host))
+        self.run_payload_with_timeout(worker, payload, timeout, tool_host, stop)
             .await
     }
 
@@ -306,7 +316,8 @@ impl PythonWorkerRuntime {
         worker: &mut ReadyWorker,
         payload: ExecutePayload,
         timeout: Duration,
-        tool_host: Option<&dyn NestedToolHost>,
+        tool_host: &dyn NestedToolHost,
+        stop: impl Future<Output = ()>,
     ) -> Result<PythonExecutionResult, PythonWorkerError> {
         let request_id = Uuid::new_v4().to_string();
         worker
@@ -317,93 +328,58 @@ impl PythonWorkerRuntime {
             })
             .await?;
 
-        let execution = async {
-            let mut remaining = timeout;
-            loop {
-                let waited_from = tokio::time::Instant::now();
-                let Ok(message) = tokio::time::timeout(remaining, worker.transport.receive()).await
-                else {
-                    return Err(PythonWorkerError::ExecutionTimeout(timeout.as_secs()));
-                };
-                remaining = remaining.saturating_sub(waited_from.elapsed());
-                match message? {
-                    WorkerToHostMessage::DispatchTool {
-                        request_id: incoming_request_id,
-                        call_id,
-                        tool_name,
-                        arguments,
-                    } => {
-                        if incoming_request_id != request_id {
-                            return Err(PythonWorkerError::Protocol(
-                                "dispatch request_id mismatch".into(),
-                            ));
-                        }
-
-                        let tool_host = tool_host.ok_or_else(|| {
-                            PythonWorkerError::Protocol(
-                                "worker attempted nested tool dispatch in a mode that does not support it"
-                                    .into(),
-                            )
-                        })?;
-
-                        let reply = match tool_host.dispatch_tool(&tool_name, arguments).await {
-                            Ok(result) => HostToWorkerMessage::DispatchToolResult {
-                                request_id: request_id.clone(),
-                                call_id,
-                                result: Some(result),
-                                error: None,
-                            },
-                            Err(error) => HostToWorkerMessage::DispatchToolResult {
-                                request_id: request_id.clone(),
-                                call_id,
-                                result: None,
-                                error: Some(error),
-                            },
-                        };
-                        worker.transport.send(&reply).await?;
-                    }
-                    WorkerToHostMessage::ExecutionResult {
-                        request_id: incoming_request_id,
-                        stdout,
-                        exception_type,
-                        traceback,
-                        timed_out,
-                    } => {
-                        if incoming_request_id != request_id {
-                            return Err(PythonWorkerError::Protocol(
-                                "execution_result request_id mismatch".into(),
-                            ));
-                        }
-
-                        return Ok(PythonExecutionResult {
-                            stdout,
-                            exception_type: if timed_out {
-                                Some("TimeoutError".to_string())
-                            } else {
-                                exception_type
-                            },
-                            traceback,
-                        });
-                    }
-                    WorkerToHostMessage::Error { message } => {
-                        return Err(PythonWorkerError::Protocol(message));
-                    }
-                    WorkerToHostMessage::Ready | WorkerToHostMessage::ShutdownAck => {
-                        return Err(PythonWorkerError::Protocol(
-                            "unexpected worker message during execution".into(),
-                        ));
-                    }
+        let mut output_stream = worker
+            .stdout
+            .take()
+            .ok_or_else(|| PythonWorkerError::Protocol("worker output already consumed".into()))?;
+        let mut stdout = Vec::new();
+        // The status socket may never answer. Drain the unbuffered stdout
+        // stream while waiting, including while a nested call is in progress.
+        let run = async {
+            let outcome = tokio::select! {
+                result = worker.transport.program_status(&request_id, tool_host, timeout) => result,
+                () = stop => Err(PythonWorkerError::Stopped),
+            };
+            if outcome.is_err() || worker.shutdown().await.is_err() {
+                worker.force_kill().await;
+            }
+            outcome
+        };
+        let (outcome, drained) = {
+            let read = output_stream.read_to_end(&mut stdout);
+            tokio::pin!(read, run);
+            tokio::select! {
+                drained = &mut read => (run.await, drained),
+                outcome = &mut run => {
+                    // A descendant might still hold the stream. Leave time
+                    // for the gateway to save output and answer Stop.
+                    let drained = tokio::time::timeout(Duration::from_millis(50), read)
+                        .await.unwrap_or_else(|_| Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut, "Python output stream stayed open"
+                        )));
+                    (outcome, drained)
                 }
             }
+        };
+        let mut result = match outcome {
+            Ok((exception_type, traceback)) => PythonExecutionResult {
+                exception_type,
+                traceback,
+                ..Default::default()
+            },
+            Err(error) => PythonExecutionResult {
+                interruption: Some(error),
+                ..Default::default()
+            },
+        };
+        if let Err(error) = drained {
+            result
+                .interruption
+                .get_or_insert_with(|| PythonWorkerError::Protocol(error.to_string()));
         }
-        .await;
-
-        let shutdown_result = worker.shutdown().await;
-        if shutdown_result.is_err() {
-            worker.force_kill().await;
-        }
-
-        execution
+        result.stdout = String::from_utf8(stdout)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        Ok(result)
     }
 }
 
@@ -486,6 +462,7 @@ enum Placement {
 }
 
 pub struct ReadyWorker {
+    stdout: Option<UnixStream>,
     child: ChildProcessManager,
     transport: WorkerTransport,
     sandboxed: bool,
@@ -578,6 +555,73 @@ impl WorkerTransport {
         Self {
             reader: BufReader::new(read_half),
             writer: BufWriter::new(write_half),
+        }
+    }
+
+    async fn program_status(
+        &mut self,
+        request_id: &str,
+        tool_host: &dyn NestedToolHost,
+        timeout: Duration,
+    ) -> Result<(Option<String>, Option<String>), PythonWorkerError> {
+        let mut remaining = timeout;
+        loop {
+            let waited_from = tokio::time::Instant::now();
+            let Ok(message) = tokio::time::timeout(remaining, self.receive()).await else {
+                return Err(PythonWorkerError::ExecutionTimeout(timeout.as_secs()));
+            };
+            remaining = remaining.saturating_sub(waited_from.elapsed());
+            match message? {
+                WorkerToHostMessage::DispatchTool {
+                    request_id: incoming_request_id,
+                    call_id,
+                    tool_name,
+                    arguments,
+                } => {
+                    if incoming_request_id != request_id {
+                        return Err(PythonWorkerError::Protocol(
+                            "dispatch request_id mismatch".into(),
+                        ));
+                    }
+
+                    let reply = match tool_host.dispatch_tool(&tool_name, arguments).await {
+                        Ok(result) => HostToWorkerMessage::DispatchToolResult {
+                            request_id: request_id.to_owned(),
+                            call_id,
+                            result: Some(result),
+                            error: None,
+                        },
+                        Err(error) => HostToWorkerMessage::DispatchToolResult {
+                            request_id: request_id.to_owned(),
+                            call_id,
+                            result: None,
+                            error: Some(error),
+                        },
+                    };
+                    self.send(&reply).await?;
+                }
+                WorkerToHostMessage::ExecutionResult {
+                    request_id: incoming_request_id,
+                    exception_type,
+                    traceback,
+                } => {
+                    if incoming_request_id != request_id {
+                        return Err(PythonWorkerError::Protocol(
+                            "execution_result request_id mismatch".into(),
+                        ));
+                    }
+
+                    return Ok((exception_type, traceback));
+                }
+                WorkerToHostMessage::Error { message } => {
+                    return Err(PythonWorkerError::Protocol(message));
+                }
+                WorkerToHostMessage::Ready | WorkerToHostMessage::ShutdownAck => {
+                    return Err(PythonWorkerError::Protocol(
+                        "unexpected worker message during execution".into(),
+                    ));
+                }
+            }
         }
     }
 
@@ -901,6 +945,10 @@ mod tests {
 assert swage.read_file("a") == ["file_read", {"path":"a"}]
 assert swage.read_file("a", start_line=3,line_count=2)[1] == {"path":"a","start_line":3,"line_count":2}
 assert swage.write_file("a","b",append=True)[1]["append"]
+for wrapper, args in [(swage.read_file, ("a",)), (swage.write_file, ("a","b")),
+                      (swage.edit_files, ([],)), (swage.list_files, ()),
+                      (swage.search_files, ("X",))]:
+    assert wrapper(*args, justification="why")[1]["justification"] == "why"
 assert swage.list_files(glob="*.rs",offset_bytes=10)[1] == {"path":".","glob":"*.rs","offset_bytes":10}
 assert swage.search_files("X",files_only=True,case_sensitive=False)[1] == {"path":".","pattern":"X","files_only":True,"case_sensitive":False}
 assert swage.web_search("x",page=2,max_results=1)[1]["page"] == 2
@@ -998,23 +1046,48 @@ print([name for name in dir(swage) if name.startswith("memory_")])
         assert_eq!(execution.stdout, "list 1.2 True\n[]\n");
     }
 
+    struct BlockingToolHost(tokio::sync::Notify);
+
+    #[async_trait]
+    impl NestedToolHost for BlockingToolHost {
+        async fn dispatch_tool(
+            &self,
+            _name: &str,
+            _arguments: Value,
+        ) -> Result<Value, WorkerToolError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_while_waiting_on_a_tool_returns_the_printout_without_a_timeout() {
+        let runtime = unsandboxed_test_runtime(10);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let directory = TempDir::new().unwrap();
+        let host = BlockingToolHost(tokio::sync::Notify::new());
+        let run = runtime.execute_python_with_timeout(
+            &mut worker,
+            "print('x'*100000, end='')\nswage.shell('waiting')",
+            directory.path(),
+            &host,
+            Duration::from_secs(10),
+            host.0.notified(),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.stdout, "x".repeat(100_000));
+        assert!(matches!(
+            result.interruption,
+            Some(PythonWorkerError::Stopped)
+        ));
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn aborting_an_execution_that_owns_the_worker_terminates_it() {
-        struct BlockingToolHost(tokio::sync::Notify);
-
-        #[async_trait]
-        impl NestedToolHost for BlockingToolHost {
-            async fn dispatch_tool(
-                &self,
-                _name: &str,
-                _arguments: Value,
-            ) -> Result<Value, WorkerToolError> {
-                self.0.notify_one();
-                std::future::pending().await
-            }
-        }
-
         let runtime = unsandboxed_test_runtime(10);
         let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
         let pid = worker.pid();
@@ -1132,18 +1205,21 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             .run_payload_with_timeout(
                 &mut worker,
                 ExecutePayload::PythonExecute {
-                    code: "while True:\n    pass\n".to_string(),
+                    code: "print(42, end='')\nwhile True:\n    pass\n".to_string(),
                     working_directory: "/tmp".to_string(),
                 },
                 Duration::from_secs(1),
-                None,
+                &NoopToolHost,
+                std::future::pending(),
             )
             .await;
 
-        assert!(
-            matches!(execution, Err(PythonWorkerError::ExecutionTimeout(1))),
-            "expected execution timeout, got {execution:?}"
-        );
+        let execution = execution.unwrap();
+        assert_eq!(execution.stdout, "42");
+        assert!(matches!(
+            execution.interruption,
+            Some(PythonWorkerError::ExecutionTimeout(1))
+        ));
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while worker.child.is_running() {
