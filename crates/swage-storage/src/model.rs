@@ -2798,6 +2798,10 @@ pub struct QueuedTurnInput {
     /// A model explicitly requested for this input.
     pub requested_model: Option<String>,
     pub turn_options: Option<QueuedTurnOptions>,
+    /// Skills the person's message named, activated by the turn that
+    /// admits it.
+    #[serde(default)]
+    pub skill_names: Vec<String>,
     /// Arrival order within the session's queue.
     pub seq: i64,
     pub origin: MessageOrigin,
@@ -2848,6 +2852,10 @@ pub struct NewQueuedTurnInput {
     /// A model explicitly requested for this input.
     pub requested_model: Option<String>,
     pub turn_options: Option<QueuedTurnOptions>,
+    /// Skills the person's message named, activated by the turn that
+    /// admits it.
+    #[serde(default)]
+    pub skill_names: Vec<String>,
     pub origin: MessageOrigin,
     pub content: String,
     pub attachments: Vec<serde_json::Value>,

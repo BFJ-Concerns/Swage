@@ -54,6 +54,9 @@ pub struct TurnInput {
     /// waits, and a choice the catalogue no longer offers by that key
     /// refuses the turn.
     pub(crate) model_choice: Option<String>,
+    /// Skills the person's message named, activated by this turn once its
+    /// admission has let the message through.
+    pub(crate) skill_names: Vec<String>,
 }
 
 impl Default for TurnInput {
@@ -79,7 +82,14 @@ impl TurnInput {
             step_failure_plan: None,
             held_turn_end: None,
             model_choice: None,
+            skill_names: Vec::new(),
         }
+    }
+
+    /// Activate `skill_names` in the turn that admits this message.
+    pub(crate) fn with_skill_names(mut self, skill_names: Vec<String>) -> Self {
+        self.skill_names = skill_names;
+        self
     }
 
     pub(crate) fn with_retry_of(mut self, retry_of: Option<Uuid>) -> Self {

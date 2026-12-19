@@ -17,7 +17,7 @@ use crate::sqlite::message::encode_attachments;
 use crate::store::TurnQueueStore;
 use swage_core::Role;
 
-const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, own_turn, turn_options";
+const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, own_turn, turn_options, skill_names";
 
 /// The audit event recording an API request removed from its queue before
 /// it ran. It belongs to no conversation, so it outlives the one deleted.
@@ -175,6 +175,13 @@ fn row_to_queued(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedTurnInput> {
                 })
             })
             .transpose()?,
+        skill_names: serde_json::from_str(&row.get::<_, String>(15)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                15,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
     })
 }
 
@@ -221,7 +228,7 @@ fn enqueue_inputs(
         )?;
         tx.execute(
                 &format!(
-                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                    "INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
                 ),
                 params![
                     id.to_string(),
@@ -239,6 +246,7 @@ fn enqueue_inputs(
                     &input.requested_model,
                     input.own_turn,
                     turn_options,
+                    serde_json::to_string(&input.skill_names).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
                 ],
             )?;
         for message_id in &input.channel_message_ids {
@@ -254,6 +262,7 @@ fn enqueue_inputs(
         queued.push(QueuedTurnInput {
             requested_model: input.requested_model,
             turn_options: input.turn_options,
+            skill_names: input.skill_names,
             delivery_targets: input.delivery_targets,
             attended: input.attended,
             own_turn: input.own_turn,
@@ -661,7 +670,7 @@ impl TurnQueueStore for SqliteStorage {
                 let Some(queue) = source.queue else { continue };
                 let queued_id = source.queued_id.to_string();
                 tx.execute(
-                    &format!("INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
+                    &format!("INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
                     params![
                         queued_id, session_id.to_string(), thread, seq, source.origin.as_str(), content,
                         attachments, queue.created_at.to_rfc3339(), source.schedule_run_id.map(|id| id.to_string()),
@@ -669,6 +678,7 @@ impl TurnQueueStore for SqliteStorage {
                         serde_json::to_string(&source.delivery_targets).map_err(json_write_error)?,
                         queue.requested_model, queue.own_turn,
                         queue.turn_options.as_ref().map(serde_json::to_string).transpose().map_err(json_write_error)?,
+                        serde_json::to_string(&source.skill_names).map_err(json_write_error)?,
                     ],
                 )?;
                 if let Some(run_id) = source.schedule_run_id {
@@ -822,6 +832,7 @@ mod tests {
             own_turn: false,
             requested_model: None,
             turn_options: None,
+            skill_names: Vec::new(),
             delivery_targets: Vec::new(),
             attended: true,
             client_id: None,

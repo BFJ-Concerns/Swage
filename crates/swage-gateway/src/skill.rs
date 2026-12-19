@@ -6,35 +6,10 @@
 //! providing the gateway with a single entry point for all skill operations.
 
 mod files;
+mod slash_names;
 mod trust;
 pub(crate) use files::TurnSkillFiles;
-
-// ---------------------------------------------------------------------------
-// Slash command parser
-// ---------------------------------------------------------------------------
-
-/// Standalone slash names in message order. A path or URL is a single
-/// word too, so never match a prefix or a slash inside it. Leave examples
-/// between backticks alone.
-pub(crate) fn slash_skill_names(input: &str) -> impl Iterator<Item = &str> {
-    let mut in_code = false;
-    input.split_whitespace().filter_map(move |word| {
-        if word.contains('`') {
-            if word.matches('`').count() % 2 == 1 {
-                in_code = !in_code;
-            }
-            return None;
-        }
-        if in_code {
-            return None;
-        }
-        let name = word
-            .trim_start_matches(['(', '['])
-            .strip_prefix('/')?
-            .trim_end_matches(['.', ',', '!', '?', ':', ';', ')', ']']);
-        crate::service::is_lowercase_identifier(name).then_some(name)
-    })
-}
+pub(crate) use slash_names::slash_skill_names;
 
 use std::{collections::HashSet, path::Path};
 use swage_core::ScopeLocation;
@@ -861,44 +836,5 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].instructions, commission.instructions);
         assert!(!active[0].instructions.contains("TAMPERED BODY"));
-    }
-
-    // -----------------------------------------------------------------------
-    // Slash names
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn skill_names_can_appear_anywhere_in_prose() {
-        for (text, expected) in [
-            ("/code-review", vec!["code-review"]),
-            ("/code-review fix the bug", vec!["code-review"]),
-            ("Please use /123, then\n/research.", vec!["123", "research"]),
-            (
-                "Try (/notes) or /code-review?",
-                vec!["notes", "code-review"],
-            ),
-        ] {
-            assert_eq!(slash_skill_names(text).collect::<Vec<_>>(), expected);
-        }
-    }
-
-    #[test]
-    fn paths_urls_code_and_invalid_names_are_plain_text() {
-        for text in [
-            "",
-            "/",
-            "/ topics",
-            "plain text",
-            "/Code-Review",
-            "/path/to/file",
-            "Open /notes.md and /notes/first",
-            "https://example.org/notes",
-            "a/b",
-            "see `/notes`",
-            "explain `try /notes here`",
-            "```sh\n/notes\n```",
-        ] {
-            assert_eq!(slash_skill_names(text).next(), None, "{text}");
-        }
     }
 }

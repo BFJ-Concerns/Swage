@@ -15,6 +15,7 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
   import SlashSuggestions from "./SlashSuggestions.svelte";
+  import { slashContext } from "../slash-names";
   import AgentPicker from "./AgentPicker.svelte";
   import Icon from "./Icon.svelte";
   import { stirField } from "../motion/hatching-field";
@@ -427,23 +428,26 @@
   }
 
   function send() {
-    const trimmed = content.trim();
+    // The message is sent as typed, its indentation and line breaks
+    // included; whitespace alone sends no text.
+    const typed = content;
+    const text = typed.trim() ? typed : "";
     // Guard: no-op when there is nothing to send. A turn in progress is not
     // a reason to refuse: the gateway queues the message for the next turn.
-    if (!store || (!trimmed && images.length === 0) || modelUnavailable || pendingReads > 0 || sending) return;
+    if (!store || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || sending) return;
 
     // At session start the gateway resolves the agent's current preference
     // unless the person explicitly chose a model in the composer.
     const sentImages = images;
     const clearSentDraft = () => {
       images = images.filter((image) => !sentImages.includes(image));
-      if (content.trim() === trimmed) content = "";
+      if (content === typed) content = "";
       refusal = null;
       textarea?.focus();
     };
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
     if (!sessionId) creatingSession = true;
-    const result = sendRequest(trimmed, attachments);
+    const result = sendRequest(text, attachments);
     stirField(0.6);
     if (result) {
       sending = true;
@@ -463,45 +467,30 @@
   let dismissed = $state(false);
   let caret = $state<number | null>(null);
 
-  // Where a slash was typed directly before a word already in the draft.
-  // It holds while the caret stays in the name after that slash.
-  let slashBeforeWord: number | null = null;
-
   function trackCaret() {
     caret = textarea && textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : null;
-    if (slashBeforeWord === null) return;
-    const name = caret === null ? "" : textarea!.value.slice(slashBeforeWord, caret);
-    if (!/^\/[a-z0-9-]*$/.test(name)) slashBeforeWord = null;
   }
 
-  function trackInput(event: Event) {
+  function trackInput() {
     dismissed = false;
     trackCaret();
-    if ((event as InputEvent).data === "/" && caret !== null && /[a-z0-9-]/.test(textarea!.value[caret] ?? "")) {
-      slashBeforeWord = caret - 1;
-    }
   }
 
   // Match the standalone slash names the gateway recognises. Keep both
   // halves of the draft when completing a word in the middle of a sentence.
-  const slash = $derived.by(() => {
-    if (dismissed || caret === null) return null;
-    const before = content.slice(0, caret);
-    const match = /(?:^|\s)[(\[]*\/([a-z0-9-]*)$/.exec(before);
-    if (!match || (before.match(/`/g)?.length ?? 0) % 2) return null;
-    const after = /^([a-z0-9-]*)(?=[.,!?:;)\]]*(?:\s|$))/.exec(content.slice(caret));
-    if (!after) return null;
-    return { query: match[1], start: caret - match[1].length - 1, end: caret, following: after[1] };
-  });
+  const slash = $derived(dismissed || caret === null ? null : slashContext(content, caret));
 
+  // What a completion replaces is read from the draft as it stands: the
+  // text from the slash to the caret, and the name characters after the
+  // caret only where the slash through them begins the chosen name, as when
+  // the person comes back into a name already typed. Any other word after
+  // the caret is the person's: it stays, a space apart from the name.
   function insertCommand(name: string) {
     if (!textarea || !slash) return;
     const { start, end, query, following } = slash;
-    // Text after the caret is the rest of the name being completed, unless
-    // the slash was typed just before a word, which must stay intact.
-    const keepsWord = slashBeforeWord === start && name !== query + following;
-    const finish = keepsWord ? end : end + following.length;
-    const separator = finish === content.length || (following && finish === end) ? " " : "";
+    const continuesName = name.startsWith(query + following);
+    const finish = continuesName ? end + following.length : end;
+    const separator = finish === content.length || (following && !continuesName) ? " " : "";
     textarea.setRangeText(`/${name}${separator}`, start, finish, "end");
     if (!separator && textarea.value[textarea.selectionEnd] === " ") {
       const next = textarea.selectionEnd + 1;
@@ -510,7 +499,7 @@
     content = textarea.value;
     textarea.focus();
     dismissed = true;
-    slashBeforeWord = null;
+    trackCaret();
   }
 
   function handleKeydown(event: KeyboardEvent) {

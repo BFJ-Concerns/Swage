@@ -157,6 +157,7 @@ pub(crate) async fn queue_input_with_attribution(
         attended: matches!(attendance, QueueAttendance::Attended),
         own_turn: false,
         client_id: input.client_id,
+        skill_names: input.skill_names,
         session_id,
         thread_id,
         origin: input.origin,
@@ -456,6 +457,8 @@ async fn drain_claimed(
             step_failure_plan: None,
             held_turn_end: None,
             model_choice: None,
+            // Each admitted row's own skills are read from its account.
+            skill_names: Vec::new(),
         };
         Box::pin(crate::turn::process_turn_with_composition_and_focus(
             state,
@@ -1520,6 +1523,7 @@ mod tests {
                 own_turn: false,
                 requested_model: None,
                 turn_options: None,
+                skill_names: Vec::new(),
                 delivery_targets: Vec::new(),
                 attended: true,
                 client_id: None,
@@ -2635,6 +2639,7 @@ mod tests {
                 own_turn: false,
                 requested_model: None,
                 turn_options: None,
+                skill_names: Vec::new(),
                 delivery_targets: Vec::new(),
                 attended: true,
                 client_id: None,

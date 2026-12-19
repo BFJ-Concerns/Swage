@@ -17,6 +17,7 @@ CREATE TABLE turn_queue (
     client_id   TEXT,
     requested_model TEXT,
     turn_options TEXT,
+    skill_names TEXT NOT NULL DEFAULT '[]',
     UNIQUE (session_id, seq)
 );
 

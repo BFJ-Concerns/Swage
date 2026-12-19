@@ -52,11 +52,11 @@ async fn read_message(args: &RunArgs, client: &GatewayClient) -> Result<String, 
         return Ok(trimmed.to_string());
     }
 
-    if let Some(message) = &args.message {
-        let trimmed = message.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
+    // A prompt reaches the model as typed, its indentation included.
+    if let Some(message) = &args.message
+        && !message.trim().is_empty()
+    {
+        return Ok(message.clone());
     }
 
     let stdin_bytes = tokio::task::spawn_blocking(|| {
@@ -70,14 +70,17 @@ async fn read_message(args: &RunArgs, client: &GatewayClient) -> Result<String, 
     })?
     .map_err(|source| ClientError::MetadataIo { source })?;
 
-    let trimmed = stdin_bytes.trim();
-    if trimmed.is_empty() {
+    let line = stdin_bytes
+        .strip_suffix('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .unwrap_or(&stdin_bytes);
+    if line.trim().is_empty() {
         return Err(ClientError::RunFailed {
             reason: "run command requires a prompt argument or non-empty stdin".to_string(),
         });
     }
 
-    Ok(trimmed.to_string())
+    Ok(line.to_string())
 }
 
 /// Run one prompt through the gateway and stream the reply to stdout.
@@ -493,8 +496,7 @@ mod tests {
                 rendered.contains("Skill activation fixture marker"),
                 "{rendered}"
             );
-            assert!(rendered.contains("Use echo"), "{rendered}");
-            assert!(!rendered.contains("/cli-test Use echo"), "{rendered}");
+            assert!(rendered.contains("/cli-test Use echo"), "{rendered}");
         }
         server.abort();
         let _ = server.await;

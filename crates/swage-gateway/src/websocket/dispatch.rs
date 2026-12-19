@@ -31,31 +31,56 @@ fn activation_event(result: crate::skill::SkillActivationResult, name: &str) -> 
     }
 }
 
-/// Resolve all names against the same catalogue. Keep inline mentions in
-/// the prose so the agent knows which part of the request each applies to.
-/// A leading command with arguments still passes just its arguments on.
-pub(crate) async fn activate_message_skills(
+/// The skills a person's message names, in message order and each once,
+/// resolved against the session's catalogue. The message itself reaches the
+/// model as typed, commands included, so the agent sees which part of the
+/// request each skill applies to. Nothing is activated here: the turn that
+/// admits the message activates the names ([`activate_named_skills`]), so
+/// a message that waits, or is refused, changes no other turn's skills.
+pub(crate) async fn message_skill_names(
     state: &AppState,
     session_id: Uuid,
-    content: &mut String,
-) -> Result<Vec<ServerEvent>, (String, String)> {
-    use crate::skill::SkillManager;
-    use swage_context::tokeniser::TiktokenTokeniser;
-
-    let mut names = crate::skill::slash_skill_names(content).peekable();
-    if names.peek().is_none() {
+    content: &str,
+) -> Result<Vec<String>, (String, String)> {
+    if crate::skill::slash_skill_names(content).next().is_none() {
         return Ok(Vec::new());
     }
     let available = discover_available_for_session(state, session_id)
         .await
         .map_err(|message| (error_codes::INTERNAL_ERROR.to_owned(), message))?;
-    let mut seen = std::collections::HashSet::new();
-    let mut events = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for name in crate::skill::slash_skill_names(content) {
+        if available.iter().any(|skill| skill.name == name)
+            && !names.iter().any(|known| known == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Activate the skills a message named, as the turn carrying it starts.
+/// A name the session can no longer use is passed over; an activation the
+/// store cannot record fails.
+pub(crate) async fn activate_named_skills(
+    state: &AppState,
+    session_id: Uuid,
+    names: &[String],
+) -> Result<Vec<ServerEvent>, GatewayError> {
+    use crate::skill::SkillManager;
+    use swage_context::tokeniser::TiktokenTokeniser;
+
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let available = discover_available_for_session(state, session_id)
+        .await
+        .map_err(GatewayError::RuntimeError)?;
     let config = state.active_config();
-    let mut tokeniser = None;
-    let mut prefix = 0;
+    let tokeniser = TiktokenTokeniser::new(config.default_model_id());
+    let mut events = Vec::new();
     for name in names {
-        if !available.iter().any(|skill| skill.name == name) || !seen.insert(name) {
+        if !available.iter().any(|skill| &skill.name == name) {
             continue;
         }
         let result = SkillManager::activate(
@@ -63,27 +88,15 @@ pub(crate) async fn activate_message_skills(
             name,
             &available,
             state.storage.as_ref(),
-            tokeniser.get_or_insert_with(|| TiktokenTokeniser::new(config.default_model_id())),
+            &tokeniser,
         )
         .await
         .map_err(|error| {
             tracing::warn!(%session_id, skill = %name, ?error, "skill activation failed");
-            (
-                error_codes::INTERNAL_ERROR.to_owned(),
-                "skill activation failed".into(),
-            )
+            GatewayError::RuntimeError(format!("the skill {name} could not be activated"))
         })?;
         events.push(activation_event(result, name));
-        if let Some(tail) = content
-            .strip_prefix('/')
-            .and_then(|text| text.strip_prefix(name))
-            && tail.starts_with(char::is_whitespace)
-            && !tail.trim_start().is_empty()
-        {
-            prefix = content.len() - tail.trim_start().len();
-        }
     }
-    content.drain(..prefix);
     Ok(events)
 }
 
@@ -237,18 +250,19 @@ pub(crate) async fn dispatch_client_message(
         } => {
             let model_choice = normalise_selected_model_id(selected_model_id);
 
-            let mut content = content;
-            match activate_message_skills(state, session_id, &mut content).await {
-                Ok(events) => {
-                    for event in events {
-                        let _ = tx.send(event);
-                    }
-                }
+            // The send fails and nothing else does: a turn already
+            // running carries on, and the client keeps what was typed.
+            let skill_names = match message_skill_names(state, session_id, &content).await {
+                Ok(names) => names,
                 Err((code, message)) => {
-                    let _ = tx.send(ServerEvent::Error { code, message });
+                    let _ = tx.send(ServerEvent::MessageRefused {
+                        client_id,
+                        code,
+                        message,
+                    });
                     return;
                 }
-            }
+            };
             submit_person_turn(
                 state,
                 session_id,
@@ -256,7 +270,8 @@ pub(crate) async fn dispatch_client_message(
                 turn::TurnInput::with_attachments(content, attachments)
                     .with_client_id(client_id)
                     .with_retry_of(retry_of)
-                    .with_model_choice(model_choice),
+                    .with_model_choice(model_choice)
+                    .with_skill_names(skill_names),
                 tx.clone(),
             )
             .await;

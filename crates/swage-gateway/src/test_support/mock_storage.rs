@@ -46,7 +46,6 @@ pub(crate) struct MockStorage {
     fail_message_lists: AtomicBool,
     fail_session_variable_lists: AtomicBool,
     fail_secret_reads: AtomicBool,
-    fail_skill_activations: AtomicBool,
     pub(crate) fail_audit_writes: AtomicBool,
     pub(crate) fail_audit_reads: AtomicBool,
     fail_audit_writes_of_kind: std::sync::Mutex<Option<&'static str>>,
@@ -984,7 +983,6 @@ impl MockStorage {
             fail_message_lists: AtomicBool::new(false),
             fail_session_variable_lists: AtomicBool::new(false),
             fail_secret_reads: AtomicBool::new(false),
-            fail_skill_activations: AtomicBool::new(false),
             fail_audit_writes: AtomicBool::new(false),
             fail_audit_reads: AtomicBool::new(false),
             fail_audit_writes_of_kind: std::sync::Mutex::new(None),
@@ -1026,10 +1024,6 @@ impl MockStorage {
     pub(crate) fn remove_completed_turn_on_read(&self) {
         self.remove_completed_turn_on_read
             .store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn fail_skill_activations(&self) {
-        self.fail_skill_activations.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn fail_turn_state_writes(&self) {
@@ -4228,11 +4222,6 @@ impl SkillActivationStore for MockStorage {
         _session_id: Uuid,
         _skill_name: &str,
     ) -> Result<(), StorageError> {
-        if self.fail_skill_activations.load(Ordering::SeqCst) {
-            return Err(StorageError::QueryFailed(
-                "injected skill activation failure".to_owned(),
-            ));
-        }
         Ok(())
     }
     async fn deactivate_skill(
@@ -4805,6 +4794,7 @@ fn enqueue_mock_turn_input(
     let queued = swage_storage::QueuedTurnInput {
         requested_model: input.requested_model,
         turn_options: input.turn_options,
+        skill_names: input.skill_names,
         delivery_targets: input.delivery_targets,
         attended: input.attended,
         own_turn: input.own_turn,

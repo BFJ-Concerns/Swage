@@ -78,6 +78,24 @@ pub(crate) struct GatewayDispatcherBuild {
     pub(crate) sandbox_guard: Option<SandboxGuard>,
     pub(crate) isolation: ExecutionIsolation,
     pub(crate) delegated_tools: Option<DelegatedTools>,
+    /// The skill folders the build's calls and sandbox may read, which a
+    /// caller that resolves the session's active skills after the build
+    /// sets through [`GatewayDispatcherBuild::set_active_skills`].
+    skill_files: crate::skill::TurnSkillFiles,
+}
+
+impl GatewayDispatcherBuild {
+    /// Open the folders of `skills` to the build's calls, and to its
+    /// sandbox from the next derivation of what it may reach.
+    pub(crate) fn set_active_skills(
+        &self,
+        state: &AppState,
+        skills: &[swage_context::skills::ActiveSkill],
+    ) {
+        if self.skill_files.set_active(skills) {
+            state.sandbox_grants.changed();
+        }
+    }
 }
 
 /// Whether a turn's tools run sandboxed, unsandboxed because the
@@ -1700,6 +1718,7 @@ pub(crate) async fn build_gateway_dispatcher(
         python_egress: egress.filter(|_| isolation != ExecutionIsolation::SandboxDisabled),
     });
     let dispatcher = environment.dispatcher(registry, environment.call_hook.clone(), admission)?;
+    let environment_skill_files = environment.skill_files.clone();
     let delegated_tools = session_id.is_none().then(|| DelegatedTools {
         environment,
         base_registry,
@@ -1711,6 +1730,7 @@ pub(crate) async fn build_gateway_dispatcher(
         sandbox_guard,
         isolation,
         delegated_tools,
+        skill_files: environment_skill_files,
     })
 }
 
