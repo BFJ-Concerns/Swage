@@ -1488,6 +1488,7 @@ async fn read_body_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Unanswering;
 
     /// A local endpoint that answers one request with `reply` and hands
     /// back the request as it arrived, head and body.
@@ -1673,15 +1674,24 @@ mod tests {
     #[tokio::test]
     async fn a_stopped_call_sends_nothing_and_is_not_retriable() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
-        // Nothing listens here: a request that left would fail as transport.
+        let endpoint = Unanswering::start();
         let error = send(
             Some(&wrapper),
             "hosted",
             "",
-            request("http://user:pass@127.0.0.1:9", "/open").header("x-stop", "1"),
+            request(
+                &endpoint.base_url().replace("http://", "http://user:pass@"),
+                "/open",
+            )
+            .header("x-stop", "1"),
         )
         .await
         .expect_err("stopped");
+        assert_eq!(
+            endpoint.received().await,
+            b"",
+            "nothing of the request left"
+        );
         let error = ProviderError::from(error);
         assert!(
             matches!(&error, ProviderError::CallStopped { provider, reason, sent: false }
@@ -1708,6 +1718,7 @@ mod tests {
 
     #[tokio::test]
     async fn credential_and_authority_headers_cannot_be_rewritten() {
+        let endpoint = Unanswering::start();
         for header in [
             "authorization",
             "x-api-key",
@@ -1720,7 +1731,7 @@ mod tests {
                 Some(&wrapper),
                 "hosted",
                 "",
-                request("http://127.0.0.1:9", "/"),
+                request(&endpoint.base_url(), "/"),
             )
             .await
             .expect_err("a protected rewrite stops before transport");
@@ -1732,17 +1743,23 @@ mod tests {
                 "{header}"
             );
         }
+        assert_eq!(
+            endpoint.received().await,
+            b"",
+            "nothing of any request left"
+        );
     }
 
     #[tokio::test]
     async fn rewriting_a_header_with_a_masked_value_stops_before_send() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader("x-note"));
+        let endpoint = Unanswering::start();
         let error = send(
             Some(&wrapper),
             "hosted",
             "",
             reqwest::Client::new()
-                .post("http://127.0.0.1:9")
+                .post(endpoint.base_url())
                 .header("x-goog-api-key", "placeholder-key")
                 .header("x-note", "say placeholder-key"),
         )
@@ -1752,6 +1769,11 @@ mod tests {
             matches!(ProviderError::from(error), ProviderError::CallStopped {
             sent: false, reason, ..
         } if reason.contains("protected request header"))
+        );
+        assert_eq!(
+            endpoint.received().await,
+            b"",
+            "nothing of the request left"
         );
     }
 
@@ -1830,12 +1852,13 @@ mod tests {
     #[tokio::test]
     async fn a_changed_request_body_cannot_send_its_masked_view() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: true });
+        let endpoint = Unanswering::start();
         let error = send(
             Some(&wrapper),
             "hosted",
             "",
             reqwest::Client::new()
-                .post("http://127.0.0.1:9")
+                .post(endpoint.base_url())
                 .header("x-api-key", "local-ollama-key")
                 .header("x-test", "say local-ollama-key")
                 .body("say local-ollama-key"),
@@ -1845,6 +1868,11 @@ mod tests {
         assert!(
             matches!(ProviderError::from(error), ProviderError::CallStopped { sent: false, reason, .. }
             if reason.contains("request body containing masked credentials"))
+        );
+        assert_eq!(
+            endpoint.received().await,
+            b"",
+            "nothing of the request left"
         );
     }
 

@@ -2134,8 +2134,9 @@ mod tests {
     #[tokio::test]
     async fn whole_and_streamed_requests_pass_the_call_wrapper_without_the_key() {
         let wrapper = std::sync::Arc::new(Refusing::default());
+        let endpoint = crate::test_support::Unanswering::start();
         let provider = GoogleProvider::from_config(
-            ProviderConfig::new("test-key", "gemini-pro", "http://127.0.0.1:9")
+            ProviderConfig::new("test-key", "gemini-pro", &endpoint.base_url())
                 .with_call_wrapper(Some(wrapper.clone())),
         );
         let request = CompletionRequest {
@@ -2168,6 +2169,16 @@ mod tests {
             assert!(!call.headers.contains_key("x-goog-api-key"), "{call:?}");
             assert!(!String::from_utf8_lossy(&call.body).contains("test-key"));
         }
+        // The wrapper keeps every call it was handed, and with each the
+        // connection its request would have left on.
+        drop(handed);
+        drop(provider);
+        drop(wrapper);
+        assert_eq!(
+            endpoint.received().await,
+            b"",
+            "nothing of either request left"
+        );
     }
 
     /// The chunks a wrapped Gemini stream of `frames` gives, under a
