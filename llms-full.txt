@@ -4575,7 +4575,12 @@ client's connector and wraps the policy it is given
 request waits on a new connection, holds one, or was answered with a
 redirect; a request that reached an endpoint stays sent whatever a later
 hop does, and one that takes a connection the client already held counts
-as having left; that policy alone decides whether a 307 or 308 goes on),
+as having left; that policy alone decides whether a 307 or 308 goes on.
+That is an unwrapped call's path. A wrapped call's client only builds the
+request: `send_observed` opens a `HeldConnection` before the wrappers are
+asked, and `transmit_on` sends on it, marking departure when the
+connection is handed the request; it follows no redirect, which comes
+back as the reply),
 with the body a wrapper replaced it with (`as_sent`). A vetoed request,
 one withdrawn before it left, or one whose address never resolved or whose
 endpoint refused the connection, is never recorded as sent; one withdrawn

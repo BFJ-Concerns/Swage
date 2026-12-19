@@ -18,9 +18,9 @@
 //! An answer is kept under the peer it was read from: over TLS the public
 //! key the peer proved it holds, and without TLS the address reached. A
 //! connection to a peer with another key is therefore never handed what an
-//! earlier peer published, and a wrapper that compares its evidence with
-//! the connection it is told of is handed nothing a fresh read would not
-//! have given it, age apart.
+//! earlier peer published. A kept answer is what that peer published when
+//! it was read, and a later read may answer otherwise; its age, and the
+//! read its decision records name, say which it was.
 //!
 //! A path that cannot be read, or a read that cannot be recorded, stops
 //! the call, as every other failure around a wrapped call does. An endpoint
