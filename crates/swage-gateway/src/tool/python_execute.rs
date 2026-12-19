@@ -68,10 +68,21 @@ impl Tool for PythonExecuteTool {
          computation: arithmetic, parsing, working over data, anything a few lines of code \
          settle more surely than reasoning does. Each call is a new interpreter, so nothing \
          defined in one call exists in the next, and only what the program prints comes \
-         back. The standard library can be imported and third-party packages cannot. An \
-         exception fails the call with its traceback, and so does running past the \
-         call's time limit. Use `timeout_secs` for a longer run. If printed output is \
-         cut, `follow_up` reads the rest from the saved output without rerunning the program. \
+         back. The standard library can be imported and third-party packages cannot.\n\n\
+         `success` says whether the program ran to its end. A program that raises returns \
+         `success` false with its `traceback`, and `output` still holds what it printed before \
+         the exception. A program still running at the call's time limit, or stopped before it \
+         finishes, is ended, and what it had printed comes back marked `partial`, with \
+         `timed_out` set where the limit ended it. Whatever a failed or unfinished program \
+         changed stays changed, so read `output` for how far it got before running it again. \
+         Use `timeout_secs` for a longer run; time the program spends waiting on a tool it \
+         called is not counted.\n\n\
+         Printed output too long to return whole is cut and marked `truncated`, and \
+         `stdout_artifact_path`, when present, names the file holding all of it. Where that \
+         file is text, `follow_up` is the `file_read` call that carries on from the cut: use \
+         it for the rest, and do not run the program again to get it. A saved printout with \
+         no `follow_up` holds characters `file_read` refuses as binary; it stays at its path \
+         for a `shell` command to examine.\n\n\
          The program starts in the session's working directory \
          and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
          can change files under the working directory and little outside it, and it reaches \
@@ -82,11 +93,13 @@ impl Tool for PythonExecuteTool {
          `swage.read_file(path)`, `swage.write_file(path, content)`, \
          `swage.edit_files(changes)`, `swage.list_files(path=\".\")`, \
          `swage.search_files(pattern, path=\".\")`, `swage.shell(command, timeout_secs=None)`, \
-         `swage.fetch_url(url)` and `swage.web_search(query)`. Optional keyword arguments match the \
-         direct tools, including `glob`, `files_only`, `case_sensitive`, `start_line`, `line_count`, \
-         `offset_bytes`, `append`, `page` and `max_results` where applicable. A tool call that fails raises \
-         `swage.ToolError`. Where one tool call is all that is wanted, calling the tool \
-         directly is simpler."
+         `swage.fetch_url(url)` and `swage.web_search(query)`. Each also takes its tool's \
+         optional arguments as keyword arguments of the same names, `justification` among \
+         them where the tool has one. A tool call that fails raises `swage.ToolError`. Its \
+         `result` holds what the tool returned with the failure, which for a `shell` command \
+         that failed or was cut off is the command's result with the output it had written, \
+         and is `None` where the tool returned nothing. Where one tool call is all that is \
+         wanted, calling the tool directly is simpler."
     }
 
     fn parameters(&self) -> Value {

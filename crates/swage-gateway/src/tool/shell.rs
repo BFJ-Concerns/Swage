@@ -81,12 +81,21 @@ impl Tool for ShellTool {
         "Run a non-interactive command with `sh -c` in the session's working directory. \
          Each call starts a fresh shell. Use the file tools for reading, editing and searching files. \
          Sandbox permissions can limit writes and network access. \
-         Set `timeout_secs` for a shorter or longer run. At the deadline the shell's process \
-         group is stopped. Changes already made remain. \
-         `output` contains stdout followed by stderr labelled `stderr:`. Check `success`, \
-         `exit_code` and, on failure, `diagnostic`. A timeout includes the output captured so far. \
-         Long streams keep their beginning and end. Use `file_read` on `stdout_artifact_path` \
-         or `stderr_artifact_path` when present to read the omitted middle."
+         Set `timeout_secs` for a shorter or longer run.\n\n\
+         `output` holds what the command wrote: stdout, then stderr labelled `stderr:`. Check \
+         `success` and `exit_code`, and on failure read `diagnostic` for what ended the command. \
+         A command still running at its time limit, or stopped before it finishes, is ended \
+         with the shell's whole process group. Its result still carries what it had written, \
+         marked `partial`, with `timed_out` set where the limit ended it. `partial` also marks \
+         output that could not all be collected. Whatever a failed or unfinished command \
+         changed stays changed, so check that before running it again.\n\n\
+         A stream too long to return whole keeps its beginning and end in `output`, with the \
+         cut marked between them. `stdout_artifact_path` or `stderr_artifact_path`, when \
+         present, names the file holding everything that stream wrote. Where that file is \
+         text, `stdout_follow_up` or `stderr_follow_up` gives the `file_read` call that reads \
+         it: use it to see what was left out, without running the command again. A saved \
+         stream with no follow-up holds binary data, which `file_read` refuses; it stays at \
+         its path for a later command to examine."
     }
 
     fn execution_outcome(
