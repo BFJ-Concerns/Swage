@@ -273,14 +273,38 @@ describe("PluginsPanel", () => {
     const toggles = document.querySelectorAll<HTMLInputElement>('[aria-label="echo details"] input[type="checkbox"]');
     expect(toggles).toHaveLength(2);
     expect(toggles[1].checked).toBe(false);
+    expect(document.body.textContent).toContain("Turn functions off in this topic");
     expect(toggles[1].labels?.[0]?.textContent?.trim()).toBe("Enabled in this topic (not enabled)");
     toggles[1].checked = true;
     toggles[1].dispatchEvent(new Event("change", { bubbles: true }));
     await vi.waitFor(() => expect(toggles[1].labels?.[0]?.textContent?.trim()).toBe("Enabled in this topic (enabled by this topic)"));
 
+    expect(document.body.textContent).toContain("Turn functions on in this topic");
     const put = fetchSpy.mock.calls.find(([, init]) => init?.method === "PUT");
     expect(put?.[0]).toBe("/api/plugins/echo/enablement");
     expect(JSON.parse(String(put?.[1]?.body))).toEqual({ topic_id: "topic-1", enabled: true });
+  });
+
+  it("shows a shipped plugin switched off even when its revision is ready for calls", async () => {
+    let current = plugin("echo", {
+      provenance: "shipped", enabled_for_install: true, enabled_topics: ["topic-1"],
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") {
+        current = { ...current, enabled_for_install: false };
+        return jsonResponse(current);
+      }
+      return jsonResponse({ plugins: [current] });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const detail = () => document.querySelector('[aria-label="echo details"]');
+    await vi.waitFor(() => expect(detail()?.textContent).toContain("Turn functions on for the install"));
+    detail()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    const status = "Turn functions off for the install, on in 1 topic";
+    await vi.waitFor(() => expect(detail()?.textContent).toContain(status));
+    expect(document.querySelector(".catalogue-list")?.textContent).toContain(status);
+    expect(detail()?.textContent).toContain("Ready for calls");
+    expect(detail()?.textContent).not.toContain("Enabled for the install");
   });
 
   it("tells the person where to choose a topic when none is selected", async () => {
@@ -292,7 +316,7 @@ describe("PluginsPanel", () => {
       "A topic can switch this plugin on or off for itself. Choose the topic under “Showing” above and its switch appears here.",
     ));
     const labels = Array.from(enablement()!.querySelectorAll("label"), (label) => label.textContent?.trim());
-    expect(labels).toEqual(["Enabled for the install"]);
+    expect(labels).toEqual(["Enable for the install"]);
   });
 
   it("puts the box back when the gateway refuses the change", async () => {

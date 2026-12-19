@@ -97,7 +97,7 @@
   const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
-    if (!editsPending && !isPersisting) return;
+    if (!editsPending && !isPersisting && !refusedEditsShown) return;
     event.preventDefault();
     event.returnValue = "";
   }
@@ -485,7 +485,7 @@
       // Navigation hides the form. Keep its draft through the last write
       // or until the person can recover a failed save.
       if (canAutosave) void untrack(persist);
-      else if (!saveFailed) retainDraft = false;
+      else retainDraft = saveFailed || refusedEditsShown;
       return;
     }
     if (!canAutosave) return;
@@ -518,21 +518,31 @@
 {/snippet}
 
 {#if !active}
-  <div class="detached">{@render errorNotice()}</div>
+  {#if failedSave}<div class="detached">{@render errorNotice()}</div>{/if}
 {:else}
+  <div class="settings-page">
+    {#if editsGatewaySettings && settings}
+      <div class="save-dock">
+        {@render saveStatus()}
+        {#if failedSave}{@render errorNotice()}{/if}
+      </div>
+    {/if}
+    <div class="settings-scroll">
+      {@render settingsForm()}
+    </div>
+  </div>
+{/if}
+
+{#snippet settingsForm()}
 <div class="settings-pane" aria-label="Settings">
-  {#if editsGatewaySettings && settings}
-    <!-- Held at the top of the page as it scrolls, so a change made far down a long page still shows whether it was saved. -->
-    <div class="save-dock">{@render saveStatus()}</div>
-  {/if}
-  <header class="settings-head" class:beside-save={editsGatewaySettings && Boolean(settings)}>
+  <header class="settings-head">
     <div class="head-text">
       <h1>{heading.title}</h1>
       <p class="summary">{heading.summary}</p>
     </div>
   </header>
 
-  {@render errorNotice()}
+  {#if !failedSave || !editsGatewaySettings}{@render errorNotice()}{/if}
 
   {#if variesByTopic}
     <!-- These pages read differently for each topic, so the page says whose it is showing. -->
@@ -614,9 +624,20 @@
     {/if}
   </div>
 </div>
-{/if}
+{/snippet}
 
 <style>
+  .settings-page {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .settings-scroll {
+    overflow-y: auto;
+    flex: 1;
+  }
+
   .settings-pane {
     max-width: 60rem;
     margin: 0 auto;
@@ -666,17 +687,21 @@
 
   /* Whether the page's changes have reached the gateway: said in words, with a mark that changes shape as well as colour. */
   .save-dock {
-    position: sticky;
-    top: var(--space-3);
-    z-index: 2;
+    width: 100%;
+    max-width: 60rem;
+    margin: 0 auto;
+    padding: var(--space-2) var(--space-6) 0;
     display: flex;
     justify-content: flex-end;
-    /* Takes no room of its own: the heading leaves it a place on its right. */
-    height: 0;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    max-height: 40%;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
   }
 
-  .settings-head.beside-save .head-text {
-    padding-right: 13rem;
+  .save-dock .notice {
+    flex: 1 1 24rem;
   }
 
   .save-state {
@@ -727,15 +752,9 @@
       padding: var(--space-4) var(--space-3) var(--space-6);
     }
 
-    /* Too narrow for the heading to leave it a place: the state takes a line of its own above the heading. */
     .save-dock {
       justify-content: flex-start;
-      height: auto;
-      margin-bottom: var(--space-2);
-    }
-
-    .settings-head.beside-save .head-text {
-      padding-right: 0;
+      padding-inline: var(--space-3);
     }
 
     .save-state {

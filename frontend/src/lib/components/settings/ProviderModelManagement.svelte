@@ -14,6 +14,7 @@
   import type { ModelSettings, SettingsResponse } from "../../types";
 
   interface Props {
+    context: SettingsResponse["context"];
     providerId: string;
     providerName: string;
     models: [string, ModelSettings][];
@@ -47,7 +48,7 @@
     onrefresh: (id: string) => void;
   }
 
-  let { providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name or catalogue key. */
   const needle = $derived((selected ? query : "").trim().toLowerCase());
@@ -62,16 +63,29 @@
   const shownModels = $derived(showAll ? matchingModels : matchingModels.slice(0, FIRST_ROWS));
   const offeredCount = $derived(models.filter(([, model]) => model.offered !== false).length);
 
-  // What the two buttons above the rows switch together: every model the
-  // search found, or with no search every model the provider has. That
-  // includes the rows not drawn, so the line gives the count it acts on.
-  const matchingOfferedCount = $derived(matchingModels.filter(([, model]) => model.offered !== false).length);
+  // A diagnosis assignment names a catalogue key or one of its aliases.
+  // The gateway refuses the whole save if that model is switched off.
+  const requiredModels = $derived.by(() => {
+    const required = new Map<string, string>();
+    for (const [key, model] of matchingModels) {
+      if (model.offered === false) continue;
+      const names = (name?: string | null) => name && (key === name || model.aliases.includes(name));
+      const roles = [];
+      if (names(context.diagnosis_reader_model)) roles.push("diagnosis reader");
+      if (names(context.diagnosis_synthesis_model)) roles.push("diagnosis synthesiser");
+      if (roles.length) required.set(key, roles.join(" and "));
+    }
+    return required;
+  });
+  const switchable = $derived(matchingModels.filter(([key]) => !requiredModels.has(key)));
+  const matchingOfferedCount = $derived(switchable.filter(([, model]) => model.offered !== false).length);
   const switchedTogether = $derived(needle
     ? `${matchingModels.length} ${matchingModels.length === 1 ? "model" : "models"} found`
     : `All ${matchingModels.length} models`);
 
   function switchTogetherLabel(verb: "Switch on" | "Switch off"): string {
-    const count = matchingModels.length;
+    const count = switchable.length;
+    if (requiredModels.size) return `${verb} ${count} available ${count === 1 ? "model" : "models"} for ${providerName}`;
     return needle
       ? `${verb} the ${count === 1 ? "one" : count} of ${providerName}'s models the search found`
       : `${verb} all ${count} of ${providerName}'s models`;
@@ -79,7 +93,7 @@
 
   /** Switch each of those models that is not already so; a model already there is left as it was. */
   function switchTogether(on: boolean): void {
-    for (const [, model] of matchingModels) {
+    for (const [, model] of switchable) {
       if ((model.offered !== false) !== on) model.offered = on;
     }
   }
@@ -199,9 +213,16 @@
   {#if models.length > 1 && matchingModels.length > 0}
     <div class="switch-together">
       <span>{switchedTogether}</span>
-      <button type="button" class="btn small" aria-label={switchTogetherLabel("Switch on")} disabled={matchingOfferedCount === matchingModels.length} onclick={() => switchTogether(true)}>Switch on</button>
+      <button type="button" class="btn small" aria-label={switchTogetherLabel("Switch on")} disabled={matchingOfferedCount === switchable.length} onclick={() => switchTogether(true)}>Switch on</button>
       <button type="button" class="btn small" aria-label={switchTogetherLabel("Switch off")} disabled={matchingOfferedCount === 0} onclick={() => switchTogether(false)}>Switch off</button>
     </div>
+  {/if}
+
+  {#if requiredModels.size}
+    <p class="models-lead" id={`${providerId}-required-models`}>
+      Kept on: {Array.from(requiredModels, ([key, role]) => `${key} (${role})`).join(", ")}.
+      To switch one off, change or clear its assignment in the configuration file’s <code>[context]</code> section.
+    </p>
   {/if}
 
   <ul class="model-list">
@@ -218,8 +239,10 @@
             type="button"
             role="switch"
             aria-checked={offered}
+            disabled={requiredModels.has(modelKey)}
+            aria-describedby={requiredModels.has(modelKey) ? `${providerId}-required-models` : undefined}
             aria-label={`Offer ${modelKey}`}
-            title={isDefault ? "Offered wherever a model is chosen. Switching the default off makes another offered model the default." : "Offered wherever a model is chosen."}
+            title={requiredModels.get(modelKey) ?? (isDefault ? "Offered wherever a model is chosen. Switching the default off makes another offered model the default." : "Offered wherever a model is chosen.")}
             onclick={() => { model.offered = !offered; }}
           ></button>
           <div class="model-main">
