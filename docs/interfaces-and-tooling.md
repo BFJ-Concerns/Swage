@@ -188,6 +188,17 @@ Two kinds of connection keep their own TLS and are not covered:
   browser tools drive, and any other command an agent runs or plugin
   process Swage starts. Each uses the TLS it was built with.
 
+To see which key exchange and certificate these connections use against
+servers of each kind, `just secured-connection-peers` starts four local
+servers with OpenSSL — one offering only post-quantum cryptography, one
+offering post-quantum and classical together, one offering classical with
+P-384, one classical with neither P-384 nor P-521 — points a gateway on a
+fresh data root at each, and prints what each server recorded.
+
+`just data-root-algorithms <data root>` names the algorithm of each hash
+and key Swage keeps in a data root that protects something, and fails on
+one other than SHA-384 or SHA-512 for a hash.
+
 ## Settings memory view
 
 The **Memory** tab in Settings lists every memory page — general and
@@ -1667,10 +1678,18 @@ and the [source build prerequisites](../README.md#quick-start). The default
 Rust runner requires [cargo-nextest](https://nexte.st/docs/installation/).
 With Cargo alone, run `SWAGE_TEST_RUNNER=cargo just test`. The Electron
 smoke checks need Electron's Linux libraries and a graphical session.
-They can skip without a display server. To require browser journeys,
-use a Chromium binary available to the tests and set
-`SWAGE_BROWSER_TESTS=required`, as CI does. Local runs can skip those
-journeys if Chromium is unavailable.
+They can skip without a display server. Set `SWAGE_BROWSER_TESTS=required`
+to require Chromium for the Rust browser tool tests, as CI does.
+
+`just test` and `just verify` run the browser journeys against a local
+gateway with disposable data. Run `just test-e2e` for those journeys alone.
+They require the Chromium headless shell matching the frontend’s Playwright
+version. To install it after checkout or a Playwright upgrade, run
+
+```sh
+just setup
+frontend/node_modules/.bin/playwright install --only-shell chromium
+```
 
 `SWAGE_TEST_SCRATCH_DIR` selects the parent directory for browser and
 desktop test state and for gateway integration tests using the shared

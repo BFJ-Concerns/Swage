@@ -233,6 +233,7 @@ async function handle(request, response) {
   const serialised = JSON.stringify(body.messages);
   const lastContent = body.messages.at(-1)?.content;
   const lastText = saidAlone(lastContent);
+  const reconnectGate = /^(?:\/research )?reconnect this turn ([a-f0-9-]+)$/.exec(lastText)?.[1];
   const definitionResult = Array.isArray(lastContent) && lastContent.find((block) =>
     block.type === "tool_result" && ["create-e2e-agent", "refuse-e2e-agent"].includes(block.tool_use_id));
   // The request a tool round answers is the last message a person wrote;
@@ -312,10 +313,8 @@ async function handle(request, response) {
     response.flushHeaders();
   } else if (serialised.includes("cancel this turn")) {
     await textResponse(response, ["Partial response before cancellation. ", "This tail must never render."], 8_000);
-  } else if (lastText?.startsWith("reconnect this turn ")) {
-    const gateId = /^reconnect this turn ([a-f0-9-]+)$/.exec(lastText)?.[1];
-    if (gateId) await reconnectResponse(response, gateId);
-    else response.destroy();
+  } else if (reconnectGate) {
+    await reconnectResponse(response, reconnectGate);
   } else if (serialised.includes("stream this turn")) {
     await textResponse(response, ["Streamed ", "response reached the browser."], 1_000);
   } else {

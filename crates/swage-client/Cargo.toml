@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 swage-protocol = { path = "../swage-protocol" }
+swage-outbound-tls = { path = "../swage-outbound-tls" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -19,8 +20,10 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
-# rustls, so a secure socket takes the process's TLS provider as HTTP does.
+# The feature compiles the connector a socket is opened with; the connector
+# itself comes from swage-outbound-tls, as the HTTP client's TLS does.
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 
 [dev-dependencies]
+swage-outbound-tls = { path = "../swage-outbound-tls", features = ["test-fixtures"] }
 tempfile = { workspace = true }

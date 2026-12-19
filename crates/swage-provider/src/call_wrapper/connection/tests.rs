@@ -17,11 +17,12 @@ use super::{ConnectionStage, PeerTrust};
 
 // Test-only certificates the gateway's outbound TLS tests stand their peers
 // up with, valid for `localhost` and `127.0.0.1`. The key protects nothing.
-const CA: &[u8] = include_bytes!("../../../../swage-gateway/src/outbound_tls/fixtures/p384-ca.pem");
+const CA: &[u8] =
+    include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/p384-ca.pem");
 const LEAF: &[u8] =
-    include_bytes!("../../../../swage-gateway/src/outbound_tls/fixtures/p384-leaf.pem");
+    include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/p384-leaf.pem");
 const LEAF_KEY: &[u8] =
-    include_bytes!("../../../../swage-gateway/src/outbound_tls/fixtures/p384-leaf.key");
+    include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/p384-leaf.key");
 
 /// The SHA-384 digest of the leaf's SubjectPublicKeyInfo, as OpenSSL gives
 /// it: `openssl x509 -in p384-leaf.pem -pubkey -noout | openssl pkey -pubin

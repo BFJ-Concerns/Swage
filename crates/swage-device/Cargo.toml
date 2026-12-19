@@ -23,6 +23,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+swage-outbound-tls = { path = "../swage-outbound-tls", features = ["test-fixtures"] }
 swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 async-trait = { workspace = true }

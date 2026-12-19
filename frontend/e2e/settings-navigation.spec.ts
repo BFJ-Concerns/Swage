@@ -71,11 +71,14 @@ test("keeps the Settings save state in view and clear of navigation while a long
   await modelInput.scrollIntoViewIfNeeded();
   await modelInput.fill("settings-layout-model");
   await page.getByRole("button", { name: "Add model", exact: true }).click();
+  // The confirmation expires after four seconds. Observe it before the
+  // screenshot and scroll, then check the persistent status back at the top.
+  await expect(page.getByRole("status").filter({ hasText: "Saved automatically" })).toBeVisible();
   await expect(saveState).toHaveText("All changes saved");
   await clearOfNavigation(saveState);
   await page.screenshot({ path: testInfo.outputPath("settings-saved.png") });
   await scrollFields(0);
-  await expect(page.locator(".notice").filter({ hasText: /Saved/ }).first()).toBeVisible();
+  await expect(saveState).toHaveText("All changes saved");
   await clearOfNavigation(heading);
 });
 
@@ -180,6 +183,7 @@ for (const journey of saveJourneys) {
 }
 
 test("keeps explicit null metadata through an invalid edit, another save and reload", async ({ page }) => {
+  await page.clock.install();
   await page.goto("/settings/generation");
   await page.getByRole("button", { name: "+ New", exact: true }).click();
   const metadata = page.getByRole("textbox", { name: "Metadata" });
@@ -193,9 +197,14 @@ test("keeps explicit null metadata through an invalid edit, another save and rel
   }
 
   await expect.poll(savedMetadata).toBeNull();
+  await expect(page.getByRole("status").filter({ hasText: /^All changes saved$/ })).toBeVisible();
+  // Both keystrokes belong to one edit. A pause after the valid JSON number
+  // would let autosave replace null with 2 before the draft becomes invalid.
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
   await metadata.fill("2");
   await metadata.press("End");
   await metadata.press("e");
+  await page.clock.resume();
   await expect(metadata).toHaveValue("2e");
   await expect(metadata).toHaveAttribute("aria-invalid", "true");
   const updated = page.waitForResponse((response) => {

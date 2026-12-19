@@ -478,6 +478,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_devices_link_refuses_a_gateway_the_machines_store_does_not_vouch_for() {
+        use swage_outbound_tls::test_peer::rustls::crypto::aws_lc_rs::{
+            DEFAULT_CIPHER_SUITES, kx_group,
+        };
+        use swage_outbound_tls::test_peer::{self, Certificates};
+
+        // The peer's chain is signed by a test root no machine's store holds.
+        let (port, peer) = test_peer::serve_once(
+            vec![kx_group::X25519MLKEM768, kx_group::SECP384R1],
+            DEFAULT_CIPHER_SUITES.to_vec(),
+            Certificates::p384_only(),
+        )
+        .await;
+        let workspace = std::env::temp_dir();
+        let refused = connection(format!("https://localhost:{port}"), &workspace)
+            .connect_once(&CancellationToken::new())
+            .await
+            .expect_err("an unverifiable gateway is refused")
+            .to_string();
+        assert!(
+            refused.contains("invalid peer certificate") && refused.contains("UnknownIssuer"),
+            "{refused}"
+        );
+        assert!(peer.await.is_err(), "the peer's handshake failed too");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_device_advertises_on_hello_then_answers_operations_and_cancellations() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

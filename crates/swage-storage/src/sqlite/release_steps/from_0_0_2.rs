@@ -336,6 +336,13 @@ mod tests {
         fn managed_secret_key(&self) -> Result<Option<String>, String> {
             Ok(None)
         }
+
+        fn skill_bundle_digests(
+            &self,
+            _: &str,
+        ) -> Result<Option<super::super::SkillBundleDigests>, String> {
+            Ok(None)
+        }
     }
 
     #[test]

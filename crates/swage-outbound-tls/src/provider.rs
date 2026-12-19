@@ -1,16 +1,10 @@
-//! The TLS this process offers on every connection it opens.
+//! What Swage offers a peer on a TLS connection it opens.
 //!
-//! Every outbound HTTPS and secure WebSocket client in the process takes its
-//! TLS from rustls's process-wide crypto provider: reqwest reads it each time a
-//! client is built, and tokio-tungstenite builds its client configuration from
-//! it. That covers provider calls, model listings, fetches, channels,
-//! deliveries, and the command line's and a device's link to a gateway.
-//! [`install`] sets the provider, so the binary calls it before anything else
-//! runs; a client built before then would take rustls's own defaults.
-//!
-//! The provider is aws-lc-rs's, ordered so that a post-quantum algorithm is
-//! chosen wherever the peer allows one and P-384 or P-521 next, with nothing
-//! dropped, so a peer that offers only classical algorithms still connects:
+//! [`provider`] is the crypto provider every client configuration this crate
+//! makes is built on. It is aws-lc-rs's, ordered so that a post-quantum
+//! algorithm is chosen wherever the peer allows one and P-384 or P-521 next,
+//! with nothing dropped, so a peer that offers only classical algorithms
+//! still connects:
 //!
 //! - Key exchange offers the hybrid X25519MLKEM768 first, then the other
 //!   ML-KEM groups, then P-384 and P-521, then X25519 and P-256. The first
@@ -22,9 +16,16 @@
 //!   ML-DSA first, ECDSA on P-384 and P-521 next, then the rest.
 //! - Cipher suites whose hash is SHA-384 come before those hashed with
 //!   SHA-256. The ciphers themselves are as aws-lc-rs ships them.
+//!
+//! A configuration made by this crate names the provider itself, so a client
+//! built from one takes it wherever and whenever the client is built.
+//! [`install`] also makes it the process-wide default, which is what code
+//! outside this crate's reach is given when it asks rustls for a provider: a
+//! dependency that opens a connection of its own. The binary calls it before
+//! anything else runs.
 
 use std::cmp::Reverse;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use aws_lc_rs::agreement;
 use rustls::crypto::{
@@ -41,7 +42,8 @@ use rustls::{NamedGroup, PeerMisbehaved, ProtocolVersion, SignatureScheme, Suppo
 )]
 pub struct OtherProviderInstalled;
 
-/// Makes [`provider`] the process-wide default every outbound client takes.
+/// Makes [`provider`] the process-wide default, for code that asks rustls for
+/// one instead of taking a configuration from this crate.
 ///
 /// Calling it again once it is installed does nothing.
 pub fn install() -> Result<(), OtherProviderInstalled> {
@@ -53,6 +55,9 @@ pub fn install() -> Result<(), OtherProviderInstalled> {
         _ => Err(OtherProviderInstalled),
     }
 }
+
+/// [`provider`], built once and shared by every configuration made on it.
+pub(crate) static SHARED: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| Arc::new(provider()));
 
 /// The crypto provider for outbound TLS, in the order this module describes.
 pub fn provider() -> CryptoProvider {
@@ -204,9 +209,9 @@ impl ActiveKeyExchange for HybridExchange {
 
 /// ECDHE on P-521, which aws-lc-rs implements and rustls does not offer.
 #[derive(Debug)]
-struct Secp521r1;
+pub(crate) struct Secp521r1;
 
-static SECP521R1: Secp521r1 = Secp521r1;
+pub(crate) static SECP521R1: Secp521r1 = Secp521r1;
 
 impl SupportedKxGroup for Secp521r1 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
@@ -250,6 +255,3 @@ impl ActiveKeyExchange for Secp521r1Exchange {
         NamedGroup::secp521r1
     }
 }
-
-#[cfg(test)]
-mod tests;

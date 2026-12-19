@@ -50,7 +50,7 @@ use swage_core::StorageError;
 use tokio::sync::Mutex;
 
 pub use prepared::{CommittedStore, PreparedStore};
-pub use release_steps::DataRoot;
+pub use release_steps::{DataRoot, SkillBundleDigests};
 use schema::ensure_schema;
 use standing::Standing;
 

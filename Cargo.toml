@@ -23,6 +23,7 @@ members = [
     "crates/swage-plugin",
     "crates/swage-client",
     "crates/swage-device",
+    "crates/swage-outbound-tls",
 ]
 
 [workspace.package]

@@ -344,6 +344,13 @@ mod tests {
         fn managed_secret_key(&self) -> Result<Option<String>, String> {
             Ok(Some(BASE64.encode(KEY)))
         }
+
+        fn skill_bundle_digests(
+            &self,
+            _: &str,
+        ) -> Result<Option<super::super::super::SkillBundleDigests>, String> {
+            Ok(None)
+        }
     }
 
     /// A compact replay envelope as the release stored it.
@@ -492,6 +499,13 @@ mod tests {
         }
 
         fn managed_secret_key(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn skill_bundle_digests(
+            &self,
+            _: &str,
+        ) -> Result<Option<super::super::super::SkillBundleDigests>, String> {
             Ok(None)
         }
     }

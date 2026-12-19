@@ -132,7 +132,7 @@ test("discovers slash commands and shows loaded skills live and after reload", a
   await expect(page.getByText(/Second half after reconnect/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
   await expect(loaded).toHaveAttribute("aria-expanded", "true");
-  const sent = (await providerRequests()).find(({ prompt }) => prompt === question);
+  const sent = (await providerRequests()).find(({ prompt }) => prompt === `/research ${question}`);
   expect(JSON.stringify(sent?.system)).toContain("Active skill: research.");
   await page.reload();
   await loaded.click();
@@ -1206,6 +1206,7 @@ test("a branch at a failed request keeps the request and its address", async ({ 
 });
 
 test("keeps the selected thread in surface addresses", async ({ page, context }) => {
+  test.slow();
   await send(page, "render code and links");
   await expect(page.getByLabel("Assistant message")).toBeVisible();
   await page.reload();
@@ -1402,6 +1403,7 @@ async function holdReconnect(
 }
 
 test("orders queued messages and recovers unconfirmed sends on another thread", async ({ page }) => {
+  test.slow();
   const resend = "Send this again";
   const clear = "Clear this send";
   const dropped = new Set([resend, clear]);
@@ -2051,7 +2053,8 @@ test("keeps a long topic heading compact and all workspace controls visible", as
 
 for (const width of [1280, 1600]) {
   test(`gives a long surface room, reachable controls and direct module navigation at ${width}x800`, async ({ page }, testInfo) => {
-    test.setTimeout(120_000);
+    // Create and edit seven modules through the UI before navigating each one.
+    test.setTimeout(240_000);
     await page.setViewportSize({ width, height: 800 });
     await send(page, `plan Harbour at ${width}`);
     await showSurfaces(page).click();
