@@ -174,11 +174,17 @@ They prefer post-quantum cryptography wherever the server allows it:
   servers are asked for an ML-DSA signature first.
 - Cipher suites built on SHA-384 come before those built on SHA-256.
 
-Nothing older is dropped, so a server that offers only classical
-algorithms still connects, over TLS 1.3 or TLS 1.2. A TLS 1.3 server
-without post-quantum key exchange takes one extra round trip to agree,
-because Swage's first offer holds only the post-quantum key; a TLS 1.2
-server picks from the list Swage offers, with no extra round trip.
+A server that offers only classical algorithms still connects, over
+TLS 1.3 or TLS 1.2. A TLS 1.3 server without post-quantum key exchange
+takes one extra round trip to agree, because Swage's first offer holds
+only the post-quantum key; a TLS 1.2 server picks from the list Swage
+offers, with no extra round trip. Every connection opens with that
+post-quantum offer, even to a server that agreed a classical key exchange
+last time, so a server that has since added post-quantum key exchange is
+met with it.
+
+A server that offers only finite-field Diffie-Hellman or RSA key
+exchange, only CBC cipher suites, or only TLS 1.0 or 1.1 is refused.
 
 Two kinds of connection keep their own TLS and are not covered:
 

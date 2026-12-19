@@ -103,8 +103,15 @@ verified by:
 
 `reqwest::Client::new`, `reqwest::Client::builder` and
 `tokio_tungstenite::connect_async` configure their own TLS and are not for
-a connection that leaves the machine. `swage-client`'s `GatewayClient` and
-`GatewayWebSocket` show the pattern.
+a connection that leaves the machine; a test's client on loopback may use
+them. Every client in the `swage` binary is built through the crate:
+
+| Client | How |
+|---|---|
+| Provider calls, model listings, the fetch and search tools, Telegram, deliveries, the DevTools client | `swage_provider::http::build_client_for(address, configure)`, which hands `configure` an `http_client_builder` on `machine_store()` and, where the store cannot be read and `address` is plain HTTP, one on `no_certificate()` |
+| Webhooks | `http_client_builder(&PeerTrust::machine_store())`, since one client serves every address |
+| `swage-client`'s `GatewayClient` and `GatewayWebSocket`; `swage-device`'s registration and link | `http_client_builder` and `websocket_connector` on `PeerTrust::for_address`, following no redirect |
+| A provider call under a wrapper | `client_config`, on the `PeerTrust` the wrapper names (`CallWrapper::peer_trust`), with resumption disabled and HTTP/1.1 alone set on it (`swage-provider`'s `call_wrapper/connection/tls.rs`) |
 
 `PeerTrust` is where a client says whose certificate it accepts; reqwest
 ignores `add_root_certificate` and `tls_certs_only` on a builder that
@@ -127,19 +134,19 @@ never names the key exchange group a peer chose before, so every connection
 opens with the provider's first key share.
 
 `install()` runs first in `main` and also makes `provider()` the process
-default, which a client built any other way takes: reqwest 0.13 on its
-`rustls` feature reads the default each time a client is built, and
-tokio-tungstenite builds its own configuration from it. Where a provider is
-already installed, `install()` accepts that provider if its key-exchange
-groups have the same names in the same order, comparing nothing else
-(cipher suites, signature algorithms and group implementations are not
-checked), and otherwise returns `OtherProviderInstalled`.
+default. No client in the binary depends on it; it covers a client built
+any other way, since reqwest 0.13 on its `rustls` feature reads the default
+each time a client is built and tokio-tungstenite builds its own
+configuration from it. Such a client keeps rustls's own session store,
+which opens the next connection to a name with the group its peer last
+chose. Where a provider is already installed, `install()` accepts that
+provider if its key-exchange groups have the same names in the same order,
+comparing nothing else (cipher suites, signature algorithms and group
+implementations are not checked), and otherwise returns
+`OtherProviderInstalled`.
 
-Between the two, every client in the `swage` binary takes the provider:
-provider calls, model listings, fetches, channels, deliveries, the command
-line's link to a gateway and a device's. OpenSSL is not in the build, so a
-peer that offers only finite-field DHE or RSA key exchange, only CBC suites,
-or only TLS 1.0 or 1.1 is refused.
+OpenSSL is not in the build, so a peer that offers only finite-field DHE or
+RSA key exchange, only CBC suites, or only TLS 1.0 or 1.1 is refused.
 
 `provider()` keeps everything aws-lc-rs offers and reorders it:
 
