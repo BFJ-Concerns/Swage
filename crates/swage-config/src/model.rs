@@ -901,13 +901,17 @@ impl From<SettledAnswer> for ModelAnswer {
 }
 
 /// Whether `model` names a Claude model as an endpoint relaying Anthropic's
-/// models spells it: `claude-…` itself, behind a vendor path
-/// (`anthropic/claude-…` on OpenRouter) or a vendor prefix
-/// (`anthropic.claude-…` on Bedrock).
+/// models spells it: `claude-…` itself; behind a path, as OpenRouter's
+/// `anthropic/claude-…`, Vertex AI's `publishers/anthropic/models/claude-…`
+/// or a Bedrock ARN ending in a model or profile id; or behind Bedrock's
+/// vendor prefix, alone (`anthropic.claude-…`) or after an inference
+/// profile's region (`us.anthropic.claude-…`, `global.anthropic.claude-…`).
 fn names_a_claude_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     let name = model.rsplit('/').next().unwrap_or_default();
-    let name = name.strip_prefix("anthropic.").unwrap_or(name);
+    let name = name
+        .split_once("anthropic.")
+        .map_or(name, |(_, after)| after);
     name.starts_with("claude-") || name == "claude"
 }
 
@@ -984,22 +988,14 @@ impl Protocol {
         const CLAUDE: &str = "Anthropic's prompt cache, which a Claude model reads wherever it \
                               is served, keeps no message across a change to a request's \
                               thinking settings";
-        match self {
-            Self::Anthropic => (true, CLAUDE),
-            Self::OpenAi | Self::OpenRouter | Self::Plugin if names_a_claude_model(model) => {
-                (true, CLAUDE)
-            }
-            Self::OpenAi
-            | Self::OpenAiResponses
-            | Self::Google
-            | Self::OpenRouter
-            | Self::Codex
-            | Self::Plugin => (
-                false,
-                "Swage knows of nothing that ties this provider's prompt cache to the \
-                 effort asked for",
-            ),
+        if *self == Self::Anthropic || names_a_claude_model(model) {
+            return (true, CLAUDE);
         }
+        (
+            false,
+            "Swage knows of nothing that ties this provider's prompt cache to the effort \
+             asked for",
+        )
     }
 
     /// Whether a provider this protocol speaks to drops reasoning from
@@ -1716,6 +1712,29 @@ mod tests {
             (Protocol::OpenAi, "anthropic.claude-haiku-5-5", true),
             (Protocol::OpenAi, "claude-sonnet-5-5", true),
             (Protocol::Plugin, "claude-opus-5-5", true),
+            (Protocol::OpenAiResponses, "claude-sonnet-4-5", true),
+            (
+                Protocol::OpenAi,
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                true,
+            ),
+            (
+                Protocol::OpenAi,
+                "global.anthropic.claude-opus-5-5-v1:0",
+                true,
+            ),
+            (
+                Protocol::OpenAi,
+                "arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.anthropic.claude-haiku-5-5-v1:0",
+                true,
+            ),
+            (
+                Protocol::Google,
+                "publishers/anthropic/models/claude-sonnet-4-5@20250929",
+                true,
+            ),
+            (Protocol::OpenRouter, "anthropic/claude-opus-4.5", true),
+            (Protocol::OpenAi, "us.anthropic.claudette-7b", false),
             (Protocol::OpenAi, "qwen3-32b", false),
             (Protocol::OpenAiResponses, "gpt-5.5", false),
             (Protocol::Google, "gemini-4-neon", false),
