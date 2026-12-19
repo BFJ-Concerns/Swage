@@ -299,7 +299,7 @@ mod tests {
         crate::fixtures::write_executable(
             &script_path,
             &format!(
-                "#!/bin/sh\necho $$ > '{}'\n/bin/sleep 60\n",
+                "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 60\n",
                 pid_file.display()
             ),
         );
