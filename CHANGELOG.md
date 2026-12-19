@@ -4,6 +4,13 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- A plugin keeps what its script holds between calls after a call that
+  succeeded. Now and then a plugin started afresh as a call ended, so a
+  provider wrapper stopped a call it was reading with a message that it
+  had started afresh, and lost what it kept about other calls.
+
 ## 0.0.7
 
 ### Before upgrading
