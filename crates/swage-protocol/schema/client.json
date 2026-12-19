@@ -9214,6 +9214,19 @@
           "type": "object"
         },
         {
+          "description": "A schedule or its run history changed. Refetch the schedules on display.",
+          "properties": {
+            "type": {
+              "const": "schedules_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A session row may have changed or entered or left a list. Refetch\nsession lists to read the current rows from the gateway.",
           "properties": {
             "session_id": {
