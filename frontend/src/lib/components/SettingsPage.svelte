@@ -520,12 +520,13 @@
 {#if !active}
   {#if failedSave}<div class="detached">{@render errorNotice()}</div>{/if}
 {:else}
-<div class="settings-pane" aria-label="Settings">
+<div class="settings-page">
   {#if editsGatewaySettings && settings}
-    <!-- Held at the top of the page as it scrolls, so a change made far down a long page still shows whether it was saved. -->
     <div class="save-dock">{@render saveStatus()}</div>
   {/if}
-  <header class="settings-head" class:beside-save={editsGatewaySettings && Boolean(settings)}>
+  <div class="settings-scroll">
+<div class="settings-pane" aria-label="Settings">
+  <header class="settings-head">
     <div class="head-text">
       <h1>{heading.title}</h1>
       <p class="summary">{heading.summary}</p>
@@ -614,9 +615,22 @@
     {/if}
   </div>
 </div>
+  </div>
+</div>
 {/if}
 
 <style>
+  .settings-page {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .settings-scroll {
+    overflow-y: auto;
+    flex: 1;
+  }
+
   .settings-pane {
     max-width: 60rem;
     margin: 0 auto;
@@ -666,17 +680,12 @@
 
   /* Whether the page's changes have reached the gateway: said in words, with a mark that changes shape as well as colour. */
   .save-dock {
-    position: sticky;
-    top: var(--space-3);
-    z-index: 2;
+    width: 100%;
+    max-width: 60rem;
+    margin: 0 auto;
+    padding: var(--space-2) var(--space-6) 0;
     display: flex;
     justify-content: flex-end;
-    /* Takes no room of its own: the heading leaves it a place on its right. */
-    height: 0;
-  }
-
-  .settings-head.beside-save .head-text {
-    padding-right: 13rem;
   }
 
   .save-state {
@@ -727,15 +736,9 @@
       padding: var(--space-4) var(--space-3) var(--space-6);
     }
 
-    /* Too narrow for the heading to leave it a place: the state takes a line of its own above the heading. */
     .save-dock {
       justify-content: flex-start;
-      height: auto;
-      margin-bottom: var(--space-2);
-    }
-
-    .settings-head.beside-save .head-text {
-      padding-right: 0;
+      padding-inline: var(--space-3);
     }
 
     .save-state {
