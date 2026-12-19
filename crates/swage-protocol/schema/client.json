@@ -6871,6 +6871,7 @@
           "description": "Activation or a direct call to a bundled script. A remembered\nanswer covers this exact definition and all files in its directory.",
           "properties": {
             "digest": {
+              "description": "The lowercase hex SHA-384 of the whole bundle, every file's path,\nmode and bytes, so that a changed file is asked about again.",
               "type": "string"
             },
             "directory": {

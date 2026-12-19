@@ -112,6 +112,7 @@ pub async fn run_gateway(
             &db_path,
             &DataRootAtStart {
                 root: &io_root,
+                named_root: &root,
                 config: &config,
                 managed_secret_key: &managed_secret_key,
             },
@@ -1173,7 +1174,10 @@ fn placement_unopened(
 /// the release that last ran on it. Carrying that release's store forward
 /// reads it here.
 struct DataRootAtStart<'a> {
+    /// The data root as this process reaches it.
     root: &'a std::path::Path,
+    /// The data root as the store's rows name it.
+    named_root: &'a std::path::Path,
     /// The installation's configuration as loaded at start.
     config: &'a swage_config::ResolvedConfig,
     managed_secret_key: &'a ManagedSecretKey,
@@ -1196,6 +1200,19 @@ impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
             }
             ManagedSecretKey::Missing => None,
         })
+    }
+
+    fn skill_bundle_digests(
+        &self,
+        directory: &str,
+    ) -> Result<Option<swage_storage::sqlite::SkillBundleDigests>, String> {
+        let Ok(relative) = std::path::Path::new(directory).strip_prefix(self.named_root) else {
+            return Ok(None);
+        };
+        Ok(crate::skill::bundle_digests_as_carried(
+            self.root,
+            &self.root.join(relative),
+        ))
     }
 }
 
@@ -2735,6 +2752,7 @@ mod tests {
             let config = swage_config::load_running_config_from(root).unwrap();
             let data_root = DataRootAtStart {
                 root,
+                named_root: root,
                 config: &config,
                 managed_secret_key: &ManagedSecretKey::Missing,
             };

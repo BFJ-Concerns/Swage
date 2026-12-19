@@ -78,6 +78,7 @@
 //! last release that shipped it in [`NOT_CARRIED`] under that fingerprint.
 
 mod from_0_0_2;
+mod from_0_0_7;
 
 use rusqlite::Connection;
 use swage_config::ResolvedConfig;
@@ -148,6 +149,21 @@ pub trait DataRoot {
     /// set, which the store reads first, and otherwise the data root's key
     /// file. `None` where neither holds one.
     fn managed_secret_key(&self) -> Result<Option<String>, String>;
+
+    /// The digests of the skill bundle in `directory`, a directory beneath
+    /// the data root, as the bundle stands now: `None` where no bundle can
+    /// be taken there.
+    fn skill_bundle_digests(&self, directory: &str) -> Result<Option<SkillBundleDigests>, String>;
+}
+
+/// A skill bundle's digest under the algorithm a release took it with and
+/// under the one this build takes it with, each in lowercase hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillBundleDigests {
+    /// SHA-256, as 0.0.7 and the releases before it took it.
+    pub release: String,
+    /// SHA-384, as this build takes it.
+    pub current: String,
 }
 
 /// The answer for a store opened on its own
@@ -166,6 +182,12 @@ impl DataRoot for NoDataRoot {
     fn managed_secret_key(&self) -> Result<Option<String>, String> {
         Err(
             "carrying it asks which key the data root's managed secrets were encrypted with, and the store was opened on its own, with no data root to read: start the gateway on its data root, which carries it"
+                .into(),
+        )
+    }
+    fn skill_bundle_digests(&self, _: &str) -> Result<Option<SkillBundleDigests>, String> {
+        Err(
+            "carrying it asks whether the skills its remembered answers were given for are unchanged in the data root, and the store was opened on its own, with no data root to read: start the gateway on its data root, which carries it"
                 .into(),
         )
     }
@@ -245,7 +267,7 @@ pub(super) const CARRIED: &[Release] = &[
     Release {
         version: "0.0.7",
         definitions: include_str!("release_steps/0.0.7.sql"),
-        step: &Step::BY_NAME,
+        step: &from_0_0_7::STEP,
     },
 ];
 

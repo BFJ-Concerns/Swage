@@ -538,6 +538,8 @@ CREATE INDEX idx_turns_parent_turn_id
 -- QuestionSubject it allows, as JSON. The sessions it applies to are one
 -- session (`session_id` set), the sessions of one topic (`topic_id` set), or
 -- every session (neither set); the row goes with its session or its topic.
+-- A skill's answer covers its bundle while the bundle's SHA-384, in 96 hex
+-- digits, is the subject's `digest`.
 CREATE TABLE remembered_answers (
     id           TEXT NOT NULL PRIMARY KEY,
     subject      TEXT NOT NULL,
@@ -545,7 +547,9 @@ CREATE TABLE remembered_answers (
     topic_id     TEXT REFERENCES topics(id) ON DELETE CASCADE,
     approval_id  TEXT REFERENCES approval_requests(id) ON DELETE SET NULL,
     created_at   TEXT NOT NULL,
-    CHECK (session_id IS NULL OR topic_id IS NULL)
+    CHECK (session_id IS NULL OR topic_id IS NULL),
+    CHECK (json_extract(subject, '$.kind') IS NOT 'skill'
+           OR length(json_extract(subject, '$.digest')) = 96)
 );
 
 CREATE UNIQUE INDEX idx_remembered_answers_identity

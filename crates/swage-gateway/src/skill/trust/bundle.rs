@@ -1,6 +1,10 @@
 //! Hash the entire bundle, including imported helpers and file modes.
 //! At execution, write precisely the bytes hashed into a private directory.
 //! Walking from open directories keeps a replaced link out of the copy.
+//!
+//! A remembered answer for a skill is kept against this digest and covers
+//! the bundle only while the digest is the same, so the digest protects the
+//! answer and is SHA-384.
 
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read};
@@ -8,9 +12,22 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 
+/// The lowercase hex SHA-384 of the bundle at `directory`, a directory
+/// beneath `root`; with `copy`, the bundle's bytes are also written there.
 pub(super) fn digest(root: &Path, directory: &Path, copy: Option<&Path>) -> io::Result<String> {
+    take::<Sha384>(root, directory, copy)
+}
+
+/// The bundle's digest under `D`. Carrying a store a release made takes the
+/// release's digest with its own algorithm to tell whether the bundle is
+/// still the one its remembered answers were given for.
+pub(crate) fn take<D: Digest>(
+    root: &Path,
+    directory: &Path,
+    copy: Option<&Path>,
+) -> io::Result<String> {
     let mut dir = File::open(root)?;
     for component in directory
         .strip_prefix(root)
@@ -26,7 +43,7 @@ pub(super) fn digest(root: &Path, directory: &Path, copy: Option<&Path>) -> io::
             .open(fd_path(&dir).join(part))?;
     }
     let mut bundle = Bundle {
-        hash: Sha256::new(),
+        hash: D::new(),
         // Larger trees retain ordinary tool review. A question cannot
         // cause an unbounded copy of the host's files.
         remaining: 64 * 1024 * 1024,
@@ -49,13 +66,13 @@ fn invalid() -> io::Error {
     io::Error::other("Cannot take a bounded snapshot of this skill")
 }
 
-struct Bundle {
-    hash: Sha256,
+struct Bundle<D> {
+    hash: D,
     remaining: u64,
     entries: usize,
 }
 
-impl Bundle {
+impl<D: Digest> Bundle<D> {
     fn visit(
         &mut self,
         dir: &File,

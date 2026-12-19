@@ -87,6 +87,8 @@ pub enum QuestionSubject {
     Skill {
         name: String,
         directory: String,
+        /// The lowercase hex SHA-384 of the whole bundle, every file's path,
+        /// mode and bytes, so that a changed file is asked about again.
         digest: String,
     },
     /// Reaching a directory outside the session's granted locations, for
