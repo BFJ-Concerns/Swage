@@ -1130,7 +1130,8 @@ describe("historical tool calls from committed messages", () => {
 
     // Folded, the run's line names what went wrong.
     const line = document.querySelector<HTMLButtonElement>(".message.assistant .tool-run > button")!;
-    expect(line.textContent).toContain("1 went wrong: write_file");
+    expect(line.textContent).toContain("1 did not run: write_file");
+    expect(line.getAttribute("aria-label")).toContain("Ran read_file once; 1 did not run: write_file");
     openToolRuns();
     const calls = document.querySelectorAll(".message.assistant .tool-run .tool-call");
     expect(calls).toHaveLength(2);
@@ -1653,7 +1654,8 @@ describe("live tool calls from streaming store", () => {
     });
 
     const line = document.querySelector<HTMLButtonElement>(".message.streaming .tool-run > button")!;
-    expect(line.textContent).toContain("1 went wrong: write_file");
+    expect(line.textContent).toContain("1 did not run: write_file");
+    expect(line.getAttribute("aria-label")).toContain("Ran read_file once; 1 did not run: write_file");
     openToolRuns();
     const calls = document.querySelectorAll(".message.streaming .tool-run .tool-call");
     expect(calls).toHaveLength(2);

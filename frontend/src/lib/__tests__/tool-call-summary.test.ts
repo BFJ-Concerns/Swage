@@ -25,6 +25,7 @@ describe("tool run summary", () => {
       ran: [{ tool: "read_file", count: 1 }],
       settled: 1,
       running: null,
+      didNotRun: [],
       problems: [],
       durationMs: 140,
     });
@@ -69,6 +70,7 @@ describe("tool run summary", () => {
       ran: [{ tool: "read_file", count: 1 }],
       settled: 1,
       running,
+      didNotRun: [],
       problems: [],
       durationMs: 0,
     });
@@ -103,6 +105,7 @@ describe("tool run summary", () => {
       ran: [],
       settled: 0,
       running: null,
+      didNotRun: [],
       problems: ["read_file"],
       durationMs: null,
     });
@@ -122,10 +125,23 @@ describe("tool run summary", () => {
     expect(toolRunWords(summary)).toBe("Ran search twice, read_file once, delegate once; 3 went wrong: search, delegate");
   });
 
+  it.each(["blocked", "rejected", "expired", "refused"])("excludes %s calls from the run count", status => {
+    const summary = summariseToolRun([makeCall(), makeCall({ status })], false);
+    expect(toolRunWords(summary)).toBe("Ran read_file once; 1 did not run: read_file");
+  });
+
+  it("accounts for rejection after execution separately from a refusal to start", () => {
+    const summary = summariseToolRun([
+      makeCall({ status: "rejected", execution: { outcome: "rejected", stage: "finished", completion: "confirmed" } }),
+      makeCall({ tool: "write", status: "error", execution: { outcome: "refused", stage: "not_started", completion: "not_run" } }),
+    ], false);
+    expect(toolRunWords(summary)).toBe("Ran read_file once; 1 did not run: write; 1 went wrong: read_file");
+  });
+
   it("has no summary words for an empty run", () => {
     const summary = summariseToolRun([], false);
 
-    expect(summary).toEqual({ ran: [], settled: 0, running: null, problems: [], durationMs: null });
+    expect(summary).toEqual({ ran: [], settled: 0, running: null, didNotRun: [], problems: [], durationMs: null });
     expect(toolRunWords(summary)).toBe("");
   });
 });

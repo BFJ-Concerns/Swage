@@ -13,7 +13,7 @@
   import Icon from "./Icon.svelte";
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
   import { displayedTool } from "../tool-call-outcome";
-  import { durationWords, summariseToolRun, timesWords, toolRunWords } from "../tool-call-summary";
+  import { didNotRunWords, durationWords, summariseToolRun, timesWords, toolRunWords } from "../tool-call-summary";
   import { callsOf, type RunEntry } from "../message-parts";
   import ReasoningPassage from "./ReasoningPassage.svelte";
 
@@ -48,7 +48,7 @@
   }
 
   const summary = $derived(summariseToolRun(calls, live));
-  const runState = $derived(summary.running ? "running" : summary.problems.length > 0 ? "failed" : "done");
+  const runState = $derived(summary.running ? "running" : (summary.problems.length || summary.didNotRun.length) ? "failed" : "done");
   // More tools than read well on one line are counted, and named when opened.
   const NAMED_TOOLS = 3;
   const named = $derived(summary.ran.slice(0, NAMED_TOOLS));
@@ -99,6 +99,12 @@
           {/each}
           {#if unnamed > 0}and {unnamed} more {unnamed === 1 ? "tool" : "tools"}{/if}
           {#if summary.settled === 1 && !summary.running && calls[0].summary && !calls[0].admitted_as}<span class="headline">{calls[0].summary}</span>{/if}
+        </span>
+      {/if}
+      {#if summary.didNotRun.length}
+        <span class="problems">
+          <Icon name="alert" size={0.8} />
+          {didNotRunWords(summary)}
         </span>
       {/if}
       {#if problemTools.length > 0}
