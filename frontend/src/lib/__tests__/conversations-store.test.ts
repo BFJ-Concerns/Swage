@@ -278,11 +278,23 @@ describe("createConversation", () => {
 
   it("keeps the created session and offers recovery if its first read fails", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({ ...makeDetail("new"), permission_preset: "workspace" });
+    vi.mocked(api.createConversation).mockResolvedValueOnce({
+      ...makeSummary("new"), agent_display_name: "Swage default", permission_preset: "workspace",
+    });
     vi.mocked(api.getConversation).mockRejectedValueOnce(new Error("offline"));
     await store.createConversation("default");
     expect(store.activeConversation?.id).toBe("new");
     expect(store.historyRecoveryIncomplete).toBe(true);
+    expect(store.activeConversation?.root_thread_id).toBeUndefined();
+    const sendMessage = vi.fn();
+    const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage } });
+    streaming.startTurn("First question");
+    streaming.handleServerEvent({
+      type: "turn_started", turn_id: "first", thread_id: "thread-1", client_id: sendMessage.mock.lastCall![5],
+    }, "new");
+    streaming.handleServerEvent({ type: "token", content: "First answer" }, "new");
+    streaming.handleServerEvent({ type: "turn_complete", turn_id: "first" }, "new");
+    expect(store.activeConversation?.messages.at(-1)).toMatchObject({ content: "First answer", thread_id: "thread-1" });
     await store.selectThread!(null);
     expect(store.historyRecoveryIncomplete).toBe(false);
     expect(store.activeConversation?.root_thread_id).toBe("thread-1");

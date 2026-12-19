@@ -236,6 +236,7 @@ export interface StreamingStoreOptions {
     } | null;
     /** The thread the composer sends on; null or absent is the root thread. */
     readonly activeThreadId?: string | null;
+    identifyRoot?(id: string, threadId: string): void;
     appendOptimisticUserMessage: ConversationStore["appendOptimisticUserMessage"];
     appendAssistantMessage: ConversationStore["appendAssistantMessage"];
     /**
@@ -1078,6 +1079,12 @@ export function createStreamingStore(
             clearLiveOutput(stream);
             stream.turnStartedAtStore.set(new Date().toISOString());
             if (!stream.pendingRequest) stream.activeTurnGeneration += 1;
+          }
+          // If the first detail read failed, the acknowledgement of our
+          // own send on Main also identifies the root. An unrelated turn
+          // or replay cannot establish which thread is Main.
+          if (ownerId && stream.pendingRequest && stream.threadId === null) {
+            options?.conversationStore?.identifyRoot?.(ownerId, event.thread_id);
           }
           stream.runningTurnId = event.turn_id;
           stream.threadId = event.thread_id;

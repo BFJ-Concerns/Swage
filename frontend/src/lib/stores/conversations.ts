@@ -175,6 +175,7 @@ export function createConversationStore(
 ): ConversationStore & {
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
+  identifyRoot(id: string, threadId: string): void;
 } {
   const drainedQueueIds = new Map<string, Set<string>>();
 
@@ -668,7 +669,7 @@ export function createConversationStore(
       const resp = await api.createConversation(topicId ?? null, selectedModelId, agentId, effort);
       if (shouldInstall && !shouldInstall()) return;
 
-      // Creation returns the session ID only. Resolve Main before joining
+      // Creation omits the root thread ID. Resolve Main before joining
       // the socket, where even a turn from another tab names its thread.
       // Failure to read the transcript does not undo creation. Keep the
       // session selected and offer the usual history retry in that case.
@@ -895,6 +896,14 @@ export function createConversationStore(
 
     refreshConversationRecord,
     branchIdFor,
+
+    identifyRoot(id, threadId) {
+      const active = get(activeConversationStore);
+      if (active?.id !== id || active.root_thread_id !== undefined) return;
+      const detail = { ...active, root_thread_id: threadId };
+      rememberRoot(detail);
+      activeConversationStore.set(detail);
+    },
 
     async refreshActiveConversation(shouldInstall = () => true) {
       const id = get(activeConversationStore)?.id;

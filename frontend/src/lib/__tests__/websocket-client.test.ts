@@ -22,6 +22,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+import { makeConversationDetail } from "./fixtures/conversations";
 import { createConnectionStore } from "../stores/connection";
 import { createConversationStore } from "../stores/conversations";
 import { createStreamingStore } from "../stores/streaming";
@@ -861,6 +862,9 @@ describe("queued input transport", () => {
       agent_display_name: "Swage default", topic_id: "topic-1",
       created_at: "2026-10-04T10:00:00Z", last_activity: "2026-10-04T10:00:00Z",
     });
+    vi.spyOn(conversationsApi, "getConversation").mockResolvedValue(
+      makeConversationDetail({ id: "conv-1", root_thread_id: "thread-1" }),
+    );
     vi.spyOn(conversationsApi, "listConversations").mockResolvedValue([]);
     const conversations = createConversationStore();
     await conversations.createConversation("topic-1");
@@ -871,7 +875,7 @@ describe("queued input transport", () => {
     latestWs().simulateAttached();
     const queued = {
       id: "queued-1", origin: "user", content: "follow up", attachments: [],
-      thread_id: "root-1",
+      thread_id: "thread-1",
       queued_at: "2026-10-04T10:00:01Z",
     };
     latestWs().simulateMessage({ type: "message_queued", session_id: "conv-1", queued });
