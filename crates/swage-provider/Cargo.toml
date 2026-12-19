@@ -25,6 +25,9 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
 mime_guess = { workspace = true }
 reqwest = { workspace = true }
 tracing = { workspace = true }

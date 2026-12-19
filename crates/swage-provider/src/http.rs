@@ -46,10 +46,12 @@ pub(crate) fn build_provider_client(
 /// decides; the client's redirect policy is set here and nowhere else. Its
 /// connections and the redirects its endpoints answer with are watched
 /// ([`ConnectionWatch`]), so a call is taken for sent exactly when it
-/// reached an endpoint. A client under a wrapper follows no redirect: the
-/// wrapper is asked about the address a request goes to, and a redirect
-/// would carry the request on to one it was never asked about. The redirect
-/// comes back as the reply instead, which the wrapper reads like any other.
+/// reached an endpoint. A client under a wrapper builds its requests and
+/// sends none of them: each leaves on a connection the transport opened for
+/// it and told the wrapper of (`call_wrapper::connection`), which follows
+/// no redirect, since a redirect would carry the request on to a peer the
+/// wrapper was never asked about. The redirect comes back as the reply
+/// instead, which the wrapper reads like any other.
 pub fn under_wrapper(
     wrapper: Option<&Arc<dyn CallWrapper>>,
     builder: reqwest::ClientBuilder,

@@ -160,6 +160,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream", "rustls"] }
 bytes = "1"
 http = "1"
+# A wrapped provider call leaves on a connection the provider crate opens and
+# holds itself, on the HTTP client reqwest is built on.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 tower-layer = "0.3"
 tower-service = "0.3"
 

@@ -23,6 +23,13 @@
 //! nothing else, and carries the stop of an invocation the gateway owns, so
 //! a caller going away or a shutdown ends a running handler.
 //!
+//! # The connection
+//!
+//! The transport opens the connection a request will leave on before the
+//! wrappers are asked (`swage_provider::call_wrapper::connection`), and
+//! every handler is handed who its peer is in the request's `connection`.
+//! A request the wrappers let go leaves on that connection and no other.
+//!
 //! # Whatever goes wrong, the call is stopped
 //!
 //! A placement that cannot be met — the plugin is not installed, serves
@@ -630,6 +637,8 @@ impl CallWrapper for InstallCallWrapper {
             body: call_bytes(&call.body),
             session_id: scope.session_id,
             turn_id: scope.turn_id,
+            connection: call.connection.peer().clone(),
+            evidence: std::collections::BTreeMap::new(),
         };
         let mut admitted = Admitted::default();
         // The call's state from here: dropped at any point — a stop, a

@@ -1687,8 +1687,8 @@ mod tests {
     #[tokio::test]
     async fn a_provider_wrapper_decides_a_request_and_reads_its_reply() {
         use swage_protocol::plugin::provider_call::{
-            CallBytes, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart,
-            RequestDecision,
+            CallBytes, PeerConnection, ProviderCallReply, ProviderCallRequest, ReplyDecision,
+            ReplyPart, RequestDecision,
         };
 
         let manifest = PluginManifest::parse(
@@ -1739,6 +1739,11 @@ mod tests {
             body: CallBytes::Text("{}".to_owned()),
             session_id: None,
             turn_id: None,
+            connection: PeerConnection {
+                address: "203.0.113.7:80".to_owned(),
+                tls: None,
+            },
+            evidence: std::collections::BTreeMap::new(),
         };
 
         let (stopped, _) = runtime
@@ -1800,7 +1805,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_is_read_only_by_the_program_that_decided_its_request() {
         use swage_protocol::plugin::provider_call::{
-            CallBytes, ProviderCallReply, ProviderCallRequest, ReplyPart,
+            CallBytes, PeerConnection, ProviderCallReply, ProviderCallRequest, ReplyPart,
         };
 
         let manifest = PluginManifest::parse(
@@ -1846,6 +1851,11 @@ mod tests {
             body: CallBytes::Text(body.to_owned()),
             session_id: None,
             turn_id: None,
+            connection: PeerConnection {
+                address: "203.0.113.7:443".to_owned(),
+                tls: None,
+            },
+            evidence: std::collections::BTreeMap::new(),
         };
         let first = request("{}");
         let (_, program) = runtime

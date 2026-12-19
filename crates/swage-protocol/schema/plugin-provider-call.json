@@ -29,6 +29,30 @@
         }
       ]
     },
+    "PeerConnection": {
+      "description": "The connection a request is about to leave on.",
+      "properties": {
+        "address": {
+          "description": "The IP address and port the connection was made to, as\n`203.0.113.7:443` or `[2001:db8::7]:443`.",
+          "type": "string"
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsSession"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The TLS session the connection runs in. Absent where the endpoint's\naddress is plain `http`: nothing then vouches for who the peer is,\nand `address` is all there is to go by."
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
     "ProviderCallReply": {
       "description": "One part of the reply to the call `call_id` names: what the wrapper's\n`reply` handler receives, before the gateway reads the part.\n\nThe parts of several calls may arrive interleaved. What a wrapper keeps\nbetween parts is its script's own, under `call_id`; an isolate that\nstarted afresh part-way through a reply holds none of it.",
       "properties": {
@@ -57,6 +81,17 @@
           "description": "Names this call. Every part of the call's reply carries the same\nvalue, so a wrapper that keeps something between the request and its\nreply keeps it under this.",
           "format": "uuid",
           "type": "string"
+        },
+        "connection": {
+          "$ref": "#/$defs/PeerConnection",
+          "description": "The connection the gateway has open to the endpoint. The request\nleaves on it if every wrapper lets it go, and on no other."
+        },
+        "evidence": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ProviderEvidence"
+          },
+          "description": "What the endpoint published of itself, under the name the package's\nmanifest gives each source it declares for this wrapper. Every\ndeclared source is here: a call whose evidence could not be read is\nstopped before the handler is asked.",
+          "type": "object"
         },
         "headers": {
           "additionalProperties": {
@@ -100,7 +135,49 @@
         "method",
         "url",
         "headers",
-        "body"
+        "body",
+        "connection"
+      ],
+      "type": "object"
+    },
+    "ProviderEvidence": {
+      "description": "What an endpoint answered when the gateway read one declared path from\nit: a `GET` carrying no credential and no part of any request, sent over\na connection to the endpoint whose peer is the one `connection` names.\n\nThe gateway keeps an answer for as long as the declaration allows and\nhands the kept copy to later calls that reach the same peer — the same\npublic key over TLS, the same address without it — so most calls wait\nfor no read. A source declared with no keeping is read afresh, on the\nconnection the request is about to leave on, for every call.",
+      "properties": {
+        "age_seconds": {
+          "description": "How long ago the gateway read the answer, in whole seconds. Zero\nwhere it was read for this call.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "body": {
+          "$ref": "#/$defs/CallBytes",
+          "description": "The answer's body."
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The answer's headers, by lower-case name, a repeated header's values\njoined with `, `. A value that is not text is left out.",
+          "type": "object"
+        },
+        "path": {
+          "description": "The path read, with its query, as the manifest declares it.",
+          "type": "string"
+        },
+        "status": {
+          "description": "The status the endpoint answered with. An endpoint that publishes\nnothing at the path says so here; the answer is handed on whatever\nits status.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "status",
+        "headers",
+        "body",
+        "age_seconds"
       ],
       "type": "object"
     },
@@ -302,6 +379,57 @@
           "type": "object"
         }
       ]
+    },
+    "TlsSession": {
+      "description": "The TLS session of a connection, as it stood once the handshake ended\nand the peer's certificate had been verified against the machine's\ncertificate store for the endpoint's host name.",
+      "properties": {
+        "certificates": {
+          "description": "The certificates the peer presented, its own first, each as the\nbase64 (standard alphabet, padded) of its DER encoding.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cipher_suite": {
+          "description": "The cipher suite, by its name in IANA's TLS Cipher Suites registry,\nsuch as `TLS_AES_256_GCM_SHA384`.",
+          "type": "string"
+        },
+        "exporter": {
+          "description": "Keying material exported from the session, known to both ends of\nthis connection and to no other: the 32 bytes RFC 9266 defines as\nthe `tls-exporter` channel binding (label\n`EXPORTER-Channel-Binding`, empty context), in lower-case\nhexadecimal. Absent on TLS 1.2, where the binding is not sound\nwithout an extension the gateway cannot confirm was negotiated.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group": {
+          "description": "The key exchange group, by its name in IANA's TLS Supported Groups\nregistry, such as `X25519MLKEM768` or `secp384r1`.",
+          "type": "string"
+        },
+        "public_key_sha384": {
+          "description": "The SHA-384 digest of the SubjectPublicKeyInfo of the peer's own\ncertificate, DER encoded, in lower-case hexadecimal: the peer's\npublic key, whichever certificate carries it.",
+          "type": "string"
+        },
+        "version": {
+          "$ref": "#/$defs/TlsVersion",
+          "description": "The protocol version."
+        }
+      },
+      "required": [
+        "version",
+        "group",
+        "cipher_suite",
+        "certificates",
+        "public_key_sha384"
+      ],
+      "type": "object"
+    },
+    "TlsVersion": {
+      "description": "A TLS protocol version.",
+      "enum": [
+        "1.2",
+        "1.3"
+      ],
+      "type": "string"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

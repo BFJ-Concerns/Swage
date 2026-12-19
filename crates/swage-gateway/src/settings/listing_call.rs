@@ -101,6 +101,10 @@ impl ListingCall {
                 self.endpoint
             )),
             SendError::Transport(error) => self.failed(error),
+            SendError::Connection(error) => ApiError::validation(format!(
+                "model discovery at {} failed: {error}",
+                self.endpoint
+            )),
         })
     }
 

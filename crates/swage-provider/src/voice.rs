@@ -216,6 +216,10 @@ impl OpenAiVoiceProvider {
                 provider: self.provider.clone(),
                 message: error.to_string(),
             },
+            crate::call_wrapper::SendError::Connection(error) => ProviderError::Network {
+                provider: self.provider.clone(),
+                message: error.to_string(),
+            },
             stopped => stopped.into(),
         })
     }
