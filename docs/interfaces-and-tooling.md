@@ -1647,10 +1647,18 @@ and the [source build prerequisites](../README.md#quick-start). The default
 Rust runner requires [cargo-nextest](https://nexte.st/docs/installation/).
 With Cargo alone, run `SWAGE_TEST_RUNNER=cargo just test`. The Electron
 smoke checks need Electron's Linux libraries and a graphical session.
-They can skip without a display server. To require browser journeys,
-use a Chromium binary available to the tests and set
-`SWAGE_BROWSER_TESTS=required`, as CI does. Local runs can skip those
-journeys if Chromium is unavailable.
+They can skip without a display server. Set `SWAGE_BROWSER_TESTS=required`
+to require Chromium for the Rust browser tool tests, as CI does.
+
+`just test` and `just verify` run the browser journeys against a local
+gateway with disposable data. Run `just test-e2e` for those journeys alone.
+They require the Chromium headless shell matching the frontend’s Playwright
+version. To install it after checkout or a Playwright upgrade, run
+
+```sh
+just setup
+frontend/node_modules/.bin/playwright install --only-shell chromium
+```
 
 `SWAGE_TEST_SCRATCH_DIR` selects the parent directory for browser and
 desktop test state and for gateway integration tests using the shared

@@ -524,6 +524,17 @@ fn run_test_suite() -> Result<()> {
         npm_command(FRONTEND_DIR, ["test"]),
     );
 
+    // The recipe builds the gateway and frontend together. Pass Cargo's
+    // resolved target directory to the Node launcher even for config overrides.
+    match cargo_target_directory() {
+        Ok(target) => {
+            let mut journeys = command("just", ["test-e2e"]);
+            journeys.env("CARGO_TARGET_DIR", target);
+            record_stage_result(&mut failures, "Running browser journeys", journeys);
+        }
+        Err(error) => failures.push(format!("Preparing browser journeys failed: {error}")),
+    }
+
     // Desktop smoke runs last, but must still run if earlier test stages fail:
     // otherwise a broken desktop shell can hide behind unrelated failures.
     match build_frontend_release_if_needed(false).and_then(|_| install_desktop_deps_if_needed()) {
