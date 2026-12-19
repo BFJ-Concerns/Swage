@@ -132,7 +132,7 @@ test("discovers slash commands and shows loaded skills live and after reload", a
   await expect(page.getByText(/Second half after reconnect/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
   await expect(loaded).toHaveAttribute("aria-expanded", "true");
-  const sent = (await providerRequests()).find(({ prompt }) => prompt === question);
+  const sent = (await providerRequests()).find(({ prompt }) => prompt === `/research ${question}`);
   expect(JSON.stringify(sent?.system)).toContain("Active skill: research.");
   await page.reload();
   await loaded.click();
