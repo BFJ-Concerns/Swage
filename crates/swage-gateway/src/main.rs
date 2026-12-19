@@ -111,7 +111,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(error) = swage_gateway::outbound_tls::install() {
+    if let Err(error) = swage_outbound_tls::install() {
         eprintln!("swage: {error}");
         std::process::exit(1);
     }

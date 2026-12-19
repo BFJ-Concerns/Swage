@@ -1710,20 +1710,58 @@ forwarded request. Enforce downstream access at that proxy.
 
 ## Outbound TLS
 
-`outbound_tls::install()` (`crates/swage-gateway/src/outbound_tls.rs`) runs
-first in `main` and makes one rustls crypto provider, built on aws-lc-rs,
-the process default. Where a provider is already installed, it accepts
-that provider if its key-exchange groups have the same names in the same
-order, comparing nothing else (cipher suites, signature algorithms and
-group implementations are not checked), and otherwise returns
-`OtherProviderInstalled`. Every client in the `swage` binary builds
-from that default: reqwest 0.13 on its `rustls` feature, with
-rustls-platform-verifier for roots, and tokio-tungstenite on
-`rustls-tls-native-roots` in `swage-client` and `swage-device`. That covers
-provider calls, model listings, fetches, channels, deliveries, the command
-line's link to a gateway and a device's. OpenSSL is not in the build.
+The `swage-outbound-tls` crate (`crates/swage-outbound-tls`) holds the TLS
+of the connections Swage opens. A client that dials out is built through
+it, by one of three functions, each given the `PeerTrust` its peer is
+verified by:
 
-`outbound_tls::provider()` keeps everything aws-lc-rs offers and reorders it:
+| Client | Built with |
+|---|---|
+| A reqwest client | `http_client_builder(&trust)`, which returns a `reqwest::ClientBuilder` for the caller's timeouts, headers, redirects and proxy; it offers HTTP/2 and HTTP/1.1 |
+| A tokio-tungstenite socket | `websocket_connector(&trust)`, handed to `connect_async_tls_with_config` |
+| A connection the caller secures itself | `client_config(&trust)`, a `rustls::ClientConfig` with no application protocol set |
+
+`reqwest::Client::new`, `reqwest::Client::builder` and
+`tokio_tungstenite::connect_async` configure their own TLS and are not for
+a connection that leaves the machine. `swage-client`'s `GatewayClient` and
+`GatewayWebSocket` show the pattern.
+
+`PeerTrust` is where a client says whose certificate it accepts; reqwest
+ignores `add_root_certificate` and `tls_certs_only` on a builder that
+carries a configuration.
+
+| `PeerTrust` | Accepts |
+|---|---|
+| `machine_store()` | A peer the machine's certificate store vouches for, checked by rustls-platform-verifier |
+| `machine_store_and(roots)` | The same, and a peer one of `roots` signed; how a test trusts its own peer |
+| `no_certificate()` | No peer. For a client that speaks only plain HTTP or WebSocket, so that it is made on a machine with no certificate store |
+| `for_address(address)` | `machine_store()` for an `https` or `wss` address and `no_certificate()` for any other; for a client that follows no redirect to another scheme |
+
+A function returns `PeerVerificationUnavailable` where the machine's store
+cannot be read.
+
+Every configuration the crate makes is built on `provider()`
+(`src/provider.rs`), a rustls crypto provider on aws-lc-rs, and keeps its
+own session store (`src/session_store.rs`). The store resumes sessions and
+never names the key exchange group a peer chose before, so every connection
+opens with the provider's first key share.
+
+`install()` runs first in `main` and also makes `provider()` the process
+default, which a client built any other way takes: reqwest 0.13 on its
+`rustls` feature reads the default each time a client is built, and
+tokio-tungstenite builds its own configuration from it. Where a provider is
+already installed, `install()` accepts that provider if its key-exchange
+groups have the same names in the same order, comparing nothing else
+(cipher suites, signature algorithms and group implementations are not
+checked), and otherwise returns `OtherProviderInstalled`.
+
+Between the two, every client in the `swage` binary takes the provider:
+provider calls, model listings, fetches, channels, deliveries, the command
+line's link to a gateway and a device's. OpenSSL is not in the build, so a
+peer that offers only finite-field DHE or RSA key exchange, only CBC suites,
+or only TLS 1.0 or 1.1 is refused.
+
+`provider()` keeps everything aws-lc-rs offers and reorders it:
 
 | What | Order |
 |---|---|
@@ -1732,8 +1770,14 @@ line's link to a gateway and a device's. OpenSSL is not in the build.
 | Signature verification | rustls-webpki's ML-DSA-44, -65 and -87 added; schemes asked for in the order ML-DSA, ECDSA P-384 and P-521, then the rest |
 | Cipher suites | SHA-384 suites before SHA-256 ones; ciphers as aws-lc-rs ships them |
 
-P-521 is a group of the module's own (`SECP521R1`), built on aws-lc-rs's
+P-521 is a group of the crate's own (`SECP521R1`), built on aws-lc-rs's
 agreement API.
+
+The crate's `test-fixtures` feature exports `test_peer`: a TLS peer on
+loopback that offers the groups, suites and certificates a test names,
+answers one HTTP request and records what the connection used, with the
+roots that signed its certificates (`test_peer::trusting`). A crate's tests
+of a client it builds here take it as a dev-dependency.
 
 Outside the provider:
 

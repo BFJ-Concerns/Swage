@@ -3456,7 +3456,6 @@ name = "swage-gateway"
 version = "0.0.7"
 dependencies = [
  "async-trait",
- "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "bytes",
@@ -3479,8 +3478,6 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rust-embed",
- "rustls",
- "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",
@@ -3493,6 +3490,7 @@ dependencies = [
  "swage-device",
  "swage-gateway",
  "swage-hook",
+ "swage-outbound-tls",
  "swage-plugin",
  "swage-protocol",
  "swage-provider",
@@ -3505,7 +3503,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "toml",
@@ -3541,6 +3538,21 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "swage-outbound-tls"
+version = "0.0.7"
+dependencies = [
+ "aws-lc-rs",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "rustls-webpki",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]
