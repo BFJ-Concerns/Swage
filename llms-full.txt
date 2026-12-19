@@ -2080,14 +2080,19 @@ provider's model listing declares about one model: `name`,
 `effort` (`EffortCapability`), `default_effort`, `effort_parameters`
 (`EffortParameters`), `reasoning_replay`, `reasons` (whether the model
 reasons at all; `Some(false)` answers `accepts_supplied_reasoning` with no,
-source listing) and `answers_chat` (`Some(false)` for an embedding,
-speech-recognition or other non-chat entry), each optional.
+source listing), `answers_chat` (`Some(false)` for an embedding,
+speech-recognition or other non-chat entry) and
+`effort_change_costs_cache` (stands between the row's own setting and the
+protocol's default in `ModelEndpointConfig::effort_change_costs_cache`),
+each optional.
 `DiscoveredModel` is `{ id, ..ListedCapabilities }` (flattened), the shape
 Settings discovery and a plugin adapter's `models()` both return.
 
 - Readers: `settings/model_listing.rs`. `READERS` maps one OpenAI-shaped
-  listing entry to `ListedCapabilities` per format — llama-swap's
-  `meta.llamaswap`, OpenRouter's `architecture`/`top_provider`/
+  listing entry to `ListedCapabilities` per format — `read_swage_block`
+  (the entry's `swage` object deserialised field by field as
+  `ListedCapabilities`, a field that fails left unset), OpenRouter's
+  `architecture`/`top_provider`/
   `supported_parameters`/`reasoning`, `read_reasoning_without_levels`
   (Chutes `supported_features`, OpenRouter `supported_parameters` naming
   `reasoning`, Phala `reasoning.default_enabled`: `reasons` and
@@ -2246,14 +2251,14 @@ Settings discovery and a plugin adapter's `models()` both return.
   `openai.rs` `chat_effort_fields` writes them (default level field
   `reasoning_effort`; `off` without a switch field is sent as the level
   `EffortParameters::off_level()`: `off_level` where set, else `none`).
-  Only llama-swap's `meta.llamaswap` reader (`read_llama_swap_meta`,
-  `settings/model_listing.rs`) sets `off_level`: to the listing's trimmed
-  spelling of the level in `reasoning_levels` that matches `off` or `none`
-  case-insensitively (the last such, where several do), where the block
-  gives `reasoning_key` and no `reasoning_toggle` and `reasoning` is not
-  `false`. `reasoning: false` sets `effort` to `Some(EffortCapability::None)`
-  and no `effort_parameters`, whatever `reasoning_key`, `reasoning_toggle`
-  or `reasoning_levels` say. `read_openrouter` sets no `effort_parameters`.
+  Of the listing readers only `read_swage_block` sets `effort_parameters`
+  (and so `off_level`) or `reasoning_replay`; `meta.llamaswap`, which holds
+  a llama-swap configuration's free-form `metadata`, is read by none. A
+  plugin supplies those through a provider wrapper that rewrites the
+  listing body into `swage` blocks (Settings discovery's `ListingCall`
+  passes the wrapper; test
+  `a_plugins_wrapper_says_what_a_listed_model_can_do` in
+  `settings/listing_refresh.rs`).
 - Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
 
 ### Storage

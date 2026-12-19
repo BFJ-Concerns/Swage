@@ -728,7 +728,9 @@ into one set of answers about the model:
   plugin's step supplies;
 - whether it answers chat: one that does not, such as an embedding or
   speech-recognition model, is not offered on its listing's word alone,
-  though a row the owner adds for it stands.
+  though a row the owner adds for it stands;
+- whether a request at another effort than the one before loses the
+  provider's prompt cache.
 
 A listing that says nothing of one of these leaves it unset. Swage
 understands these listing formats, and reads every entry in each, the more
@@ -736,7 +738,7 @@ specific first; a value one format gives is not replaced by another:
 
 | Format | Where it is found | What it gives |
 |---|---|---|
-| llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one that names something and not `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason, which then has no effort control and no effort request fields, whatever the other `reasoning_` fields say); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
+| Swage's own words | `swage` on each entry | Any of the answers above, in the fields and shapes a [plugin adapter](#model-provider-adapters)'s `models` answers with (the `plugin-provider` schema's `DiscoveredModel`, without its `id`): `name`, `context_window`, `output_limit`, `reads_images`, `supports_tools`, `effort`, `default_effort`, `effort_parameters`, `reasoning_replay`, `reasons`, `answers_chat` and `effort_change_costs_cache`. It is the one format that can say where a request puts the effort level and switch, how far earlier reasoning is sent back, and whether a change of effort costs the cache. Each field is read on its own: one not in its shape is left unset and the rest still count |
 | OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model whose `architecture.output_modalities` (or what follows the `->` of `architecture.modality`) or `input_modalities` names something and not `text` answers no chat |
 | A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch that starts on or off as `default_enabled` says, where it says; a model whose levels or thinking budget Swage documents for its id (an OpenAI reasoning model, say) keeps that control in place of the switch, unless its own row sets an effort control or a request field for the switch is named, and its turns ask for no level unless one is chosen, since the listing named none; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
 | Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
@@ -752,6 +754,22 @@ Swage could not honour as written, such as a request field that would
 overwrite one the request already carries, is left unset. Media cost tables
 are not read. A [plugin adapter](#model-provider-adapters) declares the same
 answers for the models its endpoint lists.
+
+llama-swap gives each model's capabilities in OpenRouter's shapes, from the
+`capabilities` it is configured with or finds out from the server it runs,
+and Swage reads them there. What a llama-swap configuration puts in a
+model's `metadata` reaches the listing under `meta.llamaswap` in whatever
+keys its author chose, and Swage does not read it: a plugin that knows those
+keys can say what they mean, as below.
+
+A plugin says what an endpoint's listed models can do, beyond what these
+formats say, with a [provider wrapper](#around-every-provider-call) placed
+around the install's provider calls: a model listing read for Settings
+passes through it, so its `reply` handler can hold the listing's body until
+`end` and hand on the listing with a `swage` object written on each entry,
+from whatever the endpoint gives. A listing read is a `GET`, where a turn's
+round is a `POST`, which is how the `request` handler tells which calls to
+follow.
 
 Each value a model is served with comes from, in order:
 
@@ -933,11 +951,9 @@ template often do, names its own request fields:
 - a field that switches its reasoning on or off, sent `true` with any level
   and `false` for `off`, which then sends no level;
 - with no switch field, the word its level field takes for `off`
-  (`off_level`), where that is not `none`. A llama-swap listing that names
-  `off` or `none`, in any case, among a model's `reasoning_levels`, and
-  gives a `reasoning_key` but no `reasoning_toggle`, sets it as the listing
-  spells it, `None` or `OFF` included. No other listing
-  sets it, so the word stays `none` unless you set it by hand.
+  (`off_level`), where that is not `none`. A listing sets it only in
+  Swage's own words, under `swage`, so the word stays `none` unless you or
+  such a listing set it.
 
 Each field sits at the top level of the request body or inside its
 `chat_template_kwargs` object. A model whose reasoning can only be switched
@@ -2409,7 +2425,7 @@ request, reply })`:
 
 | Function | Receives | Returns |
 |---|---|---|
-| `models` | The listing route's JSON document | The models Settings offers: each an `id`, and optionally what the listing declares about it — `name`, `context_window`, `output_limit`, `reads_images`, `supports_tools`, `effort`, `default_effort`, `effort_parameters` and `reasoning_replay` (see [What a model listing declares](#what-a-model-listing-declares)) |
+| `models` | The listing route's JSON document | The models Settings offers: each an `id`, and optionally what the listing declares about it — `name`, `context_window`, `output_limit`, `reads_images`, `supports_tools`, `effort`, `default_effort`, `effort_parameters`, `reasoning_replay`, `reasons`, `answers_chat` and `effort_change_costs_cache` (see [What a model listing declares](#what-a-model-listing-declares)) |
 | `request` | The round's request: `model`, `messages`, `tool_definitions`, `max_tokens`, `temperature`, `stop_sequences`, `effort`, `metadata` | The body to post to the completion route |
 | `reply` | The endpoint's JSON answer | `output`, `finish_reason`, optionally `provider_stop_reason` and `usage` |
 
