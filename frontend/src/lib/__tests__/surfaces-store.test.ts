@@ -539,13 +539,14 @@ describe("surfaces store", () => {
     expect(requestBody(fetchMock.mock.calls[2]).library_entry_id).toBeUndefined();
   });
 
-  it("adds a surface to a session it has not listed yet and shows it", async () => {
+  it.each([true, false])("shows a created surface even if the list refresh fails (refresh succeeds: %s)", async (refreshes) => {
     // The library page reached straight from a conversation: the store has
     // no session yet, and the entry is added to the one in view.
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(jsonResponse(surfaceBody("## Yesterday")))
-      .mockResolvedValueOnce(jsonResponse(listBody));
+      .mockResolvedValueOnce(jsonResponse(surfaceBody("## Yesterday")));
+    if (refreshes) fetchMock.mockResolvedValueOnce(jsonResponse(listBody));
+    else fetchMock.mockRejectedValueOnce(new Error("List unavailable"));
     vi.stubGlobal("fetch", fetchMock);
 
     const store = createSurfacesStore({ channelFactory: fakeChannel });
