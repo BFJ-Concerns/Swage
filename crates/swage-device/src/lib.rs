@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use swage_outbound_tls::PeerTrust;
 use swage_tool::context::{ToolContext, context_within_workspaces};
 use swage_tool::dispatch::ToolDispatcher;
 
@@ -83,7 +84,14 @@ impl DeviceConnection {
         request: &RegisterDeviceRequest,
     ) -> Result<DeviceResponse, DeviceError> {
         let url = format!("{}/api/devices/register", gateway_url.trim_end_matches('/'));
-        let response = reqwest::Client::new()
+        // With redirects off, a plain-HTTP gateway's client reaches no HTTPS
+        // address, so it needs no certificate store.
+        let client = swage_outbound_tls::http_client_builder(&PeerTrust::for_address(&url))
+            .map_err(|error| DeviceError::Registration(error.to_string()))?
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| DeviceError::Registration(error.to_string()))?;
+        let response = client
             .post(&url)
             .json(request)
             .send()
@@ -131,12 +139,22 @@ impl DeviceConnection {
         shutdown: &CancellationToken,
     ) -> Result<ConnectionEnd, DeviceError> {
         let url = connect_url(&self.gateway_url);
-        let (socket, _) = tokio_tungstenite::connect_async(&url)
-            .await
-            .map_err(|error| DeviceError::Connect {
-                url: url.clone(),
-                message: error.to_string(),
-            })?;
+        let failed = |message: String| DeviceError::Connect {
+            url: url.clone(),
+            message,
+        };
+        let connector = swage_outbound_tls::websocket_connector(&PeerTrust::for_address(&url))
+            .map_err(|error| failed(error.to_string()))?;
+        // No WebSocket settings of the caller's and Nagle's algorithm left
+        // on, as `connect_async` opens one.
+        let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+            url.as_str(),
+            None,
+            false,
+            Some(connector),
+        )
+        .await
+        .map_err(|error| failed(error.to_string()))?;
         let (mut sink, mut stream) = socket.split();
 
         send_frame(
