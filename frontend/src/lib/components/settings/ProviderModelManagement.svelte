@@ -27,6 +27,7 @@
     /** The protocol's answers for a row that sets neither; null until the gateway has answered. */
     acceptsSuppliedReasoning: ProtocolDefault | null;
     dropsEarlierReasoning: ProtocolDefault | null;
+    effortChangeCostsCache: ProtocolDefault | null;
     /** Whether the provider's adapter can carry images at all; a row is offered the choice only where it can. */
     carriesImages: boolean;
     readsImages: ProtocolDefault | null;
@@ -47,7 +48,7 @@
     onrefresh: (id: string) => void;
   }
 
-  let { providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name or catalogue key. */
   const needle = $derived((selected ? query : "").trim().toLowerCase());
@@ -120,12 +121,14 @@
   const earlierReasoningLabel = settingsLabels["models.*.capabilities.drops_earlier_reasoning"];
   const readsImagesLabel = settingsLabels["models.*.capabilities.reads_images"];
   const supportsToolsLabel = settingsLabels["models.*.capabilities.supports_tools"];
-  type ModelAnswer = "accepts_supplied_reasoning" | "drops_earlier_reasoning" | "reads_images" | "supports_tools";
+  const effortCacheLabel = settingsLabels["models.*.capabilities.effort_change_costs_cache"];
+  type ModelAnswer = "accepts_supplied_reasoning" | "drops_earlier_reasoning" | "reads_images" | "supports_tools" | "effort_change_costs_cache";
   const answerWords: Record<ModelAnswer, { yes: string; no: string }> = {
     accepts_supplied_reasoning: { yes: "Accepted", no: "Not accepted" },
     drops_earlier_reasoning: { yes: "Dropped", no: "Kept" },
     reads_images: { yes: "Reads images", no: "Text only" },
     supports_tools: { yes: "Takes tools", no: "No tools" },
+    effort_change_costs_cache: { yes: "Lost", no: "Kept" },
   };
 
   /** The option that leaves a row to what its provider's listing declares, else its protocol, naming the answer it then takes. */
@@ -270,6 +273,9 @@
                 </select>
                 <small>How hard the model reasons when a session does not say.</small>
               </div>
+            {/if}
+            {#if efforts.length || switchOn}
+              {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether a request at another effort than the one before loses the provider's prompt cache, so the next request pays for the whole conversation again. Where it is lost, changing a session's effort asks first.", null, effortChangeCostsCache)}
             {/if}
             {#if supportsReasoningReplay}
               <div class="detail">

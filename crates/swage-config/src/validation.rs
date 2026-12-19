@@ -2890,6 +2890,7 @@ offered = false
                     effort_parameters: None,
                     supports_tools: None,
                     short_replies: None,
+                    effort_change_costs_cache: None,
                 },
                 ..Default::default()
             },

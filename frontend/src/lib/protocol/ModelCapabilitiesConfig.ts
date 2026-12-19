@@ -60,4 +60,12 @@ effort_parameters?: EffortParameters | null,
  * absent, what is known of the model on its provider's endpoint
  * applies.
  */
-short_replies?: boolean | null, };
+short_replies?: boolean | null,
+/**
+ * Whether a request at another effort than the one before it loses
+ * the provider's prompt cache, so that the next request pays for the
+ * whole context again; absent, the default for the provider's
+ * protocol applies. A person changing a conversation's effort is
+ * warned first where it does.
+ */
+effort_change_costs_cache?: boolean | null, };

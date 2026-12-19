@@ -10,6 +10,7 @@ import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
 import type { ConversationDetail } from "./ConversationDetail";
+import type { ConversationEffortResponse } from "./ConversationEffortResponse";
 import type { ConversationListResponse } from "./ConversationListResponse";
 import type { ConversationResponse } from "./ConversationResponse";
 import type { ConversationThreadDetail } from "./ConversationThreadDetail";
@@ -70,6 +71,7 @@ import type { SecretListResponse } from "./SecretListResponse";
 import type { SecretResponse } from "./SecretResponse";
 import type { SecretValidationResponse } from "./SecretValidationResponse";
 import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
+import type { SetConversationEffortRequest } from "./SetConversationEffortRequest";
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsResponse } from "./SettingsResponse";
@@ -260,6 +262,11 @@ export async function getPermissionPreset(id: string): Promise<PermissionPresetR
 /** Switch the preset a conversation runs under, or say what confirms the switch. */
 export async function switchPermissionPreset(id: string, body: SwitchPermissionPresetRequest): Promise<PermissionPresetResponse> {
   return request<PermissionPresetResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/permission-preset`, body);
+}
+
+/** Set the effort a conversation's turns ask for, from its next turn on. */
+export async function setConversationEffort(id: string, body: SetConversationEffortRequest): Promise<ConversationEffortResponse> {
+  return request<ConversationEffortResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/effort`, body);
 }
 
 /** List a conversation's branches: the sibling threads taken from earlier messages. */

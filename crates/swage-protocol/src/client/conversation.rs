@@ -146,6 +146,26 @@ pub struct CreateConversationRequest {
     pub effort: Option<Effort>,
 }
 
+/// Request body for `PUT /api/conversations/{id}/effort`: the effort the
+/// conversation's turns ask for from its next turn on. `null` leaves each
+/// turn to its model's default effort.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct SetConversationEffortRequest {
+    pub effort: Option<Effort>,
+}
+
+/// The effort a conversation's next turn asks for, as it now stands.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationEffortResponse {
+    /// The chosen effort; absent, each turn takes its model's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort: Option<Effort>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ConversationResponse {
@@ -206,6 +226,11 @@ pub struct ConversationDetail {
     pub unmatched_model_choice: Option<String>,
     /// How much the session asks before it acts.
     pub permission_preset: super::permission::PermissionPreset,
+    /// The effort chosen for the conversation, which its next turn asks
+    /// for; absent, each turn takes its model's default effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort: Option<Effort>,
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
     /// The thread the conversation started on. `messages` are its messages;

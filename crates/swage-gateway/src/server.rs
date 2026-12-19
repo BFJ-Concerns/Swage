@@ -218,6 +218,10 @@ pub fn build_router(state: AppState) -> Router {
                 .put(handlers::conversations::switch_permission_preset),
         )
         .route(
+            "/api/conversations/{id}/effort",
+            put(handlers::conversations::set_conversation_effort),
+        )
+        .route(
             "/api/conversations/{id}/branches",
             get(handlers::conversations::list_conversation_branches)
                 .post(handlers::conversations::create_conversation_branch),

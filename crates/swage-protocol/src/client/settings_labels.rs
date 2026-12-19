@@ -181,6 +181,10 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
     ("models.*.capabilities.reads_images", "Reads images"),
     ("models.*.capabilities.supports_tools", "Takes tools"),
     (
+        "models.*.capabilities.effort_change_costs_cache",
+        "Prompt cache after an effort change",
+    ),
+    (
         "models.*.capabilities.effort_parameters",
         "Effort request fields",
     ),

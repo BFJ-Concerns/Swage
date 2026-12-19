@@ -146,6 +146,8 @@ pub struct ClientSurface {
     security_settings: security_settings::SecuritySettingsResponse,
     remembered_answers: question::RememberedAnswerListResponse,
     switch_permission_preset: permission::SwitchPermissionPresetRequest,
+    set_conversation_effort: conversation::SetConversationEffortRequest,
+    conversation_effort: conversation::ConversationEffortResponse,
     permission_preset: permission::PermissionPresetResponse,
     access_status: access::AccessStatusResponse,
     host_sandbox: host::HostSandboxResponse,

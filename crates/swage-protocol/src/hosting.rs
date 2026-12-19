@@ -543,6 +543,11 @@ pub enum EffectiveAgentDefinitionSourceScope {
 pub struct ConversationModelCatalogue {
     /// Offered catalogue keys and their display names.
     pub offered: std::collections::BTreeMap<String, String>,
+    /// What each offered model offers someone choosing a conversation's
+    /// effort on it, by catalogue key.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort_choices: std::collections::BTreeMap<String, crate::client::settings::EffortChoices>,
     pub switched_off: Vec<String>,
     pub default_model: Option<String>,
     pub configuration_error: Option<String>,

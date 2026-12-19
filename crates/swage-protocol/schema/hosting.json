@@ -602,6 +602,13 @@
             "null"
           ]
         },
+        "effort_choices": {
+          "additionalProperties": {
+            "$ref": "#/$defs/EffortChoices"
+          },
+          "description": "What each offered model offers someone choosing a conversation's\neffort on it, by catalogue key.",
+          "type": "object"
+        },
         "offered": {
           "additionalProperties": {
             "type": "string"
@@ -1053,6 +1060,69 @@
         "topic"
       ],
       "type": "string"
+    },
+    "Effort": {
+      "description": "Reasoning effort as the user means it: one provider-neutral intent,\nordered lowest to highest, resolved per model against that model's\ndeclared [`EffortCapability`] before anything reaches a provider.",
+      "oneOf": [
+        {
+          "enum": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "No reasoning at all — a true disable where the model has one.",
+          "type": "string"
+        }
+      ]
+    },
+    "EffortChoices": {
+      "description": "What a model's effort control offers someone choosing an effort for it.\nA choice is always an [`Effort`]: a model whose reasoning only switches\non or off gets no word of its own, and is told apart by `switch_on`.\nWhatever offers a model's effort, describes it, or checks a level\nagainst it reads these choices and not the capability behind them, so\nthat a switch is offered the same way wherever it is met.",
+      "properties": {
+        "change_costs_cache": {
+          "description": "Whether a request at another effort than the conversation's last\none loses the provider's prompt cache, so that the next request\npays for the whole context again\n([`ModelCapabilitiesConfig::effort_change_costs_cache`]).",
+          "type": "boolean"
+        },
+        "levels": {
+          "description": "The levels the model is served at as asked, lowest first, `off`\namong them where its reasoning can be switched off. With\n`switch_on` unset, a level outside the list is clamped to one in\nit, and an empty list means the model takes no effort setting.",
+          "items": {
+            "$ref": "#/$defs/Effort"
+          },
+          "type": "array"
+        },
+        "listed_default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The default effort the model's listing gives, where a turn on the\nmodel takes it when nothing else names one. Unset where the listing\ngives none, or gives a reasoning switch's on or off that the control\nserving the model does not take; a reader of the listing's own value\nwould otherwise show a level the listing never named."
+        },
+        "switch_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set where the model takes no level and its reasoning only switches\non or off: the level to write for \"on\" ([`Effort::SWITCH_ON`]).\n`levels` is then `off` alone. Every other level switches the\nmodel's reasoning on at a depth the model chooses, so a level read\nback means \"on\" unless it is `off`, and is shown as the level that\nwas asked for wherever a level must be shown: no level is served."
+        }
+      },
+      "required": [
+        "levels"
+      ],
+      "type": "object"
     },
     "ExternalChannelIntegration": {
       "description": "An external channel integration that can receive delivered output.",

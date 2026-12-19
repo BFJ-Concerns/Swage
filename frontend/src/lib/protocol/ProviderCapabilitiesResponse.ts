@@ -29,6 +29,11 @@ accepts_supplied_reasoning: ProtocolDefault,
  */
 drops_earlier_reasoning: ProtocolDefault,
 /**
+ * Whether a change of effort loses the provider's prompt cache, where
+ * a row sets nothing.
+ */
+effort_change_costs_cache: ProtocolDefault,
+/**
  * Whether the provider's adapter can carry images at all, and so
  * whether a row may be set to read them.
  */

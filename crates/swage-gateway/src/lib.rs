@@ -56,6 +56,7 @@ pub mod codex;
 pub mod completion_record;
 pub mod config_change;
 pub mod context;
+mod conversation_effort;
 pub mod data_root_hold;
 pub mod device;
 pub mod egress;

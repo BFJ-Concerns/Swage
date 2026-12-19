@@ -292,11 +292,12 @@ impl ModelEndpointConfig {
     }
 
     /// What the model's effort control offers someone choosing its effort
-    /// on `protocol`, with the default its listing gives
-    /// ([`swage_core::EffortChoices`]).
+    /// on `protocol`, with the default its listing gives and whether a
+    /// change costs the provider's cache ([`swage_core::EffortChoices`]).
     pub fn effort_choices(&self, protocol: &Protocol) -> swage_core::EffortChoices {
         swage_core::EffortChoices {
             listed_default: self.listed_default_effort(protocol),
+            change_costs_cache: self.effort_change_costs_cache(protocol).answer,
             ..self.served_effort(protocol).choices()
         }
     }
@@ -749,6 +750,17 @@ impl ModelEndpointConfig {
         )
     }
 
+    /// Whether a change of this model's effort loses its provider's prompt
+    /// cache when `protocol` serves it: the model's own setting, or, where
+    /// it sets none, the protocol's default.
+    pub fn effort_change_costs_cache(&self, protocol: &Protocol) -> SettledAnswer {
+        settled(
+            self.capabilities.effort_change_costs_cache,
+            None,
+            protocol.effort_change_costs_cache(),
+        )
+    }
+
     /// Whether this model reads images when `protocol` serves it: the
     /// model's own setting, else what its provider's listing declares,
     /// else the protocol's default. Over an adapter that cannot carry
@@ -947,6 +959,30 @@ impl Protocol {
                 false,
                 "a plugin's adapter builds the request, and is not known to carry \
                  supplied reasoning",
+            ),
+        }
+    }
+
+    /// Whether a request on this protocol at another effort than the one
+    /// before it loses the provider's prompt cache when the model sets
+    /// nothing, and what that rests on. Where Swage knows of no such loss,
+    /// it answers that the cache is kept.
+    pub fn effort_change_costs_cache(&self) -> (bool, &'static str) {
+        match self {
+            Self::Anthropic => (
+                true,
+                "Anthropic's prompt cache keeps no message across a change to a \
+                 request's thinking settings",
+            ),
+            Self::OpenRouter => (
+                false,
+                "OpenRouter caches as the routed provider does, so a routed Claude \
+                 model loses its cache and is set so on its own row",
+            ),
+            Self::OpenAi | Self::OpenAiResponses | Self::Google | Self::Codex | Self::Plugin => (
+                false,
+                "Swage knows of nothing that ties this provider's prompt cache to the \
+                 effort asked for",
             ),
         }
     }
@@ -1646,6 +1682,46 @@ mod tests {
             !model("gpt-5", Some(false))
                 .asks_for_short_replies(&openai)
                 .answer
+        );
+    }
+
+    /// Someone choosing a model's effort is told a change costs the cache
+    /// where its protocol documents that, as on Anthropic, and wherever
+    /// the model's own row says so, and not where its row says otherwise.
+    #[test]
+    fn effort_choices_say_whether_a_change_costs_the_cache() {
+        let unset = ModelEndpointConfig::default();
+        for (protocol, costs) in [
+            (Protocol::Anthropic, true),
+            (Protocol::OpenAi, false),
+            (Protocol::OpenAiResponses, false),
+            (Protocol::Google, false),
+            (Protocol::OpenRouter, false),
+            (Protocol::Codex, false),
+            (Protocol::Plugin, false),
+        ] {
+            assert_eq!(
+                unset.effort_choices(&protocol).change_costs_cache,
+                costs,
+                "{protocol:?}"
+            );
+        }
+        let set = |costs| ModelEndpointConfig {
+            capabilities: ModelCapabilitiesConfig {
+                effort_change_costs_cache: Some(costs),
+                ..ModelCapabilitiesConfig::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        assert!(
+            set(true)
+                .effort_choices(&Protocol::OpenRouter)
+                .change_costs_cache
+        );
+        assert!(
+            !set(false)
+                .effort_choices(&Protocol::Anthropic)
+                .change_costs_cache
         );
     }
 
