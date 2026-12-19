@@ -236,8 +236,11 @@ returns a choice the new model does not take to **Model's default**. For a
 session under way, choosing another model in the composer changes nothing
 yet: the message sent with it makes that model the session's, and the
 gateway then returns a stored effort the new model does not take to the
-model's default, in the audit trail like any other change. A session open
-in more than one place follows a change made in any of them.
+model's default, in the audit trail like any other change. Choosing the
+session's own model again keeps its effort, shown as not offered where
+that model lacks it, so that it can be cleared. A session open in more
+than one place follows a change made in any of them, and a change still on
+its way when you leave and return to the session shows how it ended.
 
 On some providers a request at another effort than the one before loses
 the provider's prompt cache, so the next request pays for the whole

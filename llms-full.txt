@@ -245,23 +245,30 @@ session keeps an effort, as a disabled `(not offered by this model)` or
 `(this model's levels are unknown)` option beside **Model's default**.
 Before a session exists the choice is a draft sent with
 `createConversation`, reset to the default when the composer's model does
-not serve it. With a session open the menu shows
-`ConversationDetail.effort`, applies each choice through the effort route,
-and re-reads it with `GET` when it opens a session and on the session's
-`session_updated`, `lagged` and reconnect signals (`openChannel`, the
-shared work-surface channel). Each effort a write or read gives is handed
-to `onEffortKept`, which `ConversationChannel` passes to the conversation
-store's `noteConversationEffort`, so the active `ConversationDetail` holds
-it when the composer mounts again. Writes go through
-`changeSessionEffort` (`stores/session-effort.ts`), which applies a
-session's changes one after another, so the last one made stands, and
-counts those on their way in `effortChangesInFlight`, shared by every
-composer. While a session has one on its way, its composer refuses to send
+not serve it. With a session open, what the browser knows of the session's
+effort is one record in `stores/session-effort.ts` (`sessionEfforts`),
+shared by every composer: `held`, the effort the gateway last said the
+session holds; `changing`, the changes on their way; and `failure`, why
+the last change to end was refused. The composer shows `held`, or
+`ConversationDetail.effort` until the gateway has said. Choices go through
+`changeSessionEffort`, which applies a session's changes one after
+another, so the last one made stands; one that lands sets `held` and
+clears `failure`, one refused sets `failure` and leaves `held`, so the
+outcome reaches whichever composer shows the session when it ends.
+`readSessionEffort` asks `GET` when a composer opens a session and on the
+session's `session_updated`, `lagged` and reconnect signals (`openChannel`,
+the shared work-surface channel), and keeps the answer unless a change
+landed meanwhile. Deleting a conversation forgets its record. While a
+session has a change on its way, its composer refuses to send
 (`sendBlockedReason`, the Send and Queue buttons, `sendRequest`) and shows
 **Changing the effort…**; a refused change leaves the draft unsent. A model
-chosen in the composer but not yet sent changes nothing: where it does not
-serve the kept effort the menu shows **Model's default**, which is what the
-gateway's fit leaves once the message goes.
+chosen in the composer but not yet sent changes nothing. The menu shows
+**Model's default** in place of a held effort only where sending makes
+that model the session's own (it differs from `selected_model_id`, or the
+session's choice was unmatched) and it does not serve the effort, which is
+what the gateway's fit leaves once the message goes; with the session's
+own model chosen again, the held effort is shown, as not offered where the
+model lacks it.
 
 Where `EffortChoices.change_costs_cache` is set for that model, or there
 is no entry for it, and a session is open, a change waits on an inline

@@ -15,8 +15,7 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
   import type { EffortChoices } from "../protocol/EffortChoices";
-  import { getConversationEffort } from "../api/conversations";
-  import { changeSessionEffort, effortChangesInFlight } from "../stores/session-effort";
+  import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
   import { fromStore } from "svelte/store";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
@@ -52,8 +51,6 @@
     effortChoices?: Record<string, EffortChoices>;
     /** The effort chosen for the session in view; null leaves each turn to its model's default. */
     sessionEffort?: Effort | null;
-    /** Told the effort the gateway holds for a session each time a change or a read gives it. */
-    onEffortKept?: (sessionId: string, effort: Effort | null) => void;
     /** The gateway's session signal; the shared one unless a test supplies its own. */
     openChannel?: () => WorkSurfaceChannel;
   }
@@ -80,7 +77,6 @@
     onRefreshModels,
     effortChoices,
     sessionEffort = null,
-    onEffortKept,
     openChannel = openSharedWorkSurfaceChannel,
   }: Props = $props();
 
@@ -368,59 +364,51 @@
       void attachFiles(files);
     }
   }
-  // The effort the next turn asks for. Before a session exists it is a
-  // draft that goes with the session's creation; once one does, it mirrors
-  // the session's own effort, and a choice is applied to the session at once.
-  let selectedEffort = $state<"" | Effort>("");
+  // A session's effort as this browser knows it, shared by every composer
+  // that shows the session: the effort the gateway last said it holds, the
+  // changes on their way to it, and why the last one to end was refused.
+  // Until the gateway has said, the effort the conversation was opened with.
+  const knownEfforts = fromStore(sessionEfforts);
+  const known = $derived(sessionId ? knownEfforts.current.get(sessionId) : undefined);
+  // Nothing is sent while a change is on its way, so a turn never starts at
+  // an effort the person has already changed.
+  const effortChanging = $derived(Boolean(known?.changing));
+  const effortError = $derived(known?.failure ?? null);
+  // Before a session exists the effort is a draft that goes with the
+  // session's creation.
+  let draftEffort = $state<"" | Effort>("");
+  // The effort the next turn asks for.
+  const selectedEffort = $derived<"" | Effort>(
+    sessionId ? ((known?.held !== undefined ? known.held : sessionEffort) ?? "") : draftEffort,
+  );
   let effortSessionId = $state<string | null | undefined>(undefined);
   // A change that may cost a provider's prompt cache waits here for the
   // person to confirm it, with the model it was chosen for and the model
   // whose cache it may cost.
   let pendingEffort = $state<{ value: "" | Effort; model: string; cacheModel: string } | null>(null);
-  let effortError = $state<string | null>(null);
 
   $effect(() => {
-    const kept = sessionId ? sessionEffort ?? "" : "";
-    if (effortSessionId === undefined || sessionId !== effortSessionId) {
-      selectedEffort = kept;
+    if (sessionId !== effortSessionId) {
       effortSessionId = sessionId;
+      draftEffort = "";
       pendingEffort = null;
-      effortError = null;
-    } else if (sessionId) {
-      selectedEffort = kept;
     }
   });
 
-  // A change made anywhere else — another tab, another client — reaches the
-  // open session through the gateway's session signal.
-  let effortReads = 0;
-  function rereadEffort(id: string): void {
-    const read = ++effortReads;
-    Promise.resolve()
-      .then(() => getConversationEffort(id))
-      .then((effort) => {
-        if (read !== effortReads) return;
-        onEffortKept?.(id, effort);
-        if (sessionId === id) selectedEffort = effort ?? "";
-      })
-      .catch(() => {
-        // A failed read leaves the effort as it was shown.
-      });
-  }
+  // A change made anywhere else — another tab, another client, the gateway
+  // itself — reaches the open session through the gateway's session signal.
   $effect(() => {
     const id = sessionId;
     if (!id) return;
     const channel = openChannel();
+    const reread = () => void readSessionEffort(id);
     channel.onSignal((event) => {
-      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") rereadEffort(id);
+      if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") reread();
     });
-    channel.onReconnect(() => rereadEffort(id));
+    channel.onReconnect(reread);
     // The effort may have changed while nothing here was listening.
-    rereadEffort(id);
-    return () => {
-      effortReads++;
-      channel.close();
-    };
+    reread();
+    return () => channel.close();
   });
 
   const effortLabels: Record<Effort, string> = {
@@ -443,13 +431,21 @@
         ? [{ value: "off", label: "Reasoning off" }, { value: switchOn, label: "On" }]
         : choices.levels.map((value) => ({ value, label: effortLabels[value] })),
   );
-  // The effort the next turn will ask for. A model chosen in the composer
-  // for a session under way, but not yet sent, that does not take the
-  // session's effort will return it to the default when its message goes
-  // (the gateway does this as the model becomes the session's), so the
-  // menu shows that default now.
+  // Whether sending makes the model chosen in the composer the session's
+  // own, as the gateway does where the message names a model other than the
+  // one the session has chosen, or the session's choice was one it could
+  // not match. Choosing the session's own model again changes nothing.
+  const sessionsOwnModel = $derived(followDefault ? null : selectedModelId);
+  const sendingSwitchesModel = $derived(
+    Boolean(sessionId && offeredOverride && (offeredOverride !== sessionsOwnModel || unmatchedModel !== null)),
+  );
+  // The effort the next turn will ask for. Where sending makes another
+  // model the session's own and that model does not take the session's
+  // effort, the gateway returns the effort to that model's default as the
+  // model becomes the session's, so the menu shows that default now.
+  // Otherwise the session's effort stands, offered or not.
   const nextEffort = $derived<"" | Effort>(
-    sessionId && offeredOverride && choices && selectedEffort && !servedBy(effortModel, selectedEffort)
+    sendingSwitchesModel && choices && selectedEffort && !servedBy(effortModel, selectedEffort)
       ? ""
       : selectedEffort,
   );
@@ -460,10 +456,21 @@
   // A switch takes no level: any level but off is shown as On.
   const shownEffort = $derived(switchOn && nextEffort && nextEffort !== "off" ? switchOn : nextEffort);
 
+  // A select whose chosen option is replaced falls back to its first, even
+  // where the value it shows is unchanged, so the shown effort is chosen
+  // again whenever the options under it change.
+  let effortMenu = $state<HTMLSelectElement | undefined>(undefined);
+  $effect(() => {
+    const value = shownEffort;
+    void effortOptions;
+    void unofferedEffort;
+    if (effortMenu) effortMenu.value = value;
+  });
+
   // A draft choice the model now chosen does not serve returns to its
   // default.
   $effect(() => {
-    if (!sessionId && selectedEffort && !servedBy(effortModel, selectedEffort)) selectedEffort = "";
+    if (!sessionId && draftEffort && !servedBy(effortModel, draftEffort)) draftEffort = "";
   });
 
   function chooseModel(model: string): void {
@@ -472,11 +479,10 @@
   }
 
   function chooseEffort(value: "" | Effort): void {
-    effortError = null;
     pendingEffort = null;
     if (value === nextEffort) return;
     if (!sessionId) {
-      selectedEffort = value;
+      draftEffort = value;
       return;
     }
     // The change is written to the session at once, while the session is
@@ -493,7 +499,7 @@
       pendingEffort = { value, model: effortModel, cacheModel };
       return;
     }
-    void applyEffort(value);
+    applyEffort(value);
   }
 
   function confirmEffort(): void {
@@ -501,30 +507,13 @@
     pendingEffort = null;
     if (!pending || pending.model !== effortModel) return;
     if (pending.value && !servedBy(effortModel, pending.value)) return;
-    void applyEffort(pending.value);
+    applyEffort(pending.value);
   }
 
-  // Whether a change of this session's effort, made here or in a composer
-  // since gone, is still on its way. Nothing is sent meanwhile, so a turn
-  // never starts at an effort the person has already changed.
-  const changesInFlight = fromStore(effortChangesInFlight);
-  const effortChanging = $derived(Boolean(sessionId && changesInFlight.current.get(sessionId)));
-
-  async function applyEffort(value: "" | Effort): Promise<void> {
-    const target = sessionId;
-    if (!target) return;
-    try {
-      const kept = await changeSessionEffort(target, value || null);
-      // A read started before the change landed would show the effort it
-      // replaced.
-      effortReads++;
-      onEffortKept?.(target, kept);
-      if (sessionId === target) selectedEffort = kept ?? "";
-    } catch (error) {
-      if (sessionId === target) {
-        effortError = error instanceof Error ? error.message : "The effort could not be changed.";
-      }
-    }
+  // The change's outcome is the shared record's, so it reaches whichever
+  // composer shows the session when the change ends.
+  function applyEffort(value: "" | Effort): void {
+    if (sessionId) void changeSessionEffort(sessionId, value || null);
   }
 
   function effortName(value: "" | Effort): string {
@@ -827,6 +816,7 @@
         <label class="choice">
           <span class="choice-name" aria-hidden="true">Effort</span>
           <select
+            bind:this={effortMenu}
             value={shownEffort}
             onchange={(event) => {
               const value = event.currentTarget.value as "" | Effort;
@@ -837,13 +827,12 @@
             title={sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}
             disabled={!store || (!sessionId && isStreamingHere)}
           >
-            <!-- Each option says whether it is the one shown, so the shown effort stays selected when the options under it are replaced. -->
-            <option value="" selected={shownEffort === ""}>Model's default</option>
+            <option value="">Model's default</option>
             {#if unofferedEffort}
-              <option value={unofferedEffort} selected disabled>{effortLabels[unofferedEffort]} ({choices ? "not offered by this model" : "this model's levels are unknown"})</option>
+              <option value={unofferedEffort} disabled>{effortLabels[unofferedEffort]} ({choices ? "not offered by this model" : "this model's levels are unknown"})</option>
             {/if}
             {#each effortOptions as option (option.value)}
-              <option value={option.value} selected={option.value === shownEffort}>{option.label}</option>
+              <option value={option.value}>{option.label}</option>
             {/each}
           </select>
         </label>

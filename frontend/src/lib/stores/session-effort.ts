@@ -1,40 +1,91 @@
 import { writable, type Readable } from "svelte/store";
-import { setConversationEffort } from "../api/conversations";
+import { getConversationEffort, setConversationEffort } from "../api/conversations";
 import type { Effort } from "../protocol/Effort";
 
-// The effort changes on their way to the gateway, shared by every composer
-// that shows a session, so one mounted after a change was made still knows
-// of it.
-const inFlight = writable<ReadonlyMap<string, number>>(new Map());
-const lastChange = new Map<string, Promise<unknown>>();
+/**
+ * What this browser knows of one session's effort, shared by every composer
+ * that shows the session, so the outcome of a change reaches whichever
+ * composer is showing the session when the change ends.
+ */
+export interface SessionEffort {
+  /** The effort the gateway last said the session holds; absent until it has said. */
+  readonly held?: Effort | null;
+  /** How many changes are on their way to the gateway. */
+  readonly changing: number;
+  /** Why the last change to end was refused; null where it landed, or none has ended. */
+  readonly failure: string | null;
+}
 
-/** How many effort changes each session has on their way to the gateway. */
-export const effortChangesInFlight: Readable<ReadonlyMap<string, number>> = { subscribe: inFlight.subscribe };
+const efforts = writable<ReadonlyMap<string, SessionEffort>>(new Map());
+const lastChange = new Map<string, Promise<void>>();
+// Counts the changes that have landed for each session, so a read begun
+// before one landed is not taken over the effort that change left.
+const landed = new Map<string, number>();
 
-function count(sessionId: string, step: 1 | -1): void {
-  inFlight.update((counts) => {
-    const next = new Map(counts);
-    const remaining = (next.get(sessionId) ?? 0) + step;
-    if (remaining > 0) next.set(sessionId, remaining);
-    else next.delete(sessionId);
+/** Each session's effort as this browser knows it. */
+export const sessionEfforts: Readable<ReadonlyMap<string, SessionEffort>> = { subscribe: efforts.subscribe };
+
+function update(sessionId: string, change: (effort: SessionEffort) => SessionEffort): void {
+  efforts.update((all) => {
+    const next = new Map(all);
+    next.set(sessionId, change(all.get(sessionId) ?? { changing: 0, failure: null }));
     return next;
   });
 }
 
 /**
  * Change a session's effort once every change already on its way to it has
- * landed, so the session ends at the change made last. Resolves with the
- * effort the gateway then holds; rejects where this change was refused.
+ * ended, so the session ends at the change made last. A change that lands
+ * records the effort the gateway then holds and clears an earlier failure;
+ * one refused leaves the effort as it was and records why.
  */
-export function changeSessionEffort(sessionId: string, effort: Effort | null): Promise<Effort | null> {
-  count(sessionId, 1);
+export function changeSessionEffort(sessionId: string, effort: Effort | null): Promise<void> {
+  update(sessionId, (known) => ({ ...known, changing: known.changing + 1 }));
+  // A request that fails before it is sent is refused like one the gateway
+  // refuses.
+  const request = () => new Promise<Effort | null>((resolve) => resolve(setConversationEffort(sessionId, effort)));
+  const send = () => request().then(
+    (held) => {
+      landed.set(sessionId, (landed.get(sessionId) ?? 0) + 1);
+      update(sessionId, (known) => ({ ...known, held, failure: null, changing: known.changing - 1 }));
+    },
+    (error: unknown) => {
+      const failure = error instanceof Error ? error.message : "The effort could not be changed.";
+      update(sessionId, (known) => ({ ...known, failure, changing: known.changing - 1 }));
+    },
+  );
   const before = lastChange.get(sessionId);
-  const change = before
-    ? before.catch(() => undefined).then(() => setConversationEffort(sessionId, effort))
-    : setConversationEffort(sessionId, effort);
+  const change = before ? before.then(send) : send();
   lastChange.set(sessionId, change);
-  return change.finally(() => {
+  void change.then(() => {
     if (lastChange.get(sessionId) === change) lastChange.delete(sessionId);
-    count(sessionId, -1);
+  });
+  return change;
+}
+
+/**
+ * Ask the gateway which effort the session holds and record it, unless a
+ * change has landed since the question was asked. A failed read records
+ * nothing.
+ */
+export async function readSessionEffort(sessionId: string): Promise<void> {
+  const asked = landed.get(sessionId) ?? 0;
+  try {
+    const held = await getConversationEffort(sessionId);
+    if ((landed.get(sessionId) ?? 0) === asked) update(sessionId, (known) => ({ ...known, held }));
+  } catch {
+    // A failed read leaves the effort as it was known.
+  }
+}
+
+/** Drop what is known of a session's effort, as when the session is deleted. */
+export function forgetSessionEffort(sessionId: string): void {
+  if (lastChange.has(sessionId)) return;
+  landed.delete(sessionId);
+  efforts.update((all) => {
+    if (!all.has(sessionId)) return all;
+    const next = new Map(all);
+    next.delete(sessionId);
+    return next;
   });
 }

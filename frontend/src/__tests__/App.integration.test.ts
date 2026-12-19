@@ -1436,6 +1436,87 @@ describe("App", () => {
     addEventListenerSpy.mockRestore();
   });
 
+  it("shows the end of an effort change made before a visit to Settings once it lands after browser Back", async () => {
+    for (const outcome of ["land", "refuse"] as const) {
+      let popstateHandler: EventListener | null = null;
+      const addEventListener = window.addEventListener.bind(window);
+      const addEventListenerSpy = vi
+        .spyOn(window, "addEventListener")
+        .mockImplementation(
+          (
+            type: string,
+            listener: EventListenerOrEventListenerObject,
+            options?: boolean | AddEventListenerOptions,
+          ) => {
+            if (type === "popstate") {
+              popstateHandler =
+                typeof listener === "function"
+                  ? listener
+                  : (event) => listener.handleEvent(event);
+              return;
+            }
+            addEventListener(type, listener, options);
+          },
+        );
+      const topic = makeTopic({ effective_default_model: "levels-model" });
+      const conversation = makeConversationSummary({ id: `conv-held-${outcome}` });
+      // The gateway's own record of the conversation's effort.
+      let stored: Effort | null = "low";
+      vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
+      vi.mocked(conversationsApi.listConversations).mockResolvedValue([conversation]);
+      vi.mocked(conversationsApi.getConversation).mockImplementation(async () =>
+        makeConversationDetail({
+          id: conversation.id, topic_id: topic.id, selected_model_id: "levels-model", effort: stored,
+        }));
+      vi.mocked(conversationsApi.getConversationEffort).mockImplementation(async () => stored);
+      let land!: () => void;
+      let refuse!: () => void;
+      vi.mocked(conversationsApi.setConversationEffort).mockImplementation((_id, effort) =>
+        new Promise((resolve, reject) => {
+          land = () => { stored = effort; resolve(effort); };
+          refuse = () => reject(new Error("gateway away"));
+        }));
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue({
+        ...makeSettings({
+          "levels-model": {
+            provider_id: "local", model_id: "levels-model", aliases: [], generation_preset: null, default_effort: null,
+          },
+        }),
+        model_effort_choices: { "levels-model": { levels: ["low", "high"] } },
+      });
+
+      window.history.pushState(null, "", `/conversations/${conversation.id}`);
+      component = mount(App, { target: document.body });
+      await settleUi();
+      const effort = () => document.querySelector<HTMLSelectElement>('select[aria-label="Effort"]')!;
+      flushSync(() => {
+        effort().value = "high";
+        effort().dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      flushSync(() => placeButton("Settings")!.click());
+      await settleUi();
+      setPath(`/conversations/${conversation.id}`);
+      popstateHandler!(new PopStateEvent("popstate"));
+      await settleUi();
+      expect(effort().value).toBe("low");
+
+      if (outcome === "land") land();
+      else refuse();
+      await settleUi();
+      if (outcome === "land") {
+        expect(effort().value).toBe("high");
+        expect(document.body.textContent).not.toContain("The effort was not changed");
+      } else {
+        expect(effort().value).toBe("low");
+        expect(document.body.textContent).toContain("The effort was not changed: gateway away");
+      }
+      expect(document.body.textContent).not.toContain("Changing the effort…");
+      unmount(component);
+      component = undefined;
+      addEventListenerSpy.mockRestore();
+    }
+  });
+
   it("renders the conversation and removes Settings after browser Back", async () => {
     let popstateHandler: EventListener | null = null;
     const addEventListener = window.addEventListener.bind(window);
