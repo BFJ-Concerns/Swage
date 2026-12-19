@@ -778,7 +778,7 @@ fn the_ssh_files_that_hold_no_key_reopen_read_only_and_the_keys_stay_masked() {
         vec![workspace.clone()],
         crate::turn::ToolRootSource::ManagedScratch,
     );
-    let policy = build_sandbox_config(
+    let mut policy = build_sandbox_config(
         &agent_config,
         None,
         &roots,
@@ -802,6 +802,12 @@ fn the_ssh_files_that_hold_no_key_reopen_read_only_and_the_keys_stay_masked() {
         ]
     );
     assert!(!policy.write_paths.iter().any(|path| path.starts_with(&ssh)));
+    assert!(SandboxedSsh::for_directory(&policy, &ssh).is_some());
+    policy.read_only_paths.push(ssh.clone());
+    assert!(SandboxedSsh::for_directory(&policy, &ssh).is_none());
+    policy.read_only_paths.pop();
+    policy.write_paths.push(ssh.clone());
+    assert!(SandboxedSsh::for_directory(&policy, &ssh).is_none());
 }
 
 /// A shipped skill's files live beneath the masked data root; the policy

@@ -350,6 +350,11 @@ async fn run_admitted(
             );
         }
     }
+    if crate::host_sandbox::ssh_agent_empty(&host_sandbox, config.sandbox.enabled).await
+        == Some(true)
+    {
+        warn!("{}", crate::host_sandbox::EMPTY_AGENT_NOTICE);
+    }
     if let Err(error) = crate::host_sandbox::record_probe(&state, &host_sandbox).await {
         return Err(format!(
             "Failed to record whether this machine can run the sandbox: {error}"

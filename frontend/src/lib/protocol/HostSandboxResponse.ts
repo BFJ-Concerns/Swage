@@ -32,4 +32,9 @@ sandbox_enabled: boolean,
  * start run without it, without asking anyone
  * (`sandbox.allow_degraded_execution`).
  */
-allow_degraded_execution: boolean, };
+allow_degraded_execution: boolean,
+/**
+ * Whether the SSH agent offered to sandboxed commands currently lists
+ * no identities. Absent when no agent answered or sandboxing is off.
+ */
+ssh_agent_empty?: boolean | null, };

@@ -40,6 +40,10 @@ pub struct HostSandboxResponse {
     /// start run without it, without asking anyone
     /// (`sandbox.allow_degraded_execution`).
     pub allow_degraded_execution: bool,
+    /// Whether the SSH agent offered to sandboxed commands currently lists
+    /// no identities. Absent when no agent answered or sandboxing is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_agent_empty: Option<bool>,
 }
 
 /// Capabilities available through the gateway's configured defaults.

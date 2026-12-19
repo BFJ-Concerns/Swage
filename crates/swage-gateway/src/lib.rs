@@ -102,6 +102,7 @@ mod shipped_skill_projection;
 mod shipped_skills;
 pub mod shutdown;
 pub mod skill;
+mod ssh_agent;
 pub mod startup;
 pub mod state;
 pub mod subscription;

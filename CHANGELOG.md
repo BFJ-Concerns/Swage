@@ -103,6 +103,11 @@ All notable changes to Swage are documented in this file.
 
 ### Before upgrading
 
+- Sandboxed SSH and Git over SSH use your SSH agent. Private keys under
+  `~/.ssh` are hidden. Start the gateway with `SSH_AUTH_SOCK` pointing to
+  your agent and check `ssh-add -l` lists the key you need. The sandbox
+  cannot write `~/.ssh/known_hosts`, so connect to new hosts from your own
+  shell first to verify and record their keys.
 - To let an agent change security settings, including its running session’s permission preset, grant `security_settings` by name or through a named bundle. A wildcard alone excludes it. Replace grants for `session_permission_preset` with `security_settings` only where the agent should also be able to edit installation and topic security settings.
 
 ### Added

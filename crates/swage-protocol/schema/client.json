@@ -3517,6 +3517,13 @@
         "sandbox_enabled": {
           "description": "Whether the install's own settings run turns in the sandbox. A topic\nor an agent may still turn it off for itself.",
           "type": "boolean"
+        },
+        "ssh_agent_empty": {
+          "description": "Whether the SSH agent offered to sandboxed commands currently lists\nno identities. Absent when no agent answered or sandboxing is off.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

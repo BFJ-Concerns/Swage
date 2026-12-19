@@ -1596,7 +1596,37 @@ async fn coordinate_turn(
     )
     .await;
 
-    let environment = build_session_environment(&topic, &tool_root, &session, &workspace_policy);
+    // Orientation describes what commands can actually reach. A sandbox
+    // request alone cannot tell us whether this turn will run isolated.
+    let dispatcher_build = match settle_turn_dispatcher(
+        state,
+        DispatcherSettlement {
+            admission: Arc::clone(&admission),
+            tool_surface,
+            config: &config,
+            agent_config: &agent_config,
+            session_metadata: session.metadata.as_ref(),
+            topic_id,
+            active_workspace_attachment_id: session.active_workspace_attachment_id,
+            ws_tx: &ws_tx,
+            session_id,
+            prepared_turn_id,
+            agent_id: &session.agent_id,
+            attendance,
+            cancel_token: &cancel_token,
+            call_hook,
+        },
+    )
+    .await?
+    {
+        SettledDispatcher::Ready(build) => *build,
+        SettledDispatcher::Ended => return Ok(()),
+    };
+    let sandbox_guard = dispatcher_build.sandbox_guard;
+    let mut environment =
+        build_session_environment(&topic, &tool_root, &session, &workspace_policy);
+    environment.sandboxed_ssh =
+        SandboxedSsh::status_for(dispatcher_build.ssh.as_ref(), &offered_tools).await;
     let available_skills = available_skills_for_agent(&scope, &session.agent_id, Some(swage_root));
 
     let operator_guidance = operator_guidance_rules(Some(swage_root), &workspace_policy);
@@ -1644,6 +1674,7 @@ async fn coordinate_turn(
     let output = match context_program.assemble(&elements).await {
         Ok(output) => output,
         Err(reason) => {
+            shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
             return end_before_runtime(
                 state,
                 session_id,
@@ -1690,6 +1721,7 @@ async fn coordinate_turn(
     {
         Ok(outcome) => outcome,
         Err(reason) => {
+            shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
             return end_before_runtime(
                 state,
                 session_id,
@@ -1750,36 +1782,7 @@ async fn coordinate_turn(
         );
     }
 
-    // Step 9: Resolve tool permissions from config cascade and build the
-    // ToolDispatcher with the resolved permission set. When sandboxing is
-    // enabled, this also spawns the per-turn sandbox and returns its cleanup
-    // guard to this turn scope.
     let is_codex_turn = config.default_provider_protocol() == swage_config::Protocol::Codex;
-    let dispatcher_build = match settle_turn_dispatcher(
-        state,
-        DispatcherSettlement {
-            admission: Arc::clone(&admission),
-            tool_surface,
-            config: &config,
-            agent_config: &agent_config,
-            session_metadata: session.metadata.as_ref(),
-            topic_id,
-            active_workspace_attachment_id: session.active_workspace_attachment_id,
-            ws_tx: &ws_tx,
-            session_id,
-            prepared_turn_id,
-            agent_id: &session.agent_id,
-            attendance,
-            cancel_token: &cancel_token,
-            call_hook,
-        },
-    )
-    .await?
-    {
-        SettledDispatcher::Ready(build) => *build,
-        SettledDispatcher::Ended => return Ok(()),
-    };
-    let sandbox_guard = dispatcher_build.sandbox_guard;
     let dispatcher = dispatcher_build.dispatcher;
     // What the turn's tools may do, as its dispatcher decides their calls,
     // in both the stored report and the one the live event carries.

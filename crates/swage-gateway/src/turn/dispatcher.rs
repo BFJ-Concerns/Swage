@@ -74,6 +74,7 @@ pub(crate) async fn shutdown_sandbox_guard(guard: &Option<SandboxGuard>, context
 }
 
 pub(crate) struct GatewayDispatcherBuild {
+    pub(super) ssh: Option<SandboxedSsh>,
     pub(crate) dispatcher: ToolDispatcher,
     pub(crate) sandbox_guard: Option<SandboxGuard>,
     pub(crate) isolation: ExecutionIsolation,
@@ -930,7 +931,7 @@ pub(super) fn build_sandbox_config_with_placement(
             builder = builder.read_only_path(path);
         }
     }
-    let ssh_agent = operator_ssh_agent();
+    let ssh_agent = crate::ssh_agent::operator_socket();
     if let Some(socket) = &ssh_agent {
         builder = builder.read_only_path(socket);
     }
@@ -1187,16 +1188,6 @@ fn write_owned_copy(path: &Path, content: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&staged, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&staged);
     })
-}
-
-/// The operator's SSH agent socket, when one is running: a sandboxed ssh
-/// authenticates through it and never reads a key.
-fn operator_ssh_agent() -> Option<PathBuf> {
-    let socket = PathBuf::from(std::env::var_os("SSH_AUTH_SOCK")?);
-    use std::os::unix::fs::FileTypeExt;
-    std::fs::metadata(&socket)
-        .is_ok_and(|metadata| metadata.file_type().is_socket())
-        .then_some(socket)
 }
 
 /// The files under the masked `~/.ssh` that hold no key and that ssh needs
@@ -1675,17 +1666,23 @@ pub(crate) async fn build_gateway_dispatcher(
     // boundary (declared, disabled, or the permitted fallback). It is placed
     // under the policy this build derived, and a later change does not
     // reach it.
-    let process_placement = Arc::new(
-        match (turn_sandbox.backend(), turn_sandbox.policy().await?) {
-            (SandboxBackend::Bubblewrap, Some(policy)) => {
-                crate::plugin::process::ProcessPlacement::sandboxed(policy.reach().clone())
-            }
-            (SandboxBackend::Fallback, Some(policy)) => {
-                crate::plugin::process::ProcessPlacement::fallback(policy.reach().clone())
-            }
-            _ => crate::plugin::process::ProcessPlacement::plain(),
-        },
-    );
+    let policy = turn_sandbox.policy().await?;
+    let ssh = if turn_sandbox.runs_tools() && calls_sandboxed(&isolation, device.as_ref()) {
+        policy
+            .as_ref()
+            .and_then(|policy| SandboxedSsh::from_policy(policy.reach()))
+    } else {
+        None
+    };
+    let process_placement = Arc::new(match (turn_sandbox.backend(), policy) {
+        (SandboxBackend::Bubblewrap, Some(policy)) => {
+            crate::plugin::process::ProcessPlacement::sandboxed(policy.reach().clone())
+        }
+        (SandboxBackend::Fallback, Some(policy)) => {
+            crate::plugin::process::ProcessPlacement::fallback(policy.reach().clone())
+        }
+        _ => crate::plugin::process::ProcessPlacement::plain(),
+    });
     let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox
         .runs_tools()
         .then(|| Arc::clone(&turn_sandbox) as Arc<dyn Sandbox>);
@@ -1726,12 +1723,14 @@ pub(crate) async fn build_gateway_dispatcher(
     let dispatcher = environment.dispatcher(registry, environment.call_hook.clone(), admission)?;
     let environment_skill_files = environment.skill_files.clone();
     let delegated_tools = session_id.is_none().then(|| DelegatedTools {
+        ssh: ssh.clone(),
         environment,
         base_registry,
         experimentation: config.experimentation.clone(),
         protocol: config.default_provider_protocol(),
     });
     Ok(GatewayDispatcherBuild {
+        ssh,
         dispatcher,
         sandbox_guard,
         isolation,
@@ -1740,9 +1739,50 @@ pub(crate) async fn build_gateway_dispatcher(
     })
 }
 
+/// The socket actually passed to commands whose private key directory
+/// stays hidden. Check it once per assembly so loading a key between turns
+/// takes effect without restarting the gateway.
+#[derive(Clone)]
+pub(super) struct SandboxedSsh {
+    socket: Option<PathBuf>,
+}
+
+impl SandboxedSsh {
+    fn from_policy(policy: &swage_sandbox::SandboxConfig) -> Option<Self> {
+        let ssh = sandbox_path(&PathBuf::from(std::env::var_os("HOME")?).join(".ssh"));
+        Self::for_directory(policy, &ssh)
+    }
+
+    fn for_directory(policy: &swage_sandbox::SandboxConfig, ssh: &Path) -> Option<Self> {
+        if policy
+            .read_only_paths
+            .iter()
+            .chain(&policy.write_paths)
+            .any(|path| path == ssh)
+        {
+            return None;
+        }
+        Some(Self {
+            socket: policy.environment.get("SSH_AUTH_SOCK").map(PathBuf::from),
+        })
+    }
+
+    pub(super) async fn status_for(
+        ssh: Option<&Self>,
+        offered: &swage_tool::registry::OfferedTools,
+    ) -> Option<swage_context::orientation::SshAgentStatus> {
+        let ssh = ssh?;
+        if !offered.is_offered("shell") && !offered.is_offered("python_execute") {
+            return None;
+        }
+        Some(crate::ssh_agent::status(ssh.socket.as_deref()).await)
+    }
+}
+
 /// Sandboxes and their cleanup are provisioned by the caller. A delegated
 /// child binds its tool registry once its recorded session and turn exist.
 pub(crate) struct DelegatedTools {
+    pub(super) ssh: Option<SandboxedSsh>,
     environment: Arc<DispatcherEnvironment>,
     base_registry: Arc<swage_tool::registry::ToolRegistry>,
     experimentation: swage_config::model::ExperimentationConfig,
