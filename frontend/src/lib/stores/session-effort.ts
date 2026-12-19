@@ -21,6 +21,11 @@ const lastChange = new Map<string, Promise<void>>();
 // Counts the changes that have landed for each session, so a read begun
 // before one landed is not taken over the effort that change left.
 const landed = new Map<string, number>();
+// Numbers each session's reads in the order they were asked, and records
+// the latest whose answer was kept, so an answer that arrives after a
+// later read's does not replace it.
+const readsAsked = new Map<string, number>();
+const readKept = new Map<string, number>();
 
 /** Each session's effort as this browser knows it. */
 export const sessionEfforts: Readable<ReadonlyMap<string, SessionEffort>> = { subscribe: efforts.subscribe };
@@ -65,14 +70,18 @@ export function changeSessionEffort(sessionId: string, effort: Effort | null): P
 
 /**
  * Ask the gateway which effort the session holds and record it, unless a
- * change has landed since the question was asked. A failed read records
- * nothing.
+ * change has landed, or a read asked later has been answered, since the
+ * question was asked. A failed read records nothing.
  */
 export async function readSessionEffort(sessionId: string): Promise<void> {
-  const asked = landed.get(sessionId) ?? 0;
+  const landedBefore = landed.get(sessionId) ?? 0;
+  const read = (readsAsked.get(sessionId) ?? 0) + 1;
+  readsAsked.set(sessionId, read);
   try {
     const held = await getConversationEffort(sessionId);
-    if ((landed.get(sessionId) ?? 0) === asked) update(sessionId, (known) => ({ ...known, held }));
+    if ((landed.get(sessionId) ?? 0) !== landedBefore || (readKept.get(sessionId) ?? 0) > read) return;
+    readKept.set(sessionId, read);
+    update(sessionId, (known) => ({ ...known, held }));
   } catch {
     // A failed read leaves the effort as it was known.
   }
@@ -82,6 +91,8 @@ export async function readSessionEffort(sessionId: string): Promise<void> {
 export function forgetSessionEffort(sessionId: string): void {
   if (lastChange.has(sessionId)) return;
   landed.delete(sessionId);
+  readsAsked.delete(sessionId);
+  readKept.delete(sessionId);
   efforts.update((all) => {
     if (!all.has(sessionId)) return all;
     const next = new Map(all);

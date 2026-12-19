@@ -1042,6 +1042,20 @@ describe("MessageInput", () => {
       await vi.waitFor(() => expect(button("Send")!.disabled).toBe(false));
     });
 
+    it("refuses a send prepared before a change began, as a branch's is, while the change is on its way", async () => {
+      const held = holdEffortChanges();
+      const store = mountEffort(undefined, sessionOnLevels);
+      const composer = component as unknown as { prepareSendRequest(): (text: string) => unknown };
+      const prepared = composer.prepareSendRequest();
+      choose(effortMenu()!, "high");
+      expect(() => prepared("Asked again")).toThrow("The effort is still changing");
+      expect(store.startTurn).not.toHaveBeenCalled();
+      held[0].land("high");
+      await vi.waitFor(() => expect(document.body.textContent).not.toContain("Changing the effort…"));
+      prepared("Asked again");
+      expect(store.startTurn).toHaveBeenCalledTimes(1);
+    });
+
     it("lands overlapping changes in the order they were made, so the last one stands", async () => {
       const held = holdEffortChanges();
       mountEffort(undefined, sessionOnLevels);

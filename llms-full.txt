@@ -219,6 +219,9 @@ Effort resolves through a three-step fallback:
    waits), `conversation_effort::fit_to_selected_model` clears a chosen
    effort the new model's `EffortChoices::serves` refuses, recording it with
    source `model_choice`; a model the catalogue cannot describe leaves it.
+   Both paths act only where the message names a model other than the
+   session's `selected_model_id`, or the session's choice was unmatched;
+   naming the model it already has changes nothing.
 3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
    the row's own `default_effort` (`ModelEndpointConfig` in config,
    `ModelSettings` on the wire), else the listing's
@@ -258,10 +261,12 @@ outcome reaches whichever composer shows the session when it ends.
 `readSessionEffort` asks `GET` when a composer opens a session and on the
 session's `session_updated`, `lagged` and reconnect signals (`openChannel`,
 the shared work-surface channel), and keeps the answer unless a change
-landed meanwhile. Deleting a conversation forgets its record. While a
+landed, or a read asked later was answered, meanwhile. Deleting a conversation forgets its record. While a
 session has a change on its way, its composer refuses to send
-(`sendBlockedReason`, the Send and Queue buttons, `sendRequest`) and shows
-**Changing the effort…**; a refused change leaves the draft unsent. A model
+(`sendBlockedReason`, the Send and Queue buttons, `sendRequest`, and a
+send `prepareSendRequest` handed out earlier, as a branch's is, which
+checks again when it is used) and shows **Changing the effort…**; a
+refused change leaves the draft unsent. A model
 chosen in the composer but not yet sent changes nothing. The menu shows
 **Model's default** in place of a held effort only where sending makes
 that model the session's own (it differs from `selected_model_id`, or the

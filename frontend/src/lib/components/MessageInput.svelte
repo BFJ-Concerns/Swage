@@ -16,7 +16,7 @@
   import type { Effort } from "../protocol/Effort";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
-  import { fromStore } from "svelte/store";
+  import { fromStore, get } from "svelte/store";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
@@ -564,11 +564,13 @@
     }
   });
 
+  const EFFORT_CHANGING = "The effort is still changing. Send again once it has.";
+
   export function sendBlockedReason(): string | null {
     if (topicConfigurationError) return topicConfigurationError;
     if (hasNoConfiguredModels) return "Offer a model in Settings before sending.";
     if (modelChoiceNeeded) return "Choose another model in the composer, then send again.";
-    if (effortChanging) return "The effort is still changing. Send again once it has.";
+    if (effortChanging) return EFFORT_CHANGING;
     return null;
   }
 
@@ -578,9 +580,16 @@
     const model = offeredOverride || null;
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;
-    return (text: TurnPrompt, attachments?: MessageAttachment[]) => attachments?.length
-      ? store?.startTurn(text, model, agent, effort, attachments)
-      : store?.startTurn(text, model, agent, effort);
+    const target = sessionId;
+    return (text: TurnPrompt, attachments?: MessageAttachment[]) => {
+      // A send prepared ahead of its use, as a branch's is while the branch
+      // opens, is refused if a change of the session's effort has begun
+      // since, and has not yet landed.
+      if (target && get(sessionEfforts).get(target)?.changing) throw new Error(EFFORT_CHANGING);
+      return attachments?.length
+        ? store?.startTurn(text, model, agent, effort, attachments)
+        : store?.startTurn(text, model, agent, effort);
+    };
   }
 
   export function sendRequest(text: TurnPrompt, attachments?: MessageAttachment[]) {
