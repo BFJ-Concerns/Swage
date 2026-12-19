@@ -247,8 +247,10 @@ session under way, and changes it only once the person confirms; choosing
 another model drops a question still open. With another model chosen in
 the composer but not yet sent, the change still reaches the session at
 once, on the model it is on, so the composer asks where that model's cache
-would be lost. A message sent while a change is still on its way waits for
-it, and so runs at the effort chosen. Whether a model says so is its
+would be lost. While a change is on its way the composer shows **Changing
+the effort…** and holds the message until it has landed, so a reply never
+starts at the effort you have just changed; if the change fails, the
+message stays in the composer unsent. Whether a model says so is its
 `effort_change_costs_cache` capability, set on the model's row in
 **Settings → Providers** (**Prompt cache after an effort change**) or under
 `[models.entries.<model>.capabilities]`. Where the row sets nothing, the

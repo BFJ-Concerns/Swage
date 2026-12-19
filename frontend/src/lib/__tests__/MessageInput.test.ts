@@ -911,46 +911,91 @@ describe("MessageInput", () => {
       expect(conversationsApi.setConversationEffort).toHaveBeenCalledWith("session", "high");
     });
 
-    it("sends a message chosen straight after a change once the change has landed", async () => {
-      let land!: (effort: Effort | null) => void;
-      vi.mocked(conversationsApi.setConversationEffort).mockReturnValue(new Promise((resolve) => { land = resolve; }));
-      const store = mountEffort(undefined, {
-        modelOptions: ["levels"], selectedModelId: "levels", modelCatalogueReady: true,
-        sessionId: "session", sessionEffort: "low", effortChoices: choices,
-      });
+    // An effort change held at the gateway until the test lets it land.
+    function holdEffortChanges(): { land: (effort: Effort | null) => void; refuse: (error: Error) => void }[] {
+      const held: { land: (effort: Effort | null) => void; refuse: (error: Error) => void }[] = [];
+      vi.mocked(conversationsApi.setConversationEffort).mockImplementation(() =>
+        new Promise((land, refuse) => { held.push({ land, refuse }); }));
+      return held;
+    }
+    const sessionOnLevels = {
+      modelOptions: ["levels"], selectedModelId: "levels", modelCatalogueReady: true,
+      sessionId: "session", sessionEffort: "low" as Effort, effortChoices: choices,
+    };
+
+    it("sends nothing while a change is on its way, and sends at the chosen effort once it has landed", async () => {
+      const held = holdEffortChanges();
+      const store = mountEffort(undefined, sessionOnLevels);
+      choose(effortMenu()!, "high");
+      setTextareaValue("Go");
+      expect(button("Send")!.disabled).toBe(true);
+      expect(document.body.textContent).toContain("Changing the effort…");
+      flushSync(() => button("Send")!.click());
+      expect(store.startTurn).not.toHaveBeenCalled();
+
+      held[0].land("high");
+      await vi.waitFor(() => expect(button("Send")!.disabled).toBe(false));
+      expect(store.startTurn).not.toHaveBeenCalled();
+      expect(effortMenu()!.value).toBe("high");
+      flushSync(() => button("Send")!.click());
+      expect(store.startTurn).toHaveBeenCalledWith("Go", null, null, "high");
+    });
+
+    it("keeps the draft and sends nothing when the change is refused", async () => {
+      const held = holdEffortChanges();
+      const store = mountEffort(undefined, sessionOnLevels);
       choose(effortMenu()!, "high");
       setTextareaValue("Go");
       flushSync(() => button("Send")!.click());
+      held[0].refuse(new Error("the gateway is away"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
       expect(store.startTurn).not.toHaveBeenCalled();
-      land("high");
-      await vi.waitFor(() => expect(store.startTurn).toHaveBeenCalledWith("Go", null, null, "high"));
-      await vi.waitFor(() => expect(textarea().value).toBe(""));
+      expect(textarea().value).toBe("Go");
+      expect(effortMenu()!.value).toBe("low");
     });
 
-    it("sends nothing to a session left while its change was on its way", async () => {
-      let land!: (effort: Effort | null) => void;
-      vi.mocked(conversationsApi.setConversationEffort).mockReturnValue(new Promise((resolve) => { land = resolve; }));
-      vi.mocked(conversationsApi.getConversationEffort).mockResolvedValue("low");
-      const store = makeStreamingStore();
-      const input = createClassComponent({
-        component: MessageInput, target: document.body, props: {
-          store, modelOptions: ["levels"], selectedModelId: "levels", modelCatalogueReady: true,
-          sessionId: "session", sessionEffort: "low", effortChoices: choices,
-          openChannel: () => ({ onSignal() {}, onReconnect() {}, close() {} }),
-        },
-      });
-      try {
-        flushSync();
-        choose(effortMenu()!, "high");
-        setTextareaValue("Go");
-        flushSync(() => button("Send")!.click());
-        flushSync(() => input.$set({ sessionId: "other" }));
-        land("high");
-        for (let tick = 0; tick < 5; tick++) await Promise.resolve();
-        expect(store.startTurn).not.toHaveBeenCalled();
-      } finally {
-        input.$destroy();
-      }
+    it("holds sends the same way for a change confirmed through the cache question", async () => {
+      const held = holdEffortChanges();
+      const store = mountEffort(undefined, { ...sessionOnLevels, modelOptions: ["cached"], selectedModelId: "cached" });
+      choose(effortMenu()!, "high");
+      flushSync(() => button("Change effort")!.click());
+      setTextareaValue("Go");
+      expect(button("Send")!.disabled).toBe(true);
+      held[0].refuse(new Error("the gateway is away"));
+      await vi.waitFor(() => expect(button("Send")!.disabled).toBe(false));
+      expect(store.startTurn).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("Go");
+    });
+
+    it("refuses a send from the conversation's next composer while a change made in the last is on its way", async () => {
+      const held = holdEffortChanges();
+      mountEffort(undefined, sessionOnLevels);
+      choose(effortMenu()!, "high");
+      unmount(component!);
+      component = undefined;
+      const store = mountEffort(undefined, sessionOnLevels);
+      setTextareaValue("Go");
+      expect(button("Send")!.disabled).toBe(true);
+      flushSync(() => button("Send")!.click());
+      expect(store.startTurn).not.toHaveBeenCalled();
+      held[0].land("high");
+      await vi.waitFor(() => expect(button("Send")!.disabled).toBe(false));
+    });
+
+    it("lands overlapping changes in the order they were made, so the last one stands", async () => {
+      const held = holdEffortChanges();
+      mountEffort(undefined, sessionOnLevels);
+      choose(effortMenu()!, "high");
+      choose(effortMenu()!, "off");
+      await Promise.resolve();
+      expect(conversationsApi.setConversationEffort).toHaveBeenCalledTimes(1);
+      held[0].land("high");
+      await vi.waitFor(() => expect(conversationsApi.setConversationEffort).toHaveBeenCalledTimes(2));
+      expect(conversationsApi.setConversationEffort).toHaveBeenLastCalledWith("session", "off");
+      held[1].land("off");
+      await vi.waitFor(() => expect(button("Send")).toBeDefined());
+      await vi.waitFor(() => expect(effortMenu()!.value).toBe("off"));
+      expect(document.body.textContent).not.toContain("Changing the effort…");
     });
   });
 

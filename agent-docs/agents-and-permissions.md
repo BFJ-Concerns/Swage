@@ -251,9 +251,13 @@ and re-reads it with `GET` when it opens a session and on the session's
 shared work-surface channel). Each effort a write or read gives is handed
 to `onEffortKept`, which `ConversationChannel` passes to the conversation
 store's `noteConversationEffort`, so the active `ConversationDetail` holds
-it when the composer mounts again. A message sent while a write is on its
-way waits for it (`prepareSendRequest`), and goes nowhere if another
-session has been opened meanwhile. A model
+it when the composer mounts again. Writes go through
+`changeSessionEffort` (`stores/session-effort.ts`), which applies a
+session's changes one after another, so the last one made stands, and
+counts those on their way in `effortChangesInFlight`, shared by every
+composer. While a session has one on its way, its composer refuses to send
+(`sendBlockedReason`, the Send and Queue buttons, `sendRequest`) and shows
+**Changing the effort…**; a refused change leaves the draft unsent. A model
 chosen in the composer but not yet sent changes nothing: where it does not
 serve the kept effort the menu shows **Model's default**, which is what the
 gateway's fit leaves once the message goes.

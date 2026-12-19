@@ -15,7 +15,9 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
   import type { EffortChoices } from "../protocol/EffortChoices";
-  import { getConversationEffort, setConversationEffort } from "../api/conversations";
+  import { getConversationEffort } from "../api/conversations";
+  import { changeSessionEffort, effortChangesInFlight } from "../stores/session-effort";
+  import { fromStore } from "svelte/store";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
@@ -502,22 +504,17 @@
     void applyEffort(pending.value);
   }
 
-  // The effort change still on its way to the gateway. A message sent
-  // meanwhile waits for it, so that its turn asks for the effort chosen.
-  let effortWrite: { session: string; done: Promise<void> } | null = null;
+  // Whether a change of this session's effort, made here or in a composer
+  // since gone, is still on its way. Nothing is sent meanwhile, so a turn
+  // never starts at an effort the person has already changed.
+  const changesInFlight = fromStore(effortChangesInFlight);
+  const effortChanging = $derived(Boolean(sessionId && changesInFlight.current.get(sessionId)));
 
   async function applyEffort(value: "" | Effort): Promise<void> {
     const target = sessionId;
     if (!target) return;
-    const write = { session: target, done: writeEffort(target, value) };
-    effortWrite = write;
-    await write.done;
-    if (effortWrite === write) effortWrite = null;
-  }
-
-  async function writeEffort(target: string, value: "" | Effort): Promise<void> {
     try {
-      const kept = await setConversationEffort(target, value || null);
+      const kept = await changeSessionEffort(target, value || null);
       // A read started before the change landed would show the effort it
       // replaced.
       effortReads++;
@@ -582,6 +579,7 @@
     if (topicConfigurationError) return topicConfigurationError;
     if (hasNoConfiguredModels) return "Offer a model in Settings before sending.";
     if (modelChoiceNeeded) return "Choose another model in the composer, then send again.";
+    if (effortChanging) return "The effort is still changing. Send again once it has.";
     return null;
   }
 
@@ -590,23 +588,14 @@
     if (reason) throw new Error(reason);
     const model = offeredOverride || null;
     const agent = selectedAgentId || null;
-    const start = (effort: Effort | null) => (text: TurnPrompt, attachments?: MessageAttachment[]) => attachments?.length
+    const effort = selectedEffort || null;
+    return (text: TurnPrompt, attachments?: MessageAttachment[]) => attachments?.length
       ? store?.startTurn(text, model, agent, effort, attachments)
       : store?.startTurn(text, model, agent, effort);
-    const write = effortWrite?.session === sessionId ? effortWrite : null;
-    if (!write) return start(selectedEffort || null);
-    // Sent to the session the change was made in once the change lands, at
-    // the effort it left, or not at all where another session has been
-    // opened meanwhile.
-    return (text: TurnPrompt, attachments?: MessageAttachment[]) => write.done.then(() => {
-      if (sessionId !== write.session) return null;
-      const started = start(selectedEffort || null)(text, attachments);
-      return started instanceof Promise ? started : write.session;
-    });
   }
 
   export function sendRequest(text: TurnPrompt, attachments?: MessageAttachment[]) {
-    if (!modelUnavailable) return prepareSendRequest()(text, attachments);
+    if (!modelUnavailable && !effortChanging) return prepareSendRequest()(text, attachments);
   }
 
   function send() {
@@ -616,7 +605,7 @@
     const text = typed.trim() ? typed : "";
     // Guard: no-op when there is nothing to send. A turn in progress is not
     // a reason to refuse: the gateway queues the message for the next turn.
-    if (!store || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || sending) return;
+    if (!store || (!text && images.length === 0) || modelUnavailable || pendingReads > 0 || effortChanging || sending) return;
 
     // At session start the gateway resolves the agent's current preference
     // unless the person explicitly chose a model in the composer.
@@ -770,6 +759,7 @@
       </ul>
     {/if}
     {#if pendingReads > 0}<p class="feedback" role="status">Attaching…</p>{/if}
+    {#if effortChanging}<p class="feedback" role="status">Changing the effort…</p>{/if}
     {#if attachmentNotice}<p class="feedback" role="status">{attachmentNotice}</p>{/if}
     {#if attachmentError}<p class="feedback bad" role="alert">{attachmentError}</p>{/if}
     {#if pendingEffort !== null && pendingEffort.model === effortModel}
@@ -889,7 +879,7 @@
               type="button"
               class="btn small primary reactive action queue"
               onclick={send}
-              disabled={!store || modelUnavailable || pendingReads > 0 || sending}
+              disabled={!store || modelUnavailable || pendingReads > 0 || effortChanging || sending}
               title="Hold this message and send it when the turn ends"
             ><span>Queue</span><Icon name="send" /></button>
           {/if}
@@ -898,7 +888,7 @@
             type="button"
             class="btn small primary reactive action send"
             onclick={send}
-            disabled={(!content.trim() && images.length === 0) || !store || modelUnavailable || pendingReads > 0 || sending}
+            disabled={(!content.trim() && images.length === 0) || !store || modelUnavailable || pendingReads > 0 || effortChanging || sending}
           ><span>Send</span><Icon name="send" /></button>
         {/if}
       </span>
