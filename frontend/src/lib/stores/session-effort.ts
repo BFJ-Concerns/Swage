@@ -18,9 +18,6 @@ export interface SessionEffort {
 
 const efforts = writable<ReadonlyMap<string, SessionEffort>>(new Map());
 const lastChange = new Map<string, Promise<void>>();
-// Counts the changes that have landed for each session, so a read begun
-// before one landed is not taken over the effort that change left.
-const landed = new Map<string, number>();
 // Numbers each session's reads in the order they were asked, and records
 // the latest whose answer was kept, so an answer that arrives after a
 // later read's does not replace it.
@@ -39,26 +36,63 @@ function update(sessionId: string, change: (effort: SessionEffort) => SessionEff
 }
 
 /**
+ * Begin a read of the effort a session holds, from any answer of the
+ * gateway's that carries it, and return what records the answer. The answer
+ * is kept unless a read asked later has been kept, or a change has landed,
+ * since this one was asked.
+ */
+export function askSessionEffort(sessionId: string): (held: Effort | null) => void {
+  const read = (readsAsked.get(sessionId) ?? 0) + 1;
+  readsAsked.set(sessionId, read);
+  return (held) => {
+    if ((readKept.get(sessionId) ?? 0) >= read) return;
+    readKept.set(sessionId, read);
+    update(sessionId, (known) => ({ ...known, held }));
+  };
+}
+
+/**
+ * Ask the gateway which effort the session holds and record it, as
+ * `askSessionEffort` keeps answers. A failed read records nothing.
+ */
+export async function readSessionEffort(sessionId: string): Promise<void> {
+  const record = askSessionEffort(sessionId);
+  try {
+    record(await getConversationEffort(sessionId));
+  } catch {
+    // A failed read leaves the effort as it was known.
+  }
+}
+
+/**
  * Change a session's effort once every change already on its way to it has
  * ended, so the session ends at the change made last. A change that lands
- * records the effort the gateway then holds and clears an earlier failure;
- * one refused leaves the effort as it was and records why.
+ * records the effort the gateway answered with and clears an earlier
+ * failure; one refused records why. Either way the change ends only once a
+ * read asked after its answer has been answered: the gateway answered the
+ * change at a moment this browser cannot place among other clients'
+ * changes, and a read asked afterwards sees every change before it.
  */
 export function changeSessionEffort(sessionId: string, effort: Effort | null): Promise<void> {
   update(sessionId, (known) => ({ ...known, changing: known.changing + 1 }));
   // A request that fails before it is sent is refused like one the gateway
   // refuses.
   const request = () => new Promise<Effort | null>((resolve) => resolve(setConversationEffort(sessionId, effort)));
-  const send = () => request().then(
-    (held) => {
-      landed.set(sessionId, (landed.get(sessionId) ?? 0) + 1);
-      update(sessionId, (known) => ({ ...known, held, failure: null, changing: known.changing - 1 }));
-    },
-    (error: unknown) => {
-      const failure = error instanceof Error ? error.message : "The effort could not be changed.";
-      update(sessionId, (known) => ({ ...known, failure, changing: known.changing - 1 }));
-    },
-  );
+  const send = () => request()
+    .then(
+      (held) => {
+        // Reads asked before the change landed may have been answered
+        // before it, so none of them is kept over the change.
+        readKept.set(sessionId, readsAsked.get(sessionId) ?? 0);
+        update(sessionId, (known) => ({ ...known, held, failure: null }));
+      },
+      (error: unknown) => {
+        const failure = error instanceof Error ? error.message : "The effort could not be changed.";
+        update(sessionId, (known) => ({ ...known, failure }));
+      },
+    )
+    .then(() => readSessionEffort(sessionId))
+    .then(() => update(sessionId, (known) => ({ ...known, changing: known.changing - 1 })));
   const before = lastChange.get(sessionId);
   const change = before ? before.then(send) : send();
   lastChange.set(sessionId, change);
@@ -68,29 +102,9 @@ export function changeSessionEffort(sessionId: string, effort: Effort | null): P
   return change;
 }
 
-/**
- * Ask the gateway which effort the session holds and record it, unless a
- * change has landed, or a read asked later has been answered, since the
- * question was asked. A failed read records nothing.
- */
-export async function readSessionEffort(sessionId: string): Promise<void> {
-  const landedBefore = landed.get(sessionId) ?? 0;
-  const read = (readsAsked.get(sessionId) ?? 0) + 1;
-  readsAsked.set(sessionId, read);
-  try {
-    const held = await getConversationEffort(sessionId);
-    if ((landed.get(sessionId) ?? 0) !== landedBefore || (readKept.get(sessionId) ?? 0) > read) return;
-    readKept.set(sessionId, read);
-    update(sessionId, (known) => ({ ...known, held }));
-  } catch {
-    // A failed read leaves the effort as it was known.
-  }
-}
-
 /** Drop what is known of a session's effort, as when the session is deleted. */
 export function forgetSessionEffort(sessionId: string): void {
   if (lastChange.has(sessionId)) return;
-  landed.delete(sessionId);
   readsAsked.delete(sessionId);
   readKept.delete(sessionId);
   efforts.update((all) => {

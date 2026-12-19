@@ -691,11 +691,15 @@ describe("MessageInput", () => {
     });
 
     // The session's kept effort reaches the menu once mounting has settled.
-    // Unless a test says otherwise, the gateway holds the effort the session
-    // was mounted with.
+    // Unless a test says otherwise, the gateway holds the effort the last
+    // change to land left, or else the one the session was mounted with.
     function mountEffort(...[store, props = {}]: Parameters<typeof mountComponent>): StreamingStore {
       if (!vi.mocked(conversationsApi.getConversationEffort).getMockImplementation()) {
-        vi.mocked(conversationsApi.getConversationEffort).mockResolvedValue(props.sessionEffort ?? null);
+        vi.mocked(conversationsApi.getConversationEffort).mockImplementation(async () => {
+          const landed = vi.mocked(conversationsApi.setConversationEffort).mock.settledResults
+            .filter((result) => result.type === "fulfilled");
+          return landed.length ? landed[landed.length - 1].value : props.sessionEffort ?? null;
+        });
       }
       const mounted = mountComponent(store, {
         openChannel: () => ({ onSignal() {}, onReconnect() {}, close() {} }),
@@ -911,7 +915,6 @@ describe("MessageInput", () => {
     it("shows the effort a change left, or why it was refused, in a composer mounted while it was on its way", async () => {
       for (const outcome of ["land", "refuse"] as const) {
         const held = holdEffortChanges();
-        vi.mocked(conversationsApi.getConversationEffort).mockResolvedValue("low");
         mountEffort(undefined, sessionOnLevels);
         choose(effortMenu()!, "high");
         unmount(component!);
@@ -931,6 +934,7 @@ describe("MessageInput", () => {
         component = undefined;
         for (let tick = 0; tick < 5; tick++) await Promise.resolve();
         vi.mocked(conversationsApi.getConversationEffort).mockReset();
+        vi.mocked(conversationsApi.setConversationEffort).mockReset();
         forgetSessionEffort("session");
       }
     });

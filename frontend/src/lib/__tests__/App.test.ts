@@ -609,7 +609,7 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-1"));
       await tick();
       const replies = () => document.querySelectorAll('[aria-label="Assistant message"]');
-      expect(replies()).toHaveLength(1);
+      await vi.waitFor(() => expect(replies()).toHaveLength(1));
       expect(replies()[0].textContent).toContain(reply);
       expect(replies()[0].classList.contains("streaming")).toBe(turnState === "processing");
       expect(Boolean(button("Send", sessionRegion))).toBe(turnState === "completed");

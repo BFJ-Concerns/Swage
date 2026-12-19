@@ -9,6 +9,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createStreamingStore } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
 import * as api from "../api/conversations";
+import { forgetSessionEffort, sessionEfforts } from "../stores/session-effort";
+import { get } from "svelte/store";
 
 // ---------------------------------------------------------------------------
 // Module mock
@@ -104,6 +106,23 @@ describe("loadConversations", () => {
       "conv-mid",
       "conv-old",
     ]);
+  });
+
+  it("records the effort a conversation holds each time it is opened, for every composer that shows it", async () => {
+    const store = createConversationStore();
+    const held = () => get(sessionEfforts).get("conv-1")?.held;
+    try {
+      vi.mocked(api.getConversation).mockResolvedValueOnce({ ...makeDetail("conv-1"), effort: "low" });
+      await store.selectConversation("conv-1");
+      expect(held()).toBe("low");
+      store.clearActiveConversation();
+      // Another client changed it while the conversation was closed here.
+      vi.mocked(api.getConversation).mockResolvedValueOnce({ ...makeDetail("conv-1"), effort: "high" });
+      await store.selectConversation("conv-1");
+      expect(held()).toBe("high");
+    } finally {
+      forgetSessionEffort("conv-1");
+    }
   });
 
   it("updates the open conversation when the gateway records its first model", async () => {

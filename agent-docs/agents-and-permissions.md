@@ -256,11 +256,18 @@ the last change to end was refused. The composer shows `held`, or
 `changeSessionEffort`, which applies a session's changes one after
 another, so the last one made stands; one that lands sets `held` and
 clears `failure`, one refused sets `failure` and leaves `held`, so the
-outcome reaches whichever composer shows the session when it ends.
-`readSessionEffort` asks `GET` when a composer opens a session and on the
-session's `session_updated`, `lagged` and reconnect signals (`openChannel`,
-the shared work-surface channel), and keeps the answer unless a change
-landed, or a read asked later was answered, meanwhile. Deleting a conversation forgets its record. While a
+outcome reaches whichever composer shows the session when it ends. Either
+way a change ends only once a read asked after its answer has been
+answered, since the browser cannot place the gateway's answer among other
+clients' changes. Every answer that carries the effort is a read through
+`askSessionEffort`: `readSessionEffort` asks `GET` when a composer opens a
+session and on the session's `session_updated`, `lagged` and reconnect
+signals (`openChannel`, the shared work-surface channel), and the
+conversation store records `ConversationDetail.effort` from each read of
+a conversation and the effort a new one was created with. An answer is
+kept unless a read asked later was kept, or a change landed, meanwhile;
+a failed read keeps what was known. Deleting a conversation forgets its
+record. While a
 session has a change on its way, its composer refuses to send
 (`sendBlockedReason`, the Send and Queue buttons, `sendRequest`, and a
 send `prepareSendRequest` handed out earlier, as a branch's is, which
