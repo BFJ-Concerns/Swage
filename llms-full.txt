@@ -3330,9 +3330,8 @@ trailing punctuation ignored), where `<name>` is an effective skill of the
 session, activates that skill once, in the turn that admits the prompt.
 Code is what a CommonMark reader finds as code: an inline code span, or a
 fenced or indented code block, a block quote's or list item's included. The
-prompt reaches the model unchanged, except that the `/<name>` commands it
-opens with, on one line or several, are removed when more text follows,
-with the spaces after the last and the line break ending its line. A plain
+prompt reaches the model exactly as given, its commands, indentation and
+surrounding whitespace included. A plain
 `POST /api/turns` activates no skills. On an incomplete reply, the command
 keeps the partial reply on stdout and reports the failure on stderr. Where the turn
 raises a question still open, the command exits non-zero with the question
