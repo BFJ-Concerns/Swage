@@ -129,7 +129,7 @@ pub mod worktree;
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::{
-        ffi::OsString,
+        cell::Cell,
         path::{Path, PathBuf},
     };
 
@@ -142,14 +142,14 @@ pub(crate) mod test_support {
     mod mock_providers;
     mod mock_storage;
     mod mock_tools;
-    mod process_env;
     mod waiting;
 
     pub(crate) use gateway_state::*;
     pub(crate) use mock_providers::*;
     pub(crate) use mock_storage::*;
     pub(crate) use mock_tools::*;
-    pub(crate) use process_env::ProcessEnvGuard;
+    pub(crate) type ProcessEnvGuard =
+        crate::fixtures::ProcessEnvGuard<tokio::sync::MutexGuard<'static, ()>>;
     pub(crate) use waiting::*;
 
     /// What `message` says, without the time its turn began that a turn's
@@ -312,42 +312,39 @@ pub(crate) mod test_support {
         }
     }
 
+    thread_local! {
+        // A std mutex guard cannot move to another thread. Check before
+        // blocking so a second hold here cannot wait on itself.
+        static HOME_HELD: Cell<bool> = const { Cell::new(false) };
+    }
+
     /// Serialises tests that mutate `SWAGE_HOME`, which is process-wide state.
     pub(crate) struct SwageHomeGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        _temp_dir: Option<tempfile::TempDir>,
-        previous: Option<OsString>,
+        _env: crate::fixtures::ProcessEnvGuard,
+        temp_dir: Option<tempfile::TempDir>,
         root: PathBuf,
     }
 
     impl SwageHomeGuard {
         pub(crate) fn new() -> Self {
-            let lock = SWAGE_HOME_LOCK
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
             let temp_dir = tempfile::TempDir::new().expect("temporary swage home");
-            let root = temp_dir.path().to_path_buf();
-            let previous = std::env::var_os("SWAGE_HOME");
-            unsafe { std::env::set_var("SWAGE_HOME", &root) };
-            Self {
-                previous,
-                _lock: lock,
-                _temp_dir: Some(temp_dir),
-                root,
-            }
+            let mut guard = Self::set_to(temp_dir.path());
+            guard.temp_dir = Some(temp_dir);
+            guard
         }
 
         pub(crate) fn set_to(path: impl AsRef<Path>) -> Self {
+            assert!(!HOME_HELD.get(), "this thread already holds SwageHomeGuard");
             let lock = SWAGE_HOME_LOCK
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            let mut env = crate::fixtures::ProcessEnvGuard::holding(lock);
             let root = path.as_ref().to_path_buf();
-            let previous = std::env::var_os("SWAGE_HOME");
-            unsafe { std::env::set_var("SWAGE_HOME", &root) };
+            env.set_swage_home(&root);
+            HOME_HELD.set(true);
             Self {
-                previous,
-                _lock: lock,
-                _temp_dir: None,
+                _env: env,
+                temp_dir: None,
                 root,
             }
         }
@@ -363,19 +360,15 @@ pub(crate) mod test_support {
 
     impl Drop for SwageHomeGuard {
         fn drop(&mut self) {
-            match self.previous.take() {
-                Some(previous) => unsafe { std::env::set_var("SWAGE_HOME", previous) },
-                None => unsafe { std::env::remove_var("SWAGE_HOME") },
-            }
+            HOME_HELD.set(false);
         }
     }
 
     /// Serialises tests that mutate `XDG_RUNTIME_DIR`, which controls runtime
     /// gateway metadata discovery.
     pub(crate) struct XdgRuntimeDirGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        _temp_dir: tempfile::TempDir,
-        previous: Option<OsString>,
+        _env: crate::fixtures::ProcessEnvGuard,
+        temp_dir: tempfile::TempDir,
     }
 
     impl XdgRuntimeDirGuard {
@@ -384,27 +377,16 @@ pub(crate) mod test_support {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let temp_dir = tempfile::TempDir::new().expect("temporary runtime dir");
-            let previous = std::env::var_os("XDG_RUNTIME_DIR");
-            unsafe { std::env::set_var("XDG_RUNTIME_DIR", temp_dir.path()) };
+            let mut env = crate::fixtures::ProcessEnvGuard::holding(lock);
+            env.set_var("XDG_RUNTIME_DIR", temp_dir.path());
             Self {
-                _lock: lock,
-                _temp_dir: temp_dir,
-                previous,
+                _env: env,
+                temp_dir,
             }
         }
 
         pub(crate) fn path(&self) -> &Path {
-            self._temp_dir.path()
-        }
-    }
-
-    impl Drop for XdgRuntimeDirGuard {
-        fn drop(&mut self) {
-            if let Some(previous) = &self.previous {
-                unsafe { std::env::set_var("XDG_RUNTIME_DIR", previous) };
-            } else {
-                unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
-            }
+            self.temp_dir.path()
         }
     }
 
@@ -423,6 +405,7 @@ pub(crate) mod test_support {
         #[test]
         fn guards_can_be_acquired_in_either_order() {
             for child_test in [
+                "test_support::tests::nested_home_child",
                 "test_support::tests::home_then_runtime_child",
                 "test_support::tests::runtime_then_home_child",
             ] {
@@ -476,6 +459,27 @@ pub(crate) mod test_support {
                     String::from_utf8_lossy(&output.stderr),
                 );
             }
+        }
+
+        #[test]
+        #[ignore = "run in an isolated child process by guards_can_be_acquired_in_either_order"]
+        fn nested_home_child() {
+            let home = SwageHomeGuard::new();
+            let error = std::panic::catch_unwind(|| {
+                let _nested = SwageHomeGuard::set_to(home.path());
+            })
+            .expect_err("a nested hold must fail");
+            assert_eq!(
+                error.downcast_ref::<&str>(),
+                Some(&"this thread already holds SwageHomeGuard")
+            );
+            assert_eq!(
+                std::env::var_os("SWAGE_HOME").as_deref(),
+                Some(home.path().as_os_str())
+            );
+            drop(home);
+            assert!(std::env::var_os("SWAGE_HOME").is_none());
+            let _again = SwageHomeGuard::new();
         }
 
         #[test]
