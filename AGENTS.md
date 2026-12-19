@@ -49,10 +49,27 @@ sequences by hand:
   Rust target, which is also its Rust type check.
 - `just build-dev-embedded` when the gateway needs the current frontend embedded.
 - `just test` for the full Rust, frontend, and desktop-smoke suite.
+- `just test-repeat <filter> <count>` for a test that fails by chance. It runs
+  the tests the filter selects `<count>` times under the load a full gate
+  makes, with the temporary directory on each of several kinds of filesystem,
+  and reports failures over runs for each.
 - `just verify` before landing (`just ci` is an alias). It runs `check-gate`,
   the test suite, and a final check that the committed protocol projections
   are not stale. CI runs this same recipe, so a green run here means CI's
   checks passed — a new check belongs in `xtask`, not in the workflow file.
+
+A test that fails by chance — one that passes alone and fails in a full run,
+or fails and then passes on retry — is called mended only on the figures
+`just test-repeat` gives. Such a test fails by what runs beside it or by where
+its temporary directory sits, so a pass alone shows nothing, and neither does
+a green gate: the gate retries a failing test twice and reports one that then
+passes as flaky without failing the run. Run the recipe on `main` first, at
+the commit the mend is cut from, then on the mend with the same filter and
+count, and give both results wherever the mend is claimed, as failures over
+runs on each filesystem. The run on `main` sets what a clean run of the mend
+is worth: where `main` fails seldom, raise the count until it fails several
+times, and where it never fails, report that the failure was not reproduced
+rather than call the test mended.
 
 To see a change working in the running app, start it with `SWAGE_HOME`
 pointing at a fresh directory, so the run never opens or migrates your own
