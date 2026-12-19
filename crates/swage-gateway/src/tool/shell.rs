@@ -102,11 +102,7 @@ impl Tool for ShellTool {
         &self,
         result: &Value,
     ) -> swage_protocol::client::conversation::ToolExecution {
-        if result["success"] == false {
-            swage_protocol::client::conversation::ToolExecution::failed()
-        } else {
-            swage_protocol::client::conversation::ToolExecution::succeeded()
-        }
+        super::program_outcome(result)
     }
 
     fn parameters(&self) -> Value {
@@ -188,85 +184,96 @@ impl Tool for ShellTool {
         let out = child.stdout.take().expect("stdout was piped");
         let err = child.stderr.take().expect("stderr was piped");
         let cap = self.max_output_bytes;
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut incomplete = false;
-        let status = {
-            let mut reads = Box::pin(async {
+        let mut attended = ctx.call_stop().map(|stop| stop.attend());
+        let end = {
+            let stopped = super::program_stop(&mut attended);
+            tokio::pin!(stopped);
+            let reads = async {
                 tokio::try_join!(
                     stdout.read(ctx, out, cap, "stdout.txt"),
                     stderr.read(ctx, err, cap, "stderr.txt"),
                 )
-            });
+            };
+            tokio::pin!(reads);
             // Keep the group leader unreaped while the pipes are open. EOF
             // alone does not imply exit, so both waits share one deadline.
-            match tokio::time::timeout_at(deadline, &mut reads).await {
-                Err(_) => {
-                    kill_child(&mut child, &mut process_group).await;
-                    // Collect buffered bytes, but never wait indefinitely for
-                    // a process outside the group holding a pipe open.
-                    incomplete = !matches!(
-                        tokio::time::timeout(Duration::from_secs(1), reads).await,
-                        Ok(Ok(_))
-                    );
-                    None
-                }
-                Ok(Err(error)) => {
-                    kill_child(&mut child, &mut process_group).await;
-                    return Err(ToolError::ExecutionFailed {
-                        name: self.name().into(),
-                        message: format!(
-                            "Failed to read command output: {error}. Check for partial changes before repeating."
-                        ),
-                    });
-                }
-                Ok(Ok(_)) => match tokio::time::timeout_at(deadline, child.wait()).await {
-                    Err(_) => {
-                        kill_child(&mut child, &mut process_group).await;
-                        None
-                    }
-                    Ok(Err(error)) => {
-                        return Err(ToolError::ExecutionFailed {
-                            name: self.name().into(),
-                            message: format!(
-                                "Failed to wait for command: {error}. Check for partial changes before repeating."
-                            ),
-                        });
-                    }
-                    Ok(Ok(status)) => {
-                        process_group.disarm();
-                        Some(status)
-                    }
+            let mut drained = false;
+            let end = tokio::select! {
+                result = async {
+                    let read = (&mut reads).await;
+                    drained = true;
+                    read?;
+                    child.wait().await
+                } => match result {
+                    Ok(status) => CommandEnd::Exited(status),
+                    Err(error) => CommandEnd::Failed(error),
                 },
+                _ = tokio::time::sleep(timeout) => CommandEnd::TimedOut,
+                by = &mut stopped => CommandEnd::Stopped(by),
+            };
+            if matches!(end, CommandEnd::Exited(_)) {
+                process_group.disarm();
+            } else {
+                kill_child(&mut child, &mut process_group).await;
+                if !drained {
+                    // An escaped descendant can hold a pipe open. Leave
+                    // half the Stop budget for saving and sending the reply.
+                    let finish = |by: tokio::time::Instant| {
+                        let now = tokio::time::Instant::now();
+                        now + by.saturating_duration_since(now) / 2
+                    };
+                    let deadline = match end {
+                        CommandEnd::Stopped(by) => finish(by),
+                        _ => tokio::time::Instant::now() + Duration::from_secs(1),
+                    };
+                    tokio::select! {
+                        _ = tokio::time::timeout_at(deadline, &mut reads) => {},
+                        by = &mut stopped, if !matches!(end, CommandEnd::Stopped(_)) => {
+                            let _ = tokio::time::timeout_at(finish(by), reads).await;
+                        }
+                    }
+                }
             }
+            end
         };
-
-        let mut result =
-            command_result(status, timeout, ctx, stdout.is_empty() && stderr.is_empty());
-        if incomplete {
-            result["output_incomplete"] = json!(true);
+        let mut result = command_result(end, timeout, ctx, stdout.is_empty() && stderr.is_empty());
+        report_streams(stdout, stderr, cap, &mut result).await;
+        if let Some(stop) = attended {
+            stop.answered();
         }
-        report_streams(stdout, stderr, cap, &mut result);
         Ok(result)
     }
+}
+
+enum CommandEnd {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Stopped(tokio::time::Instant),
+    Failed(io::Error),
 }
 
 /// Keep status separate from the program's own text. Callers parse
 /// `output` and a signal or a deadline has no shell exit code.
 fn command_result(
-    status: Option<std::process::ExitStatus>,
+    end: CommandEnd,
     timeout: Duration,
     ctx: &dyn ToolContext,
     silent: bool,
 ) -> Value {
-    let mut result = json!({
-        "exit_code": status.and_then(|s| s.code()),
-        "success": status.is_some_and(|s| s.success()),
-    });
-    let mut diagnostic = match status {
-        Some(status) if status.success() => return result,
-        Some(status) => {
+    let mut result = json!({"exit_code": null, "success": false});
+    if !matches!(end, CommandEnd::Exited(_)) {
+        result["partial"] = json!(true);
+    }
+    let mut diagnostic = match end {
+        CommandEnd::Exited(status) => {
+            result["exit_code"] = json!(status.code());
+            if status.success() {
+                result["success"] = json!(true);
+                return result;
+            }
             if let Some(signal) = status.signal() {
                 result["signal"] = json!(signal);
+                result["partial"] = json!(true);
             }
             match status.code() {
                 Some(126) => "Exit 126 usually means the command could not be executed. Check its permissions and interpreter.".into(),
@@ -275,7 +282,9 @@ fn command_result(
                 None => format!("Command ended by {status}."),
             }
         }
-        None => {
+        CommandEnd::Stopped(_) => "Command stopped before it finished.".to_owned(),
+        CommandEnd::Failed(error) => format!("Failed to collect command result: {error}."),
+        CommandEnd::TimedOut => {
             let seconds = timeout.as_secs_f64();
             result["timed_out"] = json!(true);
             result["timeout_secs"] = if timeout.subsec_nanos() == 0 {
@@ -615,6 +624,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["timed_out"], true);
+        assert_eq!(result["partial"], true);
         assert_eq!(result["success"], false);
         assert!(result["exit_code"].is_null());
         assert!(
@@ -696,6 +706,7 @@ mod tests {
         .expect("closing output streams must not bypass the shell deadline");
         let result = result.expect("timeout returns the captured streams");
         assert_eq!(result["timed_out"], true);
+        assert_eq!(result["partial"], true);
         assert!(
             result["diagnostic"]
                 .as_str()

@@ -1,5 +1,4 @@
 import builtins as _builtins
-import io
 import json
 import os
 import socket
@@ -128,10 +127,9 @@ def _program_builtins(allowed_imports):
 
 def _execute_python(request_id, connection, reader, payload):
     module = _make_python_execute_module(connection, reader, request_id)
-    stdout = io.StringIO()
-    previous_stdout = sys.stdout
     previous_working_directory = os.getcwd()
-    sys.stdout = stdout
+    # The host drains this pipe independently of the final status message.
+    sys.stdout.reconfigure(encoding="utf-8", write_through=True)
 
     globals_dict = {
         "__builtins__": _program_builtins({"swage": module}),
@@ -144,12 +142,11 @@ def _execute_python(request_id, connection, reader, payload):
         # imports and file access behave like the host-side invocation.
         os.chdir(payload["working_directory"])
         exec(compile(payload["code"], "<python_execute>", "exec"), globals_dict, globals_dict)
-        return stdout.getvalue(), None, None
+        return None, None
     except BaseException as error:
-        return stdout.getvalue(), error.__class__.__name__, traceback.format_exc()
+        return error.__class__.__name__, traceback.format_exc()
     finally:
         os.chdir(previous_working_directory)
-        sys.stdout = previous_stdout
 
 
 def main():
@@ -175,7 +172,7 @@ def main():
 
     if payload["kind"] != "python_execute":
         raise RuntimeError(f"unknown execute payload kind: {payload['kind']}")
-    stdout, exception_type, traceback_text = _execute_python(
+    exception_type, traceback_text = _execute_python(
         request_id, connection, reader, payload
     )
 
@@ -184,10 +181,8 @@ def main():
         {
             "type": "execution_result",
             "request_id": request_id,
-            "stdout": stdout,
             "exception_type": exception_type,
             "traceback": traceback_text,
-            "timed_out": False,
         },
     )
 

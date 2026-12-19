@@ -9,7 +9,7 @@ use swage_tool::context::ToolContext;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::tool::workspace::{
-    PendingToolOutput, create_pending_tool_output_artifact, tool_output_artifact_path,
+    OutputSample, PendingToolOutput, create_pending_tool_output_artifact, tool_output_artifact_path,
 };
 
 #[derive(Default)]
@@ -17,7 +17,9 @@ pub(super) struct Capture {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total_bytes: usize,
-    artifact: Option<(String, PendingToolOutput)>,
+    sample: OutputSample,
+    artifact: Option<(tokio::fs::File, String, PendingToolOutput)>,
+    unwritten: bytes::BytesMut,
     artifact_error: Option<io::Error>,
 }
 
@@ -36,12 +38,12 @@ impl Capture {
         let head_limit = cap.div_ceil(2);
         let tail_limit = cap / 2;
         let mut tmp = [0u8; 8192];
-        let mut artifact = None;
         loop {
             let n = reader.read(&mut tmp).await?;
             if n == 0 {
                 break;
             }
+            self.sample.record(&tmp[..n]);
             let previous = self.total_bytes;
             self.total_bytes += n;
             let prefix = (head_limit - self.head.len()).min(n);
@@ -57,31 +59,33 @@ impl Capture {
             if previous <= tail_limit && self.total_bytes > tail_limit {
                 let path = tool_output_artifact_path(ctx, filename);
                 match create_pending_tool_output_artifact(ctx, &path.absolute).await {
-                    Ok((mut file, pending)) => match file.write_all(&self.head[..previous]).await {
-                        Ok(()) => artifact = Some((file, path.reported, pending)),
-                        Err(error) => self.artifact_error = Some(error),
-                    },
+                    Ok((file, pending)) => {
+                        self.artifact = Some((file, path.reported, pending));
+                        self.unwritten.extend_from_slice(&self.head[..previous]);
+                    }
                     Err(error) => self.artifact_error = Some(error),
                 }
             }
-            if let Some((file, _, _)) = &mut artifact
-                && let Err(error) = file.write_all(&tmp[..n]).await
-            {
-                self.artifact_error = Some(error);
-                artifact = None;
-            }
-        }
-
-        if let Some((mut file, path, pending)) = artifact {
-            match file.flush().await {
-                Ok(()) => self.artifact = Some((path, pending)),
-                Err(error) => self.artifact_error = Some(error),
+            if self.artifact.is_some() {
+                self.unwritten.extend_from_slice(&tmp[..n]);
+                self.write_pending().await;
             }
         }
         Ok(())
     }
 
-    fn report(mut self, stream: &str, kept: usize, result: &mut Value) -> String {
+    // The drain deadline may interrupt a write. write_all_buf advances the
+    // buffer by exactly what the file accepted, so report can finish it.
+    async fn write_pending(&mut self) {
+        if let Some((file, _, _)) = &mut self.artifact
+            && let Err(error) = file.write_all_buf(&mut self.unwritten).await
+        {
+            self.artifact_error = Some(error);
+            self.artifact = None;
+        }
+    }
+
+    async fn report(mut self, stream: &str, kept: usize, result: &mut Value) -> String {
         if self.total_bytes <= kept {
             self.head.extend(self.tail);
             return String::from_utf8_lossy(&self.head).into_owned();
@@ -89,13 +93,23 @@ impl Capture {
 
         result[format!("{stream}_truncated")] = json!(true);
         result[format!("{stream}_total_bytes")] = json!(self.total_bytes);
-        if let Some((path, pending)) = self.artifact {
+        self.write_pending().await;
+        if let Some((file, _, _)) = &mut self.artifact
+            && let Err(error) = file.flush().await
+        {
+            self.artifact_error = Some(error);
+            self.artifact = None;
+        }
+        if let Some((_, path, pending)) = self.artifact {
             pending.commit();
             result[format!("{stream}_artifact_path")] = json!(path);
-            result[format!("{stream}_follow_up")] = json!({
-                "tool": "file_read", "arguments": { "path": path }
-            });
+            if self.sample.is_text() {
+                result[format!("{stream}_follow_up")] = json!({
+                    "tool": "file_read", "arguments": { "path": path }
+                });
+            }
         } else {
+            result["partial"] = json!(true);
             result[format!("{stream}_artifact_error")] = json!(self.artifact_error.map_or_else(
                 || "Output collection was interrupted".to_owned(),
                 |e| e.to_string()
@@ -119,15 +133,20 @@ impl Capture {
     }
 }
 
-pub(super) fn report_streams(stdout: Capture, stderr: Capture, cap: usize, result: &mut Value) {
+pub(super) async fn report_streams(
+    stdout: Capture,
+    stderr: Capture,
+    cap: usize,
+    result: &mut Value,
+) {
     let total = stdout.total_bytes + stderr.total_bytes;
     if total > cap {
         result["truncated"] = json!(true);
         result["total_bytes"] = json!(total);
     }
     let (out, err) = share_output_limit(stdout.total_bytes, stderr.total_bytes, cap);
-    let mut output = stdout.report("stdout", out, result);
-    let errors = stderr.report("stderr", err, result);
+    let mut output = stdout.report("stdout", out, result).await;
+    let errors = stderr.report("stderr", err, result).await;
     if !errors.is_empty() {
         if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
@@ -161,6 +180,33 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_pipe_still_open_at_the_drain_deadline_keeps_its_saved_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        let (mut writer, reader) = tokio::io::duplex(32);
+        writer.write_all(b"unfinished output").await.unwrap();
+        let mut stream = Capture::default();
+        let read = stream.read(&ctx, reader, 8, "stdout.txt");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), read)
+                .await
+                .is_err()
+        );
+        let mut result = json!({});
+        let text = stream.report("stdout", 8, &mut result).await;
+        assert!(text.starts_with("unfi"));
+        let path = result["stdout_follow_up"]["arguments"]["path"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(path)).unwrap(),
+            b"unfinished output"
+        );
+        drop(writer);
+    }
+
+    #[tokio::test]
     async fn spilling_after_multiple_reads_saves_the_entire_prefix_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
@@ -172,7 +218,7 @@ mod tests {
             .await
             .unwrap();
         let mut result = json!({});
-        let text = stream.report("stdout", 32_000, &mut result);
+        let text = stream.report("stdout", 32_000, &mut result).await;
         assert!(text.starts_with(&input[..16_000]));
         assert!(text.ends_with(&input[input.len() - 16_000..]));
         let path = result["stdout_artifact_path"].as_str().unwrap();

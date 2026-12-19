@@ -102,6 +102,13 @@ impl Tool for PythonExecuteTool {
          wanted, calling the tool directly is simpler."
     }
 
+    fn execution_outcome(
+        &self,
+        result: &Value,
+    ) -> swage_protocol::client::conversation::ToolExecution {
+        super::program_outcome(result)
+    }
+
     fn parameters(&self) -> Value {
         serde_json::json!({
             "type": "object",
@@ -228,6 +235,7 @@ impl Tool for PythonExecuteTool {
                 message: error.to_string(),
             })?;
 
+        let mut attended = ctx.call_stop().map(|stop| stop.attend());
         let result = engine
             .runtime
             .execute_python_with_timeout(
@@ -236,6 +244,9 @@ impl Tool for PythonExecuteTool {
                 ctx.working_directory(),
                 nested_host.as_ref(),
                 timeout,
+                async {
+                    super::program_stop(&mut attended).await;
+                },
             )
             .await;
         lease.mark_spent().await;
@@ -245,16 +256,32 @@ impl Tool for PythonExecuteTool {
             message: error.to_string(),
         })?;
 
-        if let Some(traceback) = result.traceback {
-            return Err(ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: traceback,
-            }
-            .after_execution());
+        let answer = program_result(ctx, result, execution.max_output_bytes).await;
+        if let Some(stop) = attended {
+            stop.answered();
         }
-
-        Ok(printed_output(ctx, result.stdout, execution.max_output_bytes).await)
+        Ok(answer)
     }
+}
+
+async fn program_result(
+    ctx: &dyn ToolContext,
+    run: swage_python::PythonExecutionResult,
+    limit: usize,
+) -> Value {
+    let mut result = printed_output(ctx, run.stdout, limit).await;
+    result["success"] = Value::Bool(run.traceback.is_none() && run.interruption.is_none());
+    if let Some(traceback) = run.traceback {
+        result["traceback"] = Value::String(traceback);
+    }
+    if let Some(reason) = run.interruption {
+        result["partial"] = Value::Bool(true);
+        result["diagnostic"] = Value::String(reason);
+        if run.timed_out {
+            result["timed_out"] = Value::Bool(true);
+        }
+    }
+    result
 }
 
 /// A program may change state. Continue from the saved printout, never by
@@ -286,13 +313,16 @@ async fn printed_output(ctx: &dyn ToolContext, stdout: String, limit: usize) -> 
     match saved {
         Ok(()) => {
             result["stdout_artifact_path"] = json!(path.reported);
-            result["follow_up"] =
-                json!({"tool":"file_read","arguments":{"path":path.reported,"offset_bytes":end}});
+            let mut sample = super::workspace::OutputSample::default();
+            sample.record(stdout.as_bytes());
+            if sample.is_text() {
+                result["follow_up"] = json!({"tool":"file_read","arguments":{"path":path.reported,"offset_bytes":end}});
+            }
         }
         Err(error) => {
-            result["stdout_artifact_error"] = json!(format!(
-                "The program completed but the full output could not be saved: {error}"
-            ))
+            result["partial"] = json!(true);
+            result["stdout_artifact_error"] =
+                json!(format!("The full output could not be saved: {error}"))
         }
     }
     result
@@ -301,6 +331,31 @@ async fn printed_output(ctx: &dyn ToolContext, stdout: String, limit: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn an_interrupted_binary_printout_keeps_the_file_without_a_text_follow_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        for timed_out in [false, true] {
+            let run = swage_python::PythonExecutionResult {
+                stdout: "before\0after".into(),
+                timed_out,
+                interruption: Some("interrupted".into()),
+                ..Default::default()
+            };
+            let page = program_result(&ctx, run, 4).await;
+            assert_eq!(page["partial"], true);
+            assert_eq!(page["success"], false);
+            assert_eq!(page.get("timed_out").is_some(), timed_out);
+            assert_eq!(page["output"], "befo");
+            assert!(page.get("follow_up").is_none());
+            let path = dir
+                .path()
+                .join(page["stdout_artifact_path"].as_str().unwrap());
+            assert_eq!(std::fs::read(path).unwrap(), b"before\0after");
+        }
+    }
+
     #[tokio::test]
     async fn printed_output_continues_without_rerunning_the_program() {
         let dir = tempfile::tempdir().unwrap();

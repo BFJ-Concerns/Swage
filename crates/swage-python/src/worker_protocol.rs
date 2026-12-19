@@ -43,10 +43,8 @@ pub enum WorkerToHostMessage {
     },
     ExecutionResult {
         request_id: String,
-        stdout: String,
         exception_type: Option<String>,
         traceback: Option<String>,
-        timed_out: bool,
     },
     Error {
         message: String,
