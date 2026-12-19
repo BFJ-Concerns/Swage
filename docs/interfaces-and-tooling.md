@@ -2616,7 +2616,8 @@ without it. A kept answer that reaches its `max_age_seconds` while the
 call's other sources are being read, or while another is read again, is
 read again before the handler is entered. It is read again once, so where
 the call's reads take longer than its `max_age_seconds`, it is handed on
-older than that, with its age.
+older than that, with its age. So is one that outlives it while the
+wrapper finishes another call.
 
 Each read is recorded as a `provider_evidence_read` event naming the
 source, its path, the peer's address and public key digest, the answer's
@@ -2632,8 +2633,10 @@ A wrapped request goes out on HTTP/1.1, on a connection the gateway opens
 for it alone, and takes none of the settings of the client it was built
 with. The connection is made and secured within 30 seconds, and the reply
 waits no more than 300 seconds between reads, as a streaming reply does
-unwrapped. A model listing read for Settings gives up after 30 seconds,
-wrapped or not. A proxy the environment names, such as `HTTPS_PROXY`, is
+unwrapped. A model listing read for Settings gives up 30 seconds after
+its request is sent, wrapped or not; a wrapped listing's connection and
+the wrapper's evidence and decision come first, and the connection has 30
+seconds of its own. A proxy the environment names, such as `HTTPS_PROXY`, is
 not used: a wrapped call goes straight to its endpoint. No connection is
 kept for the next call, so each wrapped attempt to a hosted provider pays
 for a full TLS handshake.

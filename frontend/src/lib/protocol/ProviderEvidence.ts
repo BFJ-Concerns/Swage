@@ -38,7 +38,8 @@ body: CallBytes,
  * zero where reading the call's other evidence, or waiting for the
  * wrapper to be free, took a second or more. A kept answer that
  * outlives its declaration while the rest are read is read again,
- * once, so it is older than its declaration allows only where the
- * call's reads take longer than that.
+ * once. It can still be handed on older than its declaration allows
+ * where the call's reads take longer than that, or where the wrapper
+ * is busy with another call once the evidence is gathered.
  */
-age_seconds: bigint, };
+age_seconds: number, };

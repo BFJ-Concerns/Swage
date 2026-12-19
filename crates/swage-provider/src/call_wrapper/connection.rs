@@ -26,8 +26,8 @@
 //! sets, and the whole reply within a timeout set on the request itself.
 //! A timeout set on the client alone binds only what that client sends, and
 //! so does a proxy the environment names: a wrapped call goes to its
-//! endpoint directly. The reply is read on HTTP/1.1, as every provider
-//! client's is.
+//! endpoint directly. The request and its reply go on HTTP/1.1 alone,
+//! where an unwrapped provider client offers HTTP/2 first.
 
 use std::fmt;
 use std::sync::Arc;
