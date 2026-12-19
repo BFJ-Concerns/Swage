@@ -210,7 +210,10 @@ Effort resolves through a three-step fallback:
    effort and is distinct from an absent key. A change reaches the next
    turn, never one already running; each one records a `set_session_effort`
    config-change audit event with the effort before and after, and
-   announces `session_updated`. `ConversationDetail.effort` and
+   announces `session_updated`. A session's changes, the model-switch fit
+   below included, are made one at a time (`AppState::effort_changes`),
+   each reading the effort it replaces once the one before it is recorded,
+   so the events form one unbroken chain. `ConversationDetail.effort` and
    `ConversationResponse.effort` carry the chosen effort (a valid level
    only; absent otherwise). Where a person's message makes another model
    the session's own (`turn.rs` as the turn takes the session, and

@@ -7,7 +7,11 @@
 //! one already running, whose requests were resolved when it started. A
 //! person's message that makes another model the conversation's own returns
 //! a chosen effort that model does not take to its default. Every change is
-//! recorded with both values.
+//! recorded with both values, and a session's changes are made one at a
+//! time, so each records the effort the change before it left.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, Weak};
 
 use swage_core::GatewayError;
 use swage_protocol::client::conversation::{
@@ -15,6 +19,7 @@ use swage_protocol::client::conversation::{
 };
 use swage_protocol::client::settings::Effort;
 use swage_storage::model::Session;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::config_change::{ConfigChange, ConfigChangeCaller, record_config_change};
@@ -23,6 +28,32 @@ use crate::state::AppState;
 
 /// The session metadata key a conversation's chosen effort is kept under.
 pub(crate) const EFFORT_METADATA_KEY: &str = "effort";
+
+/// Makes each session's effort changes one at a time: a change reads the
+/// effort it replaces only once the change before it has been kept and
+/// recorded.
+#[derive(Default)]
+pub(crate) struct EffortChanges {
+    sessions: Mutex<HashMap<Uuid, Weak<AsyncMutex<()>>>>,
+}
+
+impl EffortChanges {
+    async fn take_turn(&self, session_id: Uuid) -> OwnedMutexGuard<()> {
+        let turn = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            match sessions.get(&session_id).and_then(Weak::upgrade) {
+                Some(turn) => turn,
+                None => {
+                    sessions.retain(|_, turn| turn.strong_count() != 0);
+                    let turn = std::sync::Arc::new(AsyncMutex::new(()));
+                    sessions.insert(session_id, std::sync::Arc::downgrade(&turn));
+                    turn
+                }
+            }
+        };
+        turn.lock_owned().await
+    }
+}
 
 /// The effort chosen for `session`, where one is kept. A worker session
 /// pinned to no effort at all (`null`) has none chosen in this sense.
@@ -74,11 +105,12 @@ pub(crate) async fn apply(
     next: Option<Effort>,
     caller: ConfigChangeCaller<'_>,
 ) -> Result<EffortChange, ApiError> {
-    let session = crate::permission_preset::read_session(state, session_id).await?;
-    let changed = change(state, &session, next, caller).await?.is_some();
+    let Some(change) = change(state, session_id, caller, |_| next).await? else {
+        return Err(ApiError::not_found("conversation", session_id));
+    };
     Ok(EffortChange {
-        previous: chosen_effort(&session),
-        changed,
+        previous: change.previous,
+        changed: change.changed,
     })
 }
 
@@ -94,38 +126,55 @@ pub(crate) async fn fit_to_selected_model(
     config: &swage_config::ResolvedConfig,
     key: &str,
 ) -> Result<Session, GatewayError> {
-    let Some(level) = chosen_effort(&session) else {
-        return Ok(session);
-    };
     let Some(model) = config.models.entries.get(key) else {
         return Ok(session);
     };
     let Some(provider) = config.providers.entries.get(&model.provider_id) else {
         return Ok(session);
     };
-    if model.effort_choices(&provider.protocol).serves(level) {
-        return Ok(session);
-    }
-    Ok(
-        change(state, &session, None, ConfigChangeCaller::MODEL_CHOICE)
-            .await?
-            .unwrap_or(session),
+    let choices = model.effort_choices(&provider.protocol);
+    let fitted = change(
+        state,
+        session.id,
+        ConfigChangeCaller::MODEL_CHOICE,
+        |current| chosen_effort(current).filter(|level| choices.serves(*level)),
     )
+    .await?;
+    Ok(fitted.map_or(session, |fitted| fitted.session))
 }
 
-/// Keep `next` as `session`'s chosen effort, record the change with both
-/// values and tell open views, returning the session as the store now
-/// holds it; asking for the effort it has changes nothing.
+/// What [`change`] found and left.
+struct Changed {
+    /// The session as the store now holds it.
+    session: Session,
+    /// The effort chosen before the change.
+    previous: Option<Effort>,
+    /// Whether the change kept a different effort.
+    changed: bool,
+}
+
+/// Keep the effort `next` gives for the session as the store holds it, in
+/// the session's turn among its effort changes; record the change with both
+/// values and tell open views. Asking for the effort it has changes
+/// nothing. `None` where the session does not exist.
 async fn change(
     state: &AppState,
-    session: &Session,
-    next: Option<Effort>,
+    session_id: Uuid,
     caller: ConfigChangeCaller<'_>,
-) -> Result<Option<Session>, GatewayError> {
-    let session_id = session.id;
-    let prior = chosen_effort(session);
-    if prior == next {
+    next: impl FnOnce(&Session) -> Option<Effort>,
+) -> Result<Option<Changed>, GatewayError> {
+    let _turn = state.effort_changes.take_turn(session_id).await;
+    let Some(session) = state.storage.get_session(session_id).await? else {
         return Ok(None);
+    };
+    let prior = chosen_effort(&session);
+    let next = next(&session);
+    if prior == next {
+        return Ok(Some(Changed {
+            session,
+            previous: prior,
+            changed: false,
+        }));
     }
     let changed = match next {
         Some(effort) => {
@@ -168,7 +217,11 @@ async fn change(
     )
     .await?;
     crate::service::announce_session_updated(&state.broadcast, session_id);
-    Ok(Some(changed))
+    Ok(Some(Changed {
+        session: changed,
+        previous: prior,
+        changed: true,
+    }))
 }
 
 #[cfg(test)]
@@ -337,6 +390,55 @@ mod tests {
             .unwrap();
         }
         assert_eq!(effort_changes(&state, session_id).await.len(), 1);
+    }
+
+    /// Changes made at once, as by two clients or a client and the
+    /// session's agent, each record the effort the one before it left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_made_at_once_record_one_unbroken_chain() {
+        let (state, session_id, _root) = fixture(Default::default()).await;
+        let levels = [
+            Effort::Off,
+            Effort::Minimal,
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+            Effort::Xhigh,
+            Effort::Max,
+        ];
+        let changes = levels.map(|level| {
+            let state = state.clone();
+            tokio::spawn(async move {
+                set(
+                    &state,
+                    session_id,
+                    effort_request(Some(level)),
+                    ConfigChangeCaller::OPERATOR_HTTP,
+                )
+                .await
+                .unwrap();
+            })
+        });
+        for change in changes {
+            change.await.unwrap();
+        }
+
+        let recorded = effort_changes(&state, session_id).await;
+        assert_eq!(recorded.len(), levels.len(), "{recorded:#?}");
+        let from_nothing = recorded
+            .iter()
+            .filter(|change| change["prior_state"]["effort"].is_null())
+            .count();
+        assert_eq!(from_nothing, 1, "{recorded:#?}");
+        let kept = read(&state, session_id).await.unwrap().effort;
+        let replaced = recorded
+            .iter()
+            .filter(|change| change["prior_state"]["effort"] == serde_json::json!(kept))
+            .count();
+        assert_eq!(
+            replaced, 0,
+            "the effort left is replaced by nothing: {recorded:#?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
