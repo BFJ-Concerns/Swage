@@ -467,90 +467,39 @@
   let dismissed = $state(false);
   let caret = $state<number | null>(null);
 
-  // Words already in the draft that a slash came to stand directly
-  // before — typed, pasted, or joined to it by deleting what lay between —
-  // each by the offsets of its slash and of the word. Each change moves
-  // them with the text around them, so a boundary holds while the caret
-  // goes elsewhere and comes back, until its slash or the name between is
-  // no longer there.
-  let keptWords: { slash: number; word: number }[] = [];
-  // The draft and its selection as the last change or caret move left
-  // them: a change replaces what was selected, or deletes beside the caret,
-  // and leaves the caret after what it inserted, so the two say exactly
-  // which text the change took out and which it put in.
-  let lastValue = "";
-  let lastSelection = { start: 0, end: 0 };
-
   function trackCaret() {
-    if (!textarea) return;
-    const { selectionStart: start, selectionEnd: end } = textarea;
-    caret = start === end ? start : null;
-    lastSelection = { start, end };
+    caret = textarea && textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : null;
   }
-
-  const NAME_BEFORE = /(?:^|\s)[(\[]*\/[a-z0-9-]*$/;
 
   function trackInput() {
     dismissed = false;
-    const before = lastValue;
-    const after = textarea!.value;
-    const selection = lastSelection;
     trackCaret();
-    lastValue = after;
-    const now = textarea!.selectionEnd;
-    // The change took out before[from, removedEnd) and put in after[from, now).
-    const from = Math.min(selection.start, now);
-    const removedEnd = before.length - (after.length - now);
-    if (caret === null || removedEnd < from || removedEnd > before.length || before.slice(removedEnd) !== after.slice(now)) {
-      keptWords = [];
-      return;
-    }
-    const delta = after.length - before.length;
-    keptWords = keptWords.flatMap(({ slash, word }) => {
-      let moved: { slash: number; word: number } | null;
-      if (removedEnd <= slash) moved = { slash: slash + delta, word: word + delta };
-      else if (from > slash && removedEnd <= word) moved = { slash, word: word + delta };
-      else if (from > word) moved = { slash, word };
-      else moved = null;
-      if (!moved) return [];
-      const name = after.slice(moved.slash, moved.word);
-      return /^\/[a-z0-9-]*$/.test(name) && /[a-z0-9-]/.test(after[moved.word] ?? "") ? [moved] : [];
-    });
-    const context = slashContext(after, caret);
-    if (!context?.following || keptWords.some((kept) => kept.slash === context.start)) return;
-    // The text after the caret is a word the change brought to the slash,
-    // unless a name already ran on into it before the change.
-    if (NAME_BEFORE.test(before.slice(0, removedEnd))) return;
-    keptWords = [...keptWords, { slash: context.start, word: context.end }];
   }
 
   // Match the standalone slash names the gateway recognises. Keep both
   // halves of the draft when completing a word in the middle of a sentence.
   const slash = $derived(dismissed || caret === null ? null : slashContext(content, caret));
 
+  // What a completion replaces is read from the draft as it stands: the
+  // text from the slash to the caret, and the name characters after the
+  // caret only where the slash through them begins the chosen name, as when
+  // the person comes back into a name already typed. Any other word after
+  // the caret is the person's: it stays, a space apart from the name.
   function insertCommand(name: string) {
     if (!textarea || !slash) return;
-    const { start, end, following } = slash;
-    // Text after the caret is the rest of the name being completed, unless
-    // it is a word the slash came to stand before, which stays intact.
-    const kept = keptWords.find((word) => word.slash === start && end <= word.word);
-    const keptWord = kept ? kept.word : null;
-    const finish = keptWord ?? end + following.length;
-    const separator = finish === content.length || keptWord !== null ? " " : "";
-    // The completion is a change like any other: the other remembered
-    // words move with it, and this one, now completed, is let go.
-    keptWords = keptWords.filter((word) => word !== kept);
-    lastSelection = { start, end: finish };
+    const { start, end, query, following } = slash;
+    const continuesName = name.startsWith(query + following);
+    const finish = continuesName ? end + following.length : end;
+    const separator = finish === content.length || (following && !continuesName) ? " " : "";
     textarea.setRangeText(`/${name}${separator}`, start, finish, "end");
-    trackInput();
     if (!separator && textarea.value[textarea.selectionEnd] === " ") {
       const next = textarea.selectionEnd + 1;
       textarea.setSelectionRange(next, next);
-      trackCaret();
     }
     content = textarea.value;
     textarea.focus();
     dismissed = true;
+    trackCaret();
   }
 
   function handleKeydown(event: KeyboardEvent) {
