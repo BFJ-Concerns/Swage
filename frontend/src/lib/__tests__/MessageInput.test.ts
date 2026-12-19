@@ -158,7 +158,7 @@ describe("MessageInput", () => {
       name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
     }]);
     const store = mountComponent();
-    for (const text of ["https://example.org/no", "Open /notes/file", "A/B", "Try `use /no"]) {
+    for (const text of ["https://example.org/no", "Open /notes/file", "A/B", "Try `use /no`"]) {
       setTextareaValue(text);
       expect(document.querySelector('[role="listbox"]')).toBeNull();
     }
@@ -213,14 +213,31 @@ describe("MessageInput", () => {
     await vi.waitFor(() => expect(option()).not.toBeNull());
     flushSync(() => option()!.click());
     expect(textarea().value).toBe("Join /notes now");
+    // A name typed before a word that, joined to it, spells the name
+    // chosen leaves the word.
+    edit("Use tes now", "Use ".length);
+    edit("Use /tes now", "Use /".length, "/");
+    edit("Use /notes now", "Use /no".length, "o");
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes tes now");
+    // Moving the caret back into the typed name keeps the word's boundary.
+    edit("Use for now", "Use ".length);
+    edit("Use /for now", "Use /".length, "/");
+    edit("Use /nfor now", "Use /n".length, "n");
+    edit("Use /nofor now", "Use /no".length, "o");
+    moveCaret("Use /n".length);
+    await vi.waitFor(() => expect(option()).not.toBeNull());
+    flushSync(() => option()!.click());
+    expect(textarea().value).toBe("Use /notes for now");
   });
 
-  it("offers names outside code and none inside a span or fence still open", async () => {
+  it("offers names outside code and none inside it", async () => {
     vi.mocked(listSkills).mockResolvedValue([{
       name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
     }]);
     mountComponent();
-    for (const text of ["Try ``a ` b /no", "````\n```\n/no", "~~~\n/no"]) {
+    for (const text of ["Try ``a ` b /no``", "````\n```\n/no", "~~~\n/no", "> ~~~\n> /no", "Example:\n\n    /no"]) {
       setTextareaValue(text);
       expect(document.querySelector('[role="listbox"]')).toBeNull();
     }

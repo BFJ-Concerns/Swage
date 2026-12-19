@@ -464,20 +464,30 @@
   let dismissed = $state(false);
   let caret = $state<number | null>(null);
 
-  // Where a slash came to stand directly before a word already in the
-  // draft: typed, pasted, or joined to it by deleting what lay between.
-  // It holds while the caret stays in the name after that slash.
-  let slashBeforeWord: number | null = null;
+  // A word already in the draft that a slash came to stand directly
+  // before — typed, pasted, or joined to it by deleting what lay between —
+  // by the slash's offset and the word's distance from the end of the
+  // draft, which typing at the caret before it leaves unchanged. It holds
+  // while the caret stays between the slash and the word.
+  let existingWord: { slash: number; fromEnd: number } | null = null;
   // The command the caret was in after the last change, to tell a word the
   // change joined to a slash from the rest of a name being edited.
   let lastContext: SlashContext | null = null;
 
+  function existingWordStart(value: string) {
+    return existingWord && value.length - existingWord.fromEnd;
+  }
+
   function trackCaret() {
     caret = textarea && textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : null;
-    lastContext = caret === null ? null : slashContext(textarea!.value, caret);
-    if (slashBeforeWord === null) return;
-    const name = caret === null ? "" : textarea!.value.slice(slashBeforeWord, caret);
-    if (!/^\/[a-z0-9-]*$/.test(name)) slashBeforeWord = null;
+    const value = textarea?.value ?? "";
+    lastContext = caret === null ? null : slashContext(value, caret);
+    if (!existingWord) return;
+    const wordStart = existingWordStart(value)!;
+    const typed = value.slice(existingWord.slash, wordStart);
+    if (caret === null || caret <= existingWord.slash || caret > wordStart || !/^\/[a-z0-9-]*$/.test(typed)) {
+      existingWord = null;
+    }
   }
 
   function trackInput() {
@@ -485,9 +495,9 @@
     const previous = lastContext;
     trackCaret();
     const now = lastContext;
-    if (now?.following && !(previous?.start === now.start && previous.following === now.following)) {
-      slashBeforeWord = now.start;
-    }
+    if (!now?.following || existingWord?.slash === now.start) return;
+    if (previous?.start === now.start && previous.following === now.following) return;
+    existingWord = { slash: now.start, fromEnd: textarea!.value.length - now.end };
   }
 
   // Match the standalone slash names the gateway recognises. Keep both
@@ -496,12 +506,12 @@
 
   function insertCommand(name: string) {
     if (!textarea || !slash) return;
-    const { start, end, query, following } = slash;
+    const { start, end, following } = slash;
     // Text after the caret is the rest of the name being completed, unless
-    // the slash came to stand just before a word, which must stay intact.
-    const keepsWord = slashBeforeWord === start && name !== query + following;
-    const finish = keepsWord ? end : end + following.length;
-    const separator = finish === content.length || (following && finish === end) ? " " : "";
+    // it is a word the slash came to stand before, which stays intact.
+    const keptWord = existingWord?.slash === start ? existingWordStart(content)! : null;
+    const finish = keptWord ?? end + following.length;
+    const separator = finish === content.length || keptWord !== null ? " " : "";
     textarea.setRangeText(`/${name}${separator}`, start, finish, "end");
     if (!separator && textarea.value[textarea.selectionEnd] === " ") {
       const next = textarea.selectionEnd + 1;
@@ -510,7 +520,7 @@
     content = textarea.value;
     textarea.focus();
     dismissed = true;
-    slashBeforeWord = null;
+    existingWord = null;
     lastContext = null;
   }
 

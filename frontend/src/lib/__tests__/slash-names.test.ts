@@ -1,24 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { openInCode, slashContext } from "../slash-names";
+import { slashContext } from "../slash-names";
 
-describe("openInCode", () => {
-  it.each([
-    ["plain", false],
-    ["a `span", true],
-    ["a `span` closed", false],
-    ["``a ` b", true],
-    ["``a ` b``", false],
-    ["first `para\n\nsecond", false],
-    ["```sh\ncode", true],
-    ["```sh\ncode\n```\n", false],
-    ["````\n```\n", true],
-    ["~~~\nx\n~~~\n", false],
-    ["    ```\nindented", true],
-    ["``` has ` tick\n", true],
-  ])("%j is in code: %s", (text, expected) => {
-    expect(openInCode(text)).toBe(expected);
-  });
-});
+const at = (text: string) => slashContext(text, text.length);
 
 describe("slashContext", () => {
   it("reads the name around the caret", () => {
@@ -28,8 +11,34 @@ describe("slashContext", () => {
     expect(slashContext("Use /note.", "Use /no".length)?.following).toBe("te");
   });
 
-  it("offers nothing inside code or a path", () => {
-    expect(slashContext("``x /no", "``x /no".length)).toBeNull();
+  it.each([
+    "``x /no``",
+    "see `/no` here",
+    "``a ` /no``",
+    "```sh\n/no",
+    "````\n```\n/no",
+    "~~~\n/no",
+    "> ~~~\n> /no",
+    "Example:\n\n- ~~~~\n  /no",
+    "Example:\n\n    /no",
+  ])("offers nothing inside code: %j", (text) => {
+    expect(at(text)).toBeNull();
+  });
+
+  it.each([
+    "/no",
+    "Try /no",
+    "``a`` /no",
+    "Try \\` then /no",
+    "a stray ` then /no",
+    "``unclosed /no",
+    "```\ncode\n```\n/no",
+    "> quoted /no",
+  ])("offers a name in prose: %j", (text) => {
+    expect(at(text)?.query).toBe("no");
+  });
+
+  it("offers nothing for a path", () => {
     expect(slashContext("a/no", 4)).toBeNull();
   });
 });
