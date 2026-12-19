@@ -271,6 +271,31 @@ async fn a_peer_offering_p521_connects_on_p521() {
     assert_eq!(peer.await.unwrap().group, Some(NamedGroup::secp521r1));
 }
 
+#[tokio::test]
+async fn a_peer_whose_certificate_no_trusted_root_signed_is_refused() {
+    // The peer's chain is signed by the P-384 test root, which the client
+    // is not given; the ML-DSA root it trusts signed nothing the peer holds.
+    let (port, peer) = serve_once(
+        vec![kx_group::X25519MLKEM768, kx_group::SECP384R1],
+        rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES.to_vec(),
+        Certificates::p384_only(),
+    )
+    .await;
+    let error = fetch(port, &[ML_DSA_87_CA])
+        .await
+        .expect_err("an unverifiable peer is refused");
+    assert!(error.is_connect(), "{error:?}");
+    let chain = std::iter::successors(Some(&error as &dyn std::error::Error), |error| {
+        error.source()
+    })
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join(": ");
+    assert!(chain.contains("invalid peer certificate"), "{chain}");
+    // The peer's own task fails its handshake with the refusal.
+    assert!(peer.await.is_err());
+}
+
 /// The certificates a test peer holds, served by the first signature
 /// scheme in the client's order that one of them can sign with.
 #[derive(Debug)]
