@@ -1874,8 +1874,12 @@ installed plugin. A session that reviews actions asks the person before
 each install or enablement, with what the plugin would bring in. See
 [Installing from a conversation](#installing-from-a-conversation).
 
-**Session and memory** — `session_values`, `tool_result_read`,
-`material_read` and `memory_read`. `memory_read` reads a memory entry by
+**Session and memory** — `session_values`, `session_effort`,
+`tool_result_read`, `material_read` and `memory_read`. `session_effort`
+reads and changes the reasoning effort of the session that calls it, as
+the composer's **Effort** menu does, and says whether a change costs the
+provider's prompt cache. It and `session_values` make up the
+`session-authoring` bundle. `memory_read` reads a memory entry by
 its reference, from the general memory or the session's topic. Only the
 platform's memory curator holds `memory_write`; other agents change memory
 by asking the curator (see [Settings memory view](#settings-memory-view)).

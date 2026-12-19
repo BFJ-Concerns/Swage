@@ -157,7 +157,7 @@ tools can also be granted individually in **Settings → Tools**.
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
-| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
+| `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics and their current settings. A topic's security checks are listed only for an agent that could read them with `security_settings` without waiting for you to approve; an agent whose read needs your approval asks for it through `security_settings`. It can change a topic's name, description and tags. |
 | `security_settings` | The running session’s permission preset and the installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
 
@@ -211,8 +211,11 @@ Effort can be set in three places, checked in this order:
    a change reaches the session's next turn, never one already running.
    The composer's **Effort** menu does both: before the first message it
    goes with the session's creation, afterwards each choice is applied at
-   once. **Model's default** leaves it unset. Every change is recorded in
-   the audit trail with the effort before and after it.
+   once. **Model's default** leaves it unset. An agent granted
+   `session_effort` can read and change its own session's effort the same
+   way, and tells you first where the change costs the prompt cache. Every
+   change is recorded in the audit trail with the effort before and after
+   it.
 3. **Model default** — the `default_effort` field on a model's catalogue
    entry, or, where the entry sets none, the default level the provider's
    [model listing](interfaces-and-tooling.md#what-a-model-listing-declares)

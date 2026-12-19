@@ -53,10 +53,32 @@ pub(crate) async fn set(
     request: SetConversationEffortRequest,
     caller: ConfigChangeCaller<'_>,
 ) -> Result<ConversationEffortResponse, ApiError> {
-    let session = crate::permission_preset::read_session(state, session_id).await?;
-    change(state, &session, request.effort, caller).await?;
+    apply(state, session_id, request.effort, caller).await?;
     Ok(ConversationEffortResponse {
         effort: request.effort,
+    })
+}
+
+/// What [`apply`] found and did: the effort chosen before it, and whether
+/// it changed that.
+pub(crate) struct EffortChange {
+    pub(crate) previous: Option<Effort>,
+    pub(crate) changed: bool,
+}
+
+/// Make `next` the effort chosen for the conversation, or with `None`
+/// clear its choice, reporting the effort it replaced.
+pub(crate) async fn apply(
+    state: &AppState,
+    session_id: Uuid,
+    next: Option<Effort>,
+    caller: ConfigChangeCaller<'_>,
+) -> Result<EffortChange, ApiError> {
+    let session = crate::permission_preset::read_session(state, session_id).await?;
+    let changed = change(state, &session, next, caller).await?.is_some();
+    Ok(EffortChange {
+        previous: chosen_effort(&session),
+        changed,
     })
 }
 
@@ -130,7 +152,7 @@ async fn change(
     record_config_change(
         state,
         ConfigChange {
-            entity_kind: "session_effort",
+            entity_kind: swage_tool::configuration::SESSION_EFFORT.kind(),
             entity_id: &session_id.to_string(),
             action: "set_session_effort",
             source,
