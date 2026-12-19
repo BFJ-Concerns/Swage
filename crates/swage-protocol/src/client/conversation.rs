@@ -182,6 +182,11 @@ pub struct ConversationResponse {
     pub selected_model_id: Option<String>,
     /// How much the session asks before it acts.
     pub permission_preset: super::permission::PermissionPreset,
+    /// The effort chosen for the session, which its turns ask for; absent,
+    /// each turn takes its model's default effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort: Option<Effort>,
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
 }

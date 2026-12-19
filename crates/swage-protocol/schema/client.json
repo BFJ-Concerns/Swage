@@ -1503,6 +1503,17 @@
           "format": "date-time",
           "type": "string"
         },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The effort chosen for the session, which its turns ask for; absent,\neach turn takes its model's default effort."
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -6314,8 +6325,11 @@
           "description": "Whether the provider drops reasoning from replies before the latest\nuser message, where a row sets nothing."
         },
         "effort_change_costs_cache": {
-          "$ref": "#/$defs/ProtocolDefault",
-          "description": "Whether a change of effort loses the provider's prompt cache, where\na row sets nothing."
+          "additionalProperties": {
+            "$ref": "#/$defs/ProtocolDefault"
+          },
+          "description": "Whether a change of effort loses the provider's prompt cache, where\na row sets nothing, for each row: the answer turns on the model as\nwell as the protocol, since a Claude model relayed by another\nendpoint reads Anthropic's cache.",
+          "type": "object"
         },
         "effort_choices": {
           "additionalProperties": {

@@ -726,8 +726,15 @@ async fn coordinate_turn(
             {
                 session = state
                     .storage
-                    .set_session_selected_model(session_id, Some(key))
+                    .set_session_selected_model(session_id, Some(key.clone()))
                     .await?;
+                session = crate::conversation_effort::fit_to_selected_model(
+                    state,
+                    session.clone(),
+                    &config,
+                    &key,
+                )
+                .await?;
                 crate::service::announce_session_updated(&state.broadcast, session_id);
             }
         }

@@ -678,6 +678,7 @@ impl ConversationService {
                 session.topic_id,
             )
             .await?,
+            effort: crate::conversation_effort::chosen_effort(&session),
             selected_model_id: session.selected_model_id,
             permission_preset,
             created_at: session.created_at,
@@ -953,6 +954,7 @@ impl ConversationService {
                 session.topic_id,
             )
             .await?,
+            effort: crate::conversation_effort::chosen_effort(&session),
             selected_model_id: session.selected_model_id,
             permission_preset,
             created_at: session.created_at,

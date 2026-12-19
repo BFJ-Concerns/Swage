@@ -27,7 +27,7 @@ import type { ProviderCallPlacement } from "../protocol/ProviderCallPlacement";
 const protocolDefaults = {
   accepts_supplied_reasoning: { answer: false, grounds: "the protocol's grounds for supplied reasoning" },
   drops_earlier_reasoning: { answer: true, grounds: "the protocol's grounds for earlier reasoning" },
-  effort_change_costs_cache: { answer: false, grounds: "the protocol's grounds for the cache" },
+  effort_change_costs_cache: {},
   carries_images: true,
   reads_images: { answer: true, grounds: "the protocol's grounds for images" },
   supports_tools: { answer: true, grounds: "the protocol's grounds for tools" },
@@ -35,12 +35,14 @@ const protocolDefaults = {
 };
 
 vi.mock("../api/settings", () => ({
-  describeProviderCapabilities: vi.fn(async (request: { protocol: string }) => ({
+  describeProviderCapabilities: vi.fn(async (request: { protocol: string; models?: Record<string, unknown> }) => ({
     sends_earlier_reasoning: request.protocol !== "plugin" && request.protocol !== "codex",
     effort_choices: {},
     accepts_supplied_reasoning: { answer: request.protocol === "openai", grounds: "the protocol's grounds for supplied reasoning" },
     drops_earlier_reasoning: { answer: request.protocol !== "anthropic", grounds: "the protocol's grounds for earlier reasoning" },
-    effort_change_costs_cache: { answer: request.protocol === "anthropic", grounds: "the protocol's grounds for the cache" },
+    effort_change_costs_cache: Object.fromEntries(Object.keys(request.models ?? {}).map((key) => [
+      key, { answer: request.protocol === "anthropic", grounds: "the protocol's grounds for the cache" },
+    ])),
     carries_images: request.protocol !== "plugin" && request.protocol !== "codex",
     reads_images: { answer: request.protocol !== "plugin" && request.protocol !== "codex", grounds: "the protocol's grounds for images" },
     supports_tools: { answer: true, grounds: "the protocol's grounds for tools" },

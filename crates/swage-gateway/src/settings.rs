@@ -1735,6 +1735,20 @@ pub fn describe_provider_capabilities(
     request: ProviderCapabilitiesRequest,
 ) -> Result<ProviderCapabilitiesResponse, ApiError> {
     let protocol = configured_provider_protocol(&request.protocol)?;
+    let protocol_default = |(answer, grounds): (bool, &str)| ProtocolDefault {
+        answer,
+        grounds: grounds.to_owned(),
+    };
+    let effort_change_costs_cache = request
+        .models
+        .iter()
+        .map(|(key, model)| {
+            (
+                key.clone(),
+                protocol_default(protocol.effort_change_costs_cache(&model.model_id)),
+            )
+        })
+        .collect();
     let effort_choices = request
         .models
         .into_iter()
@@ -1758,16 +1772,12 @@ pub fn describe_provider_capabilities(
             (key, choices)
         })
         .collect();
-    let protocol_default = |(answer, grounds): (bool, &str)| ProtocolDefault {
-        answer,
-        grounds: grounds.to_owned(),
-    };
     Ok(ProviderCapabilitiesResponse {
         sends_earlier_reasoning: protocol.supports_reasoning_replay(),
         effort_choices,
         accepts_supplied_reasoning: protocol_default(protocol.accepts_supplied_reasoning()),
         drops_earlier_reasoning: protocol_default(protocol.drops_earlier_reasoning()),
-        effort_change_costs_cache: protocol_default(protocol.effort_change_costs_cache()),
+        effort_change_costs_cache,
         carries_images: protocol.carries_images(),
         reads_images: protocol_default(protocol.reads_images()),
         supports_tools: protocol_default(protocol.supports_tools()),
@@ -2317,6 +2327,31 @@ mod tests {
         let (drops, drops_grounds) = swage_config::Protocol::Plugin.drops_earlier_reasoning();
         assert_eq!(plugin.drops_earlier_reasoning.answer, drops);
         assert_eq!(plugin.drops_earlier_reasoning.grounds, drops_grounds);
+        // Whether a change of effort costs the cache is answered per row:
+        // a Claude model relayed by OpenRouter reads Anthropic's cache.
+        assert!(anthropic.effort_change_costs_cache["added"].answer);
+        let routed = describe_provider_capabilities(ProviderCapabilitiesRequest {
+            protocol: ProviderProtocol::OpenRouter,
+            models: [
+                (
+                    "claude".to_string(),
+                    row("anthropic/claude-sonnet-5-5", None),
+                ),
+                ("gpt".to_string(), row("openai/gpt-5.5", None)),
+            ]
+            .into(),
+        })
+        .unwrap();
+        assert!(routed.effort_change_costs_cache["claude"].answer);
+        assert!(routed.effort_choices["claude"].change_costs_cache);
+        assert!(!routed.effort_change_costs_cache["gpt"].answer);
+        assert_eq!(
+            routed.effort_change_costs_cache["gpt"].grounds,
+            swage_config::Protocol::OpenRouter
+                .effort_change_costs_cache("openai/gpt-5.5")
+                .1
+        );
+
         let chat = describe_provider_capabilities(ProviderCapabilitiesRequest {
             protocol: ProviderProtocol::OpenAi,
             models: std::collections::BTreeMap::new(),

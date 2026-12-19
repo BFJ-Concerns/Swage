@@ -1516,6 +1516,17 @@
             "format": "date-time",
             "type": "string"
           },
+          "effort": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The effort chosen for the session, which its turns ask for; absent,\neach turn takes its model's default effort."
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -6327,8 +6338,11 @@
             "description": "Whether the provider drops reasoning from replies before the latest\nuser message, where a row sets nothing."
           },
           "effort_change_costs_cache": {
-            "$ref": "#/components/schemas/ProtocolDefault",
-            "description": "Whether a change of effort loses the provider's prompt cache, where\na row sets nothing."
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProtocolDefault"
+            },
+            "description": "Whether a change of effort loses the provider's prompt cache, where\na row sets nothing, for each row: the answer turns on the model as\nwell as the protocol, since a Claude model relayed by another\nendpoint reads Anthropic's cache.",
+            "type": "object"
           },
           "effort_choices": {
             "additionalProperties": {
@@ -16727,6 +16741,36 @@
       }
     },
     "/api/conversations/{id}/effort": {
+      "get": {
+        "operationId": "get_conversation_effort",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationEffortResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the effort a conversation's next turn asks for."
+      },
       "put": {
         "operationId": "set_conversation_effort",
         "parameters": [

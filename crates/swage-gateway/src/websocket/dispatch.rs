@@ -498,10 +498,11 @@ async fn select_conversation_model(
     let (config, _) =
         turn::resolve_turn_admission_config(state, &topic.location(), &session, None).await?;
     let key = turn::resolve_offered_model_key(&config, model)?;
-    state
+    let session = state
         .storage
         .set_session_selected_model(session_id, Some(key.clone()))
         .await?;
+    crate::conversation_effort::fit_to_selected_model(state, session, &config, &key).await?;
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(key)
 }

@@ -609,6 +609,24 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "get_conversation_effort",
+            method: Method::Get,
+            path: "/api/conversations/{id}/effort",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read the effort a conversation's next turn asks for.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<ConversationEffortResponse>(),
+            },
+        },
+        Route {
             operation_id: "set_conversation_effort",
             method: Method::Put,
             path: "/api/conversations/{id}/effort",

@@ -4,8 +4,10 @@
 //! `effort` key, and each turn asks for it (`turn::requested_effort`);
 //! with none kept, each turn takes its model's default effort. The person
 //! can change it at any point: a change reaches the next turn, never the
-//! one already running, whose requests were resolved when it started.
-//! Every change is recorded with both values.
+//! one already running, whose requests were resolved when it started. A
+//! person's message that makes another model the conversation's own returns
+//! a chosen effort that model does not take to its default. Every change is
+//! recorded with both values.
 
 use swage_core::GatewayError;
 use swage_protocol::client::conversation::{
@@ -32,6 +34,17 @@ pub(crate) fn chosen_effort(session: &Session) -> Option<Effort> {
         .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
+/// The effort a conversation's next turn asks for.
+pub(crate) async fn read(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<ConversationEffortResponse, ApiError> {
+    let session = crate::permission_preset::read_session(state, session_id).await?;
+    Ok(ConversationEffortResponse {
+        effort: chosen_effort(&session),
+    })
+}
+
 /// Set the effort a conversation's turns ask for, from its next turn on,
 /// or clear it so each turn takes its model's default.
 pub(crate) async fn set(
@@ -41,22 +54,74 @@ pub(crate) async fn set(
     caller: ConfigChangeCaller<'_>,
 ) -> Result<ConversationEffortResponse, ApiError> {
     let session = crate::permission_preset::read_session(state, session_id).await?;
-    let prior = chosen_effort(&session);
-    let next = request.effort;
-    if prior == next {
-        return Ok(ConversationEffortResponse { effort: next });
+    change(state, &session, request.effort, caller).await?;
+    Ok(ConversationEffortResponse {
+        effort: request.effort,
+    })
+}
+
+/// Return the conversation's chosen effort to its model's default where
+/// the model a person's message has just made the conversation's own, `key`
+/// in `config`, does not take it. A change of model already costs the
+/// provider's whole cache, so the person is not asked again. An effort the
+/// new model takes, and a model the catalogue cannot describe, leave it.
+/// Returns the session as it now stands.
+pub(crate) async fn fit_to_selected_model(
+    state: &AppState,
+    session: Session,
+    config: &swage_config::ResolvedConfig,
+    key: &str,
+) -> Result<Session, GatewayError> {
+    let Some(level) = chosen_effort(&session) else {
+        return Ok(session);
+    };
+    let Some(model) = config.models.entries.get(key) else {
+        return Ok(session);
+    };
+    let Some(provider) = config.providers.entries.get(&model.provider_id) else {
+        return Ok(session);
+    };
+    if model.effort_choices(&provider.protocol).serves(level) {
+        return Ok(session);
     }
-    match next {
-        Some(effort) => state
-            .storage
-            .set_session_metadata_key(session_id, EFFORT_METADATA_KEY, serde_json::json!(effort))
-            .await
-            .map_err(GatewayError::from)?,
-        None => state
-            .storage
-            .clear_session_metadata_key(session_id, EFFORT_METADATA_KEY)
-            .await
-            .map_err(GatewayError::from)?,
+    Ok(
+        change(state, &session, None, ConfigChangeCaller::MODEL_CHOICE)
+            .await?
+            .unwrap_or(session),
+    )
+}
+
+/// Keep `next` as `session`'s chosen effort, record the change with both
+/// values and tell open views, returning the session as the store now
+/// holds it; asking for the effort it has changes nothing.
+async fn change(
+    state: &AppState,
+    session: &Session,
+    next: Option<Effort>,
+    caller: ConfigChangeCaller<'_>,
+) -> Result<Option<Session>, GatewayError> {
+    let session_id = session.id;
+    let prior = chosen_effort(session);
+    if prior == next {
+        return Ok(None);
+    }
+    let changed = match next {
+        Some(effort) => {
+            state
+                .storage
+                .set_session_metadata_key(
+                    session_id,
+                    EFFORT_METADATA_KEY,
+                    serde_json::json!(effort),
+                )
+                .await?
+        }
+        None => {
+            state
+                .storage
+                .clear_session_metadata_key(session_id, EFFORT_METADATA_KEY)
+                .await?
+        }
     };
     let describe = |effort: Option<Effort>| {
         effort.map_or_else(|| "its model's default".to_owned(), |e| e.to_string())
@@ -81,7 +146,7 @@ pub(crate) async fn set(
     )
     .await?;
     crate::service::announce_session_updated(&state.broadcast, session_id);
-    Ok(ConversationEffortResponse { effort: next })
+    Ok(Some(changed))
 }
 
 #[cfg(test)]
@@ -179,6 +244,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(set.effort, Some(Effort::High));
+        assert_eq!(
+            read(&state, session_id).await.unwrap().effort,
+            Some(Effort::High)
+        );
         assert_eq!(
             next_turn_effort(&state, session_id, &config).await,
             Some(Effort::High)

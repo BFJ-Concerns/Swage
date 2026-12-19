@@ -264,6 +264,11 @@ export async function switchPermissionPreset(id: string, body: SwitchPermissionP
   return request<PermissionPresetResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/permission-preset`, body);
 }
 
+/** Read the effort a conversation's next turn asks for. */
+export async function getConversationEffort(id: string): Promise<ConversationEffortResponse> {
+  return request<ConversationEffortResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/effort`);
+}
+
 /** Set the effort a conversation's turns ask for, from its next turn on. */
 export async function setConversationEffort(id: string, body: SetConversationEffortRequest): Promise<ConversationEffortResponse> {
   return request<ConversationEffortResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/effort`, body);

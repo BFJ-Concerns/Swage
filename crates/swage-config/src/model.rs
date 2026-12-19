@@ -757,7 +757,7 @@ impl ModelEndpointConfig {
         settled(
             self.capabilities.effort_change_costs_cache,
             None,
-            protocol.effort_change_costs_cache(),
+            protocol.effort_change_costs_cache(&self.model_id),
         )
     }
 
@@ -900,6 +900,17 @@ impl From<SettledAnswer> for ModelAnswer {
     }
 }
 
+/// Whether `model` names a Claude model as an endpoint relaying Anthropic's
+/// models spells it: `claude-…` itself, behind a vendor path
+/// (`anthropic/claude-…` on OpenRouter) or a vendor prefix
+/// (`anthropic.claude-…` on Bedrock).
+fn names_a_claude_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let name = model.rsplit('/').next().unwrap_or_default();
+    let name = name.strip_prefix("anthropic.").unwrap_or(name);
+    name.starts_with("claude-") || name == "claude"
+}
+
 fn settled(
     setting: Option<bool>,
     listed: Option<bool>,
@@ -963,23 +974,27 @@ impl Protocol {
         }
     }
 
-    /// Whether a request on this protocol at another effort than the one
-    /// before it loses the provider's prompt cache when the model sets
-    /// nothing, and what that rests on. Where Swage knows of no such loss,
-    /// it answers that the cache is kept.
-    pub fn effort_change_costs_cache(&self) -> (bool, &'static str) {
+    /// Whether a request on this protocol for `model` at another effort
+    /// than the one before it loses the provider's prompt cache when the
+    /// model's row sets nothing, and what that rests on. A Claude model
+    /// loses it wherever it is served, since the cache it reads is
+    /// Anthropic's whichever endpoint relays the request; where Swage knows
+    /// of no such loss, it answers that the cache is kept.
+    pub fn effort_change_costs_cache(&self, model: &str) -> (bool, &'static str) {
+        const CLAUDE: &str = "Anthropic's prompt cache, which a Claude model reads wherever it \
+                              is served, keeps no message across a change to a request's \
+                              thinking settings";
         match self {
-            Self::Anthropic => (
-                true,
-                "Anthropic's prompt cache keeps no message across a change to a \
-                 request's thinking settings",
-            ),
-            Self::OpenRouter => (
-                false,
-                "OpenRouter caches as the routed provider does, so a routed Claude \
-                 model loses its cache and is set so on its own row",
-            ),
-            Self::OpenAi | Self::OpenAiResponses | Self::Google | Self::Codex | Self::Plugin => (
+            Self::Anthropic => (true, CLAUDE),
+            Self::OpenAi | Self::OpenRouter | Self::Plugin if names_a_claude_model(model) => {
+                (true, CLAUDE)
+            }
+            Self::OpenAi
+            | Self::OpenAiResponses
+            | Self::Google
+            | Self::OpenRouter
+            | Self::Codex
+            | Self::Plugin => (
                 false,
                 "Swage knows of nothing that ties this provider's prompt cache to the \
                  effort asked for",
@@ -1686,24 +1701,33 @@ mod tests {
     }
 
     /// Someone choosing a model's effort is told a change costs the cache
-    /// where its protocol documents that, as on Anthropic, and wherever
-    /// the model's own row says so, and not where its row says otherwise.
+    /// for a Claude model, on Anthropic or relayed by another endpoint, and
+    /// wherever the model's own row says so, and not where its row says
+    /// otherwise.
     #[test]
     fn effort_choices_say_whether_a_change_costs_the_cache() {
-        let unset = ModelEndpointConfig::default();
-        for (protocol, costs) in [
-            (Protocol::Anthropic, true),
-            (Protocol::OpenAi, false),
-            (Protocol::OpenAiResponses, false),
-            (Protocol::Google, false),
-            (Protocol::OpenRouter, false),
-            (Protocol::Codex, false),
-            (Protocol::Plugin, false),
+        let unset = |model_id: &str| ModelEndpointConfig {
+            model_id: model_id.to_owned(),
+            ..ModelEndpointConfig::default()
+        };
+        for (protocol, model_id, costs) in [
+            (Protocol::Anthropic, "claude-opus-5-5", true),
+            (Protocol::OpenRouter, "anthropic/claude-sonnet-5-5", true),
+            (Protocol::OpenAi, "anthropic.claude-haiku-5-5", true),
+            (Protocol::OpenAi, "claude-sonnet-5-5", true),
+            (Protocol::Plugin, "claude-opus-5-5", true),
+            (Protocol::OpenAi, "qwen3-32b", false),
+            (Protocol::OpenAiResponses, "gpt-5.5", false),
+            (Protocol::Google, "gemini-4-neon", false),
+            (Protocol::OpenRouter, "openai/gpt-5.5", false),
+            (Protocol::OpenRouter, "someone/claudette-7b", false),
+            (Protocol::Codex, "gpt-5.5", false),
+            (Protocol::Plugin, "local", false),
         ] {
             assert_eq!(
-                unset.effort_choices(&protocol).change_costs_cache,
+                unset(model_id).effort_choices(&protocol).change_costs_cache,
                 costs,
-                "{protocol:?}"
+                "{protocol:?} {model_id}"
             );
         }
         let set = |costs| ModelEndpointConfig {

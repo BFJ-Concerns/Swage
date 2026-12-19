@@ -27,7 +27,8 @@
     /** The protocol's answers for a row that sets neither; null until the gateway has answered. */
     acceptsSuppliedReasoning: ProtocolDefault | null;
     dropsEarlierReasoning: ProtocolDefault | null;
-    effortChangeCostsCache: ProtocolDefault | null;
+    /** Whether a change of effort costs the cache for each row that sets nothing, by row key. */
+    effortChangeCostsCache: Record<string, ProtocolDefault> | null;
     /** Whether the provider's adapter can carry images at all; a row is offered the choice only where it can. */
     carriesImages: boolean;
     readsImages: ProtocolDefault | null;
@@ -275,7 +276,7 @@
               </div>
             {/if}
             {#if efforts.length || switchOn}
-              {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether a request at another effort than the one before loses the provider's prompt cache, so the next request pays for the whole conversation again. Where it is lost, changing a session's effort asks first.", null, effortChangeCostsCache)}
+              {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether a request at another effort than the one before loses the provider's prompt cache, so the next request pays for the whole conversation again. Where it is lost, changing a session's effort asks first.", null, effortChangeCostsCache?.[modelKey] ?? null)}
             {/if}
             {#if supportsReasoningReplay}
               <div class="detail">

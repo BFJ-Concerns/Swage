@@ -219,7 +219,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/conversations/{id}/effort",
-            put(handlers::conversations::set_conversation_effort),
+            get(handlers::conversations::get_conversation_effort)
+                .put(handlers::conversations::set_conversation_effort),
         )
         .route(
             "/api/conversations/{id}/branches",
