@@ -356,6 +356,8 @@ export function createStreamingStore(
   };
 
   function createStreamState(): InternalStreamState {
+    const turnIdStore = writable<string | null>(null);
+    const turnIdState = fromStore(turnIdStore);
     const threadIdStore = writable<string | null>(null);
     const threadIdState = fromStore(threadIdStore);
     const isStreamingStore = writable(false);
@@ -394,7 +396,8 @@ export function createStreamingStore(
       pendingApprovalState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting[0] ?? null)),
       turnAwaitingAnswerState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting.some(isTurnQuestion))),
       activeTurnGeneration: 0,
-      runningTurnId: null,
+      get runningTurnId() { return turnIdState.current; },
+      set runningTurnId(value: string | null) { turnIdStore.set(value); },
       replay: null,
       get threadId() { return threadIdState.current; },
       set threadId(value: string | null) { threadIdStore.set(value); },

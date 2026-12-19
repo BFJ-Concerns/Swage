@@ -4,7 +4,7 @@
   whole account while folded, so a failure is named on it.
 -->
 <script module lang="ts">
-  /** Which runs the person has opened, by the first call or the turn that loaded skills, so a run stays open when its record replaces the running reply. */
+  /** Which runs the person has opened, by turn and position, so a run stays open when its record replaces the running reply. */
   export const TOOL_GROUP_OPEN_CONTEXT = Symbol("tool-group-open-state");
 </script>
 
@@ -19,7 +19,7 @@
 
   interface Props {
     entries: RunEntry[];
-    turnId?: string | null;
+    foldKey?: string;
     /** The last entry is still receiving reasoning. */
     thinking?: boolean;
     /** The calls belong to the running reply: one without a status is still running. */
@@ -28,7 +28,7 @@
     awaitsRecord?: boolean;
   }
 
-  let { entries, turnId, thinking = false, live = false, awaitsRecord = false }: Props = $props();
+  let { entries, foldKey, thinking = false, live = false, awaitsRecord = false }: Props = $props();
 
   const calls = $derived(callsOf(entries));
   const hasReasoning = $derived(entries.some((entry) => entry.type === "reasoning"));
@@ -37,7 +37,7 @@
   const reasoningLabel = $derived(thinking ? "Thinking…" : "Reasoning");
 
   const openGroups = getContext<Map<string, boolean> | undefined>(TOOL_GROUP_OPEN_CONTEXT);
-  const key = $derived(skills.length && turnId ? `skills/${turnId}` : calls[0]?.call_id);
+  const key = $derived(foldKey ?? calls[0]?.call_id);
   // Active reasoning opens automatically until the reader chooses otherwise.
   let choice = $state(untrack(() => key ? openGroups?.get(key) : undefined));
   const open = $derived(choice ?? thinking);
@@ -130,11 +130,15 @@
             <div class="skill">Loaded skill <strong>{name}</strong> into this turn’s context</div>
           {/each}
         {:else if entry.type === "reasoning"}
-          <ReasoningPassage text={entry.text} active={thinking && index === entries.length - 1} nested={calls.length > 0} />
+          {@const passageKey = key && `${key}/reasoning/${index}`}
+          <ReasoningPassage text={entry.text} active={thinking && index === entries.length - 1}
+            nested={calls.length > 0}
+            initial={passageKey ? openGroups?.get(passageKey) : undefined}
+            remember={(expanded) => { if (passageKey) openGroups?.set(passageKey, expanded); }} />
         {:else}
           {@const toolCall = entry.call}
           {#key toolCall.call_id}
-            <ToolCallDisplay {toolCall} isLive={live && toolCall.status == null} {awaitsRecord} stateKey={`${index}:${toolCall.call_id}`} />
+            <ToolCallDisplay {toolCall} isLive={live && toolCall.status == null} {awaitsRecord} stateKey={`${key}/${index}:${toolCall.call_id}`} />
           {/key}
         {/if}
       {/each}
