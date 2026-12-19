@@ -1,5 +1,6 @@
 //! Test fixtures for the sandbox crate and its dependants.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// Write `contents` to `path` as an executable a test can run at once.
@@ -11,7 +12,7 @@ use std::path::Path;
 /// fails with `Text file busy`.
 pub fn write_executable(path: &Path, contents: &str) {
     let status = std::process::Command::new("/bin/sh")
-        .args(["-c", r#"printf '%s' "$1" > "$0" && chmod 755 "$0""#])
+        .args(["-c", r#"printf '%s' "$1" > "$0""#])
         .arg(path)
         .arg(contents)
         .status()
@@ -21,4 +22,6 @@ pub fn write_executable(path: &Path, contents: &str) {
         "writing the test executable {} failed: {status}",
         path.display()
     );
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the test script executable");
 }

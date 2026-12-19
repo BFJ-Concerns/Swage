@@ -4877,9 +4877,11 @@ dependencies = [
 name = "xtask"
 version = "0.0.7"
 dependencies = [
+ "regex",
  "serde_json",
  "sha2",
  "swage-config",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,5 +1,8 @@
 //! Development-only gateway fixtures with owned filesystem state.
 
+mod process_env;
+pub use process_env::ProcessEnvGuard;
+
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
