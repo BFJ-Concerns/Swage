@@ -685,7 +685,7 @@
       grid-template-rows: minmax(0, 1fr) auto;
     }
 
-    .shell.has-surfaces {
+    .shell.has-index.has-surfaces {
       grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) auto;
     }
 
@@ -721,8 +721,7 @@
       box-shadow: inset 0 2px 0 var(--accent);
     }
 
-    .index,
-    .shell.has-surfaces .index {
+    .index {
       position: fixed;
       inset: 0 auto 3.25rem 0;
       z-index: 60;
