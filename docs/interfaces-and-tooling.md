@@ -2576,7 +2576,10 @@ declared `path` from the call's own endpoint. It reads with a `GET` that
 carries no credential and none of the request's headers, over the
 connection the request will leave on. The answer is handed under
 `evidence.<name>` as `path`, `status`, `headers`, `body` (as bytes cross)
-and `age_seconds`, whatever its status. A `name` is a lower-case
+and `age_seconds`, whatever its status. `age_seconds` is how long before
+the handler was entered the answer was read, so time spent reading the
+call's other sources, or waiting for the wrapper to finish another call,
+counts towards it. A `name` is a lower-case
 identifier, and a `path` begins with a single `/` and may carry a query.
 
 A source whose `max_age_seconds` is left out or zero is read afresh for
@@ -2584,7 +2587,9 @@ every call, on that call's connection, which is what evidence bound to the
 connection needs. With a positive `max_age_seconds`, an answer is kept
 that long. It is handed, with its age, to later calls whose connection
 reached the same peer: the same public key over TLS, the same address
-without it.
+without it. A kept answer that reaches its `max_age_seconds` while the
+call's other sources are being read is read again before the handler is
+entered.
 
 Each read is recorded as a `provider_evidence_read` event naming the
 source, its path, the peer's address and public key digest, the answer's

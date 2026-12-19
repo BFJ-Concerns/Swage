@@ -144,7 +144,7 @@
       "description": "What an endpoint answered when the gateway read one declared path from\nit: a `GET` carrying no credential and no part of any request, sent over\na connection to the endpoint whose peer is the one `connection` names.\n\nThe gateway keeps an answer for as long as the declaration allows and\nhands the kept copy to later calls that reach the same peer — the same\npublic key over TLS, the same address without it — so most calls wait\nfor no read. A source declared with no keeping is read afresh, on the\nconnection the request is about to leave on, for every call.",
       "properties": {
         "age_seconds": {
-          "description": "How long ago the gateway read the answer, in whole seconds. Zero\nwhere it was read for this call.",
+          "description": "How long before the handler was entered the gateway read the\nanswer, in whole seconds. An answer read for this call is older than\nzero where reading the call's other evidence, or waiting for the\nwrapper to be free, took a second or more. A kept answer that\noutlives its declaration while the rest are read is read again.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

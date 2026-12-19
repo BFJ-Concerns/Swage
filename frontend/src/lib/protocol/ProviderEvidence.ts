@@ -33,7 +33,10 @@ headers: { [key in string]: string },
  */
 body: CallBytes,
 /**
- * How long ago the gateway read the answer, in whole seconds. Zero
- * where it was read for this call.
+ * How long before the handler was entered the gateway read the
+ * answer, in whole seconds. An answer read for this call is older than
+ * zero where reading the call's other evidence, or waiting for the
+ * wrapper to be free, took a second or more. A kept answer that
+ * outlives its declaration while the rest are read is read again.
  */
 age_seconds: bigint, };

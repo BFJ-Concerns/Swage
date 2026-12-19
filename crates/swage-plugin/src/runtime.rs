@@ -15,6 +15,7 @@
 
 mod provider;
 mod provider_wrapper;
+pub use provider_wrapper::HandedRequest;
 
 use std::sync::{Arc, Mutex};
 
@@ -610,6 +611,22 @@ impl PluginRuntime {
             }
             (SettingsModel::OfSession | SettingsModel::Unselected, _) => None,
         };
+        self.invocations
+            .send(QueuedInvocation { ready, invocation })
+            .map_err(|_| PluginError::Stopped)?;
+        let ready = match stop {
+            Some(ref stop) => tokio::select! {
+                biased;
+                () = stop.cancelled() => return Err(PluginError::CancelledBeforeStart),
+                ready = wait_for_isolate => ready,
+            },
+            None => wait_for_isolate.await,
+        };
+        ready.map_err(|_| PluginError::Stopped)?;
+        // The input is written once the isolate takes the invocation up, so
+        // what it says of the moment (an answer's age) is true as the
+        // handler is entered. Failing here drops the hand-off, which the
+        // isolate passes over.
         let request = Invocation {
             kind,
             name: name.to_owned(),
@@ -620,23 +637,11 @@ impl PluginRuntime {
                 host,
                 caller: tokio::runtime::Handle::current(),
             }),
-            stop: stop.clone(),
+            stop,
             entered,
             pinned,
             reply,
         };
-        self.invocations
-            .send(QueuedInvocation { ready, invocation })
-            .map_err(|_| PluginError::Stopped)?;
-        let ready = match stop {
-            Some(stop) => tokio::select! {
-                biased;
-                () = stop.cancelled() => return Err(PluginError::CancelledBeforeStart),
-                ready = wait_for_isolate => ready,
-            },
-            None => wait_for_isolate.await,
-        };
-        ready.map_err(|_| PluginError::Stopped)?;
         handoff.send(request).map_err(|_| PluginError::Stopped)?;
         let result = response.await.map_err(|_| PluginError::Stopped)??;
         serde_json::from_str(&result).map_err(|error| {

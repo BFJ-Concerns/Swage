@@ -687,14 +687,15 @@ impl CallWrapper for InstallCallWrapper {
             };
             let placed = &wrapper.placed;
             // Each wrapper is handed what it declared and no other's.
-            request.evidence = match serving
+            let gathered = match serving
                 .evidence
                 .for_call(&wrapper, &call.connection, &record)
                 .await
             {
-                Ok(evidence) => evidence,
+                Ok(gathered) => gathered,
                 Err(reason) => return Err(wrapped.stop_request(placed, reason).await),
             };
+            request.evidence = gathered.evidence;
             let entered = Arc::new(AtomicU64::new(0));
             wrapped.deciding = Some((placed.clone(), Arc::clone(&entered)));
             let host = match wrapper_host(&record, &wrapper) {
@@ -711,7 +712,15 @@ impl CallWrapper for InstallCallWrapper {
             }
             let decision = wrapper
                 .runtime
-                .wrapper_request_entering(&placed.wrapper, &request, Some(host), entered)
+                .wrapper_request_entering(
+                    &placed.wrapper,
+                    &swage_plugin::HandedRequest {
+                        request: &request,
+                        evidence_read: gathered.read,
+                    },
+                    Some(host),
+                    entered,
+                )
                 .await;
             match decision {
                 Ok((RequestDecision::Continue, _)) => {

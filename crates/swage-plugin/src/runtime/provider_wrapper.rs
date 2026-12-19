@@ -5,14 +5,60 @@
 //! handed. The exchange with the endpoint belongs to the caller's
 //! cancellable provider future or stream, outside the isolate queue.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
+use serde::Serialize;
 use swage_protocol::plugin::provider_call::{
     ProviderCallReply, ProviderCallRequest, ReplyDecision, RequestDecision,
 };
 
 use super::{InvocationKind, PluginError, PluginHost, PluginRuntime, ProgramId};
+
+/// A request as a wrapper's `request` handler is handed it, with when each
+/// answer in its `evidence` was read.
+///
+/// The runtime writes an invocation's input as its isolate takes it up, so
+/// each answer's `age_seconds` is how long before the handler was entered
+/// the answer was read: neither the gathering of the request's other
+/// evidence nor the wait for the isolate leaves it younger than it is.
+pub struct HandedRequest<'a> {
+    pub request: &'a ProviderCallRequest,
+    /// When each answer in the request's `evidence` was read, by its name.
+    pub evidence_read: BTreeMap<String, Instant>,
+}
+
+impl<'a> HandedRequest<'a> {
+    /// `request`, whose evidence, if it holds any, was read just now.
+    pub fn now(request: &'a ProviderCallRequest) -> Self {
+        let read = Instant::now();
+        Self {
+            request,
+            evidence_read: request
+                .evidence
+                .keys()
+                .map(|name| (name.clone(), read))
+                .collect(),
+        }
+    }
+}
+
+impl Serialize for HandedRequest<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.evidence_read.is_empty() {
+            return self.request.serialize(serializer);
+        }
+        let mut request = self.request.clone();
+        for (name, read) in &self.evidence_read {
+            if let Some(evidence) = request.evidence.get_mut(name) {
+                evidence.age_seconds = read.elapsed().as_secs();
+            }
+        }
+        request.serialize(serializer)
+    }
+}
 
 impl PluginRuntime {
     /// Hand the wrapper `name` a request before it is sent, once for each
@@ -25,7 +71,7 @@ impl PluginRuntime {
         request: &ProviderCallRequest,
         host: Option<Arc<dyn PluginHost>>,
     ) -> Result<(RequestDecision, ProgramId), PluginError> {
-        self.wrapper_request_entering(name, request, host, Arc::default())
+        self.wrapper_request_entering(name, &HandedRequest::now(request), host, Arc::default())
             .await
     }
 
@@ -33,7 +79,7 @@ impl PluginRuntime {
     pub async fn wrapper_request_entering(
         &self,
         name: &str,
-        request: &ProviderCallRequest,
+        request: &HandedRequest<'_>,
         host: Option<Arc<dyn PluginHost>>,
         entered: Arc<AtomicU64>,
     ) -> Result<(RequestDecision, ProgramId), PluginError> {
@@ -101,5 +147,65 @@ impl PluginRuntime {
             Some(program),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    use swage_protocol::plugin::provider_call::{
+        CallBytes, PeerConnection, ProviderCallRequest, ProviderEvidence,
+    };
+
+    use super::HandedRequest;
+
+    #[test]
+    fn a_handed_requests_evidence_is_aged_as_it_is_written() {
+        let evidence = |name: &str| {
+            (
+                name.to_owned(),
+                ProviderEvidence {
+                    path: format!("/{name}"),
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: CallBytes::Text(String::new()),
+                    age_seconds: 0,
+                },
+            )
+        };
+        let request = ProviderCallRequest {
+            call_id: uuid::Uuid::nil(),
+            provider: "hosted".into(),
+            method: "POST".into(),
+            url: "https://api.example.com/".into(),
+            headers: BTreeMap::new(),
+            body: CallBytes::Text("{}".into()),
+            session_id: None,
+            turn_id: None,
+            connection: PeerConnection {
+                address: "203.0.113.7:443".into(),
+                tls: None,
+            },
+            evidence: [evidence("old"), evidence("new")].into_iter().collect(),
+        };
+        let now = Instant::now();
+        let handed = HandedRequest {
+            request: &request,
+            evidence_read: [
+                ("old".to_owned(), now - Duration::from_secs(3)),
+                ("new".to_owned(), now),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let written = serde_json::to_value(&handed).unwrap();
+        assert_eq!(written["evidence"]["old"]["age_seconds"], 3);
+        assert_eq!(written["evidence"]["new"]["age_seconds"], 0);
+        assert_eq!(
+            request.evidence["old"].age_seconds, 0,
+            "the request is left as it was"
+        );
     }
 }

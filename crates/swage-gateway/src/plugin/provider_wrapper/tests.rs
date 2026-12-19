@@ -2421,3 +2421,85 @@ async fn a_call_whose_evidence_cannot_be_read_is_stopped_unsent() {
     let stopped = events(&storage, STOPPED_EVENT).await;
     assert_eq!(stopped[0].entity_id, "evidenced-calls");
 }
+
+/// Declares a source read for every call, one kept for a second, and one
+/// the endpoint is slow to answer, and refuses every call with the ages it
+/// was handed.
+const AGED: (&str, &str) = (
+    r#"
+    name = "aged-calls"
+    version = "1"
+    description = "Says how old each source was when it decided."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "aged"
+    [[provides.provider_wrappers.evidence]]
+    name = "fresh"
+    path = "/fresh"
+    [[provides.provider_wrappers.evidence]]
+    name = "kept"
+    path = "/kept"
+    max_age_seconds = 1
+    [[provides.provider_wrappers.evidence]]
+    name = "slow"
+    path = "/slow"
+    "#,
+    r#"swage.provide.providerWrapper("aged", {
+        request(call) {
+            const { fresh, kept, slow } = call.evidence;
+            return { action: "veto", reason: `fresh=${fresh.age_seconds} kept=${kept.age_seconds} slow=${slow.age_seconds}` };
+        },
+    });"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_is_read_again() {
+    use axum::extract::Request;
+    let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let kept_reads = Arc::clone(&reads);
+    let endpoint = Router::new().fallback(move |request: Request| {
+        let reads = Arc::clone(&kept_reads);
+        async move {
+            let path = request.uri().path().to_owned();
+            reads.lock().unwrap().push(path.clone());
+            if path == "/slow" {
+                tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+            }
+            path
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, storage) = gateway(&base_url, &[AGED], vec![placed("aged-calls", "aged", 1)]).await;
+
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("refused");
+    let ProviderError::CallStopped { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    // The fresh answer waited out the slow one; the kept one outlived its
+    // second meanwhile and was read again after it.
+    let age = |name: &str| -> u64 {
+        reason
+            .split(' ')
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .and_then(|age| age.parse().ok())
+            .unwrap_or_else(|| panic!("{reason}"))
+    };
+    assert!(age("fresh") >= 2, "{reason}");
+    assert_eq!((age("kept"), age("slow")), (0, 0), "{reason}");
+    assert_eq!(
+        *reads.lock().unwrap(),
+        ["/fresh", "/kept", "/slow", "/kept"]
+    );
+    let recorded: Vec<_> = events(&storage, super::evidence::EVIDENCE_READ_EVENT)
+        .await
+        .iter()
+        .map(|event| event.metadata["evidence"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(recorded, ["fresh", "kept", "slow", "kept"]);
+}
