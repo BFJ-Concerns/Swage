@@ -250,12 +250,7 @@ impl GatewayService {
         {
             return Err("The unit changes the replacement's filesystem or account".into());
         }
-        let manager_environment = self.read(manager, &["show-environment"]).await?;
-        let mut values = assignments(&manager_environment)?;
-        if !self.user {
-            let pass = words(get("PassEnvironment"))?;
-            values.retain(|key, _| pass.contains(key));
-        }
+        let mut values = BTreeMap::new();
         // systemd establishes HOME from the service account for user units
         // and system units with User= unless SetLoginEnvironment=no.
         let account = account_home(get("User"), self.user).await?;
@@ -264,7 +259,38 @@ impl GatewayService {
         }
         values.extend(assignments(get("Environment"))?);
         read_environment_files(get("EnvironmentFiles"), &mut values)?;
-        for unset in words(get("UnsetEnvironment"))? {
+        let unset = words(get("UnsetEnvironment"))?;
+        let pass = words(get("PassEnvironment"))?;
+        let inherited: Vec<_> = ["HOME", "SWAGE_HOME", "XDG_RUNTIME_DIR"]
+            .into_iter()
+            .filter(|name| {
+                !values.contains_key(*name)
+                    && !unset.iter().any(|key| key == name)
+                    && (self.user || pass.iter().any(|key| key == name))
+            })
+            .collect();
+        if !inherited.is_empty() {
+            // show-environment prints one shell assignment per line. Only
+            // interpret values the service can inherit and actually uses.
+            let environment = self.read(manager, &["show-environment"]).await?;
+            for line in environment.lines() {
+                if let Some((name, raw)) = line.split_once('=')
+                    && inherited.contains(&name)
+                {
+                    let invalid = || format!("Cannot interpret systemd's {name}");
+                    if raw.starts_with("$'") {
+                        return Err(invalid());
+                    }
+                    let parsed = words(line).map_err(|_| invalid())?;
+                    let [assignment] = parsed.as_slice() else {
+                        return Err(invalid());
+                    };
+                    let (_, value) = assignment.split_once('=').ok_or_else(invalid)?;
+                    values.insert(name.into(), value.into());
+                }
+            }
+        }
+        for unset in unset {
             if let Some((name, value)) = unset.split_once('=') {
                 if values.get(name).is_some_and(|current| current == value) {
                     values.remove(name);
@@ -565,6 +591,7 @@ mod tests {
     struct FakeManager {
         success: bool,
         stdout: String,
+        environment: String,
         calls: std::cell::RefCell<Vec<Vec<String>>>,
     }
 
@@ -583,7 +610,13 @@ mod tests {
                 .push(args.iter().map(|arg| (*arg).to_owned()).collect());
             std::future::ready(Ok(std::process::Output {
                 status: std::process::ExitStatus::from_raw(if self.success { 0 } else { 256 }),
-                stdout: self.stdout.as_bytes().to_vec(),
+                stdout: if args == ["show-environment"] {
+                    &self.environment
+                } else {
+                    &self.stdout
+                }
+                .as_bytes()
+                .to_vec(),
                 stderr: b"service start refused".to_vec(),
             }))
         }
@@ -593,6 +626,7 @@ mod tests {
         FakeManager {
             success,
             stdout: main_pid.to_string(),
+            environment: String::new(),
             calls: Default::default(),
         }
     }
@@ -623,6 +657,49 @@ mod tests {
                 "swage.service"
             ]
         );
+    }
+
+    fn user_unit(environment: &str) -> FakeManager {
+        let mut unit = manager(true, 0);
+        unit.stdout = format!(
+            "ExecStart={{ path=/bin/swage ; argv[]=/bin/swage --server-mode ; }}\nEnvironment={environment}"
+        );
+        unit
+    }
+
+    #[tokio::test]
+    async fn unit_directories_need_no_manager_environment() {
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: true,
+        };
+        let manager =
+            user_unit("SWAGE_HOME=/data HOME=/home/operator XDG_RUNTIME_DIR=/run/operator");
+        let environment = service.next_environment(&manager).await.unwrap();
+        assert_eq!(environment.swage_home(), Path::new("/data"));
+        assert_eq!(manager.calls.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_an_inherited_directory_can_fail_manager_assignment_parsing() {
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: true,
+        };
+        let mut manager = user_unit("SWAGE_HOME=/data");
+        manager.environment = r#"OTHER=$'a\nb'
+SWAGE_HOME=bad\path
+XDG_RUNTIME_DIR="/run/my session""#
+            .into();
+        let environment = service.next_environment(&manager).await.unwrap();
+        assert_eq!(
+            environment.runtime_dir(),
+            Some(Path::new("/run/my session"))
+        );
+        assert_eq!(environment.swage_home(), Path::new("/data"));
+        manager.environment = r"XDG_RUNTIME_DIR=bad\path".into();
+        let error = service.next_environment(&manager).await.unwrap_err();
+        assert!(error.contains("XDG_RUNTIME_DIR"));
     }
 
     #[tokio::test]
