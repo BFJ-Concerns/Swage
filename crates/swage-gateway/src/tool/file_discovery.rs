@@ -282,8 +282,14 @@ pub(super) fn walk_files(
             }
             continue;
         }
-        // A name anchored with ./ cannot match descendants.
-        if !requested && glob.is_some_and(|g| g.relative && !g.pattern.as_str().contains('/')) {
+        // A single component anchored with ./ only matches direct children
+        // unless it is the recursive wildcard itself.
+        if !requested
+            && glob.is_some_and(|g| {
+                let pattern = g.pattern.as_str();
+                g.relative && pattern != "**" && !pattern.contains('/')
+            })
+        {
             continue;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -332,6 +338,28 @@ mod tests {
     use serde_json::json;
     use std::{fs, sync::Arc};
     use swage_tool::context::MockToolContext;
+
+    #[tokio::test]
+    async fn anchored_recursive_wildcard_reaches_nested_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        fs::create_dir(dir.path().join("nested")).unwrap();
+        fs::write(dir.path().join("nested/file.rs"), "needle").unwrap();
+        let list = FileListTool {
+            max_output_bytes: 100,
+        };
+        let search = FileSearchTool {
+            max_output_bytes: 100,
+        };
+        let names = list.execute(json!({"glob":"./**"}), &ctx).await.unwrap();
+        let hits = search
+            .execute(json!({"glob":"./**","pattern":"needle"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(names["output"], "nested/file.rs");
+        assert_eq!(hits["output"], "nested/file.rs:1: needle");
+    }
 
     #[tokio::test]
     async fn ignored_files_remain_searchable_and_pages_keep_walk_order() {
