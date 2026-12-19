@@ -2176,7 +2176,7 @@ mod tests {
         drop(provider);
         drop(wrapper);
         assert_eq!(
-            endpoint.received().await,
+            endpoint.received(2).await,
             b"",
             "nothing of either request left"
         );

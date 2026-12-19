@@ -311,20 +311,22 @@ impl Unanswering {
         format!("http://{}", self.address)
     }
 
-    /// Everything that reached the endpoint, once every connection made to
-    /// it has closed; it fails the test where none was made or one is
-    /// still open after five seconds.
-    pub(crate) async fn received(&self) -> Vec<u8> {
+    /// Everything that reached the endpoint over `connections`
+    /// connections, once each has been accepted and has closed; it fails
+    /// the test where they have not after five seconds. A connection the
+    /// client made can wait in the listener's queue before it is accepted,
+    /// so how many are open at a moment says nothing of how many there are.
+    pub(crate) async fn received(&self, connections: usize) -> Vec<u8> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             {
                 let seen = self.seen.lock().unwrap();
-                if seen.opened > 0 && seen.closed == seen.opened {
+                if seen.opened == connections && seen.closed == connections {
                     return seen.bytes.clone();
                 }
                 assert!(
-                    std::time::Instant::now() < deadline,
-                    "{} connection(s) made, {} closed",
+                    seen.opened <= connections && std::time::Instant::now() < deadline,
+                    "{} connection(s) made, {} closed, {connections} expected",
                     seen.opened,
                     seen.closed
                 );

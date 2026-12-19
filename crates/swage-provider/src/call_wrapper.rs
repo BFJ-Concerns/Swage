@@ -1689,7 +1689,7 @@ mod tests {
         .await
         .expect_err("stopped");
         assert_eq!(
-            endpoint.received().await,
+            endpoint.received(1).await,
             b"",
             "nothing of the request left"
         );
@@ -1745,7 +1745,7 @@ mod tests {
             );
         }
         assert_eq!(
-            endpoint.received().await,
+            endpoint.received(5).await,
             b"",
             "nothing of any request left"
         );
@@ -1772,7 +1772,7 @@ mod tests {
         } if reason.contains("protected request header"))
         );
         assert_eq!(
-            endpoint.received().await,
+            endpoint.received(1).await,
             b"",
             "nothing of the request left"
         );
@@ -1871,7 +1871,7 @@ mod tests {
             if reason.contains("request body containing masked credentials"))
         );
         assert_eq!(
-            endpoint.received().await,
+            endpoint.received(1).await,
             b"",
             "nothing of the request left"
         );

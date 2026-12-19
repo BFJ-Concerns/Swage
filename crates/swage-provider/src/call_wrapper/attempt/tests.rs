@@ -220,7 +220,7 @@ async fn a_watch_that_stops_the_request_as_it_leaves_sends_nothing() {
             if reason == UNRECORDED)
     );
     assert_eq!(
-        endpoint.received().await,
+        endpoint.received(1).await,
         b"",
         "nothing of the request left"
     );
@@ -256,7 +256,7 @@ async fn a_rewrite_the_transport_refuses_never_leaves_and_its_watch_is_told_why(
     .expect_err("refused before transport");
     assert!(matches!(error, SendError::Stopped(_)), "{error:?}");
     assert_eq!(
-        endpoint.received().await,
+        endpoint.received(1).await,
         b"",
         "nothing of the request left"
     );
