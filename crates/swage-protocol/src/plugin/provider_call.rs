@@ -172,7 +172,9 @@ pub struct ProviderEvidence {
     /// answer, in whole seconds. An answer read for this call is older than
     /// zero where reading the call's other evidence, or waiting for the
     /// wrapper to be free, took a second or more. A kept answer that
-    /// outlives its declaration while the rest are read is read again.
+    /// outlives its declaration while the rest are read is read again,
+    /// once, so it is older than its declaration allows only where the
+    /// call's reads take longer than that.
     pub age_seconds: u64,
 }
 

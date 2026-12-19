@@ -2613,8 +2613,10 @@ connection needs. With a positive `max_age_seconds`, an answer is kept
 that long. It is handed, with its age, to later calls whose connection
 reached the same peer: the same public key over TLS, the same address
 without it. A kept answer that reaches its `max_age_seconds` while the
-call's other sources are being read is read again before the handler is
-entered.
+call's other sources are being read, or while another is read again, is
+read again before the handler is entered. It is read again once, so where
+the call's reads take longer than its `max_age_seconds`, it is handed on
+older than that, with its age.
 
 Each read is recorded as a `provider_evidence_read` event naming the
 source, its path, the peer's address and public key digest, the answer's

@@ -2503,3 +2503,188 @@ async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_i
         .collect();
     assert_eq!(recorded, ["fresh", "kept", "slow", "kept"]);
 }
+
+/// Declares a source kept for two seconds, one kept for one, and one read
+/// for every call, and refuses every call with the ages it was handed.
+const CASCADED: (&str, &str) = (
+    r#"
+    name = "cascaded-calls"
+    version = "1"
+    description = "Says how old each source was when it decided."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "cascaded"
+    [[provides.provider_wrappers.evidence]]
+    name = "first"
+    path = "/first"
+    max_age_seconds = 2
+    [[provides.provider_wrappers.evidence]]
+    name = "second"
+    path = "/second"
+    max_age_seconds = 1
+    [[provides.provider_wrappers.evidence]]
+    name = "third"
+    path = "/third"
+    "#,
+    r#"swage.provide.providerWrapper("cascaded", {
+        request(call) {
+            const { first, second, third } = call.evidence;
+            return { action: "veto", reason: `first=${first.age_seconds} second=${second.age_seconds} third=${third.age_seconds}` };
+        },
+    });"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() {
+    use axum::extract::Request;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let slow = Arc::new(AtomicBool::new(false));
+    let (kept_reads, kept_slow) = (Arc::clone(&reads), Arc::clone(&slow));
+    let endpoint = Router::new().fallback(move |request: Request| {
+        let (reads, slow) = (Arc::clone(&kept_reads), Arc::clone(&kept_slow));
+        async move {
+            let path = request.uri().path().to_owned();
+            reads.lock().unwrap().push(path.clone());
+            if slow.load(Ordering::SeqCst) && (path == "/second" || path == "/third") {
+                tokio::time::sleep(std::time::Duration::from_millis(1_250)).await;
+            }
+            path
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, _storage) = gateway(
+        &base_url,
+        &[CASCADED],
+        vec![placed("cascaded-calls", "cascaded", 1)],
+    )
+    .await;
+    let reason = |error: ProviderError| -> String {
+        let ProviderError::CallStopped { reason, .. } = error else {
+            panic!("{error:?}");
+        };
+        reason
+    };
+
+    // The first call reads and keeps `first` and `second`.
+    reason(
+        state
+            .active_provider()
+            .complete(request("hi"))
+            .await
+            .expect_err("refused"),
+    );
+    assert_eq!(*reads.lock().unwrap(), ["/first", "/second", "/third"]);
+    reads.lock().unwrap().clear();
+    slow.store(true, Ordering::SeqCst);
+
+    // The second is handed both kept, then reads `third` for 1.25 s, which
+    // outlives `second`; reading `second` again for 1.25 s outlives
+    // `first`, which is checked before `second` and is read again too.
+    let reason = reason(
+        state
+            .active_provider()
+            .complete(request("hi"))
+            .await
+            .expect_err("refused"),
+    );
+    assert_eq!(*reads.lock().unwrap(), ["/third", "/second", "/first"]);
+    let age = |name: &str| -> u64 {
+        reason
+            .split(' ')
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .and_then(|age| age.parse().ok())
+            .unwrap_or_else(|| panic!("{reason}"))
+    };
+    assert_eq!((age("first"), age("second")), (0, 0), "{reason}");
+}
+
+/// Declares two sources kept for a second and one read for every call, and
+/// refuses every call with the ages it was handed.
+const OUTRUN: (&str, &str) = (
+    r#"
+    name = "outrun-calls"
+    version = "1"
+    description = "Says how old each source was when it decided."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "outrun"
+    [[provides.provider_wrappers.evidence]]
+    name = "one"
+    path = "/one"
+    max_age_seconds = 1
+    [[provides.provider_wrappers.evidence]]
+    name = "two"
+    path = "/two"
+    max_age_seconds = 1
+    [[provides.provider_wrappers.evidence]]
+    name = "every"
+    path = "/every"
+    "#,
+    r#"swage.provide.providerWrapper("outrun", {
+        request(call) {
+            const { one, two } = call.evidence;
+            return { action: "veto", reason: `one=${one.age_seconds} two=${two.age_seconds}` };
+        },
+    });"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on_aged() {
+    use axum::extract::Request;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let slow = Arc::new(AtomicBool::new(false));
+    let (kept_reads, kept_slow) = (Arc::clone(&reads), Arc::clone(&slow));
+    let endpoint = Router::new().fallback(move |request: Request| {
+        let (reads, slow) = (Arc::clone(&kept_reads), Arc::clone(&kept_slow));
+        async move {
+            let path = request.uri().path().to_owned();
+            reads.lock().unwrap().push(path.clone());
+            if slow.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(1_250)).await;
+            }
+            path
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, _storage) = gateway(
+        &base_url,
+        &[OUTRUN],
+        vec![placed("outrun-calls", "outrun", 1)],
+    )
+    .await;
+    let refused = || async {
+        let error = state
+            .active_provider()
+            .complete(request("hi"))
+            .await
+            .expect_err("refused");
+        let ProviderError::CallStopped { reason, .. } = error else {
+            panic!("{error:?}");
+        };
+        reason
+    };
+
+    refused().await;
+    reads.lock().unwrap().clear();
+    slow.store(true, Ordering::SeqCst);
+
+    // Every read now takes longer than either kept answer's second, so each
+    // read again outlives the other. Each is read again once, and the one
+    // read first is handed on with the age the second's read gave it.
+    let reason = refused().await;
+    assert_eq!(*reads.lock().unwrap(), ["/every", "/one", "/two"]);
+    let age = |name: &str| -> u64 {
+        reason
+            .split(' ')
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .and_then(|age| age.parse().ok())
+            .unwrap_or_else(|| panic!("{reason}"))
+    };
+    assert_eq!((age("one"), age("two")), (1, 0), "{reason}");
+}

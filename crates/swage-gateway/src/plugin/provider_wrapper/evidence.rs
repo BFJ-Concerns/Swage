@@ -26,7 +26,7 @@
 //! the call, as every other failure around a wrapped call does. An endpoint
 //! that answers, with whatever status, has been read.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -79,8 +79,11 @@ impl KeptEvidence {
     /// every source the wrapper declares, or why the call is stopped.
     ///
     /// A kept answer that outlives its declaration while the call's other
-    /// sources are read is read again, so none is handed on older than its
-    /// declaration allows when the gathering ends.
+    /// sources are read, or while another is read again, is read again, so
+    /// none is handed on older than its declaration allows when the
+    /// gathering ends. The exception is an answer that outlives it a second
+    /// time, because the other reads take longer than its age allows: that
+    /// one is handed on with its age, which says so.
     pub(super) async fn for_call(
         &self,
         wrapper: &ServingWrapper,
@@ -99,18 +102,24 @@ impl KeptEvidence {
             };
             answers.insert(declared.name.clone(), answer);
         }
-        for declared in &wrapper.evidence {
+        // Each read again can outlive another answer, one checked before it
+        // included, so every answer is checked again after each. A source is
+        // read again once at most, which ends the gathering where the reads
+        // take longer than an age allows.
+        let mut read_again = BTreeSet::new();
+        while let Some(declared) = wrapper.evidence.iter().find(|declared| {
             let keeps = Duration::from_secs(declared.max_age_seconds);
-            let outlived = answers
-                .get(&declared.name)
-                .is_some_and(|(_, read)| !keeps.is_zero() && read.elapsed() >= keeps);
-            if outlived {
-                let source = source(wrapper, declared, connection, record);
-                let answer = self
-                    .read(wrapper, declared, source, connection, record)
-                    .await?;
-                answers.insert(declared.name.clone(), answer);
-            }
+            !read_again.contains(&declared.name)
+                && answers
+                    .get(&declared.name)
+                    .is_some_and(|(_, read)| !keeps.is_zero() && read.elapsed() >= keeps)
+        }) {
+            let source = source(wrapper, declared, connection, record);
+            let answer = self
+                .read(wrapper, declared, source, connection, record)
+                .await?;
+            answers.insert(declared.name.clone(), answer);
+            read_again.insert(declared.name.clone());
         }
         let mut gathered = Gathered {
             evidence: BTreeMap::new(),
