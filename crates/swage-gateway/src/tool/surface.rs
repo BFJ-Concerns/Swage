@@ -394,6 +394,11 @@ impl Tool for SurfaceWriteTool {
         })
     }
 
+    fn normalise_call(&self, mut params: Value) -> Value {
+        discard_unused_fields(&mut params, &self.parameters()["properties"]);
+        params
+    }
+
     fn display_hints(&self) -> swage_tool::tool::ToolDisplayHints {
         swage_tool::tool::ToolDisplayHints {
             summary_param: Some("title"),
@@ -414,6 +419,38 @@ impl Tool for SurfaceWriteTool {
         }
         .await;
         session_surface_result(WRITE_TOOL, state, ctx, result).await
+    }
+}
+
+/// Some callers populate every optional field. Remove placeholders before
+/// validation and operation selection, keeping unknown keys for validation.
+/// An empty source can itself be a write. Zero is a position or revision,
+/// and replace.new may be empty to delete a passage.
+fn discard_unused_fields(params: &mut Value, properties: &Value) {
+    let Some(fields) = params.as_object_mut() else {
+        return;
+    };
+    fields.retain(|key, value| {
+        if properties.get(key).is_none() {
+            return true;
+        }
+        match value {
+            Value::Null => false,
+            Value::String(text) => key == "source" || !text.is_empty(),
+            Value::Array(items) if key == "tags" => !items.is_empty(),
+            Value::Object(edit) if key == "replace" => !edit
+                .iter()
+                .all(|(k, v)| matches!(k.as_str(), "old" | "new") && (v.is_null() || v == "")),
+            Value::Bool(false) if key == "remove" => false,
+            _ => true,
+        }
+    });
+    if fields.get("source").is_some_and(|v| v == "")
+        && WRITE_OPERATIONS
+            .iter()
+            .any(|&op| op != "source" && fields.contains_key(op))
+    {
+        fields.remove("source");
     }
 }
 
@@ -916,6 +953,71 @@ mod tests {
             ids.push(written["module"]["id"].as_str().unwrap().parse().unwrap());
         }
         (surface_id, ids)
+    }
+
+    #[test]
+    fn zero_positions_and_revisions_and_empty_edits_survive_normalisation() {
+        for fields in [
+            json!({"move_to":0}),
+            json!({"source":"", "expected_revision":0}),
+            json!({"replace":{"old":"text","new":""}, "expected_revision":0}),
+        ] {
+            assert_eq!(SurfaceWriteTool.normalise_call(fields.clone()), fields);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unused_write_fields_do_not_select_operations_or_hide_invalid_arguments() {
+        let (ctx, _state, _) = session_ctx().await;
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all([Arc::new(SurfaceWriteTool) as Arc<dyn Tool>]);
+        let mut params = json!({
+            "title":"Plan","surface_id":"","surface_name":null,"rename":"",
+            "resolve_annotation":null,"replace":{"old":"","new":""},
+            "module_id":"","kind":"","source":"","expected_revision":null,
+            "remove":false,"move_to":null,"annotation":"","save_as":"",
+            "description":"","tags":[]
+        });
+        assert_eq!(
+            params.as_object().unwrap().len(),
+            SurfaceWriteTool.parameters()["properties"]
+                .as_object()
+                .unwrap()
+                .len()
+        );
+        let created = dispatcher
+            .dispatch(WRITE_TOOL, params.clone(), &ctx, "gateway")
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(created["title"], "Plan");
+        for extra in [
+            json!({"rename":"Second"}),
+            json!({"unknown":null}),
+            json!({"module_id":"bad"}),
+            json!({"move_to":0}),
+        ] {
+            let mut invalid = params.clone();
+            invalid
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(
+                dispatcher
+                    .dispatch(WRITE_TOOL, invalid, &ctx, "gateway")
+                    .await
+                    .is_err()
+            );
+        }
+        params["title"] = Value::Null;
+        params["surface_id"] = created["id"].clone();
+        params["source"] = json!("Text");
+        let write = dispatcher
+            .dispatch(WRITE_TOOL, params, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(write["module"]["source"], "Text");
     }
 
     #[tokio::test(flavor = "multi_thread")]
