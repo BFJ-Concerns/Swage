@@ -18,6 +18,7 @@ test-fixtures = []
 
 [dependencies]
 tempfile = { workspace = true }
+pulldown-cmark = { workspace = true }
 swage-core = { path = "../swage-core" }
 swage-tool = { path = "../swage-tool" }
 swage-config = { path = "../swage-config" }
