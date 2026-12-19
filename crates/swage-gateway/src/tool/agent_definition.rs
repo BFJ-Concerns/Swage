@@ -1024,7 +1024,14 @@ mod tests {
         let tool = AgentDefinitionTool;
         let description = tool.description();
         let schema = tool.parameters();
+        let action_description = schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap();
         for action in ACTIONS {
+            assert!(
+                names_as_a_word(action_description, action),
+                "the action parameter names {action}"
+            );
             assert!(
                 names_as_a_word(description, action),
                 "the description names the action {action}"
