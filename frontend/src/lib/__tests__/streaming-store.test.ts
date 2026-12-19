@@ -461,7 +461,7 @@ describe("startTurn", () => {
     }), "test-conversation");
   });
 
-  it("keeps a newly created conversation's stream on its root while its transcript loads", () => {
+  it("keeps the thread named by the first turn in a newly created conversation", () => {
     const conversation = createMockConversationStore();
     const connection = createMockConnectionStore();
     const store = createStreamingStore({ conversationStore: conversation, connectionStore: connection });
@@ -472,7 +472,7 @@ describe("startTurn", () => {
     });
     store.handleServerEvent({ type: "token", content: "First reply" });
     const stream = store.streamFor!("test-conversation");
-    expect(stream.threadId).toBeNull();
+    expect(stream.threadId).toBe("server-root");
     expect(stream.isStreaming).toBe(true);
     expect(stream.streamedContent).toBe("First reply");
   });

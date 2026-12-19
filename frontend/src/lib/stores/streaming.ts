@@ -1077,9 +1077,7 @@ export function createStreamingStore(
             if (!stream.pendingRequest) stream.activeTurnGeneration += 1;
           }
           stream.runningTurnId = event.turn_id;
-          // A local root send uses the root projection while its transcript
-          // loads. A replay has no local send and supplies its own thread.
-          if (!stream.pendingRequest || stream.threadId !== null) stream.threadId = event.thread_id;
+          stream.threadId = event.thread_id;
           setStreamActive(ownerId, stream, true);
           break;
 

@@ -1228,6 +1228,21 @@ describe("historical tool calls from committed messages", () => {
     expect(document.querySelectorAll(".tool-call")).toHaveLength(0);
   });
 
+  it("opens a session surface beside the current branch, including inherited cards", () => {
+    const href = "/conversations/conv-1/surfaces/chart";
+    const other = "/conversations/conv-2/surfaces/table";
+    const store = makeConversationStore([makeAssistantMessage("Ready", [
+      makeToolCall({ result: { view_url: href } }),
+      makeToolCall({ call_id: "other", result: { view_url: other } }),
+    ])]);
+    component = mount(MessageDisplay, {
+      target: document.body, props: { store: { ...store, activeThreadId: "alternative" } },
+    });
+    flushSync();
+    expect(Array.from(document.querySelectorAll("a.plate"), link => link.getAttribute("href")))
+      .toEqual([href + "?branch=alternative", other]);
+  });
+
   it("stands what a run of calls left to open under the run, named as it now stands", () => {
     const surfaceHref = "/conversations/conv-1/surfaces/surface-1";
     const store = makeConversationStore([

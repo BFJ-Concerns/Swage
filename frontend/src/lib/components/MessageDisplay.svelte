@@ -8,7 +8,7 @@
 <script module lang="ts">
   import { marked, Tokenizer } from "marked";
   import DOMPurify from "dompurify";
-  import { conversationPath, messageAnchor, parseRoute } from "../router";
+  import { conversationPath, conversationThreadPath, messageAnchor, parseRoute } from "../router";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
 
   import { markedHighlight } from "marked-highlight";
@@ -181,6 +181,16 @@
     workflow_run: "Workflow run",
     page: "Result",
   };
+
+  function openableHref(result: OpenableResult): string {
+    const session = store?.activeConversation;
+    const branch = store?.activeThreadId;
+    if (!session || !branch || !result.surfaceId) return result.href;
+    const route = parseRoute(result.href);
+    return route.conversationId === session.id && !route.branchId
+      ? conversationThreadPath(session.id, branch, result.surfaceId)
+      : result.href;
+  }
 
   // A surface is named by its title as it now stands; anything else by the
   // headline of the call that made it.
@@ -993,7 +1003,7 @@
 <!-- What a run of calls left to open: a surface, a workflow run, a page. -->
 {#snippet openable(results: OpenableResult[] | undefined)}
   {#each results ?? [] as result (result.href)}
-    <a class="plate reactive" href={result.href}>
+    <a class="plate reactive" href={openableHref(result)}>
       <span class="plate-mark" aria-hidden="true">
         <Icon name={result.kind === "surface" ? "surfaces" : result.kind === "workflow_run" ? "activity" : "link"} size={1.1} />
       </span>
