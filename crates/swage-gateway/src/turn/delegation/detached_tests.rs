@@ -1058,8 +1058,15 @@ async fn two_detached_children_that_end_apart_are_each_reported_once_as_soon_as_
     // The late child ends after that reply, while nothing runs on the
     // parent's thread: it is reported as it ends, standing on its own, and
     // the next turn reports nothing again.
-    fixture.end_child(late).await;
-    let notices = fixture.delegation_notices().await;
+    // A pending result suffices to release a waiting parent, but here
+    // delivery on arrival must finish without help from another turn.
+    fixture.child_gates[late].notify_one();
+    let notices = observe_until(async || {
+        let notices = fixture.delegation_notices().await;
+        (notices.len() >= 2).then_some(notices)
+    })
+    .await
+    .expect("the late child is reported before the next turn");
     assert_eq!(notices.len(), 2, "{notices:?}");
     assert_eq!(notices[1].0, None);
     assert!(notices[1].1.contains(&child_marker(late)), "{notices:?}");
