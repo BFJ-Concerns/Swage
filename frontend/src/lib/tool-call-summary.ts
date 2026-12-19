@@ -18,6 +18,8 @@ export interface ToolRunSummary {
   running: ToolCallView | null;
   /** The tools of the calls that went wrong, one entry a call. */
   problems: string[];
+  /** Calls stopped before execution, including nested calls. */
+  didNotRun: string[];
   /** The settled calls' time added up, or null where none reported any. */
   durationMs: number | null;
 }
@@ -31,26 +33,35 @@ export function runningTool(calls: readonly ToolCallView[]): ToolCallView | null
 export function summariseToolRun(calls: readonly ToolCallView[], live: boolean): ToolRunSummary {
   const ran = new Map<string, number>();
   const problems: string[] = [];
+  const didNotRun: string[] = [];
   const running = live ? runningTool(calls) : null;
   let settled = 0;
   let durationMs: number | null = null;
-  for (const call of calls) {
+  // Only top-level calls contribute to totals. Nested failures still
+  // matter even when the enclosing tool returned successfully.
+  function account(call: ToolCallView, topLevel: boolean): void {
     const tool = displayedTool(call);
     if (call.status == null) {
-      // A recorded call with no status never settled; only a live one is running.
       if (!live) problems.push(tool);
-      continue;
+    } else {
+      const outcome = toolCallOutcome(call);
+      if (outcome.didNotRun) didNotRun.push(tool);
+      else if (outcome.problem !== null || childLeftIncomplete(call)) problems.push(tool);
+      if (topLevel) {
+        settled += 1;
+        if (!outcome.didNotRun) ran.set(tool, (ran.get(tool) ?? 0) + 1);
+        if (call.duration_ms != null) durationMs = (durationMs ?? 0) + call.duration_ms;
+      }
     }
-    settled += 1;
-    ran.set(tool, (ran.get(tool) ?? 0) + 1);
-    if (toolCallOutcome(call).problem !== null || childLeftIncomplete(call)) problems.push(tool);
-    if (call.duration_ms != null) durationMs = (durationMs ?? 0) + call.duration_ms;
+    for (const child of call.sub_calls ?? []) account(child, false);
   }
+  for (const call of calls) account(call, true);
   return {
     ran: [...ran.entries()].map(([tool, count]) => ({ tool, count })),
     settled,
     running,
     problems,
+    didNotRun,
     durationMs,
   };
 }
@@ -60,6 +71,10 @@ export function timesWords(count: number): string {
   return count === 1 ? "once" : count === 2 ? "twice" : `${count} times`;
 }
 
+export function didNotRunWords(summary: ToolRunSummary): string {
+  return `${summary.didNotRun.length} did not run: ${[...new Set(summary.didNotRun)].join(", ")}`;
+}
+
 /** The summary as one sentence, for a label a screen reader speaks. */
 export function toolRunWords(summary: ToolRunSummary): string {
   const parts: string[] = [];
@@ -67,6 +82,7 @@ export function toolRunWords(summary: ToolRunSummary): string {
     parts.push(`Ran ${summary.ran.map(({ tool, count }) => `${tool} ${timesWords(count)}`).join(", ")}`);
   }
   if (summary.running) parts.unshift(`Running ${displayedTool(summary.running)}`);
+  if (summary.didNotRun.length) parts.push(didNotRunWords(summary));
   if (summary.problems.length > 0) {
     parts.push(`${summary.problems.length} went wrong: ${[...new Set(summary.problems)].join(", ")}`);
   }

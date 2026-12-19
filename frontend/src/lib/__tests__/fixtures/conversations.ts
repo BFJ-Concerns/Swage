@@ -29,6 +29,7 @@ export function makeConversationDetail(
     agent_display_name: "Swage default",
     created_at: "2026-04-07T12:00:00Z",
     last_activity: "2026-04-07T12:00:00Z",
+    root_thread_id: "root-thread",
     messages: [],
     ...overrides,
   };

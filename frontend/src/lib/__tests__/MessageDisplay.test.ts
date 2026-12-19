@@ -1130,7 +1130,8 @@ describe("historical tool calls from committed messages", () => {
 
     // Folded, the run's line names what went wrong.
     const line = document.querySelector<HTMLButtonElement>(".message.assistant .tool-run > button")!;
-    expect(line.textContent).toContain("1 went wrong: write_file");
+    expect(line.textContent).toContain("1 did not run: write_file");
+    expect(line.getAttribute("aria-label")).toContain("Ran read_file once; 1 did not run: write_file");
     openToolRuns();
     const calls = document.querySelectorAll(".message.assistant .tool-run .tool-call");
     expect(calls).toHaveLength(2);
@@ -1226,6 +1227,21 @@ describe("historical tool calls from committed messages", () => {
     line.click();
     flushSync();
     expect(document.querySelectorAll(".tool-call")).toHaveLength(0);
+  });
+
+  it("opens a session surface beside the current branch, including inherited cards", () => {
+    const href = "/conversations/conv-1/surfaces/chart";
+    const other = "/conversations/conv-2/surfaces/table";
+    const store = makeConversationStore([makeAssistantMessage("Ready", [
+      makeToolCall({ result: { view_url: href } }),
+      makeToolCall({ call_id: "other", result: { view_url: other } }),
+    ])]);
+    component = mount(MessageDisplay, {
+      target: document.body, props: { store: { ...store, activeThreadId: "alternative" } },
+    });
+    flushSync();
+    expect(Array.from(document.querySelectorAll("a.plate"), link => link.getAttribute("href")))
+      .toEqual([href + "?branch=alternative", other]);
   });
 
   it("stands what a run of calls left to open under the run, named as it now stands", () => {
@@ -1505,60 +1521,58 @@ describe("a reply drawn in the order it happened", () => {
     expect(lines(".message.assistant")).toEqual([]);
   });
 
-  it("keeps a tool call's opened details open when the reply settles", async () => {
-    const { tick } = await import("svelte");
-    const { writable } = await import("svelte/store");
-    const callPart = call("call-keep-open", { status: "success" });
-    const partsStore = writable<MessagePart[]>([passage("Reading."), callPart]);
-    const isStreamingStore = writable(true);
+  it("draws the live reply even before the first non-blank reasoning arrives", () => {
+    mountWith([], makeStreamingStore([], true, null, "", [{ type: "reasoning", text: "  \n" }]));
+    expect(document.querySelector(".message.streaming .cursor")).not.toBeNull();
+    expect(document.querySelector(".tool-run")).toBeNull();
+  });
+
+  it("keeps independent folds, reasoning and call details open across settlement and recording", async () => {
+    const { writable, fromStore } = await import("svelte/store");
     const messages = writable<MessageView[]>([]);
-    const conv = {
+    const rows = fromStore(messages);
+    const base = makeConversationStore([]);
+    const store: ConversationStore = {
+      ...base,
       get activeConversation() {
-        let current: MessageView[] = [];
-        messages.subscribe((v) => { current = v; })();
-        return {
-          id: "conv-1", topic_id: "t-1", agent_id: "a-1", agent_display_name: "Agent",
-          root_thread_id: "thread-1", active_thread_id: "thread-1",
-          messages: current, queued: [], branches: [],
-        };
+        return { ...base.activeConversation!, root_thread_id: "main", messages: rows.current };
       },
-      subscribe: messages.subscribe,
-    };
-    const stream = {
-      ...makeStreamingStore([], true, null, "", [passage("Reading."), callPart]),
-      partsStore,
-      isStreamingStore,
-    };
-    // Mount with reactive store so settlement happens in-place inside one MessageDisplay.
-    const host = document.createElement("div");
-    document.body.appendChild(host);
-    const mounted = mount(MessageDisplay, {
-      target: host,
-      props: {
-        store: conv as never,
-        streamingStore: stream as never,
+      appendAssistantMessage(message) {
+        messages.set([{ ...message, role: "assistant" }]);
       },
-    });
-    const running = host.querySelector(".message.streaming")!;
-    openToolRuns(running);
-    running.querySelector<HTMLButtonElement>(".tool-header")!.click();
-    flushSync();
-    const details = running.querySelector<HTMLDetailsElement>("details.tool-arguments")!;
-    expect(details).not.toBeNull();
-    details.open = true;
-    details.dispatchEvent(new Event("toggle"));
-
-    // Settle the reply: move parts to history and clear live parts.
-    messages.set([{ ...makeAssistantMessage("Reading."), id: "recorded-1", parts: [passage("Reading."), callPart] }]);
-    partsStore.set([]);
-    isStreamingStore.set(false);
-    await tick();
-
-    const settledDetails = host.querySelector<HTMLDetailsElement>(".message.assistant details.tool-arguments")!;
-    expect(settledDetails).not.toBeNull();
-    expect(settledDetails.open).toBe(true);
-    unmount(mounted);
-    host.remove();
+    };
+    const streaming = createStreamingStore({ conversationStore: store });
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore: streaming } });
+    const send = (event: Parameters<StreamingStore["handleServerEvent"]>[0]) =>
+      flushSync(() => streaming.handleServerEvent(event, "conv-1"));
+    send({ type: "turn_started", turn_id: "turn", thread_id: "main" });
+    send({ type: "reasoning", content: "First thought" });
+    send({ type: "token", content: "Reading." });
+    send({ type: "reasoning", content: "Second thought" });
+    send({ type: "token", content: "Looking." });
+    send({ type: "reasoning", content: "Check the file" });
+    send({ type: "tool_start", call_id: "read", tool: "file_read", arguments: { path: "notes" } });
+    send({ type: "tool_end", call_id: "read", tool: "file_read", result: "notes", status: "success",
+      duration_ms: 10, truncated: false });
+    const folds = () => [...document.querySelectorAll<HTMLButtonElement>(".run-line")];
+    flushSync(() => folds()[0].click());
+    flushSync(() => folds()[2].click());
+    flushSync(() => document.querySelector<HTMLElement>(".run-calls details summary")!.click());
+    flushSync(() => document.querySelector<HTMLButtonElement>(".tool-header")!.click());
+    const args = document.querySelector<HTMLDetailsElement>("details.tool-arguments")!;
+    args.open = true;
+    args.dispatchEvent(new Event("toggle"));
+    const check = () => {
+      expect(folds().map(button => button.getAttribute("aria-expanded"))).toEqual(["true", "false", "true"]);
+      expect(document.querySelector<HTMLDetailsElement>(".run-calls details")?.open).toBe(true);
+      expect(document.querySelector<HTMLDetailsElement>("details.tool-arguments")?.open).toBe(true);
+    };
+    check();
+    send({ type: "turn_complete", turn_id: "turn" });
+    expect(document.querySelector(".message.streaming")).toBeNull();
+    check();
+    flushSync(() => messages.update(rows => rows.map(row => ({ ...row, id: "recorded" }))));
+    check();
   });
 
   it("says how a reply's turn ended after its last call", () => {
@@ -1638,7 +1652,8 @@ describe("live tool calls from streaming store", () => {
     });
 
     const line = document.querySelector<HTMLButtonElement>(".message.streaming .tool-run > button")!;
-    expect(line.textContent).toContain("1 went wrong: write_file");
+    expect(line.textContent).toContain("1 did not run: write_file");
+    expect(line.getAttribute("aria-label")).toContain("Ran read_file once; 1 did not run: write_file");
     openToolRuns();
     const calls = document.querySelectorAll(".message.streaming .tool-run .tool-call");
     expect(calls).toHaveLength(2);
@@ -2063,6 +2078,73 @@ describe("message link navigation", () => {
   afterEach(() => { document.body.replaceChildren(); });
 
   const childId = "18315217-1234-4567-89ab-0123456789ab";
+
+  const surface = "/conversations/conv-1/surfaces/chart";
+
+  it.each(["recorded", "streaming"])("keeps the branch on %s Markdown surface links", (phase) => {
+    const onNavigate = vi.fn();
+    const text = `[Chart](${surface}) and [absolute](${window.location.origin}${surface}?tab=plot#legend)`;
+    const live = phase === "streaming";
+    const store = makeConversationStore(live ? [] : [makeAssistantMessage(text)]);
+    const streamingStore = makeStreamingStore([], live, null, text);
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store: { ...store, activeThreadId: "alternative" },
+        streamingStore: live ? { ...streamingStore, streamFor: () => ({
+          ...streamingStore, threadId: "alternative", stopRequested: false, waitingSends: [], refusedSends: [],
+        }) } : undefined,
+        onNavigate,
+      },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    const links = document.querySelectorAll<HTMLAnchorElement>(".markdown-body a");
+    expect(Array.from(links, link => link.getAttribute("href"))).toEqual([
+      surface + "?branch=alternative", surface + "?tab=plot&branch=alternative#legend",
+    ]);
+    links[0].click();
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith(surface + "?branch=alternative");
+    document.addEventListener("click", event => event.preventDefault(), { once: true });
+    links[0].dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true }));
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves explicit destinations, other sessions, external sites and malformed links alone", () => {
+    const addresses = [
+      surface + "?branch=elsewhere", "/conversations/conv-2/surfaces/chart",
+      "https://elsewhere.example" + surface, "/conversations/conv-1/surfaces/%ZZ",
+      "/conversations/conv-1", "#here",
+    ];
+    const text = addresses.map(href => `[link](${href})`).join(" ");
+    const store = makeConversationStore([makeAssistantMessage(text)]);
+    const component = mount(MessageDisplay, {
+      target: document.body, props: { store: { ...store, activeThreadId: "alternative" } },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    expect(Array.from(document.querySelectorAll(".markdown-body a"), a => a.getAttribute("href"))).toEqual(addresses);
+  });
+
+  it("keeps the branch in expanded tool results including nested calls", () => {
+    const store = makeConversationStore([makeAssistantMessage("Ready", [
+      makeToolCall({ result: { view_url: surface }, sub_calls: [
+        makeToolCall({ call_id: "child", result: { view_url: surface + "?tab=plot" } }),
+      ] }),
+    ])]);
+    const component = mount(MessageDisplay, {
+      target: document.body, props: { store: { ...store, activeThreadId: "alternative" } },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    openToolRuns();
+    document.querySelectorAll<HTMLButtonElement>(".tool-header").forEach(button => button.click());
+    flushSync();
+    const expected = [surface + "?branch=alternative", surface + "?tab=plot&branch=alternative"];
+    for (const selector of ["a.result-link", "a.plate"]) {
+      expect(Array.from(document.querySelectorAll(selector), link => link.getAttribute("href"))).toEqual(expected);
+    }
+  });
 
   it.each([
     `/sessions/${childId}`,

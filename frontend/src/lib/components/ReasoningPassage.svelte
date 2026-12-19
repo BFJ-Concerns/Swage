@@ -1,9 +1,17 @@
 <script lang="ts">
-  let { text, active, nested }: { text: string; active: boolean; nested: boolean } = $props();
+  import { untrack } from "svelte";
+
+  let { text, active, nested, initial, remember }: {
+    text: string;
+    active: boolean;
+    nested: boolean;
+    initial?: boolean;
+    remember: (expanded: boolean) => void;
+  } = $props();
 
   // Follow the model while it thinks. Once the reader takes control, keep
   // their choice when the answer starts.
-  let expanded = $state<boolean>();
+  let expanded = $state(untrack(() => initial));
 </script>
 
 {#if nested}
@@ -11,6 +19,7 @@
     <summary onclick={(event) => {
       event.preventDefault();
       expanded = !(expanded ?? active);
+      remember(expanded);
     }}>{active ? "Thinking…" : "Reasoning"}</summary>
     <div>{text}</div>
   </details>

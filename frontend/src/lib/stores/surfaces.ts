@@ -27,7 +27,7 @@ export interface SurfacesStore {
   readonly activeSurface: SurfaceResponse | null;
   /** The library's catalogue: names, descriptions and tags, never content. */
   readonly library: LibraryEntrySummary[];
-  loadSurfaces(sessionId: string): Promise<void>;
+  loadSurfaces(sessionId: string, options?: { titlesOnly?: boolean }): Promise<void>;
   openSurface(surfaceId: string): Promise<void>;
   closeSurface(): void;
   // Create a surface for the session: blank, or seeded from a library entry.
@@ -108,9 +108,14 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     activeSurfaceStore.set(surface);
   }
 
+  // A surface update can overtake the initial read for reply cards.
+  let listRead = 0;
+  let installedListRead = 0;
   async function refreshList(sessionId: string): Promise<void> {
+    const read = ++listRead;
     const response = await surfacesApi.listSurfaces(sessionId);
-    if (sessionId !== currentSessionId) return;
+    if (sessionId !== currentSessionId || read < installedListRead) return;
+    installedListRead = read;
     surfacesStore.set(response.surfaces);
   }
 
@@ -170,16 +175,16 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       return libraryState.current;
     },
 
-    async loadSurfaces(sessionId: string): Promise<void> {
+    async loadSurfaces(sessionId: string, options?: { titlesOnly?: boolean }): Promise<void> {
       if (currentSessionId !== null && currentSessionId !== sessionId) {
         // A session switch closes the previous session's surface — the pane
         // must never leave another session's surface visible and writable.
         activeSurfaceStore.set(null);
+        surfacesStore.set([]);
       }
       currentSessionId = sessionId;
-      const response = await surfacesApi.listSurfaces(sessionId);
-      if (sessionId !== currentSessionId) return;
-      surfacesStore.set(response.surfaces);
+      await refreshList(sessionId);
+      if (options?.titlesOnly || sessionId !== currentSessionId) return;
       // The library is shared: one catalogue whichever session is open.
       const library = await surfacesApi.listLibrary();
       if (sessionId !== currentSessionId) return;

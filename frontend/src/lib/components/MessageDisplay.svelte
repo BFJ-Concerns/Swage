@@ -29,27 +29,6 @@
   import yaml from "highlight.js/lib/languages/yaml";
 
   const childSessionAddress = /^(?:swage:\/\/session|\/sessions)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
-  // Canonicalise child-session addresses before DOMPurify checks the URI.
-  // This instance owns the hook so other rendered surfaces are unaffected.
-  const markdownSanitiser = DOMPurify();
-  markdownSanitiser.addHook("uponSanitizeAttribute", (node, attribute) => {
-    if (node.nodeName !== "A" || attribute.attrName !== "href" ||
-        node.getAttribute("href") !== attribute.attrValue) return;
-    let url: URL;
-    try {
-      url = new URL(attribute.attrValue, window.location.href);
-    } catch {
-      return;
-    }
-    // Fragments keep browser scrolling, including on child-session paths.
-    if (url.href.includes("#")) return;
-    const childAddress = url.protocol === "swage:"
-      ? attribute.attrValue.split("?")[0]
-      : url.origin === window.location.origin ? url.pathname : "";
-    const childId = childSessionAddress.exec(childAddress)?.[1];
-    if (childId) attribute.attrValue = conversationPath(childId) + url.search;
-  });
-
   // ---- Markdown configuration -----------------------------------------------
   // Module-level setup: runs once when this module is first imported.
   // highlight.js provides syntax colouring for fenced code blocks.
@@ -126,7 +105,7 @@
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import Icon from "./Icon.svelte";
   import StreamedPassage from "./StreamedPassage.svelte";
-  import { TOOL_CALL_OPEN_CONTEXT, type ToolCallOpenState } from "./ToolCallDisplay.svelte";
+  import { RESULT_HREF_CONTEXT, TOOL_CALL_OPEN_CONTEXT, type ToolCallOpenState } from "./ToolCallDisplay.svelte";
   import { runningTool } from "../tool-call-summary";
   import { displayedTool } from "../tool-call-outcome";
   import ToolPreparation from "./ToolPreparation.svelte";
@@ -181,6 +160,46 @@
     workflow_run: "Workflow run",
     page: "Result",
   };
+
+  // Put the branch in the actual address so copying a link or opening
+  // it in a new tab keeps the same view as an ordinary click.
+  function replyHref(href: string, parsed?: URL): string {
+    const branch = store?.activeThreadId;
+    if (!branch || !conversationInView || !href || href.startsWith("#")) return href;
+    try {
+      const url = parsed ?? new URL(href, window.location.href);
+      if (url.origin !== window.location.origin || url.protocol !== window.location.protocol) return href;
+      const route = parseRoute(url.pathname + url.search);
+      if (!route.surfaceId || route.conversationId !== conversationInView || route.branchId !== null) return href;
+      url.searchParams.set("branch", branch);
+      return url.pathname + url.search + url.hash;
+    } catch {
+      // Leave malformed addresses to the normal URI checks.
+      return href;
+    }
+  }
+  setContext(RESULT_HREF_CONTEXT, replyHref);
+
+  // Each conversation owns its link hook. DOMPurify checks the resulting URI.
+  const markdownSanitiser = DOMPurify();
+  markdownSanitiser.addHook("uponSanitizeAttribute", (node, attribute) => {
+    if (node.nodeName !== "A" || attribute.attrName !== "href" ||
+        node.getAttribute("href") !== attribute.attrValue) return;
+    let url: URL;
+    try {
+      url = new URL(attribute.attrValue, window.location.href);
+    } catch {
+      return;
+    }
+    attribute.attrValue = replyHref(attribute.attrValue, url);
+    // Fragments keep browser scrolling, including on child-session paths.
+    if (url.href.includes("#")) return;
+    const childAddress = url.protocol === "swage:"
+      ? attribute.attrValue.split("?")[0]
+      : url.origin === window.location.origin ? url.pathname : "";
+    const childId = childSessionAddress.exec(childAddress)?.[1];
+    if (childId) attribute.attrValue = conversationPath(childId) + url.search;
+  });
 
   // A surface is named by its title as it now stands; anything else by the
   // headline of the call that made it.
@@ -400,7 +419,10 @@
   const preparingTools = $derived(isGenerating ? stream?.preparingTools ?? [] : []);
   const preparingTool = $derived(preparingTools.map((tool) => tool.tool).join(", "));
   const running = $derived(isGenerating ? runningTool(callsOf(liveParts)) : null);
-  const thinking = $derived(isGenerating && !preparingTool && liveParts.at(-1)?.type === "reasoning");
+  const thinking = $derived.by(() => {
+    const last = liveParts.at(-1);
+    return isGenerating && !preparingTool && last?.type === "reasoning" && /\S/.test(last.text);
+  });
   const liveDrawing = $derived.by(() => {
     const drawn = drawingOf(liveParts);
     return isGenerating && !thinking && !running ? endingOnPassage(drawn) : drawn;
@@ -439,6 +461,27 @@
     const closes = turnEnding(message) !== undefined || !drawn.some((part) => part.type === "text");
     return closes ? endingOnPassage(drawn) : drawn;
   }
+
+  // A turn can be recorded across several messages. Number its folds
+  // in order, independently of message IDs and the tools inside each fold.
+  function foldKeys(drawn: DrawnPart[], turn: string | null | undefined, counts = new Map<string, number>()) {
+    return drawn.map(part => {
+      if (!turn || part.type !== "tool_calls") return undefined;
+      const index = counts.get(turn) ?? 0;
+      counts.set(turn, index + 1);
+      return `${turn}/${index}`;
+    });
+  }
+
+  const recorded = $derived.by(() => {
+    const counts = new Map<string, number>();
+    return messages.map(message => {
+      if (message.role !== "assistant") return;
+      const drawn = recordedDrawing(message);
+      return { drawn, keys: foldKeys(drawn, message.turn_id, counts) };
+    });
+  });
+  const liveKeys = $derived(foldKeys(liveDrawing, stream?.turnId));
 
   // A turn that ended without a reply carries its account — state, tool
   // calls, failure explanation — on its request, since no assistant message
@@ -744,11 +787,11 @@
           <!-- A reply is drawn as it happened: each passage, and between
                passages the calls made there, folded into one line. What a
                call left to open stands under its run, never inside it. -->
-          {@const drawn = recordedDrawing(message)}
+          {@const drawn = recorded[row]?.drawn ?? recordedDrawing(message)}
           {@const opened = openableByRun(drawn)}
           {#each drawn as part, index (index)}
             {#if part.type === "tool_calls"}
-              <ToolCallGroup entries={part.entries} turnId={message.turn_id} awaitsRecord={message.id === undefined} />
+              <ToolCallGroup entries={part.entries} foldKey={recorded[row]?.keys[index]} awaitsRecord={message.id === undefined} />
               {@render openable(opened.get(index))}
             {:else}
               <div
@@ -782,7 +825,7 @@
           {@const unanswered = drawingOf((message.parts ?? []).filter((part) => part.type !== "text"))}
           {#if unanswered.length > 0 && unanswered[0].type === "tool_calls"}
             <div class="route unanswered">
-              <ToolCallGroup entries={unanswered[0].entries} turnId={message.turn_id} />
+              <ToolCallGroup entries={unanswered[0].entries} foldKey={foldKeys(unanswered, message.turn_id)[0]} />
               {@render openable(openableResults(callsOf(unanswered[0].entries)))}
             </div>
           {/if}
@@ -870,7 +913,7 @@
         <div class="body route">
         {#each liveDrawing as part, index (index)}
           {#if part.type === "tool_calls"}
-            <ToolCallGroup entries={part.entries} turnId={stream?.turnId} thinking={thinking && index === liveDrawing.length - 1} live awaitsRecord />
+            <ToolCallGroup entries={part.entries} foldKey={liveKeys[index]} thinking={thinking && index === liveDrawing.length - 1} live awaitsRecord />
             {@render openable(opened.get(index))}
           {:else if part.text || !preparing}
             <div class="message-content assistant-content markdown-body prose-tables">
@@ -993,7 +1036,7 @@
 <!-- What a run of calls left to open: a surface, a workflow run, a page. -->
 {#snippet openable(results: OpenableResult[] | undefined)}
   {#each results ?? [] as result (result.href)}
-    <a class="plate reactive" href={result.href}>
+    <a class="plate reactive" href={replyHref(result.href)}>
       <span class="plate-mark" aria-hidden="true">
         <Icon name={result.kind === "surface" ? "surfaces" : result.kind === "workflow_run" ? "activity" : "link"} size={1.1} />
       </span>

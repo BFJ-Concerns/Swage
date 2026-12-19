@@ -234,9 +234,17 @@
   const openingConversation = $derived(
     Boolean(route?.conversationId && route.conversationId !== activeConversation?.id),
   );
-  const showSurfaces = $derived(
-    place === "sessions" && surfacesOpen && Boolean(activeConversation) && !workflowRunId && !libraryMode && !openingConversation,
-  );
+  // Cards name surfaces even before the pane and its library are opened.
+  const sessionInView = $derived(place === "sessions" && !workflowRunId && !libraryMode && !openingConversation
+    ? activeConversation?.id : undefined);
+  const showSurfaces = $derived(Boolean(sessionInView) && surfacesOpen);
+  $effect(() => {
+    if (sessionInView && surfacesStore && !showSurfaces) {
+      void surfacesStore.loadSurfaces(sessionInView, { titlesOnly: true }).catch(() => {
+        // Cards retain their tool headline until a signal or opening the pane retries the list.
+      });
+    }
+  });
 
   // On a narrow window the index is a drawer over the page.
   let indexOpen = $state(false);
@@ -677,7 +685,7 @@
       grid-template-rows: minmax(0, 1fr) auto;
     }
 
-    .shell.has-surfaces {
+    .shell.has-index.has-surfaces {
       grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) auto;
     }
 
@@ -713,8 +721,7 @@
       box-shadow: inset 0 2px 0 var(--accent);
     }
 
-    .index,
-    .shell.has-surfaces .index {
+    .index {
       position: fixed;
       inset: 0 auto 3.25rem 0;
       z-index: 60;

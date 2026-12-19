@@ -14,6 +14,7 @@
     original: boolean;
   }
 
+  export const RESULT_HREF_CONTEXT = Symbol("result-href");
   export const TOOL_CALL_OPEN_CONTEXT = Symbol("tool-call-open-state");
 </script>
 
@@ -184,7 +185,11 @@
   const hasEnvelope = $derived(
     detail !== (typeof toolCall.result === "string" ? toolCall.result : rawResult),
   );
-  const resultLink = $derived(resultAddress(toolCall));
+  const replyHref = getContext<((href: string) => string) | undefined>(RESULT_HREF_CONTEXT);
+  const resultLink = $derived.by(() => {
+    const href = resultAddress(toolCall);
+    return href && replyHref ? replyHref(href) : href;
+  });
   const isLongResult = $derived(resultText.length >= 500);
 
   // Initialise expansion based on result length.

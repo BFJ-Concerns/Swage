@@ -236,6 +236,7 @@ export interface StreamingStoreOptions {
     } | null;
     /** The thread the composer sends on; null or absent is the root thread. */
     readonly activeThreadId?: string | null;
+    identifyRoot?(id: string, threadId: string): void;
     appendOptimisticUserMessage: ConversationStore["appendOptimisticUserMessage"];
     appendAssistantMessage: ConversationStore["appendAssistantMessage"];
     /**
@@ -356,6 +357,8 @@ export function createStreamingStore(
   };
 
   function createStreamState(): InternalStreamState {
+    const turnIdStore = writable<string | null>(null);
+    const turnIdState = fromStore(turnIdStore);
     const threadIdStore = writable<string | null>(null);
     const threadIdState = fromStore(threadIdStore);
     const isStreamingStore = writable(false);
@@ -394,7 +397,8 @@ export function createStreamingStore(
       pendingApprovalState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting[0] ?? null)),
       turnAwaitingAnswerState: fromStore(derived(pendingApprovalsStore, (waiting) => waiting.some(isTurnQuestion))),
       activeTurnGeneration: 0,
-      runningTurnId: null,
+      get runningTurnId() { return turnIdState.current; },
+      set runningTurnId(value: string | null) { turnIdStore.set(value); },
       replay: null,
       get threadId() { return threadIdState.current; },
       set threadId(value: string | null) { threadIdStore.set(value); },
@@ -1076,10 +1080,14 @@ export function createStreamingStore(
             stream.turnStartedAtStore.set(new Date().toISOString());
             if (!stream.pendingRequest) stream.activeTurnGeneration += 1;
           }
+          // If the first detail read failed, the acknowledgement of our
+          // own send on Main also identifies the root. An unrelated turn
+          // or replay cannot establish which thread is Main.
+          if (ownerId && stream.pendingRequest && stream.threadId === null) {
+            options?.conversationStore?.identifyRoot?.(ownerId, event.thread_id);
+          }
           stream.runningTurnId = event.turn_id;
-          // A local root send uses the root projection while its transcript
-          // loads. A replay has no local send and supplies its own thread.
-          if (!stream.pendingRequest || stream.threadId !== null) stream.threadId = event.thread_id;
+          stream.threadId = event.thread_id;
           setStreamActive(ownerId, stream, true);
           break;
 

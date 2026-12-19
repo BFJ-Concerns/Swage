@@ -423,6 +423,20 @@ test("restores the draft on Back from the first message of a new conversation", 
   await expect(page.getByLabel("Your message").getByText(first, { exact: true })).toBeVisible();
 });
 
+test("keeps the session list and navigation usable beside a surface in a narrow window", async ({ page }) => {
+  const opening = "Session with a surface on a narrow screen";
+  await send(page, opening);
+  await showSurfaces(page).click();
+  const pane = page.getByRole("complementary", { name: "Surfaces", exact: true });
+  await expect(pane).toBeVisible();
+  await page.setViewportSize({ width: 860, height: 840 });
+  const navigation = page.getByRole("navigation", { name: "Places" });
+  const bottom = await pane.evaluate(element => element.getBoundingClientRect().bottom);
+  expect(await navigation.evaluate(element => element.getBoundingClientRect().top)).toBeGreaterThanOrEqual(bottom);
+  await page.getByRole("button", { name: "Session list", exact: true }).click();
+  await expect(sessionRow(page, opening)).toBeInViewport();
+});
+
 test("keeps the opening message in the session list when starting a draft from an open surface pane", async ({ page }) => {
   await send(page, "Session before working on Surfaces");
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
