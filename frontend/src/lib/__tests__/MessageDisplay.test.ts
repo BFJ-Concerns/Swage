@@ -2079,6 +2079,73 @@ describe("message link navigation", () => {
 
   const childId = "18315217-1234-4567-89ab-0123456789ab";
 
+  const surface = "/conversations/conv-1/surfaces/chart";
+
+  it.each(["recorded", "streaming"])("keeps the branch on %s Markdown surface links", (phase) => {
+    const onNavigate = vi.fn();
+    const text = `[Chart](${surface}) and [absolute](${window.location.origin}${surface}?tab=plot#legend)`;
+    const live = phase === "streaming";
+    const store = makeConversationStore(live ? [] : [makeAssistantMessage(text)]);
+    const streamingStore = makeStreamingStore([], live, null, text);
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store: { ...store, activeThreadId: "alternative" },
+        streamingStore: live ? { ...streamingStore, streamFor: () => ({
+          ...streamingStore, threadId: "alternative", stopRequested: false, waitingSends: [], refusedSends: [],
+        }) } : undefined,
+        onNavigate,
+      },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    const links = document.querySelectorAll<HTMLAnchorElement>(".markdown-body a");
+    expect(Array.from(links, link => link.getAttribute("href"))).toEqual([
+      surface + "?branch=alternative", surface + "?tab=plot&branch=alternative#legend",
+    ]);
+    links[0].click();
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith(surface + "?branch=alternative");
+    document.addEventListener("click", event => event.preventDefault(), { once: true });
+    links[0].dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true }));
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves explicit destinations, other sessions, external sites and malformed links alone", () => {
+    const addresses = [
+      surface + "?branch=elsewhere", "/conversations/conv-2/surfaces/chart",
+      "https://elsewhere.example" + surface, "/conversations/conv-1/surfaces/%ZZ",
+      "/conversations/conv-1", "#here",
+    ];
+    const text = addresses.map(href => `[link](${href})`).join(" ");
+    const store = makeConversationStore([makeAssistantMessage(text)]);
+    const component = mount(MessageDisplay, {
+      target: document.body, props: { store: { ...store, activeThreadId: "alternative" } },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    expect(Array.from(document.querySelectorAll(".markdown-body a"), a => a.getAttribute("href"))).toEqual(addresses);
+  });
+
+  it("keeps the branch in expanded tool results including nested calls", () => {
+    const store = makeConversationStore([makeAssistantMessage("Ready", [
+      makeToolCall({ result: { view_url: surface }, sub_calls: [
+        makeToolCall({ call_id: "child", result: { view_url: surface + "?tab=plot" } }),
+      ] }),
+    ])]);
+    const component = mount(MessageDisplay, {
+      target: document.body, props: { store: { ...store, activeThreadId: "alternative" } },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    openToolRuns();
+    document.querySelectorAll<HTMLButtonElement>(".tool-header").forEach(button => button.click());
+    flushSync();
+    const expected = [surface + "?branch=alternative", surface + "?tab=plot&branch=alternative"];
+    for (const selector of ["a.result-link", "a.plate"]) {
+      expect(Array.from(document.querySelectorAll(selector), link => link.getAttribute("href"))).toEqual(expected);
+    }
+  });
+
   it.each([
     `/sessions/${childId}`,
     `swage://session/${childId}`,

@@ -8,7 +8,7 @@
 <script module lang="ts">
   import { marked, Tokenizer } from "marked";
   import DOMPurify from "dompurify";
-  import { conversationPath, conversationThreadPath, messageAnchor, parseRoute } from "../router";
+  import { conversationPath, messageAnchor, parseRoute } from "../router";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
 
   import { markedHighlight } from "marked-highlight";
@@ -29,27 +29,6 @@
   import yaml from "highlight.js/lib/languages/yaml";
 
   const childSessionAddress = /^(?:swage:\/\/session|\/sessions)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
-  // Canonicalise child-session addresses before DOMPurify checks the URI.
-  // This instance owns the hook so other rendered surfaces are unaffected.
-  const markdownSanitiser = DOMPurify();
-  markdownSanitiser.addHook("uponSanitizeAttribute", (node, attribute) => {
-    if (node.nodeName !== "A" || attribute.attrName !== "href" ||
-        node.getAttribute("href") !== attribute.attrValue) return;
-    let url: URL;
-    try {
-      url = new URL(attribute.attrValue, window.location.href);
-    } catch {
-      return;
-    }
-    // Fragments keep browser scrolling, including on child-session paths.
-    if (url.href.includes("#")) return;
-    const childAddress = url.protocol === "swage:"
-      ? attribute.attrValue.split("?")[0]
-      : url.origin === window.location.origin ? url.pathname : "";
-    const childId = childSessionAddress.exec(childAddress)?.[1];
-    if (childId) attribute.attrValue = conversationPath(childId) + url.search;
-  });
-
   // ---- Markdown configuration -----------------------------------------------
   // Module-level setup: runs once when this module is first imported.
   // highlight.js provides syntax colouring for fenced code blocks.
@@ -126,7 +105,7 @@
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import Icon from "./Icon.svelte";
   import StreamedPassage from "./StreamedPassage.svelte";
-  import { TOOL_CALL_OPEN_CONTEXT, type ToolCallOpenState } from "./ToolCallDisplay.svelte";
+  import { RESULT_HREF_CONTEXT, TOOL_CALL_OPEN_CONTEXT, type ToolCallOpenState } from "./ToolCallDisplay.svelte";
   import { runningTool } from "../tool-call-summary";
   import { displayedTool } from "../tool-call-outcome";
   import ToolPreparation from "./ToolPreparation.svelte";
@@ -182,15 +161,45 @@
     page: "Result",
   };
 
-  function openableHref(result: OpenableResult): string {
-    const session = store?.activeConversation;
+  // Put the branch in the actual address so copying a link or opening
+  // it in a new tab keeps the same view as an ordinary click.
+  function replyHref(href: string, parsed?: URL): string {
     const branch = store?.activeThreadId;
-    if (!session || !branch || !result.surfaceId) return result.href;
-    const route = parseRoute(result.href);
-    return route.conversationId === session.id && !route.branchId
-      ? conversationThreadPath(session.id, branch, result.surfaceId)
-      : result.href;
+    if (!branch || !conversationInView || !href || href.startsWith("#")) return href;
+    try {
+      const url = parsed ?? new URL(href, window.location.href);
+      if (url.origin !== window.location.origin || url.protocol !== window.location.protocol) return href;
+      const route = parseRoute(url.pathname + url.search);
+      if (!route.surfaceId || route.conversationId !== conversationInView || route.branchId !== null) return href;
+      url.searchParams.set("branch", branch);
+      return url.pathname + url.search + url.hash;
+    } catch {
+      // Leave malformed addresses to the normal URI checks.
+      return href;
+    }
   }
+  setContext(RESULT_HREF_CONTEXT, replyHref);
+
+  // Each conversation owns its link hook. DOMPurify checks the resulting URI.
+  const markdownSanitiser = DOMPurify();
+  markdownSanitiser.addHook("uponSanitizeAttribute", (node, attribute) => {
+    if (node.nodeName !== "A" || attribute.attrName !== "href" ||
+        node.getAttribute("href") !== attribute.attrValue) return;
+    let url: URL;
+    try {
+      url = new URL(attribute.attrValue, window.location.href);
+    } catch {
+      return;
+    }
+    attribute.attrValue = replyHref(attribute.attrValue, url);
+    // Fragments keep browser scrolling, including on child-session paths.
+    if (url.href.includes("#")) return;
+    const childAddress = url.protocol === "swage:"
+      ? attribute.attrValue.split("?")[0]
+      : url.origin === window.location.origin ? url.pathname : "";
+    const childId = childSessionAddress.exec(childAddress)?.[1];
+    if (childId) attribute.attrValue = conversationPath(childId) + url.search;
+  });
 
   // A surface is named by its title as it now stands; anything else by the
   // headline of the call that made it.
@@ -1027,7 +1036,7 @@
 <!-- What a run of calls left to open: a surface, a workflow run, a page. -->
 {#snippet openable(results: OpenableResult[] | undefined)}
   {#each results ?? [] as result (result.href)}
-    <a class="plate reactive" href={openableHref(result)}>
+    <a class="plate reactive" href={replyHref(result.href)}>
       <span class="plate-mark" aria-hidden="true">
         <Icon name={result.kind === "surface" ? "surfaces" : result.kind === "workflow_run" ? "activity" : "link"} size={1.1} />
       </span>
