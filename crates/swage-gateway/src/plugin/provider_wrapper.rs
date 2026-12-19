@@ -79,7 +79,8 @@ use serde_json::json;
 use swage_config::{PlacedWrapper, ProviderCallPlacement, ResolvedConfig};
 use swage_plugin::{PluginError, PluginHost, PluginRuntime};
 use swage_protocol::plugin::provider_call::{
-    CallBytes, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart, RequestDecision,
+    CallBytes, PeerConnection, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart,
+    RequestDecision,
 };
 use swage_provider::{
     Admitted, AttemptEnd, AttemptWatch, CallStopped, CallWrapper, EndCause, LeavingRequest,
@@ -478,6 +479,9 @@ struct CallScope {
     url: String,
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
+    /// The connection the request leaves on, as each wrapper is told of
+    /// it, kept on every record of what was decided before it is sent.
+    connection: PeerConnection,
 }
 
 /// Where one call's records go, and whether what became of the call is
@@ -631,6 +635,7 @@ impl CallWrapper for InstallCallWrapper {
             url: call.url.to_string(),
             session_id: attribution.map(|scope| scope.session_id),
             turn_id: attribution.and_then(|scope| scope.turn_id),
+            connection: call.connection.peer().clone(),
         };
         let Some(serving) = self.serving.get() else {
             return Err(CallStopped {
@@ -647,7 +652,7 @@ impl CallWrapper for InstallCallWrapper {
             body: call_bytes(&call.body),
             session_id: scope.session_id,
             turn_id: scope.turn_id,
-            connection: call.connection.peer().clone(),
+            connection: scope.connection.clone(),
             evidence: std::collections::BTreeMap::new(),
         };
         let mut admitted = Admitted::default();
@@ -1677,7 +1682,7 @@ impl WrappedCall<'_> {
         self.event(
             STOPPED_EVENT,
             format!("A call to provider {} was stopped", self.scope.provider),
-            json!({ "stopped_at": at.name(), "reason": reason }),
+            self.with_connection(at, json!({ "stopped_at": at.name(), "reason": reason })),
             secret_values,
         )
     }
@@ -1700,7 +1705,7 @@ impl WrappedCall<'_> {
                 "A call to provider {} ended before its reply was read to the end",
                 self.scope.provider
             ),
-            json!({ "stopped_at": at.name(), "cause": cause }),
+            self.with_connection(at, json!({ "stopped_at": at.name(), "cause": cause })),
             secret_values,
         )
     }
@@ -1713,7 +1718,7 @@ impl WrappedCall<'_> {
                 "A request to provider {} was let go unchanged",
                 self.scope.provider
             ),
-            json!({}),
+            self.with_connection(StoppedAt::Request, json!({})),
             secret_values,
         )
     }
@@ -1737,7 +1742,10 @@ impl WrappedCall<'_> {
                 "A request to provider {} was rewritten",
                 self.scope.provider
             ),
-            json!({ "body": body, "headers": headers }),
+            self.with_connection(
+                StoppedAt::Request,
+                json!({ "body": body, "headers": headers }),
+            ),
             secret_values,
         )
     }
@@ -1785,6 +1793,19 @@ impl WrappedCall<'_> {
             json!({ "parts": parts }),
             secret_values,
         )
+    }
+
+    /// `outcome`, with the connection the request leaves on where it is
+    /// recorded before the request is sent: what the wrapper was told when
+    /// it decided. A record made later concerns a call whose connection an
+    /// earlier record of it already holds.
+    fn with_connection(&self, at: StoppedAt, mut outcome: serde_json::Value) -> serde_json::Value {
+        if matches!(at, StoppedAt::Request)
+            && let Some(outcome) = outcome.as_object_mut()
+        {
+            outcome.insert("connection".to_owned(), json!(self.scope.connection));
+        }
+        outcome
     }
 
     fn event(

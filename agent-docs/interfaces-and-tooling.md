@@ -3025,7 +3025,11 @@ arm writes it ahead of the stop; `ReplyReader::part_refused`, awaited
 before `AttemptWatch::over`, writes what a refusal left; `Drop` writes
 what a caller that went away left).
 Each stop records `provider_call_stopped` (`stopped_at` `request`,
-`dispatch` or `reply`, `reason`). `AttemptWatch::over` is told once how
+`dispatch` or `reply`, `reason`). A record made at `request`, and every
+`provider_call_admitted`, `provider_call_rewritten` and
+`provider_call_rewrite_proposed`, also holds `connection`, the
+`PeerConnection` the wrapper was handed (`CallScope::connection`, added by
+`WrappedCall::with_connection`). `AttemptWatch::over` is told once how
 the attempt ended (`EndCause`): a rewrite `send` refused (a protected
 header set, masked bytes changed: `Refused` with its `RewriteTarget`) is
 recorded as a stop against the wrapper that made the refused change — the

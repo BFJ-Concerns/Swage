@@ -2767,7 +2767,11 @@ endpoint: the wrapper's `provider_call_stopped` or
 `provider_call_abandoned` event says how far the call got. Where that write fails the
 request is not sent. A request a wrapper let go unchanged leaves a
 `provider_call_admitted` event, so every call a placed wrapper stood
-around is recorded against the revision that decided it.
+around is recorded against the revision that decided it. Every record made
+before the request leaves (the let-go, the rewrite, the proposed rewrite,
+and a stop or an abandonment at `request`) also holds `connection`, the
+connection the wrapper was told of, its TLS session included, so the
+record shows what each decision was made on.
 
 A `provider_call_stopped` event records each stop a wrapper or its
 placement makes, with whether it came before the request was sent, as it

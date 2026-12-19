@@ -145,6 +145,12 @@ async fn a_call_to_an_endpoint_no_connection_reaches_is_not_put_to_its_wrappers(
 
 /// An endpoint that takes sealed requests only, and answers each with a
 /// sealed completion, whole or as an event stream as the request asks.
+/// The address a connection to `base_url` reaches, as a wrapper is told it.
+fn endpoint_address(base_url: &str) -> String {
+    let url = reqwest::Url::parse(base_url).unwrap();
+    format!("{}:{}", url.host_str().unwrap(), url.port().unwrap())
+}
+
 async fn spawn_sealed_endpoint(seen: Arc<Mutex<Seen>>) -> String {
     spawn_endpoint(seen, true).await
 }
@@ -358,6 +364,15 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
     assert_eq!(rewritten[0].entity_id, "attested-calls");
     assert_eq!(rewritten[0].metadata["headers"]["X-Attested"], "hosted");
     assert_eq!(rewritten[1].metadata["headers"]["x-sealed"], "1");
+    // Each records the connection its wrapper was told of when it decided.
+    for event in &rewritten {
+        assert_eq!(
+            event.metadata["connection"]["address"].as_str(),
+            Some(endpoint_address(&base_url).as_str()),
+            "{event:?}"
+        );
+        assert!(event.metadata["connection"]["tls"].is_null(), "{event:?}");
+    }
     assert_eq!(rewritten[0].metadata["provider"], "hosted");
     let origin = reqwest::Url::parse(&base_url)
         .unwrap()
@@ -422,6 +437,11 @@ async fn a_wrapper_that_stops_a_request_sends_nothing_and_its_reason_is_the_erro
     assert_eq!(
         stopped[0].metadata["reason"],
         "The endpoint's evidence is stale."
+    );
+    // The refusal records the connection the wrapper refused.
+    assert_eq!(
+        stopped[0].metadata["connection"]["address"].as_str(),
+        Some(endpoint_address(&base_url).as_str())
     );
 }
 
@@ -490,11 +510,19 @@ async fn a_reply_a_handler_fails_to_read_is_stopped_without_the_scripts_error() 
     let stopped = events(&storage, STOPPED_EVENT).await;
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].metadata["stopped_at"], "reply");
+    // A stop once the request has left adds nothing to what the call's
+    // earlier records hold of its connection.
+    assert!(stopped[0].metadata.get("connection").is_none());
 
     // The request it let go unchanged is recorded against the revision
-    // that let it go, under the same call.
+    // that let it go, under the same call, with the connection it was told
+    // of when it decided.
     let admitted = events(&storage, ADMITTED_EVENT).await;
     assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(
+        admitted[0].metadata["connection"]["address"].as_str(),
+        Some(endpoint_address(&base_url).as_str())
+    );
     assert_eq!(admitted[0].entity_id, "throwing-calls");
     assert_eq!(admitted[0].metadata["revision"], 1);
     assert_eq!(
@@ -1053,6 +1081,10 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
             url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
             session_id: None,
             turn_id: None,
+            connection: swage_protocol::plugin::provider_call::PeerConnection {
+                address: "127.0.0.1:1".to_owned(),
+                tls: None,
+            },
         },
         storage: Arc::clone(&storage) as Arc<dyn Storage>,
         invocations: invocations.clone(),
