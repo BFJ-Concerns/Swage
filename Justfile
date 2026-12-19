@@ -83,6 +83,16 @@ gather-changelog:
 record-release-schema version:
     python3 scripts/record-release-schema.py {{ quote(version) }}
 
+# Name the algorithm of each hash and key Swage keeps in a data root, and
+# fail on one its lines on cryptography do not allow.
+data-root-algorithms root:
+    python3 scripts/data-root-algorithms.py {{ quote(root) }}
+
+# Stand up the four TLS peers a secured connection is proved against and
+# show a gateway on a fresh data root connecting to each.
+secured-connection-peers swage="":
+    scripts/secured-connection-peers.sh {{ if swage == "" { "" } else { quote(swage) } }}
+
 release: fetch-v8
     cargo run -p xtask -- release
 

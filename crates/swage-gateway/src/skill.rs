@@ -10,6 +10,7 @@ mod slash_names;
 mod trust;
 pub(crate) use files::TurnSkillFiles;
 pub(crate) use slash_names::slash_skill_names;
+pub(crate) use trust::bundle_digests_as_carried;
 
 use std::{collections::HashSet, path::Path};
 use swage_core::ScopeLocation;

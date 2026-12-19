@@ -15,6 +15,19 @@ use swage_protocol::client::question::QuestionSubject;
 use super::TurnSkillFiles;
 use crate::state::AppState;
 
+/// The digests of the skill bundle in `directory`, beneath the data root
+/// `root`, as a store a release made is carried: the release's SHA-256 and
+/// this build's SHA-384. `None` where no bounded snapshot of a bundle can be
+/// taken there.
+pub(crate) fn bundle_digests_as_carried(
+    root: &Path,
+    directory: &Path,
+) -> Option<swage_storage::sqlite::SkillBundleDigests> {
+    directory.join("SKILL.md").is_file().then_some(())?;
+    let (release, current) = bundle::release_and_current(root, directory).ok()?;
+    Some(swage_storage::sqlite::SkillBundleDigests { release, current })
+}
+
 struct Review {
     subject: QuestionSubject,
     script: Option<(Script, PathBuf)>,
@@ -175,6 +188,65 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
+
+    /// A bundle's digest is SHA-384, and a carried store learns from the
+    /// release's SHA-256 of the same bytes whether the bundle is still the
+    /// one its remembered answer was given for.
+    #[test]
+    fn a_bundle_is_digested_with_sha_384_and_known_by_its_release_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("general/skills/demo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "---\ndescription: Demo\n---\n").unwrap();
+
+        let digests = bundle_digests_as_carried(root.path(), &dir).unwrap();
+        assert_eq!(digests.current.len(), 96);
+        assert_eq!(
+            digests.current,
+            bundle::digest(root.path(), &dir, None).unwrap()
+        );
+        assert_eq!(digests.release.len(), 64);
+
+        fs::write(dir.join("helper.sh"), "echo added").unwrap();
+        assert_ne!(
+            bundle_digests_as_carried(root.path(), &dir)
+                .unwrap()
+                .release,
+            digests.release,
+            "a changed bundle is not the one answered for"
+        );
+        assert!(bundle_digests_as_carried(root.path(), &root.path().join("general")).is_none());
+    }
+
+    /// `scripts/data-root-algorithms.py` takes a bundle's digest again to
+    /// name its algorithm; this is the digest it takes of the same bundle.
+    #[test]
+    fn a_bundle_digest_is_the_one_the_data_root_check_takes_again() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("general/skills/demo");
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(dir.join("SKILL.md"), "x").unwrap();
+        fs::write(dir.join("scripts/a.sh"), "echo").unwrap();
+        for (path, mode) in [
+            ("scripts", 0o755),
+            ("SKILL.md", 0o644),
+            ("scripts/a.sh", 0o644),
+        ] {
+            fs::set_permissions(dir.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        let digests = bundle_digests_as_carried(root.path(), &dir).unwrap();
+        assert_eq!(
+            digests.current,
+            "8546a1c7997dd82fbb2da9f51e8d0c772579fad4a2a28511f46f534f89032292b785e3b060c9e111c67a5384b9629e88"
+        );
+        assert_eq!(
+            digests.release,
+            "241270153d45582f9b147f1a77ecda46ff8bdbdc2ea36e60d186e7e92791258a"
+        );
+    }
 
     #[tokio::test]
     async fn activation_covers_only_the_active_bundle_at_the_reviewed_version() {

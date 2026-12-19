@@ -360,6 +360,9 @@ fn build(
     transaction.execute_batch(definitions)?;
     let copies = plan(&transaction, step)?;
     let triggers = set_triggers_aside(&transaction)?;
+    // A row's own constraints may hold only once the step has decided what
+    // copying by name cannot, so each is checked after the step.
+    transaction.execute_batch("PRAGMA ignore_check_constraints=ON;")?;
     for copy in &copies {
         transaction.execute_batch(copy)?;
     }
@@ -367,6 +370,8 @@ fn build(
     if let Some(from_data_root) = step.from_data_root {
         from_data_root(&transaction, data_root)?;
     }
+    transaction.execute_batch("PRAGMA ignore_check_constraints=OFF;")?;
+    check_constraints(&transaction)?;
     rebuild_text_indexes(&transaction)?;
     for trigger in &triggers {
         transaction.execute_batch(trigger)?;
@@ -790,6 +795,24 @@ fn rebuild_text_indexes(conn: &Connection) -> Result<(), Failure> {
 }
 
 /// Fail where a carried row refers to a row that was not carried.
+/// Fail where a carried row breaks a constraint of the next form that the
+/// step left undecided.
+fn check_constraints(conn: &Connection) -> Result<(), Failure> {
+    let mut statement = conn.prepare("PRAGMA main.quick_check")?;
+    let mut broken = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if broken == ["ok"] {
+        return Ok(());
+    }
+    broken.sort();
+    broken.dedup();
+    Err(Failure(format!(
+        "carried rows break the next form's constraints: {}",
+        broken.join("; ")
+    )))
+}
+
 fn check_references(conn: &Connection) -> Result<(), Failure> {
     let mut statement = conn.prepare("PRAGMA main.foreign_key_check")?;
     let mut broken = statement
@@ -935,6 +958,13 @@ mod tests {
         }
 
         fn managed_secret_key(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn skill_bundle_digests(
+            &self,
+            _: &str,
+        ) -> Result<Option<super::super::release_steps::SkillBundleDigests>, String> {
             Ok(None)
         }
     }
@@ -1126,6 +1156,55 @@ mod tests {
                 "third house-model",
             ],
             "the rows `afterwards` left, and the rows built from the data root's answer"
+        );
+    }
+
+    /// A constraint of the next form that copying by name breaks holds once
+    /// the step has rewritten the rows it concerns, and stops the carry
+    /// where the step leaves a row breaking it.
+    #[test]
+    fn a_rows_constraint_is_checked_after_the_step_decides_its_rows() {
+        let checked = NEXT.replace(
+            "pinned     INTEGER NOT NULL DEFAULT 0\n",
+            "pinned     INTEGER NOT NULL DEFAULT 0,\n            CHECK (length(text) > 9)\n",
+        );
+        assert_ne!(checked, NEXT, "the next form takes the constraint");
+        let (directory, path) = previous_store();
+        let before = files(directory.path());
+
+        let reason = reason(
+            forward_to(&path, MADE_BY, 0, &checked, &NoDataRoot)
+                .expect_err("'buy flour' is too short for the next form"),
+        );
+
+        assert!(
+            reason.contains("CHECK constraint failed in notes"),
+            "{reason}"
+        );
+        assert!(
+            files(directory.path()) == before,
+            "every file keeps its bytes, and nothing else is left"
+        );
+
+        let lengthens = &[Release {
+            step: &Step {
+                from_data_root: Some(|conn, _| {
+                    conn.execute(
+                        "UPDATE notes SET text = text || ' (carried)' WHERE length(text) <= 9",
+                        [],
+                    )?;
+                    Ok(())
+                }),
+                ..STEP
+            },
+            ..MADE_BY[0]
+        }];
+        forward_to(&path, lengthens, 0, &checked, &NoDataRoot).expect("the step mends the row");
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            column::<String>(&conn, "SELECT text FROM notes ORDER BY id"),
+            ["buy flour (carried)", "ring the plumber"]
         );
     }
 

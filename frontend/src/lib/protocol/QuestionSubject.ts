@@ -15,4 +15,9 @@ tool: string,
  * Absent for a tool asked about as a whole, where an answer allows
  * every call of it.
  */
-action?: string | null, } | { "kind": "skill", name: string, directory: string, digest: string, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };
+action?: string | null, } | { "kind": "skill", name: string, directory: string,
+/**
+ * The lowercase hex SHA-384 of the whole bundle, every file's path,
+ * mode and bytes, so that a changed file is asked about again.
+ */
+digest: string, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };
