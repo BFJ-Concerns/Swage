@@ -33,19 +33,41 @@ fn words(input: &str) -> impl Iterator<Item = (usize, &str)> {
         .map(move |word| (word.as_ptr() as usize - input.as_ptr() as usize, word))
 }
 
-/// The byte ranges of a message that are code, as a CommonMark reader
-/// finds them: inline code spans, and fenced or indented code blocks,
-/// including those inside block quotes and list items.
+/// The byte ranges of a message that are code, as the conversation view
+/// shows them: inline code spans, and fenced or indented code blocks,
+/// including those inside block quotes, list items and table cells.
 fn code_ranges(input: &str) -> Vec<Range<usize>> {
-    use pulldown_cmark::{Event, Parser, Tag};
+    use pulldown_cmark::{Event, Options, Parser, Tag};
 
-    Parser::new(input)
+    Parser::new_ext(input, Options::ENABLE_TABLES)
         .into_offset_iter()
         .filter_map(|(event, range)| match event {
             Event::Code(_) | Event::Start(Tag::CodeBlock(_)) => Some(range),
+            // GitHub's table rule reads a line indented four columns after
+            // a table as one more row; the view's Markdown reader ends the
+            // table there and shows the line as an indented code block.
+            Event::Start(Tag::TableRow) => {
+                let line = input[..range.start].rfind('\n').map_or(0, |end| end + 1);
+                indented_as_code(&input[line..]).then_some(line..range.end)
+            }
             _ => None,
         })
         .collect()
+}
+
+fn indented_as_code(line: &str) -> bool {
+    let mut columns = 0;
+    for character in line.chars() {
+        match character {
+            ' ' => columns += 1,
+            '\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+        if columns >= 4 {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -102,6 +124,9 @@ mod tests {
             "> ~~~\n> /notes arg\n> ~~~",
             "Example:\n\n- ~~~~\n  /notes arg\n  ~~~~",
             "Example:\n\n    /notes arg",
+            "| Character | Example |\n| --- | --- |\n| ` | `try /notes now` |",
+            "| Example |\n| --- |\n| sample |\n    /notes example",
+            "| `try /notes now` |\n| --- |\n| cell |",
         ] {
             assert_eq!(slash_skill_names(text).next(), None, "{text}");
         }
