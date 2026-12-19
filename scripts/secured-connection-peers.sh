@@ -71,9 +71,19 @@ free_port() {
   python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
 }
 
-# What the installed OpenSSL offers.
-groups_offered="$(openssl list -tls-groups 2>/dev/null | tr ':' '\n')"
-offers_group() { grep -qix "$1" <<<"$groups_offered"; }
+# What the installed OpenSSL offers. An OpenSSL that cannot list its TLS
+# groups is asked about each one: s_client refuses a group it does not know
+# before it tries to connect.
+if groups_offered="$(openssl list -tls-groups 2>/dev/null | tr ':' '\n')" &&
+  [[ -n "$groups_offered" ]]; then
+  offers_group() { grep -qix "$1" <<<"$groups_offered"; }
+else
+  echo "This OpenSSL does not list its TLS groups; asking it about each group"
+  offers_group() {
+    ! openssl s_client -groups "$1" -connect 127.0.0.1:9 </dev/null 2>&1 |
+      grep -q 'SSL_CONF_cmd(-groups'
+  }
+fi
 offers_key() { openssl genpkey -algorithm "$1" -out /dev/null >/dev/null 2>&1; }
 
 # Keep the groups of `$@` the OpenSSL offers, joined for `-groups`.
@@ -93,26 +103,35 @@ issue() {
   shift
   local dir="$work/certs/$name"
   mkdir -p "$dir"
-  openssl genpkey "$@" -out "$dir/ca.key" 2>/dev/null
-  openssl req -x509 -new -key "$dir/ca.key" -subj "/CN=$name authority" -days 2 \
-    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
-    -out "$dir/ca.pem" 2>/dev/null
-  openssl genpkey "$@" -out "$dir/leaf.key" 2>/dev/null
-  openssl req -new -key "$dir/leaf.key" -subj "/CN=127.0.0.1" -out "$dir/leaf.csr" 2>/dev/null
   printf 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' >"$dir/ext"
-  openssl x509 -req -in "$dir/leaf.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
-    -CAcreateserial -days 2 -extfile "$dir/ext" -out "$dir/leaf.pem" 2>/dev/null
-  cat "$dir/ca.pem" >>"$work/authorities.pem"
+  if openssl genpkey "$@" -out "$dir/ca.key" 2>>"$dir/errors" &&
+    openssl req -x509 -new -key "$dir/ca.key" -subj "/CN=$name authority" -days 2 \
+      -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+      -out "$dir/ca.pem" 2>>"$dir/errors" &&
+    openssl genpkey "$@" -out "$dir/leaf.key" 2>>"$dir/errors" &&
+    openssl req -new -key "$dir/leaf.key" -subj "/CN=127.0.0.1" -out "$dir/leaf.csr" 2>>"$dir/errors" &&
+    openssl x509 -req -in "$dir/leaf.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
+      -CAcreateserial -days 2 -extfile "$dir/ext" -out "$dir/leaf.pem" 2>>"$dir/errors"; then
+    cat "$dir/ca.pem" >>"$work/authorities.pem"
+  else
+    echo "this OpenSSL could not make the $name certificate; see $dir/errors"
+    return 1
+  fi
 }
 
 : >"$work/authorities.pem"
 pq_certificate=""
-if offers_key ML-DSA-87; then
-  issue ml-dsa-87 -algorithm ML-DSA-87
+if offers_key ML-DSA-87 && issue ml-dsa-87 -algorithm ML-DSA-87; then
   pq_certificate="$work/certs/ml-dsa-87"
 fi
-issue p-384 -algorithm EC -pkeyopt ec_paramgen_curve:P-384
-issue p-256 -algorithm EC -pkeyopt ec_paramgen_curve:P-256
+p384_certificate=""
+if issue p-384 -algorithm EC -pkeyopt ec_paramgen_curve:P-384; then
+  p384_certificate="$work/certs/p-384"
+fi
+p256_certificate=""
+if issue p-256 -algorithm EC -pkeyopt ec_paramgen_curve:P-256; then
+  p256_certificate="$work/certs/p-256"
+fi
 
 pq_groups="$(offered MLKEM1024 MLKEM768)"
 both_groups="$(offered SecP384r1MLKEM1024 X25519MLKEM768 MLKEM1024 secp384r1 X25519 secp256r1)"
@@ -126,13 +145,21 @@ if [[ -n "$pq_certificate" && -n "$pq_groups" ]]; then
 else
   peers+=("post-quantum-only|unavailable: this OpenSSL offers no ML-DSA key or no ML-KEM group")
 fi
-if [[ -n "$pq_certificate" && "$both_groups" == *MLKEM* ]]; then
-  peers+=("post-quantum-and-classical|$both_groups|-cert $pq_certificate/leaf.pem -key $pq_certificate/leaf.key -dcert $work/certs/p-384/leaf.pem -dkey $work/certs/p-384/leaf.key")
+if [[ -n "$pq_certificate" && -n "$p384_certificate" && "$both_groups" == *MLKEM* ]]; then
+  peers+=("post-quantum-and-classical|$both_groups|-cert $pq_certificate/leaf.pem -key $pq_certificate/leaf.key -dcert $p384_certificate/leaf.pem -dkey $p384_certificate/leaf.key")
 else
-  peers+=("post-quantum-and-classical|unavailable: this OpenSSL offers no ML-DSA key or no ML-KEM group")
+  peers+=("post-quantum-and-classical|unavailable: this OpenSSL offers no ML-DSA key, no P-384 key or no ML-KEM group")
 fi
-peers+=("classical-with-p-384|$p384_groups|-cert $work/certs/p-384/leaf.pem -key $work/certs/p-384/leaf.key")
-peers+=("classical-without-p-384-or-p-521|$neither_groups|-cert $work/certs/p-256/leaf.pem -key $work/certs/p-256/leaf.key")
+if [[ -n "$p384_certificate" && "$p384_groups" =~ secp(384|521)r1 ]]; then
+  peers+=("classical-with-p-384|$p384_groups|-cert $p384_certificate/leaf.pem -key $p384_certificate/leaf.key")
+else
+  peers+=("classical-with-p-384|unavailable: this OpenSSL offers no P-384 key or no P-384 or P-521 group")
+fi
+if [[ -n "$p256_certificate" && -n "$neither_groups" ]]; then
+  peers+=("classical-without-p-384-or-p-521|$neither_groups|-cert $p256_certificate/leaf.pem -key $p256_certificate/leaf.key")
+else
+  peers+=("classical-without-p-384-or-p-521|unavailable: this OpenSSL offers no P-256 key or neither X25519 nor P-256")
+fi
 
 declare -A port_of
 for peer in "${peers[@]}"; do
@@ -157,9 +184,14 @@ done
 home="$work/home"
 mkdir -p "$home" "$work/run"
 gateway_port="$(free_port)"
+if ((${#port_of[@]} == 0)); then
+  echo "this OpenSSL provides none of the four peers" >&2
+  exit 1
+fi
+# The default provider is any peer that runs; the listings name each one.
 {
   echo '[providers]'
-  echo 'default = "post-quantum-only"'
+  printf 'default = "%s"\n' "$(printf '%s\n' "${!port_of[@]}" | sort | head -1)"
   for name in "${!port_of[@]}"; do
     printf '\n[providers.entries.%s]\nprotocol = "openai"\nbase_url = "https://127.0.0.1:%s/v1"\n' \
       "$name" "${port_of[$name]}"
