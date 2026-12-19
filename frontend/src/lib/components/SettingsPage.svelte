@@ -520,11 +520,20 @@
 {#if !active}
   {#if failedSave}<div class="detached">{@render errorNotice()}</div>{/if}
 {:else}
-<div class="settings-page">
-  {#if editsGatewaySettings && settings}
-    <div class="save-dock">{@render saveStatus()}</div>
-  {/if}
-  <div class="settings-scroll">
+  <div class="settings-page">
+    {#if editsGatewaySettings && settings}
+      <div class="save-dock">
+        {@render saveStatus()}
+        {#if failedSave}{@render errorNotice()}{/if}
+      </div>
+    {/if}
+    <div class="settings-scroll">
+      {@render settingsForm()}
+    </div>
+  </div>
+{/if}
+
+{#snippet settingsForm()}
 <div class="settings-pane" aria-label="Settings">
   <header class="settings-head">
     <div class="head-text">
@@ -533,7 +542,7 @@
     </div>
   </header>
 
-  {@render errorNotice()}
+  {#if !failedSave || !editsGatewaySettings}{@render errorNotice()}{/if}
 
   {#if variesByTopic}
     <!-- These pages read differently for each topic, so the page says whose it is showing. -->
@@ -615,9 +624,7 @@
     {/if}
   </div>
 </div>
-  </div>
-</div>
-{/if}
+{/snippet}
 
 <style>
   .settings-page {
@@ -686,6 +693,15 @@
     padding: var(--space-2) var(--space-6) 0;
     display: flex;
     justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    max-height: 40%;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+  }
+
+  .save-dock .notice {
+    flex: 1 1 24rem;
   }
 
   .save-state {

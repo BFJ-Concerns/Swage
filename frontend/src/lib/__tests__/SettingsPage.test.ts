@@ -1943,7 +1943,7 @@ describe("SettingsPage", () => {
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await waitForSaveCall();
     await flushUi();
-    expect(document.querySelector(".notice.error")?.textContent).toContain("Network unreachable");
+    expect(document.querySelector(".save-dock .notice.error")?.textContent).toContain("Network unreachable");
     expect(saveState()).toBe("Not saved");
     buttonNamed("Try again").click();
     await flushUi();
