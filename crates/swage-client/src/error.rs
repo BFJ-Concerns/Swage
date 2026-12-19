@@ -63,7 +63,16 @@ pub enum ClientError {
         source: serde_json::Error,
     },
 
-    /// Reading or writing the runtime metadata file failed.
+    /// A local file operation failed before or during a gateway command.
+    #[error("Cannot {operation} {}: {source}", path.display())]
+    LocalFile {
+        operation: &'static str,
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Reading the runtime metadata file failed.
     #[error("Failed to read gateway metadata: {source}")]
     MetadataIo {
         #[source]
@@ -74,6 +83,10 @@ pub enum ClientError {
     #[error("Gateway is not running: {reason}")]
     GatewayNotRunning { reason: String },
 
+    /// A lifecycle command could not establish whether the root is held.
+    #[error("Cannot check gateway data root: {reason}")]
+    DataRootUnavailable { reason: String },
+
     /// The bind host is not an IP address.
     #[error("Invalid gateway host '{host}'. Use an IPv4 or IPv6 address.")]
     InvalidBindHost { host: String },
@@ -81,6 +94,10 @@ pub enum ClientError {
     /// The daemon exited during startup or did not become ready.
     #[error("Gateway start failed: {reason}")]
     GatewayStartFailed { reason: String },
+
+    /// The gateway could not be identified, signalled or stopped in time.
+    #[error("Gateway stop failed: {reason}")]
+    GatewayStopFailed { reason: String },
 
     /// The requested CLI run could not complete.
     #[error("{reason}")]

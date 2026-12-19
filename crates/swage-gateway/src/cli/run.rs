@@ -29,15 +29,24 @@ pub fn resolve_gateway_url(args: &RunArgs) -> String {
     }
 }
 
+fn run_error(action: &str, error: impl std::fmt::Display) -> ClientError {
+    ClientError::RunFailed {
+        reason: format!("failed to {action}: {error}"),
+    }
+}
+
 async fn read_message(args: &RunArgs, client: &GatewayClient) -> Result<String, ClientError> {
     if let Some(audio_input) = &args.audio_input {
         let audio_bytes = tokio::fs::read(audio_input)
             .await
-            .map_err(|source| ClientError::MetadataIo { source })?;
+            .map_err(|source| run_error(&format!("read audio input {audio_input}"), source))?;
         let capabilities = client.voice_capabilities().await?;
         if !capabilities.transcription {
-            return Err(ClientError::GatewayNotRunning {
-                reason: "gateway runtime does not support voice transcription".to_string(),
+            return Err(ClientError::RunFailed {
+                reason: capabilities.unavailable_reason.map_or_else(
+                    || "gateway runtime does not support voice transcription".to_string(),
+                    |reason| format!("voice transcription unavailable: {reason}"),
+                ),
             });
         }
         let response = client
@@ -45,7 +54,7 @@ async fn read_message(args: &RunArgs, client: &GatewayClient) -> Result<String, 
             .await?;
         let trimmed = response.text.trim();
         if trimmed.is_empty() {
-            return Err(ClientError::GatewayNotRunning {
+            return Err(ClientError::RunFailed {
                 reason: "voice transcription returned empty text".to_string(),
             });
         }
@@ -59,17 +68,16 @@ async fn read_message(args: &RunArgs, client: &GatewayClient) -> Result<String, 
         return Ok(message.clone());
     }
 
-    let stdin_bytes = tokio::task::spawn_blocking(|| {
-        let mut buffer = String::new();
-        io::stdin().read_line(&mut buffer)?;
-        Ok::<_, io::Error>(buffer)
-    })
-    .await
-    .map_err(|join_error| ClientError::GatewayNotRunning {
-        reason: format!("failed to read stdin: {join_error}"),
-    })?
-    .map_err(|source| ClientError::MetadataIo { source })?;
+    tokio::task::spawn_blocking(|| read_prompt(io::stdin().lock()))
+        .await
+        .map_err(|error| run_error("read stdin", error))?
+}
 
+fn read_prompt(mut input: impl BufRead) -> Result<String, ClientError> {
+    let mut stdin_bytes = String::new();
+    input
+        .read_line(&mut stdin_bytes)
+        .map_err(|error| run_error("read stdin", error))?;
     let line = stdin_bytes
         .strip_suffix('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
@@ -110,7 +118,7 @@ async fn run_with_pairings(args: &RunArgs, pairings: &Path) -> Result<(), Client
             );
             io::stderr()
                 .flush()
-                .map_err(|source| ClientError::MetadataIo { source })?;
+                .map_err(|source| run_error("write pairing prompt", source))?;
             tokio::task::spawn_blocking(|| {
                 let mut code = String::new();
                 if io::stdin().is_terminal() {
@@ -124,10 +132,8 @@ async fn run_with_pairings(args: &RunArgs, pairings: &Path) -> Result<(), Client
                 Ok::<_, io::Error>(code.trim().to_owned())
             })
             .await
-            .map_err(|error| ClientError::MetadataIo {
-                source: io::Error::other(error),
-            })?
-            .map_err(|source| ClientError::MetadataIo { source })?
+            .map_err(|error| run_error("read pairing code", error))?
+            .map_err(|source| run_error("read pairing code", source))?
         };
         client.pair_and_remember(code.trim(), path).await?;
     }
@@ -163,10 +169,11 @@ async fn run_with_pairings(args: &RunArgs, pairings: &Path) -> Result<(), Client
                 } if accepted_id == turn_id => accepted = true,
                 TurnFollowEvent::Token { content } => {
                     full_output.push_str(&content);
-                    print!("{content}");
+                    write!(stdout, "{content}")
+                        .map_err(|error| run_error("write stdout", error))?;
                     stdout
                         .flush()
-                        .map_err(|source| ClientError::MetadataIo { source })?;
+                        .map_err(|source| run_error("write stdout", source))?;
                 }
                 TurnFollowEvent::Ended { outcome: ended } => {
                     outcome = Some(ended);
@@ -207,15 +214,15 @@ async fn run_with_pairings(args: &RunArgs, pairings: &Path) -> Result<(), Client
     if let Some(reply) = outcome.assistant_response
         && let Some(suffix) = reply.strip_prefix(&full_output)
     {
-        print!("{suffix}");
+        write!(stdout, "{suffix}").map_err(|error| run_error("write stdout", error))?;
         full_output = reply;
     }
     if !full_output.is_empty() {
-        println!();
+        writeln!(stdout).map_err(|error| run_error("write stdout", error))?;
     }
     stdout
         .flush()
-        .map_err(|source| ClientError::MetadataIo { source })?;
+        .map_err(|source| run_error("write stdout", source))?;
     match outcome.state {
         TurnStateView::Completed => write_audio_output(args, &client, &full_output).await,
         TurnStateView::Incomplete => Err(ClientError::RunFailed {
@@ -268,7 +275,8 @@ async fn poll_after_disconnect(
                     ClientError::ConnectionFailed { .. }
                         | ClientError::RequestFailed { .. }
                         | ClientError::Gateway {
-                            code: swage_client::error::ErrorCode::NotFound,
+                            code: swage_client::error::ErrorCode::NotFound
+                                | swage_client::error::ErrorCode::InternalError,
                             ..
                         }
                 );
@@ -361,7 +369,7 @@ async fn write_audio_output(
         return Ok(());
     };
     if assistant_text.trim().is_empty() {
-        return Err(ClientError::GatewayNotRunning {
+        return Err(ClientError::RunFailed {
             reason: "cannot synthesise empty assistant output".to_string(),
         });
     }
@@ -377,14 +385,17 @@ async fn write_audio_output(
     if let Some(parent) = Path::new(output_path).parent()
         && !parent.as_os_str().is_empty()
     {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|source| ClientError::MetadataIo { source })?;
+        tokio::fs::create_dir_all(parent).await.map_err(|source| {
+            run_error(
+                &format!("create audio directory {}", parent.display()),
+                source,
+            )
+        })?;
     }
 
     tokio::fs::write(output_path, response.audio_bytes)
         .await
-        .map_err(|source| ClientError::MetadataIo { source })?;
+        .map_err(|source| run_error(&format!("write audio output {output_path}"), source))?;
     Ok(())
 }
 
@@ -392,9 +403,8 @@ async fn write_audio_output(
 mod tests {
     use super::*;
 
-    #[test]
-    fn explicit_url_takes_precedence() {
-        let args = RunArgs {
+    fn run_args() -> RunArgs {
+        RunArgs {
             pairing_code: None,
             url: Some("http://example.invalid:1234".into()),
             audio_input: None,
@@ -404,8 +414,56 @@ mod tests {
             model: None,
             audio_format: "wav".into(),
             message: Some("hello".into()),
-        };
+        }
+    }
 
+    #[test]
+    fn prompt_read_errors_name_stdin() {
+        let failure = read_prompt(&[0xff][..]).unwrap_err();
+        assert!(matches!(failure, ClientError::RunFailed { .. }));
+        assert!(failure.to_string().contains("read stdin"));
+        assert_eq!(
+            read_prompt(&b"  prompt  \r\nnext"[..]).unwrap(),
+            "  prompt  "
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_audio_text_is_a_run_failure() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        let app = Router::new()
+            .route(
+                "/api/voice/capabilities",
+                get(|| async { Json(serde_json::json!({"transcription":true,"synthesis":true})) }),
+            )
+            .route(
+                "/api/voice/transcriptions",
+                post(|| async { Json(serde_json::json!({"text":"  "})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = GatewayClient::new(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let audio = tempfile::NamedTempFile::new().unwrap();
+        let mut args = run_args();
+        args.audio_input = Some(audio.path().display().to_string());
+        args.audio_output = args.audio_input.clone();
+        let transcription = read_message(&args, &client).await.unwrap_err();
+        let synthesis = write_audio_output(&args, &client, " ").await.unwrap_err();
+        server.abort();
+        assert!(
+            matches!(transcription, ClientError::RunFailed { reason } if reason.contains("transcription returned empty"))
+        );
+        assert!(
+            matches!(synthesis, ClientError::RunFailed { reason } if reason.contains("empty assistant output"))
+        );
+    }
+
+    #[test]
+    fn explicit_url_takes_precedence() {
+        let args = run_args();
         assert_eq!(resolve_gateway_url(&args), "http://example.invalid:1234");
     }
 
@@ -503,7 +561,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn polling_recovers_a_submission_after_a_transport_error() {
+    async fn polling_recovers_after_transport_and_store_errors() {
         use axum::{Json, Router, body::Body, response::IntoResponse, routing::get};
         use std::sync::{
             Arc,
@@ -519,7 +577,12 @@ mod tests {
                 move || {
                     let polls = polls.clone();
                     async move {
-                        if polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        let attempt = polls.fetch_add(1, Ordering::Relaxed);
+                        if attempt == 1 {
+                            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({"code":"internal_error","message":"store busy"}))).into_response();
+                        }
+                        if attempt == 0 {
                             let failed_body = futures::stream::once(async {
                                 Err::<String, _>(io::Error::other("the connection was lost"))
                             });
@@ -553,7 +616,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(outcome.turn_id, turn_id);
-        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        assert_eq!(polls.load(Ordering::Relaxed), 3);
         server.abort();
         let _ = server.await;
     }

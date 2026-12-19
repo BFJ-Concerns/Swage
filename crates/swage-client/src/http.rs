@@ -73,8 +73,12 @@ impl GatewayClient {
 
     /// Construct a client using its remembered token for this gateway origin.
     pub fn with_saved_pairing(address: &str, path: &std::path::Path) -> Result<Self, ClientError> {
-        let token = crate::pairing::load(path, address)
-            .map_err(|source| ClientError::MetadataIo { source })?;
+        let token =
+            crate::pairing::load(path, address).map_err(|source| ClientError::LocalFile {
+                operation: "read gateway pairings from",
+                path: path.to_owned(),
+                source,
+            })?;
         Self::with_token(address, token.as_deref())
     }
 
@@ -83,8 +87,9 @@ impl GatewayClient {
         let token = token
             .map(reqwest::header::HeaderValue::from_str)
             .transpose()
-            .map_err(|error| ClientError::MetadataIo {
-                source: std::io::Error::other(error),
+            .map_err(|error| ClientError::ClientUnavailable {
+                address: address.to_owned(),
+                reason: format!("invalid gateway pairing token: {error}"),
             })?
             .map(|mut value| {
                 value.set_sensitive(true);
@@ -170,8 +175,13 @@ impl GatewayClient {
                 source,
             })?;
         let client = Self::with_token(&self.base_url, Some(&paired.token))?;
-        crate::pairing::save(path, &self.base_url, &paired.token)
-            .map_err(|source| ClientError::MetadataIo { source })?;
+        crate::pairing::save(path, &self.base_url, &paired.token).map_err(|source| {
+            ClientError::LocalFile {
+                operation: "save gateway pairings to",
+                path: path.to_owned(),
+                source,
+            }
+        })?;
         *self = client;
         Ok(())
     }
@@ -1255,6 +1265,32 @@ mod tests {
                 .expect("write response");
         });
         format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn pairing_errors_name_the_file_or_invalid_token_without_printing_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("client-pairings.json");
+        let base = one_shot_server("200 OK", r#"{"token":"fixture-token"}"#).await;
+        std::fs::create_dir(&path).unwrap();
+        let read = GatewayClient::with_saved_pairing(&base, &path).unwrap_err();
+        let save = GatewayClient::new(&base)
+            .pair_and_remember("code", &path)
+            .await
+            .unwrap_err();
+        for (error, action) in [(read, "read"), (save, "save")] {
+            let message = error.to_string();
+            assert!(
+                message.contains(action) && message.contains(&path.display().to_string()),
+                "{message}"
+            );
+            assert!(!message.contains("fixture-token"));
+        }
+        let invalid = GatewayClient::with_token(&base, Some("fixture-token\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(invalid.contains("invalid gateway pairing token"));
+        assert!(!invalid.contains("fixture-token"));
     }
 
     #[tokio::test]

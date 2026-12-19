@@ -3178,7 +3178,10 @@ use and otherwise starts. A restart through a systemd service
 (`supervisor::gateway_service`) refuses `--host`, `--port`, `--foreground`
 and `--log-file`, then restarts the unit; it first checks the data root
 the unit selects for its next start and leaves the service running where it
-cannot establish that root or recognise its store.
+cannot verify that the gateway holds that directory, recognise its store
+or read its provider placement. The service opens the path again after
+these checks, so they rely on the path and unit configuration staying
+stable until restart completes.
 
 ## Wire error contract
 

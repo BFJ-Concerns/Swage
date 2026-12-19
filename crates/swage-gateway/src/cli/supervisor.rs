@@ -80,14 +80,17 @@ impl GatewayService {
         &self,
         args: &RestartArgs,
         previous: u32,
+        from_metadata: bool,
     ) -> Result<(), ClientError> {
-        self.restart_with(args, previous, &Systemd).await
+        self.restart_with(args, previous, from_metadata, &Systemd)
+            .await
     }
 
     async fn restart_with(
         &self,
         args: &RestartArgs,
         previous: u32,
+        from_metadata: bool,
         manager: &impl ServiceManager,
     ) -> Result<(), ClientError> {
         if args.port.is_some() || args.host.is_some() || args.foreground || args.log_file.is_some()
@@ -104,12 +107,19 @@ impl GatewayService {
             ))
         })?;
         let root = environment.swage_home();
-        super::restart::refuse_unknown_store(root)?;
+        // systemd opens the directory itself. Release the reservation
+        // immediately before asking it to start so the new process can hold it.
+        drop(super::restart::preflight(root, previous, from_metadata)?);
         let began_after = chrono::Utc::now();
         let output = manager
             .output(self, &["restart", "--", &self.unit])
             .await
-            .map_err(|error| refused(error.to_string()))?;
+            .map_err(|error| {
+                refused(format!(
+                    "Cannot run systemctl restart for {}: {error}",
+                    self.unit
+                ))
+            })?;
         if !output.status.success() {
             return Err(ClientError::GatewayRestartFailed {
                 reason: format!(
@@ -124,7 +134,12 @@ impl GatewayService {
             let directory = match environment.launch_directory() {
                 Ok(directory) => directory,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.to_string()),
+                Err(error) => {
+                    return Err(format!(
+                        "Cannot locate the launch directory for {}: {error}",
+                        root.display()
+                    ));
+                }
             };
             let Some(entry) = super::recovery::observe_launch(
                 &directory,
@@ -198,7 +213,7 @@ impl GatewayService {
         let output = manager
             .output(self, args)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("Cannot query systemctl for {}: {error}", self.unit))?;
         if !output.status.success() {
             return Err(format!(
                 "systemd query failed: {}",
@@ -250,12 +265,7 @@ impl GatewayService {
         {
             return Err("The unit changes the replacement's filesystem or account".into());
         }
-        let manager_environment = self.read(manager, &["show-environment"]).await?;
-        let mut values = assignments(&manager_environment)?;
-        if !self.user {
-            let pass = words(get("PassEnvironment"))?;
-            values.retain(|key, _| pass.contains(key));
-        }
+        let mut values = BTreeMap::new();
         // systemd establishes HOME from the service account for user units
         // and system units with User= unless SetLoginEnvironment=no.
         let account = account_home(get("User"), self.user).await?;
@@ -264,7 +274,38 @@ impl GatewayService {
         }
         values.extend(assignments(get("Environment"))?);
         read_environment_files(get("EnvironmentFiles"), &mut values)?;
-        for unset in words(get("UnsetEnvironment"))? {
+        let unset = words(get("UnsetEnvironment"))?;
+        let pass = words(get("PassEnvironment"))?;
+        let inherited: Vec<_> = ["HOME", "SWAGE_HOME", "XDG_RUNTIME_DIR"]
+            .into_iter()
+            .filter(|name| {
+                !values.contains_key(*name)
+                    && !unset.iter().any(|key| key == name)
+                    && (self.user || pass.iter().any(|key| key == name))
+            })
+            .collect();
+        if !inherited.is_empty() {
+            // show-environment prints one shell assignment per line. Only
+            // interpret values the service can inherit and actually uses.
+            let environment = self.read(manager, &["show-environment"]).await?;
+            for line in environment.lines() {
+                if let Some((name, raw)) = line.split_once('=')
+                    && inherited.contains(&name)
+                {
+                    let invalid = || format!("Cannot interpret systemd's {name}");
+                    if raw.starts_with("$'") {
+                        return Err(invalid());
+                    }
+                    let parsed = words(line).map_err(|_| invalid())?;
+                    let [assignment] = parsed.as_slice() else {
+                        return Err(invalid());
+                    };
+                    let (_, value) = assignment.split_once('=').ok_or_else(invalid)?;
+                    values.insert(name.into(), value.into());
+                }
+            }
+        }
+        for unset in unset {
             if let Some((name, value)) = unset.split_once('=') {
                 if values.get(name).is_some_and(|current| current == value) {
                     values.remove(name);
@@ -321,9 +362,10 @@ async fn account_home(user: &str, user_service: bool) -> Result<String, String> 
             .output(),
     )
     .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
-    let output_text = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
+    .map_err(|error| format!("Service account lookup with getent timed out: {error}"))?
+    .map_err(|error| format!("Cannot run getent for the service account: {error}"))?;
+    let output_text = std::str::from_utf8(&output.stdout)
+        .map_err(|error| format!("Cannot read the service account returned by getent: {error}"))?;
     let fields: Vec<_> = output_text.trim_end().split(':').collect();
     if !output.status.success() || fields.len() != 7 || fields[2] != account {
         return Err("Cannot inspect a service running under another or an unknown account".into());
@@ -473,8 +515,11 @@ fn words(text: &str) -> Result<Vec<String>, String> {
 pub(super) async fn gateway_service(pid: u32) -> Result<Option<GatewayService>, ClientError> {
     #[cfg(target_os = "linux")]
     {
-        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-            .map_err(|error| refused(format!("cannot determine gateway supervision: {error}")))?;
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|error| {
+            refused(format!(
+                "cannot read /proc/{pid}/cgroup to determine gateway supervision: {error}"
+            ))
+        })?;
         service_for_cgroup(pid, &cgroup, &Systemd).await
     }
     #[cfg(not(target_os = "linux"))]
@@ -499,7 +544,12 @@ async fn service_for_cgroup(
             &["show", "--property=MainPID", "--value", "--", &service.unit],
         )
         .await
-        .map_err(|error| refused(format!("cannot inspect gateway supervisor: {error}")))?;
+        .map_err(|error| {
+            refused(format!(
+                "cannot inspect gateway supervisor {} with systemctl: {error}",
+                service.unit
+            ))
+        })?;
     if !output.status.success() {
         return Err(refused(format!(
             "cannot inspect gateway service {}: {}",
@@ -565,6 +615,7 @@ mod tests {
     struct FakeManager {
         success: bool,
         stdout: String,
+        environment: String,
         calls: std::cell::RefCell<Vec<Vec<String>>>,
     }
 
@@ -583,7 +634,13 @@ mod tests {
                 .push(args.iter().map(|arg| (*arg).to_owned()).collect());
             std::future::ready(Ok(std::process::Output {
                 status: std::process::ExitStatus::from_raw(if self.success { 0 } else { 256 }),
-                stdout: self.stdout.as_bytes().to_vec(),
+                stdout: if args == ["show-environment"] {
+                    &self.environment
+                } else {
+                    &self.stdout
+                }
+                .as_bytes()
+                .to_vec(),
                 stderr: b"service start refused".to_vec(),
             }))
         }
@@ -593,6 +650,7 @@ mod tests {
         FakeManager {
             success,
             stdout: main_pid.to_string(),
+            environment: String::new(),
             calls: Default::default(),
         }
     }
@@ -625,6 +683,104 @@ mod tests {
         );
     }
 
+    fn user_unit(environment: &str) -> FakeManager {
+        let mut unit = manager(true, 0);
+        unit.stdout = format!(
+            "ExecStart={{ path=/bin/swage ; argv[]=/bin/swage --server-mode ; }}\nEnvironment={environment}"
+        );
+        unit
+    }
+
+    #[tokio::test]
+    async fn unit_directories_need_no_manager_environment() {
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: true,
+        };
+        let manager =
+            user_unit("SWAGE_HOME=/data HOME=/home/operator XDG_RUNTIME_DIR=/run/operator");
+        let environment = service.next_environment(&manager).await.unwrap();
+        assert_eq!(environment.swage_home(), Path::new("/data"));
+        assert_eq!(manager.calls.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_an_inherited_directory_can_fail_manager_assignment_parsing() {
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: true,
+        };
+        let mut manager = user_unit("SWAGE_HOME=/data");
+        manager.environment = r#"OTHER=$'a\nb'
+SWAGE_HOME=bad\path
+XDG_RUNTIME_DIR="/run/my session""#
+            .into();
+        let environment = service.next_environment(&manager).await.unwrap();
+        assert_eq!(
+            environment.runtime_dir(),
+            Some(Path::new("/run/my session"))
+        );
+        assert_eq!(environment.swage_home(), Path::new("/data"));
+        manager.environment = r"XDG_RUNTIME_DIR=bad\path".into();
+        let error = service.next_environment(&manager).await.unwrap_err();
+        assert!(error.contains("XDG_RUNTIME_DIR"));
+    }
+
+    #[tokio::test]
+    async fn a_service_cannot_restart_on_a_retargeted_root_or_bad_placement() {
+        use crate::data_root_hold::DataRootHold;
+        use std::os::unix::fs::symlink;
+
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: true,
+        };
+        let args = RestartArgs {
+            force: false,
+            port: None,
+            host: None,
+            foreground: false,
+            log_file: None,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        let alias = directory.path().join("alias");
+        let other = directory.path().join("other");
+        let _hold = DataRootHold::acquire(&root).unwrap();
+        let manager = user_unit(&format!(
+            "SWAGE_HOME={} XDG_RUNTIME_DIR=/run/operator",
+            alias.display()
+        ));
+        symlink(&root, &alias).unwrap();
+        let placement = swage_config::ProviderCallPlacement::path(&root);
+        std::fs::write(&placement, "[").unwrap();
+        let restart = async || {
+            service
+                .restart_with(&args, std::process::id(), false, &manager)
+                .await
+                .unwrap_err()
+        };
+        let error = restart().await.to_string();
+        assert!(error.contains(&placement.display().to_string()), "{error}");
+        assert!(!error.contains("/proc/self/fd/"));
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&other, &alias).unwrap();
+        let error = restart().await.to_string();
+        assert!(error.contains("cannot open the data root"), "{error}");
+        assert!(!other.exists());
+        std::fs::create_dir(&other).unwrap();
+        let error = restart().await.to_string();
+        assert!(error.contains("does not hold the data root"), "{error}");
+        assert!(
+            manager
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| call[0] != "restart")
+        );
+    }
+
     #[tokio::test]
     async fn an_unreadable_service_environment_never_issues_restart() {
         let service = GatewayService {
@@ -639,7 +795,10 @@ mod tests {
             foreground: false,
             log_file: None,
         };
-        let error = service.restart_with(&args, 22, &manager).await.unwrap_err();
+        let error = service
+            .restart_with(&args, 22, false, &manager)
+            .await
+            .unwrap_err();
         assert!(matches!(error, ClientError::GatewayRestartRefused { .. }));
         let calls = manager.calls.borrow();
         assert_eq!(calls.len(), 1);
