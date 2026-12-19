@@ -3353,6 +3353,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "swage-outbound-tls",
  "swage-protocol",
  "tempfile",
  "thiserror",

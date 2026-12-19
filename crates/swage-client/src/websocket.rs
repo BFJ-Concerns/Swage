@@ -1,7 +1,10 @@
 //! WebSocket client for the shared Swage streaming protocol.
 
 use futures::{SinkExt, StreamExt};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use swage_outbound_tls::PeerTrust;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message,
+};
 use uuid::Uuid;
 
 use crate::error::ClientError;
@@ -72,31 +75,42 @@ impl GatewayWebSocket {
         url: &str,
         token: Option<&str>,
     ) -> Result<Self, ClientError> {
+        // As the HTTP client decides it: a `wss://` gateway is verified
+        // against the machine's store, and a `ws://` one needs no store.
+        Self::connect_trusting(address, url, token, &PeerTrust::for_address(url)).await
+    }
+
+    /// [`Self::connect_url`] to a gateway verified as `trust` says.
+    async fn connect_trusting(
+        address: &str,
+        url: &str,
+        token: Option<&str>,
+        trust: &PeerTrust,
+    ) -> Result<Self, ClientError> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-        let mut request =
-            url.into_client_request()
-                .map_err(|error| ClientError::WebSocketFailed {
-                    address: address.to_owned(),
-                    message: error.to_string(),
-                })?;
+        let failed = |message: String| ClientError::WebSocketFailed {
+            address: address.to_owned(),
+            message,
+        };
+        let connector = swage_outbound_tls::websocket_connector(trust)
+            .map_err(|error| failed(error.to_string()))?;
+        let mut request = url
+            .into_client_request()
+            .map_err(|error| failed(error.to_string()))?;
         if let Some(token) = token {
             let mut value = token
                 .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()
-                .map_err(|_| ClientError::WebSocketFailed {
-                    address: address.to_owned(),
-                    message: "invalid gateway token".into(),
-                })?;
+                .map_err(|_| failed("invalid gateway token".into()))?;
             value.set_sensitive(true);
             request.headers_mut().insert("X-Swage-Token", value);
         }
+        // No WebSocket settings of the caller's and Nagle's algorithm left
+        // on, as `connect_async` opens one.
         let (stream, _response) =
-            connect_async(request)
+            connect_async_tls_with_config(request, None, false, Some(connector))
                 .await
-                .map_err(|e| ClientError::WebSocketFailed {
-                    address: address.to_string(),
-                    message: e.to_string(),
-                })?;
+                .map_err(|error| failed(error.to_string()))?;
 
         Ok(Self {
             inner: stream,
@@ -369,6 +383,40 @@ impl GatewayTurnFollower {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn a_wss_gateway_is_met_on_swages_tls_and_verified_by_the_trust_given() {
+        use swage_outbound_tls::test_peer::rustls::NamedGroup;
+        use swage_outbound_tls::test_peer::rustls::crypto::aws_lc_rs::{
+            DEFAULT_CIPHER_SUITES, kx_group,
+        };
+        use swage_outbound_tls::test_peer::{self, Certificates};
+
+        let (port, peer) = test_peer::serve_once(
+            vec![kx_group::X25519, kx_group::X25519MLKEM768],
+            DEFAULT_CIPHER_SUITES.to_vec(),
+            Certificates::both(),
+        )
+        .await;
+        let url = format!("wss://localhost:{port}/");
+
+        // The peer speaks no WebSocket: it answers the upgrade with a plain
+        // reply, inside the TLS session it records.
+        let refused = GatewayWebSocket::connect_trusting(
+            &url,
+            &url,
+            None,
+            &test_peer::trusting(&[test_peer::ML_DSA_87_CA]),
+        )
+        .await
+        .err()
+        .expect("the peer does not upgrade the connection");
+        assert!(refused.to_string().contains("200 OK"), "{refused}");
+
+        let record = peer.await.unwrap();
+        assert_eq!(record.group, Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(record.certificate, "ML-DSA-87");
+    }
 
     // -- ServerEvent deserialisation --
 
