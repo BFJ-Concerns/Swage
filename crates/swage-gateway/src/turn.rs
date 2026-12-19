@@ -41,6 +41,7 @@ use swage_tool::permission::RequireApprovalEntry as ToolRequireApprovalEntry;
 use swage_tool::rate_limit::{RateLimitConfig, RateLimiter};
 use swage_tool::tool::Tool;
 
+use crate::heap_future;
 use crate::record_durability;
 use crate::skill::SkillManager;
 use crate::tool_executor::{GatewayExecutionStrategy, SandboxedExecutor};
@@ -407,7 +408,11 @@ pub(crate) async fn tell_turn_end(
     graph: Option<Arc<crate::turn_graph::ActiveGraph>>,
     workflow_run_id: Option<Uuid>,
 ) {
-    match resolve_turn_end(state, session_id, turn_id, graph, workflow_run_id).await {
+    match heap_future::build(|| {
+        resolve_turn_end(state, session_id, turn_id, graph, workflow_run_id)
+    })
+    .await
+    {
         Ok(Some((hooks, final_state))) => {
             observe_turn_end(&hooks, session_id, turn_id, final_state).await;
         }
@@ -571,6 +576,12 @@ async fn served_graph(
 /// `pending_turn_end` holds the hooks at `turn_end` until they are told of
 /// its end: a turn that ends on its own tells them and takes them, and the
 /// caller tells them of a turn that returned early.
+///
+/// Every await here holds stack in the frame that polls this function, and
+/// that frame lies beneath the whole turn: an unoptimised build keeps a slot
+/// for each future awaited, all at once. So a future of a kilobyte or more
+/// is awaited through [`heap_future::build`], which leaves only a pointer
+/// here.
 #[allow(clippy::too_many_arguments)]
 async fn coordinate_turn(
     state: &AppState,
@@ -682,7 +693,9 @@ async fn coordinate_turn(
             .get_session(dispatching_id)
             .await?
             .ok_or(GatewayError::ConversationNotFound { id: dispatching_id })?;
-        let preset = crate::permission_preset::session_preset(state, &dispatching).await?;
+        let preset =
+            heap_future::build(|| crate::permission_preset::session_preset(state, &dispatching))
+                .await?;
         if session.permission_preset != Some(preset) {
             session = state
                 .storage
@@ -705,7 +718,7 @@ async fn coordinate_turn(
     // Placement identity is durable, but filesystem authority is not. Check
     // the recorded authority root against today's attachment/location grants
     // and replace the cached write bit before assembly or sandbox creation.
-    reauthorise_worker_placement_for_turn(state, &mut session).await?;
+    heap_future::build(|| reauthorise_worker_placement_for_turn(state, &mut session)).await?;
 
     let (
         config,
@@ -714,7 +727,7 @@ async fn coordinate_turn(
         task_defines_output_retries,
         browser,
         pin_default_model,
-    ) = match async {
+    ) = match Box::pin(async {
         let _settings = state.config_updates.lock().await;
         let (mut config, output_retries) =
             resolve_turn_admission_config(state, &scope, &session, instructions.as_deref()).await?;
@@ -796,7 +809,7 @@ async fn coordinate_turn(
             Arc::new(browser),
             pin_default_model,
         ))
-    }
+    })
     .await
     {
         Ok(admitted) => admitted,
@@ -1051,7 +1064,7 @@ async fn coordinate_turn(
     let (active_graph, step_failures) = match step_failure_plan {
         Some(plan) => (Arc::clone(&plan.graph), Some(plan.into_policy())),
         None => (
-            served_graph(state, topic_id, workflow_run_id).await?,
+            heap_future::build(|| served_graph(state, topic_id, workflow_run_id)).await?,
             Some(Arc::default()),
         ),
     };
@@ -1067,7 +1080,9 @@ async fn coordinate_turn(
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let hook_provider = crate::startup::conversation_completion_provider(state, &config).await;
+    let hook_provider =
+        heap_future::build(|| crate::startup::conversation_completion_provider(state, &config))
+            .await;
     let plugin_stop = crate::plugin::invocation::TurnStop {
         execution: cancel_token.clone(),
         withdrawal: provider_withdrawal.clone(),
@@ -1159,14 +1174,16 @@ async fn coordinate_turn(
     let mut modified_by_hooks = Vec::new();
     let mut submitted_inputs = Vec::new();
     for message in &awaiting_admission {
-        match admit_queued_message(
-            state,
-            &config,
-            session_id,
-            &inbound_plugin_hooks,
-            message,
-            &cancel_token,
-        )
+        match heap_future::build(|| {
+            admit_queued_message(
+                state,
+                &config,
+                session_id,
+                &inbound_plugin_hooks,
+                message,
+                &cancel_token,
+            )
+        })
         .await
         {
             Ok(result) => {
@@ -1189,12 +1206,14 @@ async fn coordinate_turn(
     };
     let inbound = match turn_refusal {
         Some((message, refusal)) => Err((Some(message.id), refusal)),
-        None if awaiting_admission.is_empty() => pass_inbound_hooks(
-            state.hook_registry.as_ref(),
-            &inbound_plugin_hooks,
-            &content,
-            &cancel_token,
-        )
+        None if awaiting_admission.is_empty() => heap_future::build(|| {
+            pass_inbound_hooks(
+                state.hook_registry.as_ref(),
+                &inbound_plugin_hooks,
+                &content,
+                &cancel_token,
+            )
+        })
         .await
         .map(|result| (result, Vec::new()))
         .map_err(|refusal| (None, refusal)),
@@ -1214,13 +1233,15 @@ async fn coordinate_turn(
         return Err(inbound_hooks::admission_cancelled());
     }
     for (message, refusal) in &refused {
-        if let Some(refused_turn) = turn_release::refuse_queued_message(
-            state,
-            session_id,
-            message.id,
-            refusal,
-            &cancel_token,
-        )
+        if let Some(refused_turn) = heap_future::build(|| {
+            turn_release::refuse_queued_message(
+                state,
+                session_id,
+                message.id,
+                refusal,
+                &cancel_token,
+            )
+        })
         .await?
         {
             tell_turn_end(
@@ -1267,7 +1288,10 @@ async fn coordinate_turn(
         state,
         session_id,
         prepared_turn_id,
-        crate::websocket::activate_named_skills(state, session_id, &skill_names).await,
+        heap_future::build(|| {
+            crate::websocket::activate_named_skills(state, session_id, &skill_names)
+        })
+        .await,
     )
     .await?;
     for event in activations {
@@ -1352,8 +1376,10 @@ async fn coordinate_turn(
             };
             if let (Some(sent), Some(stored)) = (sent, stored)
                 && stored.content != sent.content
-                && let Err(error) =
-                    turn_release::announce_recorded_message(state, session_id, stored).await
+                && let Err(error) = heap_future::build(|| {
+                    turn_release::announce_recorded_message(state, session_id, stored)
+                })
+                .await
             {
                 tracing::warn!(%error, %prepared_turn_id, "a rewritten queued message could not be announced");
             }
@@ -1434,13 +1460,15 @@ async fn coordinate_turn(
     // A storage failure here fails the turn — with the same explicit cleanup
     // as the surrounding error paths, so the thread is not left guarded by a
     // stale Pending turn.
-    let delivery_result = deliver_detached_results(
-        state,
-        session_id,
-        &session.agent_id,
-        thread_id,
-        DeliveryPoint::Turn(prepared_turn_id),
-    )
+    let delivery_result = heap_future::build(|| {
+        deliver_detached_results(
+            state,
+            session_id,
+            &session.agent_id,
+            thread_id,
+            DeliveryPoint::Turn(prepared_turn_id),
+        )
+    })
     .await;
     if let Err(error) = delivery_result {
         record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
@@ -1531,20 +1559,22 @@ async fn coordinate_turn(
             subject.kind() != swage_protocol::client::question::QuestionKind::Location
         });
     }
-    let tool_surface = dispatcher::session_tool_surface(
-        state,
-        &config,
-        &agent_config.agent_id,
-        session.metadata.as_ref(),
-        Some(topic_id),
-        Some(CompletionAttribution {
-            session_id,
-            turn_id: Some(prepared_turn_id),
-        }),
-        conversation_position,
-        &remembered_answers,
-        Some(browser),
-    )
+    let tool_surface = heap_future::build(|| {
+        dispatcher::session_tool_surface(
+            state,
+            &config,
+            &agent_config.agent_id,
+            session.metadata.as_ref(),
+            Some(topic_id),
+            Some(CompletionAttribution {
+                session_id,
+                turn_id: Some(prepared_turn_id),
+            }),
+            conversation_position,
+            &remembered_answers,
+            Some(browser),
+        )
+    })
     .await;
     tool_surface.skill_files.set_active(&active_skills);
     let offered_tools = dispatcher::turn_offered_tools(
@@ -1562,12 +1592,14 @@ async fn coordinate_turn(
         state,
         session_id,
         prepared_turn_id,
-        history::rebuild_thread_history_messages_with_retrieval(
-            state,
-            thread_id,
-            replay_retrieval,
-            &delivered_material_frame,
-        )
+        heap_future::build(|| {
+            history::rebuild_thread_history_messages_with_retrieval(
+                state,
+                thread_id,
+                replay_retrieval,
+                &delivered_material_frame,
+            )
+        })
         .await,
     )
     .await?;
@@ -1598,25 +1630,27 @@ async fn coordinate_turn(
 
     // Orientation describes what commands can actually reach. A sandbox
     // request alone cannot tell us whether this turn will run isolated.
-    let dispatcher_build = match settle_turn_dispatcher(
-        state,
-        DispatcherSettlement {
-            admission: Arc::clone(&admission),
-            tool_surface,
-            config: &config,
-            agent_config: &agent_config,
-            session_metadata: session.metadata.as_ref(),
-            topic_id,
-            active_workspace_attachment_id: session.active_workspace_attachment_id,
-            ws_tx: &ws_tx,
-            session_id,
-            prepared_turn_id,
-            agent_id: &session.agent_id,
-            attendance,
-            cancel_token: &cancel_token,
-            call_hook,
-        },
-    )
+    let dispatcher_build = match heap_future::build(|| {
+        settle_turn_dispatcher(
+            state,
+            DispatcherSettlement {
+                admission: Arc::clone(&admission),
+                tool_surface,
+                config: &config,
+                agent_config: &agent_config,
+                session_metadata: session.metadata.as_ref(),
+                topic_id,
+                active_workspace_attachment_id: session.active_workspace_attachment_id,
+                ws_tx: &ws_tx,
+                session_id,
+                prepared_turn_id,
+                agent_id: &session.agent_id,
+                attendance,
+                cancel_token: &cancel_token,
+                call_hook,
+            },
+        )
+    })
     .await?
     {
         SettledDispatcher::Ready(build) => *build,
@@ -1650,42 +1684,46 @@ async fn coordinate_turn(
     );
     let tokeniser = assembly_tokeniser(&config);
 
-    let mut context_program = ContextProgram::select(
-        state,
-        AssemblySettings {
-            config: &config,
-            name: &assembly_name,
-            variables: &session_variables,
-            tokeniser: &tokeniser,
-            swage_root,
-            scope: &scope,
-            agent_id: &session.agent_id,
-        },
-        &active_graph,
-        &slot_context,
-        topic_id,
-        CompletionAttribution {
-            session_id,
-            turn_id: Some(prepared_turn_id),
-        },
-    )
+    let mut context_program = heap_future::build(|| {
+        ContextProgram::select(
+            state,
+            AssemblySettings {
+                config: &config,
+                name: &assembly_name,
+                variables: &session_variables,
+                tokeniser: &tokeniser,
+                swage_root,
+                scope: &scope,
+                agent_id: &session.agent_id,
+            },
+            &active_graph,
+            &slot_context,
+            topic_id,
+            CompletionAttribution {
+                session_id,
+                turn_id: Some(prepared_turn_id),
+            },
+        )
+    })
     .await
     .serving(state, &active_graph, &step_turn);
     let output = match context_program.assemble(&elements).await {
         Ok(output) => output,
         Err(reason) => {
             shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
-            return end_before_runtime(
-                state,
-                session_id,
-                prepared_turn_id,
-                &reason,
-                &ws_tx,
-                !reuse_persisted_input,
-                prepared_turn_slot,
-                held,
-                pending_turn_end,
-            )
+            return heap_future::build(|| {
+                end_before_runtime(
+                    state,
+                    session_id,
+                    prepared_turn_id,
+                    &reason,
+                    &ws_tx,
+                    !reuse_persisted_input,
+                    prepared_turn_slot,
+                    held,
+                    pending_turn_end,
+                )
+            })
             .await;
         }
     };
@@ -1722,22 +1760,24 @@ async fn coordinate_turn(
         Ok(outcome) => outcome,
         Err(reason) => {
             shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
-            return end_before_runtime(
-                state,
-                session_id,
-                prepared_turn_id,
-                &reason,
-                &ws_tx,
-                !reuse_persisted_input,
-                prepared_turn_slot,
-                held,
-                pending_turn_end,
-            )
+            return heap_future::build(|| {
+                end_before_runtime(
+                    state,
+                    session_id,
+                    prepared_turn_id,
+                    &reason,
+                    &ws_tx,
+                    !reuse_persisted_input,
+                    prepared_turn_slot,
+                    held,
+                    pending_turn_end,
+                )
+            })
             .await;
         }
     };
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
-    redact_report_texts(state, &mut assembly_report).await;
+    heap_future::build(|| redact_report_texts(state, &mut assembly_report)).await;
     assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
         effective_root: tool_root.path.clone(),
     });
@@ -1820,37 +1860,39 @@ async fn coordinate_turn(
             .as_deref()
             .unwrap_or(&agent_config.working_directory),
     );
-    let agent_handle = launch_turn_runtime(
-        state,
-        RuntimeLaunch {
-            config: &config,
-            is_codex_turn,
-            session_id,
-            thread_id,
-            prepared_turn_id,
-            topic_id,
-            agent_id: &session.agent_id,
-            model_name: &model_name,
-            failure_wording: &failure_wording,
-            requested_effort,
-            agent_call_scope,
-            sandbox_guard: &sandbox_guard,
-            report_json: &mut report_json,
-            ws_tx: &ws_tx,
-            user_message: before_inbound.canonical_content.clone(),
-            assembled_messages,
-            compaction_summariser,
-            model_call_steps,
-            step_failures,
-            agent_config,
-            dispatcher,
-            compaction_focus,
-            event_tx,
-            cancel_token,
-            provider_withdrawal,
-            admission: Arc::clone(&admission),
-        },
-    )
+    let agent_handle = heap_future::build(|| {
+        launch_turn_runtime(
+            state,
+            RuntimeLaunch {
+                config: &config,
+                is_codex_turn,
+                session_id,
+                thread_id,
+                prepared_turn_id,
+                topic_id,
+                agent_id: &session.agent_id,
+                model_name: &model_name,
+                failure_wording: &failure_wording,
+                requested_effort,
+                agent_call_scope,
+                sandbox_guard: &sandbox_guard,
+                report_json: &mut report_json,
+                ws_tx: &ws_tx,
+                user_message: before_inbound.canonical_content.clone(),
+                assembled_messages,
+                compaction_summariser,
+                model_call_steps,
+                step_failures,
+                agent_config,
+                dispatcher,
+                compaction_focus,
+                event_tx,
+                cancel_token,
+                provider_withdrawal,
+                admission: Arc::clone(&admission),
+            },
+        )
+    })
     .await?;
 
     // Step 11: Project every AgentEvent to the client and the record
@@ -1858,26 +1900,28 @@ async fn coordinate_turn(
     let ProjectedTurn {
         turn_id,
         mut record_integrity_lost,
-    } = project_agent_events(
-        state,
-        TurnProjection {
-            session_id,
-            workflow_run_id,
-            prepared_turn_id,
-            report_json: &mut report_json,
-            assembly_report: &assembly_report,
-            ws_tx: &ws_tx,
-            subscription: &subscription,
-            activity_tracker: &activity_tracker,
-            pricing_config: &pricing_config,
-            initial_model: (pin_default_model && config.models.default_model().is_some())
-                .then_some(config.models.default.as_str()),
-            model_name: &model_name,
-            failure_wording: &failure_wording,
-            workflow_observer: workflow_observer.as_ref(),
-        },
-        event_rx,
-    )
+    } = heap_future::build(|| {
+        project_agent_events(
+            state,
+            TurnProjection {
+                session_id,
+                workflow_run_id,
+                prepared_turn_id,
+                report_json: &mut report_json,
+                assembly_report: &assembly_report,
+                ws_tx: &ws_tx,
+                subscription: &subscription,
+                activity_tracker: &activity_tracker,
+                pricing_config: &pricing_config,
+                initial_model: (pin_default_model && config.models.default_model().is_some())
+                    .then_some(config.models.default.as_str()),
+                model_name: &model_name,
+                failure_wording: &failure_wording,
+                workflow_observer: workflow_observer.as_ref(),
+            },
+            event_rx,
+        )
+    })
     .await;
 
     // Wait for the agent task to finish and surface any panic or error.
@@ -2009,17 +2053,19 @@ async fn coordinate_turn(
     }
 
     if let Some(content) = terminal_account
-        && let Err(error) = crate::service::append_platform_message(
-            state,
-            crate::service::PlatformMessage {
-                session_id,
-                thread_id,
-                turn_id: Some(turn_id.unwrap_or(prepared_turn_id)),
-                agent_id: session.agent_id.clone(),
-                origin: swage_storage::MessageOrigin::Platform,
-                content,
-            },
-        )
+        && let Err(error) = heap_future::build(|| {
+            crate::service::append_platform_message(
+                state,
+                crate::service::PlatformMessage {
+                    session_id,
+                    thread_id,
+                    turn_id: Some(turn_id.unwrap_or(prepared_turn_id)),
+                    agent_id: session.agent_id.clone(),
+                    origin: swage_storage::MessageOrigin::Platform,
+                    content,
+                },
+            )
+        })
         .await
     {
         let account_turn_id = turn_id.unwrap_or(prepared_turn_id);
@@ -2040,13 +2086,15 @@ async fn coordinate_turn(
     // reply: the reply could give only the state the child had at launch.
     // A failed delivery leaves the result pending in the mailbox, where the
     // thread's next turn delivers it as it begins.
-    if let Err(error) = deliver_detached_results(
-        state,
-        session_id,
-        &session.agent_id,
-        thread_id,
-        DeliveryPoint::Turn(turn_id.unwrap_or(prepared_turn_id)),
-    )
+    if let Err(error) = heap_future::build(|| {
+        deliver_detached_results(
+            state,
+            session_id,
+            &session.agent_id,
+            thread_id,
+            DeliveryPoint::Turn(turn_id.unwrap_or(prepared_turn_id)),
+        )
+    })
     .await
     {
         tracing::warn!(%error, %session_id, "detached results that ended during the turn could not be delivered with its reply; the next turn delivers them");
@@ -2127,16 +2175,18 @@ async fn coordinate_turn(
             return Err(GatewayError::RuntimeError(reason));
         }
     };
-    finish_ended_turn(
-        state,
-        session_id,
-        final_turn_id,
-        final_state,
-        !reuse_persisted_input,
-        prepared_turn_slot,
-        held,
-        pending_turn_end,
-    )
+    heap_future::build(|| {
+        finish_ended_turn(
+            state,
+            session_id,
+            final_turn_id,
+            final_state,
+            !reuse_persisted_input,
+            prepared_turn_slot,
+            held,
+            pending_turn_end,
+        )
+    })
     .await;
     Ok(())
 }
