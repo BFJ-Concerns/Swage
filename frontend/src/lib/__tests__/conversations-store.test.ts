@@ -44,6 +44,7 @@ function makeSummary(id: string, last_activity = "2026-01-01T00:00:00Z") {
 
 function makeDetail(id: string) {
   return {
+    root_thread_id: "thread-1",
     id,
     topic_id: "default",
     agent_id: "gateway",
@@ -60,6 +61,7 @@ function makeDetail(id: string) {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(api.getConversation).mockImplementation(async id => makeDetail(id));
   // A conversation with no branches is the ordinary case; a test about
   // branches sets its own listing.
   vi.mocked(api.listBranches).mockResolvedValue([]);
@@ -285,6 +287,10 @@ describe("createConversation", () => {
     expect(store.conversations).toHaveLength(1);
     expect(store.conversations[0].id).toBe("new-conv");
     expect(store.activeConversation?.id).toBe("new-conv");
+    expect(store.activeConversation?.root_thread_id).toBe("thread-1");
+    store.appendAssistantMessage({
+      thread_id: "unlisted-branch", content: "Other tab", timestamp: resp.created_at, turn_state: "completed",
+    }, resp.id);
     expect(store.activeConversation?.agent_display_name).toBe(resp.agent_display_name);
     expect(store.activeConversation?.messages).toEqual([]);
   });
@@ -300,9 +306,35 @@ describe("createConversation", () => {
       last_activity: "2026-01-05T00:00:00Z",
     });
 
+    vi.mocked(api.getConversation).mockResolvedValueOnce({ ...makeDetail("new-conv"), effort: "high" });
+
     await store.createConversation("proj-1", null, null, "high");
 
     expect(store.activeConversation?.effort).toBe("high");
+  });
+
+  it("keeps the created session and offers recovery if its first read fails", async () => {
+    const store = createConversationStore();
+    vi.mocked(api.createConversation).mockResolvedValueOnce({
+      ...makeSummary("new"), agent_display_name: "Swage default", permission_preset: "workspace",
+    });
+    vi.mocked(api.getConversation).mockRejectedValueOnce(new Error("offline"));
+    await store.createConversation("default");
+    expect(store.activeConversation?.id).toBe("new");
+    expect(store.historyRecoveryIncomplete).toBe(true);
+    expect(store.activeConversation?.root_thread_id).toBeUndefined();
+    const sendMessage = vi.fn();
+    const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage } });
+    streaming.startTurn("First question");
+    streaming.handleServerEvent({
+      type: "turn_started", turn_id: "first", thread_id: "thread-1", client_id: sendMessage.mock.lastCall![5],
+    }, "new");
+    streaming.handleServerEvent({ type: "token", content: "First answer" }, "new");
+    streaming.handleServerEvent({ type: "turn_complete", turn_id: "first" }, "new");
+    expect(store.activeConversation?.messages.at(-1)).toMatchObject({ content: "First answer", thread_id: "thread-1" });
+    await store.selectThread!(null);
+    expect(store.historyRecoveryIncomplete).toBe(false);
+    expect(store.activeConversation?.root_thread_id).toBe("thread-1");
   });
 
   it("prepends the new conversation to an existing list", async () => {

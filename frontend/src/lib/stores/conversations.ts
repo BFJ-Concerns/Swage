@@ -177,6 +177,7 @@ export function createConversationStore(
 ): ConversationStore & {
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
+  identifyRoot(id: string, threadId: string): void;
 } {
   const drainedQueueIds = new Map<string, Set<string>>();
 
@@ -446,10 +447,7 @@ export function createConversationStore(
     const selected = get(activeThreadIdStore);
     if (threadId === null) return selected === null;
     const current = selected ?? conversation.root_thread_id ?? rootThreads.get(conversation.id);
-    if (current !== undefined) return threadId === current;
-    // A new session has no root ID until its detail arrives. While
-    // switching back to Main, we already know which IDs are branches.
-    return !get(branchesStore).some((branch) => branch.child_thread_id === threadId);
+    return threadId === current;
   }
 
   function appendMessage(
@@ -684,18 +682,16 @@ export function createConversationStore(
       askSessionEffort(resp.id)(resp.effort ?? null);
       if (shouldInstall && !shouldInstall()) return;
 
-      // Build the detail object locally — avoids an extra round-trip.
-      const detail: ConversationDetail = {
-        id: resp.id,
-        topic_id: resp.topic_id ?? undefined,
-        agent_id: resp.agent_id,
-        agent_display_name: resp.agent_display_name,
-        selected_model_id: resp.selected_model_id ?? null,
-        effort: resp.effort ?? null,
-        created_at: resp.created_at,
-        last_activity: resp.last_activity,
-        messages: [],
-      };
+      // Creation omits the root thread ID. Resolve Main before joining
+      // the socket, where even a turn from another tab names its thread.
+      // Failure to read the transcript does not undo creation. Keep the
+      // session selected and offer the usual history retry in that case.
+      const detail = await readConversation(resp.id).catch(() => {
+        markIncomplete(conversationViewKey(resp.id, null), true);
+        return { ...resp, topic_id: resp.topic_id ?? undefined, messages: [] };
+      });
+      if (shouldInstall && !shouldInstall()) return;
+      rememberRoot(detail);
 
       // Build the summary for the list. The new conversation has no messages yet.
       const summary: ConversationSummary = {
@@ -914,6 +910,14 @@ export function createConversationStore(
 
     refreshConversationRecord,
     branchIdFor,
+
+    identifyRoot(id, threadId) {
+      const active = get(activeConversationStore);
+      if (active?.id !== id || active.root_thread_id !== undefined) return;
+      const detail = { ...active, root_thread_id: threadId };
+      rememberRoot(detail);
+      activeConversationStore.set(detail);
+    },
 
     async refreshActiveConversation(shouldInstall = () => true) {
       const id = get(activeConversationStore)?.id;

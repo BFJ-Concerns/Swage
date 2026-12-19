@@ -2001,7 +2001,7 @@ impl ScheduleStore for MockStorage {
     async fn create_schedule(&self, schedule: NewSchedule) -> Result<Schedule, StorageError> {
         let now = chrono::Utc::now();
         let created = Schedule {
-            id: Uuid::new_v4(),
+            id: schedule.id,
             message: schedule.message,
             status: schedule.status,
             kind: schedule.kind,

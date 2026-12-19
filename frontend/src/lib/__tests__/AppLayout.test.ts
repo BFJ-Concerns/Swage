@@ -1215,6 +1215,17 @@ describe("surfaces beside the conversation", () => {
     return document.querySelector('aside[aria-label="Surfaces"]');
   }
 
+  it("loads surface titles for the conversation even with the pane closed", async () => {
+    const surfacesStore = mockSurfacesStore();
+    const load = vi.spyOn(surfacesStore, "loadSurfaces");
+    component = mountLayout({
+      surfacesStore, surfacesOpen: false,
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
+    await vi.waitFor(() => expect(load).toHaveBeenCalledExactlyOnceWith("conv-1", { titlesOnly: true }));
+    expect(surfacesPane()).toBeNull();
+  });
+
   it("shows the session's surfaces beside its conversation", () => {
     component = mountLayout({
       surfacesOpen: true,

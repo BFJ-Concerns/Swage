@@ -82,6 +82,7 @@ function indexEntry(
 
 function detail(id: string) {
   return {
+    root_thread_id: "root-1",
     id,
     agent_id: "gateway",
     agent_display_name: "Swage default",

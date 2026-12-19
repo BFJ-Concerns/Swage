@@ -504,6 +504,8 @@ describe("App", () => {
     // Selecting a conversation lists its branches beside its detail; these
     // journeys run on conversations that have none.
     vi.mocked(conversationsApi.listBranches).mockResolvedValue([]);
+    vi.mocked(conversationsApi.getConversation).mockImplementation(async id =>
+      makeConversationDetail({ id }));
     vi.mocked(
       agentDefinitionsApi.listEffectiveAgentDefinitions,
     ).mockResolvedValue([]);
@@ -633,6 +635,10 @@ describe("App", () => {
       created_at: "2026-04-07T12:03:00Z",
       last_activity: "2026-04-07T12:03:00Z",
     });
+
+    vi.mocked(conversationsApi.getConversation).mockResolvedValueOnce(makeConversationDetail({
+      id: "conv-topic-reviewer", topic_id: topic.id, agent_id: agent.id, agent_display_name: agent.display_name,
+    }));
 
     component = mount(App, { target: document.body });
     await settleUi();
@@ -1946,9 +1952,8 @@ describe("App", () => {
     vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
       existing,
     ]);
-    vi.mocked(conversationsApi.getConversation).mockResolvedValue(
-      makeConversationDetail({ id: existing.id, topic_id: defaultTopic.id }),
-    );
+    vi.mocked(conversationsApi.getConversation).mockImplementation(async id =>
+      makeConversationDetail({ id, topic_id: defaultTopic.id }));
     vi.mocked(conversationsApi.createConversation)
       .mockResolvedValueOnce(createdFromChannel)
       .mockResolvedValueOnce(createdFromSidebar);
@@ -2564,7 +2569,7 @@ describe("App", () => {
   });
 
   const reconnectId = "conv-reconnect";
-  const rootThread = "main-thread";
+  const rootThread = "root-thread";
   const branchThread = "branch-thread";
   const reconnectDetail = (overrides: Partial<ConversationDetail> = {}) =>
     makeConversationDetail({ id: reconnectId, root_thread_id: rootThread, ...overrides });

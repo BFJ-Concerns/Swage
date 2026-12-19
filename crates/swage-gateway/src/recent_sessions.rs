@@ -10,7 +10,7 @@
 //! outside the listing — archived while a child is live — so a child never
 //! surfaces as a top-level entry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -50,7 +50,6 @@ pub async fn list_recent_sessions(
             (topic.id, (topic.client_topic_id(), name))
         })
         .collect();
-    let running: HashSet<Uuid> = state.turn_ownership.held_sessions().await;
     let project = |activity: &SessionActivity| -> RecentSession {
         let (topic_id, topic_name) = scopes
             .get(&activity.session.topic_id)
@@ -71,8 +70,8 @@ pub async fn list_recent_sessions(
                 .latest_turn
                 .as_ref()
                 .and_then(|turn| crate::service::turn_state_to_wire(&turn.state)),
-            has_running_turn: running.contains(&activity.session.id),
-            awaiting_approval: running.contains(&activity.session.id)
+            has_running_turn: activity.has_processing_turn,
+            awaiting_approval: activity.has_processing_turn
                 && activity
                     .active_turn
                     .as_ref()
@@ -466,6 +465,17 @@ mod tests {
             .unwrap();
         assert_eq!(row(&response)["has_running_turn"], true);
         assert_eq!(row(&response)["awaiting_approval"], false);
+
+        // Delivery still holds the slot after the turn has stopped.
+        storage
+            .update_turn_state(turn.id, TurnState::Cancelled)
+            .await
+            .unwrap();
+        let response = list_recent_sessions(&state, SessionListing::default())
+            .await
+            .unwrap();
+        assert_eq!(row(&response)["latest_turn_state"], "cancelled");
+        assert_eq!(row(&response)["has_running_turn"], false);
     }
 
     #[tokio::test(flavor = "multi_thread")]

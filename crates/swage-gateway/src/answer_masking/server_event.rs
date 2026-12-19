@@ -204,6 +204,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::Lagged { .. }
         | ServerEvent::SurfaceUpdated { .. }
         | ServerEvent::LibraryUpdated { .. }
+        | ServerEvent::SchedulesChanged
         | ServerEvent::WorkflowRunUpdated { .. }
         | ServerEvent::SessionUpdated { .. }
         | ServerEvent::AgentDefinitionsChanged

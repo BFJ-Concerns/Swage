@@ -134,6 +134,16 @@ describe("ToolCallGroup", () => {
     expect(header).toHaveTextContent(/Running search.*2s/);
   });
 
+  it("names nested failures and refusals even under a successful parent", () => {
+    const header = renderGroup([makeCall({ tool: "delegate", sub_calls: [
+      makeCall({ tool: "write", status: "rejected" }),
+      makeCall({ tool: "search", status: "error" }),
+    ] })]);
+    expect(header).toHaveTextContent("1 did not run: write");
+    expect(header).toHaveTextContent("went wrong: search");
+    expect(header).toHaveAccessibleName(/Ran delegate once; 1 did not run: write; 1 went wrong: search/);
+  });
+
   it("names the failed tool while folded even though another call succeeded", () => {
     const header = renderGroup([
       makeCall(),

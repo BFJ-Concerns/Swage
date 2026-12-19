@@ -396,6 +396,8 @@ pub enum ServerEvent {
     /// A workflow run started, parked on a durable wait, or ended. Views of
     /// running work refetch; the event is the signal, not the content.
     WorkflowRunUpdated { run_id: Uuid },
+    /// A schedule or its run history changed. Refetch the schedules on display.
+    SchedulesChanged,
     /// A session row may have changed or entered or left a list. Refetch
     /// session lists to read the current rows from the gateway.
     SessionUpdated { session_id: Uuid },

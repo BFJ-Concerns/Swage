@@ -49,7 +49,10 @@
 
   const running = $derived((overview?.sessions ?? []).filter((session) => session.has_running_turn));
   const settled = $derived((overview?.sessions ?? []).filter((session) => !session.has_running_turn));
-  const runningCount = $derived(running.length + (overview?.workflow_runs.length ?? 0));
+  const activeRuns = $derived(overview?.workflow_runs.filter((run) => run.state === "running") ?? []);
+  const parkedRuns = $derived(overview?.workflow_runs.filter((run) => run.state === "parked") ?? []);
+  const runningCount = $derived(running.length + activeRuns.length);
+  const sessionsById = $derived(new Map(overview?.sessions.map((session) => [session.id, session])));
 
   // A slow read must not overwrite a later one.
   let loadGeneration = 0;
@@ -76,7 +79,7 @@
   // settles and when a run starts, parks or ends; signals come in bursts, so
   // one read answers each.
   const SIGNAL_COALESCE_MS = 100;
-  const WATCHED_SIGNALS = new Set(["session_updated", "workflow_run_updated", "settings_changed", "lagged"]);
+  const WATCHED_SIGNALS = new Set(["session_updated", "workflow_run_updated", "schedules_changed", "settings_changed", "lagged"]);
   let signalTimer: ReturnType<typeof setTimeout> | null = null;
 
   function reloadOnSignal(): void {
@@ -160,7 +163,7 @@
   function startedBy(session: OperatorSessionSummary): string | null {
     if (session.workflow_run_id) return "Started by a workflow run";
     if (session.source?.startsWith("Schedule")) return "Started by a schedule";
-    return session.parent_session_id ? "Started by another session" : null;
+    return session.source ?? null;
   }
 
   function approvalSessionId(approval: ApprovalSummary): string | null {
@@ -235,6 +238,46 @@
     };
   });
 </script>
+
+{#snippet provenance(session: OperatorSessionSummary)}
+  {@const origin = startedBy(session)}
+  {#if origin}<span>{origin}</span>{/if}
+  {#if session.parent_session_id}
+    {@const parent = sessionsById.get(session.parent_session_id)}
+    <a href={conversationPath(session.parent_session_id)} onclick={follow}>
+      {session.source === "Memory curation" ? "For" : origin ? "From" : "Started by"}
+      {parent?.message_preview ? sessionTitle(parent) : `Session ${session.parent_session_id}`}
+    </a>
+  {/if}
+{/snippet}
+
+{#snippet workflowRow(run: OperatorOverview["workflow_runs"][number])}
+  <li class="row">
+    <div class="row-text">
+      <a class="row-title" href={runPath(run.id)} onclick={follow}>{run.name}</a>
+      <p class="row-meta">
+        <span>Workflow run</span>
+        {#if run.agent_id}<span>{run.agent_id}</span>{/if}
+        {#if run.parent_session_id}
+          <a href={conversationPath(run.parent_session_id)} onclick={follow}>The session that started it</a>
+        {/if}
+        {#if run.parent_run_id}<a href={runPath(run.parent_run_id)} onclick={follow}>The run that started it</a>{/if}
+      </p>
+    </div>
+    <StatusBadge
+      register={run.state === "running" ? "in-motion" : "not-yet"}
+      label={run.state === "parked" ? "Waiting" : "Running"}
+    />
+    <button
+      type="button"
+      class="btn small"
+      disabled={actionBusy(`cancel-${run.id}`)}
+      onclick={() => runAction(`cancel-${run.id}`, () => cancelRun(run.id))}
+    >
+      <Icon name="stop" /><span>Cancel the run</span>
+    </button>
+  </li>
+{/snippet}
 
 <div class="page-column activity">
   <header class="page-head">
@@ -334,42 +377,17 @@
           <p class="quiet">Nothing is running.</p>
         {:else}
           <ul class="ruled-list">
-            {#each overview.workflow_runs as run (run.id)}
-              <li class="row">
-                <div class="row-text">
-                  <a class="row-title" href={runPath(run.id)} onclick={follow}>{run.name}</a>
-                  <p class="row-meta">
-                    <span>Workflow run</span>
-                    {#if run.agent_id}<span>{run.agent_id}</span>{/if}
-                    {#if run.parent_session_id}
-                      <a href={conversationPath(run.parent_session_id)} onclick={follow}>The session that started it</a>
-                    {/if}
-                    {#if run.parent_run_id}<a href={runPath(run.parent_run_id)} onclick={follow}>The run that started it</a>{/if}
-                  </p>
-                </div>
-                <StatusBadge
-                  register={run.state === "running" ? "in-motion" : "not-yet"}
-                  label={run.state === "parked" ? "Waiting" : "Running"}
-                />
-                <button
-                  type="button"
-                  class="btn small"
-                  disabled={actionBusy(`cancel-${run.id}`)}
-                  onclick={() => runAction(`cancel-${run.id}`, () => cancelRun(run.id))}
-                >
-                  <Icon name="stop" /><span>Cancel the run</span>
-                </button>
-              </li>
+            {#each activeRuns as run (run.id)}
+              {@render workflowRow(run)}
             {/each}
             {#each running as session (session.id)}
-              {@const origin = startedBy(session)}
               <li class="row">
                 <div class="row-text">
                   <a class="row-title" href={conversationPath(session.id)} onclick={follow}>{sessionTitle(session)}</a>
                   <p class="row-meta">
                     <span>{session.topic_name}</span>
                     <span>{session.agent_id}</span>
-                    {#if origin}<span>{origin}</span>{/if}
+                    {@render provenance(session)}
                   </p>
                   {#if stopErrors[session.id]}
                     <p class="row-error" role="alert">Stop did not reach this session: {stopErrors[session.id]}</p>
@@ -406,6 +424,17 @@
         {/if}
       </section>
 
+      {#if parkedRuns.length}
+        <section class="group" aria-labelledby="activity-parked">
+          <h2 id="activity-parked">Waiting workflows<span class="tag">{parkedRuns.length}</span></h2>
+          <ul class="ruled-list">
+            {#each parkedRuns as run (run.id)}
+              {@render workflowRow(run)}
+            {/each}
+          </ul>
+        </section>
+      {/if}
+
       <section class="group" aria-labelledby="activity-recent">
         <h2 id="activity-recent">Last active</h2>
         {#if settled.length === 0}
@@ -413,7 +442,6 @@
         {:else}
           <ul class="ruled-list">
             {#each settled as session (session.id)}
-              {@const origin = startedBy(session)}
               {@const ending = session.ending ? ENDINGS[session.ending] : null}
               <li class="row">
                 <div class="row-text">
@@ -421,7 +449,7 @@
                   <p class="row-meta">
                     <span>{session.topic_name}</span>
                     <span>{session.agent_id}</span>
-                    {#if origin}<span>{origin}</span>{/if}
+                    {@render provenance(session)}
                     {#if session.has_active_connection}<span>Open in a window</span>{/if}
                   </p>
                 </div>

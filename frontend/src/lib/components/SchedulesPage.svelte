@@ -20,7 +20,7 @@
   } from "../api/operator";
   import { listEffectiveAgentDefinitions } from "../api/agent-definitions";
   import { listRecentSessions } from "../api/sessions";
-  import type { WorkSurfaceChannel } from "../api/work-surface";
+  import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
   import { originLabel } from "../session-origin-label";
@@ -46,6 +46,7 @@
   import type { Schedule } from "../protocol/Schedule";
   import type { ScheduleRun } from "../protocol/ScheduleRun";
   import type { ScheduleSpec } from "../protocol/ScheduleSpec";
+  import type { UpdateScheduleRequest } from "../protocol/UpdateScheduleRequest";
   import type { SessionPolicy } from "../protocol/SessionPolicy";
   import type { ServerEvent, Topic } from "../types";
 
@@ -63,6 +64,7 @@
   // ---- The schedules and their runs -----------------------------------------
 
   let schedules = $state<Schedule[]>([]);
+  let listError = $state<string | null>(null);
   let loaded = $state(false);
   // Newest run first, for each schedule whose runs have been read.
   let runsById = $state<Record<string, ScheduleRun[]>>({});
@@ -76,59 +78,76 @@
     return err instanceof Error ? err.message : fallback;
   }
 
-  async function readRuns(ids: string[]): Promise<void> {
-    const histories = await Promise.all(
-      ids.map(async (id) => [id, (await fetchScheduleRuns(id)).runs.toReversed()] as const),
-    );
-    runsById = { ...runsById, ...Object.fromEntries(histories) };
+  let listGeneration = 0;
+  const runGenerations = new Map<string, number>();
+  let runErrors = $state<Record<string, string | undefined>>({});
+  let readingRuns = $state<Record<string, boolean>>({});
+
+  async function readRuns(id: string): Promise<void> {
+    const generation = (runGenerations.get(id) ?? 0) + 1;
+    runGenerations.set(id, generation);
+    readingRuns[id] = true;
+    runErrors[id] = undefined;
+    try {
+      const { runs } = await fetchScheduleRuns(id);
+      if (runGenerations.get(id) === generation) runsById[id] = runs.toReversed();
+    } catch (err) {
+      if (runGenerations.get(id) === generation) runErrors[id] = reasonFrom(err, "The runs could not be read.");
+    } finally {
+      if (runGenerations.get(id) === generation) readingRuns[id] = false;
+    }
   }
 
   // A one-off schedule whose moment has passed reports its run in place of
   // its status, so those runs are read with the list; the rest are read when
   // their history is opened.
   async function loadSchedules(): Promise<void> {
+    const generation = ++listGeneration;
     try {
-      schedules = (await listSchedules()).schedules;
+      const result = await listSchedules();
+      if (generation !== listGeneration) return;
+      schedules = result.schedules;
+      listError = null;
       const shown = schedules
         .filter((schedule) => passedOneShot(schedule) || schedule.id === openRunsId)
         .map((schedule) => schedule.id);
-      await readRuns(shown);
+      await Promise.all(shown.map(readRuns));
     } catch (err) {
-      error = reasonFrom(err, "The schedules could not be read.");
+      if (generation === listGeneration) listError = reasonFrom(err, "The schedules could not be read.");
     } finally {
-      loaded = true;
+      if (generation === listGeneration) loaded = true;
     }
   }
 
-  // A schedule fires on the gateway's clock, not from this page, so the
-  // list is read again when the gateway says a session or a run began or ended.
-  const SCHEDULE_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["session_updated", "workflow_run_updated", "lagged"]);
+  const SCHEDULE_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set([
+    "schedules_changed", "session_updated", "workflow_run_updated", "agent_definitions_changed", "settings_changed", "lagged",
+  ]);
 
   onMount(() => {
     void loadSchedules();
-    return watchGatewaySignals(SCHEDULE_SIGNALS, loadSchedules, channelFactory);
+    const channel = (channelFactory ?? openSharedWorkSurfaceChannel)();
+    channel.onSignal(({ type }) => {
+      if (type === "agent_definitions_changed" || type === "settings_changed" || type === "lagged") agentReads.clear();
+    });
+    channel.onReconnect(() => agentReads.clear());
+    return watchGatewaySignals(SCHEDULE_SIGNALS, async () => {
+      if (formOpen && policy === "continuation" && !editing) void loadSessions();
+      await loadSchedules();
+    }, () => channel);
   });
 
   function latestRun(schedule: Schedule): ScheduleRun | undefined {
     return passedOneShot(schedule) ? runsById[schedule.id]?.[0] : undefined;
   }
 
-  // A run with no outcome yet is read again until it has one. A failed read
-  // is tried again on the same beat.
-  let refreshFailures = $state(0);
+  // A newer overlap skip can sit above the run that is still working.
   $effect(() => {
-    void refreshFailures;
     const watched = schedules
-      .filter((schedule) => runUnsettled(runsById[schedule.id]?.[0]) || busyId === schedule.id)
-      .map((schedule) => schedule.id);
-    if (watched.length === 0) return;
-    const timer = setTimeout(async () => {
-      try {
-        await readRuns(watched);
-      } catch (err) {
-        error = reasonFrom(err, "The runs could not be read.");
-        refreshFailures += 1;
-      }
+      .filter(({ id }) => !readingRuns[id] && (runsById[id]?.some(runUnsettled) || busyId === id))
+      .map(({ id }) => id);
+    if (!watched.length) return;
+    const timer = setTimeout(() => {
+      for (const id of watched) void readRuns(id);
     }, UNSETTLED_RUN_REFRESH_MS);
     return () => clearTimeout(timer);
   });
@@ -177,29 +196,28 @@
       return;
     }
     openRunsId = schedule.id;
-    try {
-      await readRuns([schedule.id]);
-    } catch (err) {
-      error = reasonFrom(err, "The runs could not be read.");
-    }
+    await readRuns(schedule.id);
   }
 
   // ---- Words for a schedule ---------------------------------------------------
 
-  let agents = $state<EffectiveAgentDefinitionResponse[]>([]);
+  // A catalogue includes every agent's model choices. Reuse the read across
+  // run updates until a definition changes or signal delivery has a gap.
+  const agentReads = new Map<string, Promise<EffectiveAgentDefinitionResponse[]>>();
+  let agentsByScope = $state<Record<string, EffectiveAgentDefinitionResponse[]>>({});
 
   function topicName(id: string | null | undefined): string {
     if (!id) return generalName;
     return topics.find((topic) => topic.id === id)?.name ?? "a topic that no longer exists";
   }
 
-  function agentName(id: string): string {
-    return agents.find((agent) => agent.id === id)?.display_name ?? id;
+  function agentName(id: string, scope?: string | null): string {
+    return agentsByScope[scope ?? ""]?.find((agent) => agent.id === id)?.display_name ?? id;
   }
 
   function whereWords(session: SessionPolicy): string {
     return session.policy === "fresh"
-      ? `A new session each time, in ${topicName(session.topic_id)}, as ${agentName(session.agent_id)}`
+      ? `A new session each time, in ${topicName(session.topic_id)}, as ${agentName(session.agent_id, session.topic_id)}`
       : "Continues a session";
   }
 
@@ -245,54 +263,79 @@
   let sessions = $state<RecentSession[]>([]);
   let sessionsError = $state<string | null>(null);
 
+  const agents = $derived(agentsByScope[formTopicId] ?? []);
   const builtinAgent = $derived(agents.find((agent) => agent.is_default) ?? agents.find((agent) => agent.is_builtin && agent.selectable));
   const offeredAgents = $derived(agents.filter((agent) => agent.selectable));
 
-  // The agents a new session in the chosen topic may run as. The list also
-  // names the agents of the schedules already made.
+  // An agent id can mean different definitions in different topics.
   $effect(() => {
-    const scope = formOpen && !editing ? formTopicId || null : null;
+    const scopes = new Set(schedules.map(({ session }) => session.policy === "fresh" ? session.topic_id ?? "" : ""));
+    if (formOpen && !editing) scopes.add(formTopicId);
     let current = true;
-    listEffectiveAgentDefinitions(scope)
-      .then((definitions) => {
-        if (current) agents = definitions;
-      })
-      .catch((err: unknown) => {
-        if (current) formError = reasonFrom(err, "The agents could not be read.");
-      });
-    return () => {
-      current = false;
-    };
+    for (const scope of scopes) {
+      const read = agentReads.get(scope) ?? listEffectiveAgentDefinitions(scope || null);
+      agentReads.set(scope, read);
+      read.then((definitions) => {
+          if (current) agentsByScope[scope] = definitions;
+        })
+        .catch((err: unknown) => {
+          if (!current) return;
+          agentReads.delete(scope);
+          delete agentsByScope[scope];
+          if (formOpen && !editing && formTopicId === scope) formError = reasonFrom(err, "The agents could not be read.");
+        });
+    }
+    return () => { current = false; };
   });
 
+  let sessionGeneration = 0;
+  async function loadSessions(): Promise<void> {
+    const generation = ++sessionGeneration;
+    try {
+      const entries = await listRecentSessions(null);
+      if (generation !== sessionGeneration) return;
+      sessions = entries.flatMap((entry) => [
+        ...(entry.source.kind === "conversation" ? [entry.source.session] : []),
+        ...entry.automated,
+      ]).filter((session) => session.origin.kind !== "memory_curation");
+      if (!sessions.some(({ id }) => id === continuedSessionId)) continuedSessionId = "";
+      sessionsError = null;
+    } catch (err) {
+      if (generation === sessionGeneration) sessionsError = reasonFrom(err, "The sessions could not be read.");
+    }
+  }
+
   $effect(() => {
-    if (!formOpen || policy !== "continuation" || sessions.length > 0) return;
-    listRecentSessions(null)
-      .then((entries) => {
-        // Every session the list can open, automated ones under the thing they hang beneath.
-        sessions = entries.flatMap((entry) => [
-          ...(entry.source.kind === "conversation" ? [entry.source.session] : []),
-          ...entry.automated,
-        ]);
-        sessionsError = null;
-      })
-      .catch((err: unknown) => {
-        sessionsError = reasonFrom(err, "The sessions could not be read.");
-      });
+    if (!formOpen || editing || policy !== "continuation") return;
+    sessions = [];
+    sessionsError = null;
+    continuedSessionId = "";
+    void loadSessions();
+    return () => { sessionGeneration++; };
   });
 
   function sessionName(session: RecentSession): string {
     const direct = session.origin.kind === "direct";
     const words = session.opening_message ?? session.message_preview;
     const said = words ? messagePreview(words) : direct ? "New session" : null;
-    return [direct ? null : originLabel(session), said, session.topic_name].filter(Boolean).join(" · ");
+    return [direct ? null : originLabel(session), said, session.topic_name, direct ? null : momentWords(session.created_at)].filter(Boolean).join(" · ");
   }
+
+  const sessionChoices = $derived.by(() => {
+    const labels = sessions.map(sessionName);
+    const counts = new Map<string, number>();
+    for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+    return sessions.map(({ id }, index) => {
+      const label = labels[index];
+      return { id, label: counts.get(label) === 1 ? label : `${label} · ${id}` };
+    });
+  });
 
   // A datetime-local input reads and gives local time with no zone.
   function localInputValue(iso: string): string {
     const date = new Date(iso);
     const two = (part: number) => String(part).padStart(2, "0");
-    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}`;
+    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
   }
 
   function fillGate(gate: GateConfig | null | undefined): void {
@@ -301,6 +344,19 @@
     gateCriteria = gate?.criteria ?? "";
     gateFiles = (gate?.observations ?? []).map((observation) => observation.path).join("\n");
   }
+
+  function timingFields(): string {
+    if (kind === "interval") return intervalText(everyCount, everyUnit);
+    if (kind === "cron") return cron.trim();
+    return at;
+  }
+
+  function gateFields(): string {
+    return gateEnabled ? JSON.stringify([gateModel, gateCriteria, gateFiles]) : "";
+  }
+
+  let initialTiming = "";
+  let initialGate = "";
 
   function openForm(schedule: Schedule | null): void {
     editing = schedule;
@@ -324,6 +380,8 @@
       formTopicId = topicId ?? "";
       agentId = "";
     }
+    initialTiming = timingFields();
+    initialGate = gateFields();
     formOpen = true;
     // The form opens above the list, which may be scrolled out of sight.
     queueMicrotask(() => {
@@ -355,11 +413,11 @@
 
   function sessionFromForm(): SessionPolicy {
     if (policy === "continuation") {
-      if (!continuedSessionId) throw new Error("Choose the session to continue.");
+      if (sessionsError || !continuedSessionId) throw new Error("Choose the session to continue.");
       return { policy: "continuation", session_id: continuedSessionId };
     }
     const agent = agentId || builtinAgent?.id;
-    if (!agent) throw new Error("Choose the agent to run as.");
+    if (!agent || !offeredAgents.some(({ id }) => id === agent)) throw new Error("Choose the agent to run as.");
     return formTopicId
       ? { policy: "fresh", topic_id: formTopicId, agent_id: agent }
       : { policy: "fresh", agent_id: agent };
@@ -389,29 +447,27 @@
       return;
     }
 
-    let spec: ScheduleSpec;
-    let gate: GateConfig | null;
-    let session: SessionPolicy | null = null;
-    try {
-      spec = specFromForm();
-      gate = gateFromForm();
-      if (!editing) session = sessionFromForm();
-    } catch (err) {
-      formError = reasonFrom(err, "The schedule is not complete.");
-      return;
-    }
-
     saving = true;
     try {
       if (editing) {
-        await updateSchedule(editing.id, {
-          message: instruction,
-          spec,
-          gate: gate ? { action: "set", ...gate } : editing.gate ? { action: "clear" } : undefined,
-        });
+        // Supplying a spec re-arms the schedule, even for the same interval.
+        const patch: UpdateScheduleRequest = {};
+        if (instruction !== editing.message.trim()) patch.message = instruction;
+        if (kind !== editing.spec.kind || timingFields() !== initialTiming) patch.spec = specFromForm();
+        if (gateFields() !== initialGate) {
+          const gate = gateFromForm();
+          patch.gate = gate ? { action: "set", ...gate } : { action: "clear" };
+        }
+        if (Object.keys(patch).length === 0) {
+          closeForm();
+          return;
+        }
+        await updateSchedule(editing.id, patch);
         notice = "Schedule changed.";
       } else {
-        const created = await createSchedule({ message: instruction, spec, session: session!, routing: null, gate });
+        const created = await createSchedule({
+          message: instruction, spec: specFromForm(), session: sessionFromForm(), routing: null, gate: gateFromForm(),
+        });
         notice = created.next_run_at
           ? `Schedule made. It first runs ${momentWords(created.next_run_at)}.`
           : "Schedule made.";
@@ -439,8 +495,8 @@
     {/if}
   </header>
 
-  {#if error}
-    <p class="notice error" role="alert"><span>{error}</span></p>
+  {#if error || listError}
+    <p class="notice error" role="alert"><span>{error ?? listError}</span></p>
   {/if}
   {#if notice}
     <p class="notice success" role="status"><span>{notice}</span></p>
@@ -490,7 +546,7 @@
               <code>0 0 9 * * *</code> is nine o’clock every morning, and <code>0 30 17 * * Mon-Fri</code> is half past five on weekdays.
             </p>
           {:else}
-            <input class="input moment" type="datetime-local" aria-label="Date and time" bind:value={at} />
+            <input class="input moment" type="datetime-local" step="1" aria-label="Date and time" bind:value={at} />
           {/if}
         </div>
       </div>
@@ -518,7 +574,7 @@
               <div class="pair">
                 <label>
                   <span>Topic</span>
-                  <select class="input" bind:value={formTopicId}>
+                  <select class="input" bind:value={formTopicId} onchange={() => (agentId = "")}>
                     <option value="">{generalName} (default)</option>
                     {#each topics as topic (topic.id)}
                       <option value={topic.id}>{topic.name}</option>
@@ -540,8 +596,8 @@
             {:else}
               <select class="input" aria-label="Session to continue" bind:value={continuedSessionId}>
                 <option value="">Choose a session</option>
-                {#each sessions as session (session.id)}
-                  <option value={session.id}>{sessionName(session)}</option>
+                {#each sessionChoices as choice (choice.id)}
+                  <option value={choice.id}>{choice.label}</option>
                 {/each}
               </select>
             {/if}
@@ -594,7 +650,7 @@
 
   {#if !loaded}
     <p class="state" aria-live="polite">Reading the schedules…</p>
-  {:else if schedules.length === 0 && !error}
+  {:else if schedules.length === 0 && !error && !listError}
     <div class="state">
       <p class="state-title">Nothing is scheduled</p>
       <p>A schedule gives an agent an instruction to carry out on a timetable. An agent can also make one for you when you ask it to do something later.</p>
@@ -638,7 +694,7 @@
             {/if}
             <div>
               <dt>Made by</dt>
-              <dd>{schedule.creator.kind === "agent" ? `the agent ${agentName(schedule.creator.agent_id)}` : "you"}</dd>
+              <dd>{schedule.creator.kind === "agent" ? `the agent ${agentName(schedule.creator.agent_id, schedule.session.policy === "fresh" ? schedule.session.topic_id : undefined)}` : "you"}</dd>
             </div>
           </dl>
 
@@ -679,6 +735,12 @@
             {/if}
           </div>
 
+          {#if runErrors[schedule.id]}
+            <p class="notice error" role="alert">
+              <span>{runErrors[schedule.id]}</span>
+              <button class="text-btn" type="button" onclick={() => readRuns(schedule.id)}>Read runs again</button>
+            </p>
+          {/if}
           {#if openRunsId === schedule.id}
             <ol class="runs" aria-label={`Runs of “${schedule.message}”, newest first`}>
               {#each runs as run (run.id)}
@@ -700,7 +762,11 @@
                   {/if}
                 </li>
               {:else}
-                <li class="run none">It has not run yet.</li>
+                {#if readingRuns[schedule.id]}
+                  <li class="run none">Reading runs…</li>
+                {:else if !runErrors[schedule.id]}
+                  <li class="run none">It has not run yet.</li>
+                {/if}
               {/each}
             </ol>
           {/if}

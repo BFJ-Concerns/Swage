@@ -117,7 +117,6 @@ async fn list_operator_sessions(
         .map(|topic| (topic.id, topic))
         .collect();
     let active_connections = state.active_connections.lock().await.clone();
-    let active_turns = state.turn_ownership.held_sessions().await;
     let activities = state
         .storage
         .list_recent_sessions(SessionListing {
@@ -150,8 +149,13 @@ async fn list_operator_sessions(
                     schedule_id: *schedule_id,
                 })
                 .unwrap_or_else(|| session.origin.clone());
-            let running_detected =
-                active_turns.contains(&session.id) || activity.has_processing_turn;
+            // Ownership lasts through terminal delivery. Only an active
+            // turn in this snapshot is evidence of work still executing.
+            if matches!(session.origin, SessionOrigin::MemoryCuration { .. })
+                && !activity.has_processing_turn
+            {
+                continue;
+            }
             if let SessionOrigin::WorkflowWorker { run_id } = origin
                 && read_runs.insert(run_id)
                 && let Some(run) = state.storage.get_workflow_run(run_id).await?
@@ -211,7 +215,7 @@ async fn list_operator_sessions(
                 .as_ref()
                 .and_then(|turn| worker_endings.get(&turn.id))
                 .copied();
-            let has_running_turn = running_detected && worker_ending.is_none();
+            let has_running_turn = activity.has_processing_turn && worker_ending.is_none();
             let ending = if has_running_turn {
                 None
             } else {
@@ -254,6 +258,7 @@ async fn list_operator_sessions(
                     _ => None,
                 },
                 source: match origin {
+                    SessionOrigin::MemoryCuration { .. } => Some("Memory curation".into()),
                     SessionOrigin::ScheduleRun { schedule_id } => {
                         Some(format!("Schedule {schedule_id}"))
                     }

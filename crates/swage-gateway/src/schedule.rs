@@ -242,6 +242,12 @@ impl From<ScheduleChangeError> for GatewayError {
     }
 }
 
+fn notify_schedules_changed(state: &AppState) {
+    let _ = state
+        .broadcast
+        .send(swage_protocol::client::websocket::ServerEvent::SchedulesChanged);
+}
+
 pub async fn create_schedule(
     state: &AppState,
     request: wire::CreateScheduleRequest,
@@ -273,6 +279,7 @@ pub(crate) async fn create_schedule_change(
     let schedule_id = intended.id;
     let summary = format!("created schedule '{}'", intended.message);
     state.storage.create_schedule(intended).await?;
+    notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -374,14 +381,14 @@ pub(crate) async fn update_schedule_change(
     session_id: Option<Uuid>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     validate_schedule_agent_update(request.agent_id.is_some())?;
-    let rearm = request.spec.is_some();
-    let intended = resolve_update_schedule(state, schedule_id, request).await?;
+    let (intended, update) = resolve_update_schedule(state, schedule_id, request).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("updated schedule '{}'", intended.message);
-    apply_schedule_edit(state, &intended, rearm).await?;
+    state.storage.update_schedule(schedule_id, update).await?;
+    notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -406,11 +413,13 @@ pub(crate) async fn update_schedule_change(
         .map_err(ScheduleChangeError::Applied)
 }
 
-pub(crate) async fn resolve_update_schedule(
+/// Validate the complete schedule but write only the fields the caller
+/// supplied. A tick or another client can change the rest during validation.
+async fn resolve_update_schedule(
     state: &AppState,
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
-) -> Result<NewSchedule, GatewayError> {
+) -> Result<(NewSchedule, UpdateSchedule), GatewayError> {
     let existing = get_schedule(state, schedule_id).await?;
 
     let now = Utc::now();
@@ -439,26 +448,33 @@ pub(crate) async fn resolve_update_schedule(
         _ => parsed.as_ref().map(|spec| spec.arm(now)),
     };
 
-    Ok(NewSchedule {
+    let update = UpdateSchedule {
+        message: request.message,
+        status: armed.map(|(status, _)| status),
+        kind: parsed.as_ref().map(ParsedSpec::kind),
+        expression: parsed.as_ref().map(ParsedSpec::expression),
+        delivery_routing: request.routing.as_ref().map(routing_to_value).transpose()?,
+        gate,
+        next_run_at: armed.map(|(_, next)| next),
+        last_run_at: None,
+    };
+    let intended = NewSchedule {
         id: existing.id,
-        message: request.message.unwrap_or(existing.message),
-        status: armed.map_or(existing.status, |(status, _)| status),
-        kind: parsed.as_ref().map_or(existing.kind, ParsedSpec::kind),
-        expression: parsed
-            .as_ref()
-            .map_or(existing.expression, ParsedSpec::expression),
+        message: update.message.clone().unwrap_or(existing.message),
+        status: update.status.unwrap_or(existing.status),
+        kind: update.kind.unwrap_or(existing.kind),
+        expression: update.expression.clone().unwrap_or(existing.expression),
         session_policy: existing.session_policy,
         creator: existing.creator,
-        delivery_routing: request
-            .routing
-            .as_ref()
-            .map(routing_to_value)
-            .transpose()?
+        delivery_routing: update
+            .delivery_routing
+            .clone()
             .unwrap_or(existing.delivery_routing),
-        gate: gate.unwrap_or(existing.gate),
-        next_run_at: armed.map_or(existing.next_run_at, |(_, next)| next),
+        gate: update.gate.clone().unwrap_or(existing.gate),
+        next_run_at: update.next_run_at.unwrap_or(existing.next_run_at),
         last_run_at: existing.last_run_at,
-    })
+    };
+    Ok((intended, update))
 }
 
 pub async fn pause_schedule(
@@ -486,6 +502,7 @@ pub(crate) async fn pause_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("paused schedule '{}'", intended.message);
     apply_schedule_pause(state, &intended).await?;
+    notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -548,6 +565,7 @@ pub(crate) async fn resume_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("resumed schedule '{}'", intended.message);
     apply_schedule_resume(state, &intended).await?;
+    notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)?;
@@ -661,34 +679,6 @@ pub(crate) async fn schedule_snapshot(
         .map(|schedule| serde_json::to_value(schedule).unwrap_or(serde_json::Value::Null)))
 }
 
-/// Apply configuration without replaying lifecycle fields read before the
-/// scheduler's most recent tick. Timing edits deliberately re-arm
-/// status/next-run; ordinary edits leave all scheduler-owned state in place,
-/// including `last_run_at`.
-async fn apply_schedule_edit(
-    state: &AppState,
-    schedule: &NewSchedule,
-    rearm: bool,
-) -> Result<Schedule, GatewayError> {
-    state
-        .storage
-        .update_schedule(
-            schedule.id,
-            UpdateSchedule {
-                message: Some(schedule.message.clone()),
-                status: rearm.then_some(schedule.status),
-                kind: Some(schedule.kind),
-                expression: Some(schedule.expression.clone()),
-                delivery_routing: Some(schedule.delivery_routing.clone()),
-                gate: Some(schedule.gate.clone()),
-                next_run_at: rearm.then_some(schedule.next_run_at),
-                last_run_at: None,
-            },
-        )
-        .await
-        .map_err(Into::into)
-}
-
 async fn apply_schedule_pause(
     state: &AppState,
     schedule: &NewSchedule,
@@ -744,6 +734,7 @@ pub(crate) async fn delete_schedule_change(
     if !state.storage.delete_schedule(schedule_id).await? {
         return Ok(false);
     }
+    notify_schedules_changed(state);
     let summary = format!("deleted schedule {schedule_id}");
 
     record_config_change(
@@ -796,12 +787,43 @@ async fn get_schedule(state: &AppState, schedule_id: Uuid) -> Result<Schedule, G
         .ok_or_else(|| GatewayError::ValidationError(format!("schedule {schedule_id} not found")))
 }
 
+fn validate_schedule_agent(agent_id: &str) -> Result<(), GatewayError> {
+    if agent_id == crate::memory::MEMORY_CURATOR_AGENT_ID {
+        return Err(GatewayError::ValidationError(
+            "A schedule cannot run as the memory curator.".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn continuation_session(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<swage_storage::Session, GatewayError> {
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    if matches!(
+        session.origin,
+        swage_storage::SessionOrigin::MemoryCuration { .. }
+    ) {
+        return Err(GatewayError::ValidationError(
+            "A schedule cannot continue a memory curation session.".into(),
+        ));
+    }
+    validate_schedule_agent(&session.agent_id)?;
+    Ok(session)
+}
+
 async fn validate_session_policy(
     state: &AppState,
     policy: &SessionPolicy,
 ) -> Result<(), GatewayError> {
     match policy {
         SessionPolicy::Fresh { topic_id, agent_id } => {
+            validate_schedule_agent(agent_id)?;
             if agent_id.trim().is_empty() {
                 return Err(GatewayError::ValidationError(
                     "fresh session policy needs a target agent".into(),
@@ -815,11 +837,7 @@ async fn validate_session_policy(
                 .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
         }
         SessionPolicy::Continuation { session_id } => {
-            state
-                .storage
-                .get_session(*session_id)
-                .await?
-                .ok_or(GatewayError::ConversationNotFound { id: *session_id })?;
+            continuation_session(state, *session_id).await?;
         }
     }
     Ok(())
@@ -1173,6 +1191,7 @@ async fn execute_schedule(
         Err(error) => return Err(error.into()),
     };
 
+    notify_schedules_changed(state);
     let outcome = match run_body(state, schedule, &run).await {
         Ok(result) => result,
         Err(RunFailure {
@@ -1204,6 +1223,9 @@ async fn run_body(
     schedule: &Schedule,
     run: &ScheduleRun,
 ) -> Result<RunOutcome, RunFailure> {
+    // Stored schedules also need admission before a gate can observe
+    // their target. A continuation resolves its agent again after the gate.
+    validate_session_policy(state, &schedule.session_policy).await?;
     // The previous outcome feeds both the gate and fresh-session context.
     let previous_outcome = previous_run_outcome(state, schedule.id).await?;
 
@@ -1262,11 +1284,7 @@ async fn run_body(
             (conversation.id, agent_id.clone(), input)
         }
         SessionPolicy::Continuation { session_id } => {
-            let session = state
-                .storage
-                .get_session(*session_id)
-                .await?
-                .ok_or(GatewayError::ConversationNotFound { id: *session_id })?;
+            let session = continuation_session(state, *session_id).await?;
             (
                 session.id,
                 session.agent_id,
@@ -1398,6 +1416,7 @@ async fn record_overlap_skip(
             MESSAGE,
         ))
         .await?;
+    notify_schedules_changed(state);
     record_overlap_audit(state, schedule, run.id, MESSAGE).await?;
     crate::channel_gateway::record_no_delivery(state, run.id, MESSAGE).await?;
     tracing::info!(
@@ -1496,6 +1515,7 @@ async fn complete_run(
             },
         )
         .await?;
+    notify_schedules_changed(state);
     fetch_run(state, run_id).await
 }
 
@@ -1523,6 +1543,7 @@ async fn fail_run(
             },
         )
         .await?;
+    notify_schedules_changed(state);
     if !delivery_attempted {
         crate::channel_gateway::record_no_delivery(state, run_id, &message).await?;
     }
@@ -1584,6 +1605,7 @@ async fn skip_run(
             },
         )
         .await?;
+    notify_schedules_changed(state);
     let reason = message.as_deref().unwrap_or(match reason {
         SkipReason::Gate => "schedule gate decided no work was needed",
         SkipReason::Overlap => "schedule run overlapped an in-flight run",
@@ -2480,6 +2502,58 @@ mod tests {
             .initial_next_run_at(reference)
             .expect("next occurrence");
         assert_eq!(next.to_rfc3339(), "2026-04-17T12:34:15+00:00");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn instruction_edit_leaves_concurrent_timing_and_gate_changes_in_place() {
+        let (state, session_id) = crate::test_support::make_state_with_session(Vec::new()).await;
+        let schedule = create_schedule(
+            &state,
+            wire::CreateScheduleRequest {
+                message: "Read".into(),
+                spec: wire::ScheduleSpec::Interval {
+                    every: "every 1 hour".into(),
+                },
+                session: SessionPolicy::Continuation { session_id },
+                routing: None,
+                gate: None,
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        let (_, edit) = resolve_update_schedule(
+            &state,
+            schedule.id,
+            wire::UpdateScheduleRequest {
+                message: Some("Read again".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let concurrent = UpdateSchedule {
+            expression: Some("every 2 hours".into()),
+            gate: Some(Some(GateConfig {
+                model: "small".into(),
+                criteria: None,
+                observations: vec![],
+            })),
+            ..Default::default()
+        };
+        state
+            .storage
+            .update_schedule(schedule.id, concurrent)
+            .await
+            .unwrap();
+        let saved = state
+            .storage
+            .update_schedule(schedule.id, edit)
+            .await
+            .unwrap();
+        assert_eq!(saved.message, "Read again");
+        assert_eq!(saved.expression, "every 2 hours");
+        assert_eq!(saved.gate.unwrap().model, "small");
     }
 
     #[test]

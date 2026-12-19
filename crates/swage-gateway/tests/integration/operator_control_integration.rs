@@ -785,6 +785,48 @@ async fn operator_child(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn operator_distinguishes_final_delivery_and_memory_passes_from_conversations() {
+    let state = test_state();
+    let router = build_router(state.clone());
+    let stopped = operator_child(
+        &state,
+        swage_storage::SessionOrigin::Direct,
+        TurnState::Cancelled,
+    )
+    .await;
+    let session = state
+        .storage
+        .get(stopped.thread_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .session_id;
+    state
+        .occupy_session(session, CancellationToken::new())
+        .await;
+    let pass = operator_child(
+        &state,
+        swage_storage::SessionOrigin::MemoryCuration {
+            attended_session_id: Some(session),
+        },
+        TurnState::Processing,
+    )
+    .await;
+    let (_, body) = get_json(&router, "/api/operator/overview").await;
+    assert_eq!(body["gateway"]["active_turn_count"], 1);
+    assert_eq!(body["sessions"][0]["source"], "Memory curation");
+    state
+        .storage
+        .update_turn_state(pass.id, TurnState::Completed)
+        .await
+        .unwrap();
+    let (_, body) = get_json(&router, "/api/operator/overview").await;
+    assert_eq!(body["gateway"]["active_turn_count"], 0);
+    assert_eq!(body["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(body["sessions"][0]["ending"], "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn operator_counts_processing_detached_children_without_a_foreground_token() {
     let state = test_state();
     let router = build_router(state.clone());

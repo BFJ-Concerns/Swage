@@ -870,7 +870,7 @@
     padding: var(--space-3);
     border: var(--border);
     border-radius: var(--radius);
-    background: var(--code-bg);
+    background: var(--surface-2);
     overflow-x: auto;
     font-size: var(--font-body-sm);
   }

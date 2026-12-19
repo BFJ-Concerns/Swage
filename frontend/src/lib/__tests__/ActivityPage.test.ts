@@ -215,6 +215,22 @@ describe("ActivityPage", () => {
     return overview;
   }
 
+  it("keeps parked workflows cancellable outside Running and links a settled child to its parent", async () => {
+    const overview = liveFleet();
+    const child = { ...overview.sessions[0], has_running_turn: false };
+    overview.sessions = [child, { ...child, id: "parent-1", parent_session_id: null, message_preview: "Plan the release" }];
+    overview.workflow_runs = [{ ...overview.workflow_runs[0], state: "parked" }];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    expect(sectionHeaded("Running").textContent).toContain("Nothing is running.");
+    const waiting = sectionHeaded("Waiting workflows");
+    expect(waiting.contains(rowLinkingTo("/workflow-runs/run-1"))).toBe(true);
+    expect(buttonNamed("Cancel the run", waiting)).toBeDefined();
+    const link = rowLinkingTo("/conversations/child-1").querySelector('a[href="/conversations/parent-1"]');
+    expect(link?.textContent).toContain("Plan the release");
+  });
+
   it("attributes live runs and child sessions and sends their wind-down commands", async () => {
     vi.useFakeTimers();
     const channel = fakeChannel();
@@ -238,7 +254,8 @@ describe("ActivityPage", () => {
       const child = rowLinkingTo("/conversations/child-1");
       expect(running.contains(child)).toBe(true);
       expect(child.textContent).toContain("researcher");
-      expect(child.textContent).toContain("Started by another session");
+      expect(child.querySelector("a:not(.row-title)")?.getAttribute("href")).toBe("/conversations/parent-1");
+      expect(child.textContent).toContain("Session parent-1");
 
       // Stop goes to the gateway's route, not through a conversation socket
       // another client may hold.
