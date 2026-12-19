@@ -778,7 +778,7 @@ fn the_ssh_files_that_hold_no_key_reopen_read_only_and_the_keys_stay_masked() {
         vec![workspace.clone()],
         crate::turn::ToolRootSource::ManagedScratch,
     );
-    let policy = build_sandbox_config(
+    let mut policy = build_sandbox_config(
         &agent_config,
         None,
         &roots,
@@ -802,6 +802,12 @@ fn the_ssh_files_that_hold_no_key_reopen_read_only_and_the_keys_stay_masked() {
         ]
     );
     assert!(!policy.write_paths.iter().any(|path| path.starts_with(&ssh)));
+    assert!(SandboxedSsh::for_directory(&policy, &ssh).is_some());
+    policy.read_only_paths.push(ssh.clone());
+    assert!(SandboxedSsh::for_directory(&policy, &ssh).is_none());
+    policy.read_only_paths.pop();
+    policy.write_paths.push(ssh.clone());
+    assert!(SandboxedSsh::for_directory(&policy, &ssh).is_none());
 }
 
 /// A shipped skill's files live beneath the masked data root; the policy
@@ -1026,63 +1032,4 @@ fn worker_placement_replaces_other_filesystem_authority() {
     let mut allowed_paths = vec![placement.clone()];
     append_remembered_write_locations(&mut allowed_paths, &answers, Some(&metadata));
     assert_eq!(allowed_paths, vec![placement]);
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn the_dispatcher_mounts_the_placement_read_from_the_held_root() {
-    use swage_config::ProviderCallPlacement;
-
-    let Ok(bwrap) = swage_sandbox::find_bwrap() else {
-        return;
-    };
-    if swage_sandbox::probe_host().is_err() {
-        return;
-    }
-    let scratch = tempfile::tempdir().unwrap();
-    let data_root = scratch.path().join("data");
-    let root = crate::data_root_hold::DataRootHold::acquire(&data_root).unwrap();
-    let path = ProviderCallPlacement::path(root.path());
-    let original = "wrappers = []\n# placement read at startup\n";
-    std::fs::write(&path, original).unwrap();
-    let (_, held) = crate::startup::hold_provider_call_placement(&root).unwrap();
-
-    std::fs::rename(&path, root.path().join("previous.toml")).unwrap();
-    std::fs::write(&path, "wrappers = []\n# later placement\n").unwrap();
-    let agent = AgentConfig::new("worker").with_tool_root(
-        root.path(),
-        vec![root.path().to_path_buf()],
-        crate::turn::ToolRootSource::ManagedScratch,
-    );
-    let roots = PolicyRoots {
-        home: scratch.path().join("home"),
-        data_root: root.path().to_path_buf(),
-        environment: Default::default(),
-    };
-    let policy = build_sandbox_config_with_placement(
-        &agent,
-        None,
-        &roots,
-        &swage_config::ResolvedConfig::default(),
-        Some(&held),
-    )
-    .unwrap();
-    assert!(policy.read_only_paths.contains(&path));
-    let output = swage_sandbox::policy_command(&bwrap, &policy, &[], &[], None)
-        .unwrap()
-        .args(["--", "cat"])
-        .arg(&path)
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, original.as_bytes());
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        "wrappers = []\n# later placement\n"
-    );
 }

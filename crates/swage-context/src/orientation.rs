@@ -2,14 +2,16 @@
 //!
 //! Built-in content that survives an empty configuration: platform identity
 //! (an agent running on Swage), place (topic, working directory, session
-//! time, channel), and capability (the skills available to activate).
-//! Operator instructions layer after it by priority and extend the baseline
-//! rather than replacing it.
+//! time, channel), what SSH can do from a sandboxed command, and capability
+//! (the skills available to activate). Operator instructions layer after it
+//! by priority and extend the baseline rather than replacing it.
 //!
-//! The identity text and the tool preferences are instruction text: they
-//! steer every session on the platform, so edits to them are drafting-tier
-//! work, not routine maintenance. A preference names a tool, so it is stated
-//! only on a turn that offers that tool.
+//! The identity text, the tool preferences and the SSH guidance are
+//! instruction text: they steer every session on the platform, so edits to
+//! them are drafting-tier work, not routine maintenance. A preference names
+//! a tool, so it is stated only on a turn that offers that tool; the SSH
+//! guidance describes the sandbox, so it is stated only to a session whose
+//! commands run inside it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +42,28 @@ pub struct SessionEnvironment {
     /// the model should know whose voice it is using and what that surface
     /// can render.
     pub channel: Option<ChannelOrientation>,
+    /// Present when the session's commands run inside the sandbox, which
+    /// hides the operator's private keys and passes only their SSH agent:
+    /// what that agent can do for them, as the gateway last found it.
+    /// `None` for a session whose commands run on the host, where `ssh`
+    /// behaves as it does for the operator and needs no explaining.
+    pub sandboxed_ssh: Option<SshAgentStatus>,
+}
+
+/// What the operator's SSH agent offers a sandboxed command. The gateway
+/// decides which by looking; the orientation only says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshAgentStatus {
+    /// The agent answered and holds at least one identity.
+    HoldsIdentities,
+    /// The agent answered and holds no identity.
+    Empty,
+    /// No agent is passed to the session's commands: the gateway has no
+    /// agent socket to give them.
+    Unavailable,
+    /// An agent is passed, and what it holds could not be established —
+    /// the check failed or ran out of time.
+    Inconclusive,
 }
 
 /// A readable workspace and the access granted to this session. Every one
@@ -198,6 +222,81 @@ running commands belong to the file and shell tools where you have them.",
     },
 ];
 
+/// The SSH section: what a sandboxed command can and cannot do over SSH, so
+/// that a failure is read as the sandbox's doing and reported to the
+/// operator with the remedy that is theirs. Three parts in reading order:
+/// the keys, the agent as last found, the known hosts. The parts that hold
+/// whatever the agent's state are constants; the middle one is the status's.
+const SSH_HEADING: &str = "## SSH from your commands";
+
+/// Keys are withheld and the agent stands in for them. The last sentence is
+/// the misreading this section exists to prevent: ssh reports a hidden key
+/// file exactly as it reports an absent one.
+const SSH_KEYS: &str = "\
+Commands you run in this session cannot read the private keys under \
+`~/.ssh`: Swage hides key files from them, so that no command ever holds the \
+operator's keys. `ssh`, and whatever connects through it, Git over SSH \
+included, authenticates through the operator's SSH agent instead, with the \
+keys the operator has loaded into it. So when `ssh` reports a key file as \
+missing (`no such identity`, `No such file or directory`), the file is hidden \
+from the command, which says nothing about whether the operator has that key.";
+
+/// A host's key cannot be recorded from inside, and whose decision trusting
+/// a new host is. The exception sits in the rule, so an operator who has
+/// said to connect unchecked is not refused.
+const SSH_KNOWN_HOSTS: &str = "\
+Your commands cannot write `~/.ssh/known_hosts` either, so the key of a host \
+that is not already listed there cannot be recorded from a command, and a \
+first connection to such a host normally stops at host key verification. \
+Trusting a new host is the operator's decision, which they make by \
+connecting to it once from their own shell. Unless they have told you to \
+connect without the check, tell them which host needs recording rather than \
+switching the check off.";
+
+impl SshAgentStatus {
+    /// What the agent can do for this session's commands, and where it can
+    /// do nothing, what the operator does about it. "When last checked"
+    /// holds however often the gateway looks.
+    fn sentence(self) -> &'static str {
+        match self {
+            Self::HoldsIdentities => {
+                "When last checked, the agent was running and held at least one key. \
+                 `ssh-add -l` in a command lists what it holds."
+            }
+            Self::Empty => {
+                "When last checked, the agent was running and held no key, so a host that \
+                 asks for one refuses the connection. Only the operator can change that, by \
+                 loading a key with `ssh-add` from their own shell; where the work needs \
+                 SSH, that is what to tell them. `ssh-add -l` in a command shows whether \
+                 the agent holds a key now."
+            }
+            Self::Unavailable => {
+                "No SSH agent reaches your commands: Swage was started without \
+                 `SSH_AUTH_SOCK` set, or the agent it named has stopped. A host that asks \
+                 for a key refuses the connection until the operator has an agent running \
+                 with their key loaded and starts Swage again with `SSH_AUTH_SOCK` naming \
+                 it; where the work needs SSH, that is what to tell them."
+            }
+            Self::Inconclusive => {
+                "Whether the agent holds a key could not be checked. `ssh-add -l` in a \
+                 command tells you: a list of keys means SSH can authenticate with them; \
+                 `The agent has no identities` means the operator has to load one with \
+                 `ssh-add` from their own shell, since no command of yours can read a key \
+                 file to load it; an error reaching the agent means your commands have \
+                 none."
+            }
+        }
+    }
+}
+
+/// The SSH section for a session whose commands run inside the sandbox.
+fn sandboxed_ssh_section(agent: SshAgentStatus) -> String {
+    format!(
+        "{SSH_HEADING}\n{SSH_KEYS} {}\n\n{SSH_KNOWN_HOSTS}",
+        agent.sentence()
+    )
+}
+
 /// Where a session's own working files go, said once in whichever place line
 /// names the directory tool paths resolve against. "It" is that directory.
 const WORKING_FILES: &str = "Temporary and scratch files go under it rather than in /tmp, so that they stay with this work.";
@@ -298,6 +397,10 @@ impl OrientationElement {
         }
         blocks.push(place.trim_end().to_string());
 
+        if let Some(agent) = self.environment.sandboxed_ssh {
+            blocks.push(sandboxed_ssh_section(agent));
+        }
+
         if !self.available_skills.is_empty() {
             let mut skills = String::from("## Skills available in this session\n");
             skills.push_str(if self.offered_tools.contains("skill_activate") {
@@ -341,6 +444,9 @@ impl ContextElement for OrientationElement {
         if self.environment.channel.is_some() {
             parts.push("channel orientation".to_string());
         }
+        if self.environment.sandboxed_ssh.is_some() {
+            parts.push("SSH access".to_string());
+        }
         if !self.available_skills.is_empty() {
             parts.push(format!("{} available skills", self.available_skills.len()));
         }
@@ -366,6 +472,42 @@ mod tests {
                 .with_timezone(&Utc),
             workspaces: vec![],
             channel: None,
+            sandboxed_ssh: None,
+        }
+    }
+
+    /// A session whose commands run on the host hears nothing about SSH.
+    /// One whose commands are sandboxed hears the same account of the keys
+    /// and the known hosts whatever the agent holds, and between them the
+    /// one sentence for the agent as the gateway found it.
+    #[test]
+    fn ssh_guidance_follows_the_agent_a_sandboxed_session_was_given() {
+        let on_host =
+            OrientationElement::new(bare_environment(), vec![], BTreeSet::new(), BTreeMap::new());
+        assert!(!on_host.content()[0].text_content().contains(SSH_HEADING));
+        assert_eq!(on_host.source(), "built-in identity");
+
+        let statuses = [
+            SshAgentStatus::HoldsIdentities,
+            SshAgentStatus::Empty,
+            SshAgentStatus::Unavailable,
+            SshAgentStatus::Inconclusive,
+        ];
+        for status in statuses {
+            let mut environment = bare_environment();
+            environment.sandboxed_ssh = Some(status);
+            let element =
+                OrientationElement::new(environment, vec![], BTreeSet::new(), BTreeMap::new());
+            let text = element.content()[0].text_content();
+            assert!(
+                text.contains(&format!("{SSH_HEADING}\n{SSH_KEYS} {}", status.sentence())),
+                "{status:?}: {text}"
+            );
+            assert!(text.contains(SSH_KNOWN_HOSTS), "{status:?}: {text}");
+            for other in statuses.into_iter().filter(|other| *other != status) {
+                assert!(!text.contains(other.sentence()), "{status:?}: {text}");
+            }
+            assert_eq!(element.source(), "built-in identity, SSH access");
         }
     }
 

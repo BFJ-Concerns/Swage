@@ -191,3 +191,62 @@ async fn each_turn_carries_its_time_and_a_later_turn_repeats_the_earlier_request
         "the later turn must send the earlier request unchanged ahead of what it adds"
     );
 }
+
+#[tokio::test]
+async fn ssh_guidance_reaches_the_provider_only_for_sandboxed_commands() {
+    use crate::tool::shell::{ShellEnvironment, ShellTool};
+    for isolated in [true, false] {
+        let (provider, captured) = CapturingMultiRoundProvider::new(vec![vec![
+            StreamChunk::Delta {
+                content: "done".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]]);
+        let (mut state, session_id, _) =
+            make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
+        if isolated {
+            state = state.with_test_sandbox();
+        } else {
+            state
+                .storage
+                .set_session_permission_preset(
+                    session_id,
+                    swage_protocol::client::permission::PermissionPreset::Unrestricted,
+                )
+                .await
+                .unwrap();
+        }
+        let shell: Arc<dyn crate::tool::Tool> = Arc::new(ShellTool::new(
+            &Default::default(),
+            ShellEnvironment::Constructed,
+        ));
+        state.replace_tool_dispatcher(crate::tool::ToolDispatcher::allow_all([shell]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            "Check the workspace",
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        let requests = captured.lock().unwrap();
+        let request = requests.last().unwrap();
+        assert!(
+            request
+                .tool_definitions
+                .iter()
+                .any(|tool| tool["name"] == "shell")
+        );
+        let guidance = request.messages.iter().any(|message| {
+            message.role() == Role::System
+                && message.text_content().contains("## SSH from your commands")
+        });
+        assert_eq!(guidance, isolated);
+    }
+}

@@ -97,15 +97,33 @@ pub fn until_then(allow_degraded_execution: bool) -> &'static str {
     }
 }
 
-/// What a person starting or checking the gateway is told about the
-/// sandbox: nothing where it runs or the install has turned it off;
-/// otherwise what stops it, the ways out, and what happens until one is
-/// taken.
+pub(crate) const EMPTY_AGENT_NOTICE: &str = "\
+Sandboxed SSH and Git over SSH use your SSH agent because the sandbox hides private keys in ~/.ssh. \
+Your agent has no identities. Load a key with ssh-add in your own shell. \
+The sandbox cannot write ~/.ssh/known_hosts. To trust a new host, connect from your own shell and verify its key.";
+
+/// Check from the gateway, which may have a different agent from the
+/// terminal running the status command.
+pub(crate) async fn ssh_agent_empty(host: &HostSandbox, enabled: bool) -> Option<bool> {
+    use swage_context::orientation::SshAgentStatus;
+    if !enabled || !matches!(host, HostSandbox::Available) {
+        return None;
+    }
+    match crate::ssh_agent::status(crate::ssh_agent::operator_socket().as_deref()).await {
+        SshAgentStatus::Empty => Some(true),
+        SshAgentStatus::HoldsIdentities => Some(false),
+        SshAgentStatus::Unavailable | SshAgentStatus::Inconclusive => None,
+    }
+}
+
+/// What a person starting or checking the gateway needs to act on.
 pub fn notice(response: &HostSandboxResponse) -> Option<String> {
-    let problem = response.problem?;
     if !response.sandbox_enabled {
         return None;
     }
+    let Some(problem) = response.problem else {
+        return (response.ssh_agent_empty == Some(true)).then(|| EMPTY_AGENT_NOTICE.to_owned());
+    };
     let detail = response.detail.clone().unwrap_or_default();
     let ways_out = HostSandbox::Unavailable {
         problem,
@@ -183,6 +201,7 @@ pub async fn host_sandbox(State(state): State<AppState>) -> Json<HostSandboxResp
         detail,
         sandbox_enabled: config.sandbox.enabled,
         allow_degraded_execution: config.sandbox.allow_degraded_execution,
+        ssh_agent_empty: ssh_agent_empty(found, config.sandbox.enabled).await,
     })
 }
 
@@ -224,12 +243,13 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_speaks_only_while_the_install_asks_for_a_sandbox_it_cannot_have() {
+    fn the_notice_names_a_sandbox_problem_or_a_confirmed_empty_agent() {
         let response = |problem, sandbox_enabled, allow_degraded_execution| HostSandboxResponse {
             problem,
             detail: problem.map(|_| "bwrap not found on PATH".to_owned()),
             sandbox_enabled,
             allow_degraded_execution,
+            ssh_agent_empty: None,
         };
         let told = notice(&response(Some(HostSandboxProblem::Missing), true, false)).unwrap();
         assert!(told.contains("bwrap not found on PATH"), "{told}");
@@ -248,7 +268,17 @@ mod tests {
         assert!(permitted.contains("without asking"), "{permitted}");
         assert!(!permitted.contains("asks before"), "{permitted}");
         assert!(notice(&response(Some(HostSandboxProblem::Missing), false, false)).is_none());
-        assert!(notice(&response(None, true, false)).is_none());
+        let mut running = response(None, true, false);
+        assert!(notice(&running).is_none());
+        running.ssh_agent_empty = Some(false);
+        assert!(notice(&running).is_none());
+        running.ssh_agent_empty = Some(true);
+        let warning = notice(&running).unwrap();
+        for detail in ["private keys", "no identities", "ssh-add", "known_hosts"] {
+            assert!(warning.contains(detail), "{warning}");
+        }
+        running.sandbox_enabled = false;
+        assert!(notice(&running).is_none());
     }
 
     #[test]

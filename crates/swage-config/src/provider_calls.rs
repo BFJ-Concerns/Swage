@@ -141,7 +141,20 @@ impl ProviderCallPlacement {
     /// the reason, in words for the person at the machine.
     pub fn holdable(root: &Path) -> Result<(), String> {
         let path = Self::path(root);
-        let kind = match std::fs::symlink_metadata(&path) {
+        Self::check_holdable(&path, std::fs::symlink_metadata(&path))
+    }
+
+    /// Recheck the open placement before granting write access. A second
+    /// name can appear after startup even if the path now names another file.
+    pub fn check_held_file(path: &Path, file: &std::fs::File) -> Result<(), String> {
+        Self::check_holdable(path, file.metadata())
+    }
+
+    fn check_holdable(
+        path: &Path,
+        metadata: std::io::Result<std::fs::Metadata>,
+    ) -> Result<(), String> {
+        let kind = match metadata {
             Ok(metadata) => match unholdable(&metadata) {
                 None => return Ok(()),
                 Some(kind) => kind,

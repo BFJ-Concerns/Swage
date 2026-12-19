@@ -579,8 +579,15 @@ impl GatewayDelegatedContextAssembler {
             session.active_workspace_attachment_id,
         )
         .await;
-        let environment =
+        let mut environment =
             build_session_environment(&self.topic, &self.tool_root, session, &workspace_policy);
+        environment.sandboxed_ssh = super::SandboxedSsh::status_for(
+            self.delegated_tools
+                .as_ref()
+                .and_then(|tools| tools.ssh.as_ref()),
+            &offered_tools,
+        )
+        .await;
         let available_skills = available_skills_for_agent(
             &self.topic.location(),
             &self.agent_id,
