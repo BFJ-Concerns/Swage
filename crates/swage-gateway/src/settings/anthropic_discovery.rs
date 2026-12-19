@@ -28,11 +28,7 @@ pub(super) async fn discover_models(
     let url = super::listing_url(provider)?;
 
     // A redirect can carry the custom credential header to another origin.
-    let client = call.client(
-        &url,
-        reqwest::Client::builder,
-        reqwest::redirect::Policy::none,
-    )?;
+    let client = call.client(&url, reqwest::redirect::Policy::none)?;
     let mut models = Vec::new();
     let mut cursor = None;
     let mut visited = HashSet::new();

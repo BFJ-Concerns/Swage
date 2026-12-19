@@ -20,7 +20,7 @@ use swage_core::{
 };
 
 use crate::http::{
-    build_provider_client, provider_client_builder, request_destination, sse_stream_from_bytes,
+    build_provider_client, provider_read_bound, request_destination, sse_stream_from_bytes,
 };
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
@@ -559,7 +559,7 @@ impl GoogleProvider {
             self.config.provider_id_or(ADAPTER),
             &url,
             self.config.call_wrapper(),
-            || provider_client_builder(stream),
+            |builder| provider_read_bound(builder, stream),
             follows,
         )?;
         let mut request = client.post(url).json(body);

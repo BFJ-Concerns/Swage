@@ -38,8 +38,14 @@ static WEBHOOK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     webhook_client(WEBHOOK_REQUEST_TIMEOUT).expect("webhook HTTP client should build")
 });
 
-fn webhook_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder().timeout(timeout).build()
+/// A client for webhooks at any address, so it verifies a peer against the
+/// machine's certificate store whichever scheme the address names.
+fn webhook_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    swage_outbound_tls::http_client_builder(&swage_outbound_tls::PeerTrust::machine_store())
+        .map_err(|error| error.to_string())?
+        .timeout(timeout)
+        .build()
+        .map_err(|error| error.to_string())
 }
 
 // The delivery wire types live in the protocol crate (the schedule contract
