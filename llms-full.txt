@@ -1006,7 +1006,7 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 |---|---|---|
 | `tool_call { tool, action }` | A call of a granted tool that needs review (`require_approval`, or a hook's request). `tool` is the registered name; `action` is present only for a tool asked about one action at a time | `once`, `session`, `topic`, `everywhere` |
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | `once`, `session`, `topic`, `everywhere` |
-| `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-256 of the whole bundle, so a changed file asks again. Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
+| `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-384 of the whole bundle, so a changed file asks again. Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |

@@ -1,0 +1,401 @@
+"""Name the algorithm of everything Swage protects with a hash or a key in a
+data root, and fail on one Swage's lines on cryptography do not allow.
+
+    python3 scripts/data-root-algorithms.py <data root>
+
+The data root is one a gateway has used, running or stopped; nothing in it is
+written. Each digest's algorithm is read by taking the digest again from what
+it protects, under each algorithm it could be, wherever the protected bytes
+are still in the data root. Where they are not, the digest's own form names
+it: the field it is kept in, or its length. Each line says which.
+
+A hash that protects something must be SHA-384 or SHA-512. A public-key
+algorithm Swage chooses for a key, certificate or signature it makes for
+itself must be post-quantum, or else P-384 or P-521. Swage makes one key for
+itself, the symmetric key its managed secrets are encrypted with, and no
+public key, certificate or signature; key or certificate material found in
+its own `secrets` directory beside that key is read with `openssl` and held to
+the same lines.
+
+Exit status: 0 when every algorithm read is allowed, 1 when one is not, 2
+when the data root cannot be read. A digest that cannot be read either way is
+reported and does not fail the check.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+STORE_FILE = "swage.db"
+MANAGED_KEY_ENV = "SWAGE_MANAGED_SECRET_KEY"
+MANAGED_KEY_FILE = Path("secrets") / "managed-secret.key"
+UNCONFIRMED_PREFIX = "unconfirmed:"
+
+# Candidate algorithms, strongest first, so a digest's algorithm is the first
+# under which it is taken again.
+CANDIDATES = ("sha512", "sha384", "sha256", "sha1", "md5")
+ALLOWED_HASHES = {"sha384", "sha512"}
+BY_LENGTH = {128: "sha512", 96: "sha384", 64: "sha256", 40: "sha1", 32: "md5"}
+HASH_NAMES = {
+    "sha512": "SHA-512",
+    "sha384": "SHA-384",
+    "sha256": "SHA-256",
+    "sha1": "SHA-1",
+    "md5": "MD5",
+}
+
+# The bounds Swage's skill bundle digest takes a bundle within.
+BUNDLE_BYTES = 64 * 1024 * 1024
+BUNDLE_ENTRIES = 4096
+BUNDLE_DEPTH = 32
+
+
+class Report:
+    def __init__(self):
+        self.allowed = 0
+        self.refused = 0
+        self.unread = 0
+
+    def line(self, verdict, what, algorithm, how):
+        if verdict == "allowed":
+            self.allowed += 1
+        elif verdict == "refused":
+            self.refused += 1
+        else:
+            self.unread += 1
+        print(f"{verdict:8} {what}: {algorithm} ({how})")
+
+    def digest(self, what, algorithm, how):
+        if algorithm is None:
+            self.line("unread", what, "unknown", how)
+        else:
+            verdict = "allowed" if algorithm in ALLOWED_HASHES else "refused"
+            self.line(verdict, what, HASH_NAMES[algorithm], how)
+
+
+def taken_again(digest, candidates, truncate=None):
+    """The algorithm under which one of `candidates` (bytes) has `digest`."""
+    digest = digest.lower()
+    for algorithm in CANDIDATES:
+        for data in candidates:
+            taken = hashlib.new(algorithm, data).hexdigest()
+            if truncate is not None:
+                taken = taken[:truncate]
+            if taken == digest:
+                return algorithm
+    return None
+
+
+def by_form(digest):
+    if re.fullmatch(r"[0-9a-fA-F]+", digest or ""):
+        return BY_LENGTH.get(len(digest))
+    return None
+
+
+def open_store(root):
+    path = root / STORE_FILE
+    if not path.is_file():
+        raise SystemExit(f"{path}: no store; is {root} a Swage data root?")
+    uri = f"file:{path}?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
+def table_exists(conn, name):
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def managed_key(root):
+    """The managed secret key's bytes and where they were read, or None."""
+    encoded = os.environ.get(MANAGED_KEY_ENV)
+    where = f"${MANAGED_KEY_ENV}"
+    if encoded is None:
+        path = root / MANAGED_KEY_FILE
+        if not path.is_file():
+            return None, None
+        encoded = path.read_text()
+        where = str(path)
+    try:
+        return base64.b64decode(encoded.strip(), validate=True), where
+    except ValueError:
+        return None, where
+
+
+def check_managed_secrets(conn, root, report):
+    key, where = managed_key(root)
+    if key is not None:
+        # The key is symmetric; the lines on public-key algorithms do not
+        # reach it, and it is named so that a reader sees what it is.
+        report.line(
+            "allowed",
+            f"managed secret key at {where}",
+            f"symmetric, {len(key) * 8} bits",
+            "read from the key",
+        )
+    if not table_exists(conn, "managed_secret_values"):
+        return
+    rows = conn.execute(
+        "SELECT secret_id, algorithm, key_source FROM managed_secret_values ORDER BY secret_id"
+    ).fetchall()
+    for secret, cipher, key_source in rows:
+        report.line(
+            "allowed",
+            f"managed secret {secret} encryption",
+            cipher,
+            "named by the stored row",
+        )
+        fingerprint = key_source.removeprefix(UNCONFIRMED_PREFIX).rsplit(":", 1)[-1]
+        what = f"managed secret {secret} key fingerprint"
+        if key is None:
+            report.digest(what, None, "no managed secret key in the data root to take it from")
+            continue
+        algorithm = taken_again(fingerprint, [key], truncate=len(fingerprint))
+        if algorithm is None:
+            report.digest(what, None, "taken under another key than the data root's")
+        else:
+            report.digest(what, algorithm, "taken again from the managed secret key")
+
+
+def replay_envelope(model_result):
+    """The compact replay envelope a tool call's model replay ends with."""
+    last = model_result.rsplit("\n", 1)[-1]
+    try:
+        envelope = json.loads(last)
+    except ValueError:
+        return None
+    if isinstance(envelope, dict) and envelope.get("kind") == "tool_result":
+        return envelope
+    return None
+
+
+def check_replay_digests(conn, report):
+    if not table_exists(conn, "tool_calls"):
+        return
+    rows = conn.execute(
+        "SELECT id, result, model_result FROM tool_calls "
+        "WHERE model_result LIKE '%\"tool_result\"%' ORDER BY id"
+    ).fetchall()
+    for call, result, model_result in rows:
+        envelope = replay_envelope(model_result or "")
+        if envelope is None:
+            continue
+        fields = [name for name in HASH_NAMES if name in envelope]
+        what = f"tool call {call} replay digest"
+        if not fields:
+            continue
+        field = fields[0]
+        digest = str(envelope[field])
+        candidates = [text.encode() for text in (result, envelope.get("preview")) if text]
+        algorithm = taken_again(digest, candidates)
+        if algorithm is not None:
+            report.digest(what, algorithm, "taken again from the stored result")
+        else:
+            # The digest is of the result as the model was given it, which
+            # may differ from the stored one by masked credentials.
+            named = field if by_form(digest) == field else None
+            report.digest(
+                what,
+                named,
+                f"named by its field `{field}` and its length; the stored result is not the text it was taken of",
+            )
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def check_journal_hashes(conn, report):
+    if not table_exists(conn, "workflow_journal"):
+        return
+    rows = conn.execute(
+        "SELECT id, args_hash, request_json FROM workflow_journal ORDER BY run_id, seq"
+    ).fetchall()
+    for entry, digest, request in rows:
+        what = f"workflow journal entry {entry} request hash"
+        if not digest:
+            continue
+        candidates = []
+        try:
+            value = json.loads(request) if request else None
+        except ValueError:
+            value = None
+        if value is not None:
+            candidates.append(canonical_json(value))
+            if isinstance(value, dict):
+                # The gateway records an agent call with fields it adds after
+                # hashing the request.
+                made = {
+                    key: field
+                    for key, field in value.items()
+                    if key not in ("provider_route", "catalogue_model", "admission_refused")
+                }
+                candidates.append(canonical_json(made))
+        algorithm = taken_again(digest, candidates)
+        if algorithm is not None:
+            report.digest(what, algorithm, "taken again from the stored request")
+        else:
+            report.digest(
+                what,
+                by_form(digest),
+                "named by its length; the stored request does not give the bytes it was taken of",
+            )
+
+
+def bundle_digest(directory, algorithm):
+    """A skill bundle's digest as Swage takes it, or None outside its bounds."""
+    hasher = hashlib.new(algorithm)
+    budget = {"bytes": BUNDLE_BYTES, "entries": BUNDLE_ENTRIES}
+
+    def visit(path, relative, depth):
+        if depth > BUNDLE_DEPTH:
+            return False
+        names = []
+        for name in os.listdir(path if isinstance(path, bytes) else os.fsencode(path)):
+            budget["entries"] -= 1
+            if budget["entries"] < 0:
+                return False
+            names.append(name)
+        for name in sorted(names):
+            full = os.path.join(os.fsencode(path), name)
+            entry = os.lstat(full)
+            if not (stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)):
+                return False
+            inner = os.path.join(relative, name) if relative else name
+            hasher.update(struct.pack("<Q", len(inner)))
+            hasher.update(inner)
+            hasher.update(struct.pack("<I", entry.st_mode))
+            if stat.S_ISDIR(entry.st_mode):
+                if not visit(full, inner, depth + 1):
+                    return False
+            elif entry.st_nlink == 1:
+                budget["bytes"] -= entry.st_size
+                if budget["bytes"] < 0:
+                    return False
+                with open(full, "rb") as handle:
+                    contents = handle.read()
+                hasher.update(struct.pack("<Q", len(contents)))
+                hasher.update(contents)
+            else:
+                return False
+        return True
+
+    try:
+        return hasher.hexdigest() if visit(os.fsencode(directory), b"", 0) else None
+    except OSError:
+        return None
+
+
+def check_skill_answers(conn, report):
+    if not table_exists(conn, "remembered_answers"):
+        return
+    rows = conn.execute(
+        "SELECT id, subject FROM remembered_answers "
+        "WHERE json_extract(subject, '$.kind') = 'skill' ORDER BY id"
+    ).fetchall()
+    for answer, subject in rows:
+        subject = json.loads(subject)
+        digest = subject.get("digest", "")
+        what = f"remembered answer {answer} for skill {subject.get('name')} bundle digest"
+        directory = Path(subject.get("directory", ""))
+        algorithm = None
+        if (directory / "SKILL.md").is_file():
+            for candidate in CANDIDATES:
+                if bundle_digest(directory, candidate) == digest:
+                    algorithm = candidate
+                    break
+        if algorithm is not None:
+            report.digest(what, algorithm, "taken again from the skill's files")
+        else:
+            report.digest(
+                what,
+                by_form(digest),
+                "named by its length; the skill's files are no longer the ones answered for",
+            )
+
+
+PEM_BLOCK = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
+ALLOWED_PUBLIC_KEYS = re.compile(r"ML-DSA|SLH-DSA|ML-KEM|MLDSA|SLHDSA|MLKEM|P-384|P-521|secp384r1|secp521r1")
+
+
+def key_algorithm(path, label):
+    """What `openssl` names the public-key algorithm of a PEM file."""
+    command = (
+        ["openssl", "x509", "-noout", "-text", "-in", str(path)]
+        if "CERTIFICATE" in label
+        else ["openssl", "pkey", "-noout", "-text", "-in", str(path)]
+    )
+    try:
+        shown = subprocess.run(command, capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        return None
+    if shown.returncode != 0:
+        return None
+    lines = shown.stdout.splitlines()
+    named = [line.strip() for line in lines if re.search(r"Public Key Algorithm|NIST CURVE|ASN1 OID|^[A-Z-]+ (Private|Public)-Key", line.strip())]
+    return "; ".join(named) or lines[0].strip()
+
+
+def check_own_key_material(root, report):
+    secrets = root / "secrets"
+    if not secrets.is_dir():
+        return
+    for path in sorted(secrets.rglob("*")):
+        if not path.is_file() or path == root / MANAGED_KEY_FILE:
+            continue
+        try:
+            head = path.read_bytes()[:65536]
+        except OSError:
+            continue
+        for label in {match.group(1).decode() for match in PEM_BLOCK.finditer(head)}:
+            what = f"{label.lower()} in {path}"
+            algorithm = key_algorithm(path, label)
+            if algorithm is None:
+                report.line("unread", what, "unknown", "openssl could not read it")
+            elif ALLOWED_PUBLIC_KEYS.search(algorithm):
+                report.line("allowed", what, algorithm, "read with openssl")
+            else:
+                report.line("refused", what, algorithm, "read with openssl")
+
+
+def main(argv):
+    if len(argv) != 2:
+        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+        return 2
+    root = Path(argv[1]).expanduser().resolve()
+    report = Report()
+    try:
+        conn = open_store(root)
+        with conn:
+            check_managed_secrets(conn, root, report)
+            check_replay_digests(conn, report)
+            check_journal_hashes(conn, report)
+            check_skill_answers(conn, report)
+        conn.close()
+        check_own_key_material(root, report)
+    except (sqlite3.Error, OSError) as error:
+        print(f"{root}: {error}", file=sys.stderr)
+        return 2
+    except SystemExit as stop:
+        print(stop, file=sys.stderr)
+        return 2
+    print(
+        f"\n{report.allowed} allowed, {report.refused} not allowed, "
+        f"{report.unread} not read either way."
+    )
+    return 1 if report.refused else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

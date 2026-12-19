@@ -188,6 +188,17 @@ Two kinds of connection keep their own TLS and are not covered:
   browser tools drive, and any other command an agent runs or plugin
   process Swage starts. Each uses the TLS it was built with.
 
+To see which key exchange and certificate these connections use against
+servers of each kind, `just secured-connection-peers` starts four local
+servers with OpenSSL — one offering only post-quantum cryptography, one
+offering post-quantum and classical together, one offering classical with
+P-384, one classical with neither P-384 nor P-521 — points a gateway on a
+fresh data root at each, and prints what each server recorded.
+
+`just data-root-algorithms <data root>` names the algorithm of each hash
+and key Swage keeps in a data root that protects something, and fails on
+one other than SHA-384 or SHA-512 for a hash.
+
 ## Settings memory view
 
 The **Memory** tab in Settings lists every memory page — general and
