@@ -1687,15 +1687,14 @@ smoke checks need Electron's Linux libraries and a graphical session.
 They can skip without a display server. Set `SWAGE_BROWSER_TESTS=required`
 to require Chromium for the Rust browser tool tests, as CI does.
 
-`just test` and `just verify` run the browser journeys against a local
-gateway with disposable data. Run `just test-e2e` for those journeys alone.
-They require the Chromium headless shell matching the frontend’s Playwright
-version. To install it after checkout or a Playwright upgrade, run
-
-```sh
-just setup
-frontend/node_modules/.bin/playwright install --only-shell chromium
-```
+`just test-e2e` runs the browser journeys: it builds the gateway with the
+current frontend embedded, starts it with disposable data and drives the web
+UI in the headless Chromium the frontend's Playwright version pins, which it
+installs when the machine lacks it. Neither `just test` nor `just verify`
+runs them. Arguments go to Playwright, so
+`just test-e2e -g "<journey title>"` runs one journey. Run a journey this
+way rather than through Playwright directly: the recipe's launcher gives each
+run the gateway it built and the directories some journeys read.
 
 `SWAGE_TEST_SCRATCH_DIR` selects the parent directory for browser and
 desktop test state and for gateway integration tests using the shared

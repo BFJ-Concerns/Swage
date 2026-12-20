@@ -49,9 +49,14 @@ clippy: fetch-v8
 test: fetch-v8
     cargo run -p xtask -- test
 
-test-e2e: fetch-v8
-    cargo run -p xtask -- build-dev --embed-frontend
-    cd frontend && PLAYWRIGHT_HTML_OPEN=never npm run test:e2e
+# The browser journeys, against a gateway built from this tree. Neither
+# `test` nor `verify` runs them: a build run's shakedown runs them once over
+# everything it landed. Arguments go to Playwright, so
+# `just test-e2e -g "<journey title>"` or `just test-e2e <file>:<line>` runs
+# one journey.
+[positional-arguments]
+test-e2e *args: fetch-v8
+    cargo run -p xtask -- test-e2e "$@"
 
 # Rust test name regex, e.g. just test-repeat "data_root_hold|probe_accepts" 20
 test-repeat filter count: fetch-v8
@@ -64,7 +69,8 @@ test-integration package target *filter: fetch-v8
     cargo run -p xtask -- test-integration {{ package }} {{ target }} {{ filter }}
 
 # CI runs this same recipe, so the local gate and CI cannot drift apart.
-# The full gate: check-gate, tests, projection freshness, and desktop smoke.
+# The full gate: check-gate, the Rust and frontend tests, desktop smoke and
+# projection freshness. The browser journeys are `test-e2e`'s.
 verify: fetch-v8
     env -u SWAGE_HOME cargo run -p xtask -- verify
 

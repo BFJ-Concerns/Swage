@@ -103,6 +103,7 @@ fn run() -> Result<()> {
         Some("check-design-tokens") => check_frontend_design_tokens(),
         Some("clippy") => clippy(),
         Some("test") => test(),
+        Some("test-e2e") => browser_journeys(args),
         Some("test-repeat") => test_repeat::run(args),
         Some("test-lib") => test_lib(args),
         Some("test-integration") => test_integration(args),
@@ -471,6 +472,43 @@ fn test() -> Result<()> {
     run_with_final_sweep("test", run_test_suite)
 }
 
+/// Run the browser journeys against a gateway built from this tree, with the
+/// current frontend embedded. Arguments go to Playwright, so one journey runs
+/// alone as `just test-e2e -g "<journey title>"`.
+///
+/// The journeys are not part of `test` or `verify`: they take about as long
+/// as the rest of the gate together, so a build run's shakedown runs them once
+/// over everything it landed.
+fn browser_journeys(args: impl Iterator<Item = String>) -> Result<()> {
+    build_dev(&BuildDevOptions {
+        embed_frontend: true,
+    })?;
+    // The frontend pins its Playwright version, and with it the Chromium
+    // build the journeys drive. Installing it through that pin registers the
+    // browser to this checkout, so Playwright keeps it while the pin stands;
+    // where it is already present this only checks it.
+    run_command(
+        "Installing the journeys' Chromium",
+        npm_command(
+            FRONTEND_DIR,
+            ["exec", "--", "playwright", "install", "--only-shell", "chromium"],
+        ),
+    )
+    .map_err(|error| {
+        format!(
+            "{error}; the browser journeys need the headless Chromium the frontend's Playwright pins, which `npm --prefix frontend exec -- playwright install --with-deps --only-shell chromium` installs"
+        )
+    })?;
+    // The launcher starts the gateway from `$CARGO_TARGET_DIR/debug`, and
+    // only Cargo knows where its configuration puts the target directory.
+    let mut journeys = npm_command(FRONTEND_DIR, ["run", "test:e2e", "--"]);
+    journeys
+        .args(args)
+        .env("CARGO_TARGET_DIR", cargo_target_directory()?)
+        .env("PLAYWRIGHT_HTML_OPEN", "never");
+    run_command("Running browser journeys", journeys)
+}
+
 /// The gate and repeated measurements must schedule the same workspace.
 fn workspace_tests() -> Command {
     command(
@@ -530,17 +568,6 @@ fn run_test_suite() -> Result<()> {
         "Running frontend tests",
         npm_command(FRONTEND_DIR, ["test"]),
     );
-
-    // The recipe builds the gateway and frontend together. Pass Cargo's
-    // resolved target directory to the Node launcher even for config overrides.
-    match cargo_target_directory() {
-        Ok(target) => {
-            let mut journeys = command("just", ["test-e2e"]);
-            journeys.env("CARGO_TARGET_DIR", target);
-            record_stage_result(&mut failures, "Running browser journeys", journeys);
-        }
-        Err(error) => failures.push(format!("Preparing browser journeys failed: {error}")),
-    }
 
     // Desktop smoke runs last, but must still run if earlier test stages fail:
     // otherwise a broken desktop shell can hide behind unrelated failures.
@@ -1635,7 +1662,7 @@ fn option_value(arg: &str) -> &str {
 
 fn print_help() {
     println!(
-        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-changelog-entries\n  gather-changelog (moves changelog.d/ entries into CHANGELOG.md)\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-repeat <filter> <count>\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
+        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-changelog-entries\n  gather-changelog (moves changelog.d/ entries into CHANGELOG.md)\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-e2e [playwright arguments...] (browser journeys)\n  test-repeat <filter> <count>\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
     );
 }
 

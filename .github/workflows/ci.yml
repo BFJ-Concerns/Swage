@@ -83,13 +83,6 @@ jobs:
           echo "SWAGE_BROWSER_BIN=$browser" >> "$GITHUB_ENV"
           echo "SWAGE_BROWSER_TESTS=required" >> "$GITHUB_ENV"
 
-      # The web frontend pins its own Playwright version. Its journeys
-      # launch the matching headless shell independently of SWAGE_BROWSER_BIN.
-      - name: Install Chromium for browser journeys
-        run: |
-          just setup
-          frontend/node_modules/.bin/playwright install --with-deps --only-shell chromium
-
       # Under xvfb-run so the desktop smoke has a display.
       - name: Verify
         run: xvfb-run -a just verify
