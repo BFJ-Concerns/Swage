@@ -2375,6 +2375,7 @@ mod tests {
             root: &io_root,
             named_root: hold.path(),
             config: &config,
+            listing_problem: None,
             managed_secret_key: &super::ManagedSecretKey::Missing,
         };
 
