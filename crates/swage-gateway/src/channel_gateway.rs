@@ -36,13 +36,21 @@ const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// of constructing a fresh client for every POST. A machine whose certificate
 /// store cannot be read, as in a slim container, has no client, and each
 /// delivery fails saying why.
-static WEBHOOK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
-    LazyLock::new(|| webhook_client(WEBHOOK_REQUEST_TIMEOUT));
+static WEBHOOK_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    webhook_client(
+        &swage_outbound_tls::PeerTrust::machine_store(),
+        WEBHOOK_REQUEST_TIMEOUT,
+    )
+});
 
-/// A client for webhooks at any address, so it verifies a peer against the
-/// machine's certificate store whichever scheme the address names.
-fn webhook_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    swage_outbound_tls::http_client_builder(&swage_outbound_tls::PeerTrust::machine_store())
+/// A client for webhooks at any address, verifying a peer as `trust` says
+/// whichever scheme the address names: against the machine's certificate
+/// store for the deliveries made.
+fn webhook_client(
+    trust: &swage_outbound_tls::PeerTrust,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    swage_outbound_tls::http_client_builder(trust)
         .map_err(|error| error.to_string())?
         .timeout(timeout)
         .build()
@@ -2027,6 +2035,42 @@ mod tests {
         );
     }
 
+    /// Webhooks go out on Swage's outbound TLS: a peer offering only
+    /// ML-KEM-1024 and serving only an ML-DSA-87 certificate, which a client
+    /// on rustls's defaults cannot meet, is reached.
+    #[tokio::test]
+    async fn webhook_client_reaches_a_peer_only_swages_tls_meets() {
+        use swage_outbound_tls::test_peer::rustls::NamedGroup;
+        use swage_outbound_tls::test_peer::rustls::crypto::aws_lc_rs::{
+            DEFAULT_CIPHER_SUITES, kx_group,
+        };
+        use swage_outbound_tls::test_peer::{self, Certificates};
+        let (port, peer) = test_peer::serve_once(
+            vec![kx_group::MLKEM1024],
+            DEFAULT_CIPHER_SUITES.to_vec(),
+            Certificates::ml_dsa_only(),
+        )
+        .await;
+        let client = webhook_client(
+            &test_peer::trusting(&[test_peer::ML_DSA_87_CA]),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let answer = client
+            .post(format!("https://localhost:{port}/"))
+            .body("payload")
+            .send()
+            .await
+            .expect("delivered")
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(answer, "ok");
+        let record = peer.await.unwrap();
+        assert_eq!(record.group, Some(NamedGroup::MLKEM1024));
+        assert_eq!(record.certificate, "ML-DSA-87");
+    }
+
     #[tokio::test]
     async fn webhook_client_enforces_its_request_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2037,7 +2081,11 @@ mod tests {
             let (_connection, _) = listener.accept().await.unwrap();
             tokio::time::sleep(Duration::from_secs(1)).await;
         });
-        let client = webhook_client(Duration::from_millis(25)).unwrap();
+        let client = webhook_client(
+            &swage_outbound_tls::PeerTrust::machine_store(),
+            Duration::from_millis(25),
+        )
+        .unwrap();
 
         let error = client
             .post(format!("http://{address}"))
