@@ -226,7 +226,7 @@ fn held_worker_replay_accepts_the_same_model_aliases_as_opening() {
 
     let catalogues = super::HeldWorkerCatalogues {
         model: config.clone(),
-        fallback: config,
+        fallback: Some(config),
     };
     assert!(held_worker_replay_matches(
         &catalogues,

@@ -416,6 +416,44 @@ impl LlmProvider for CapturingProvider {
     }
 }
 
+/// An OpenAI-protocol endpoint at `route` that records each request body
+/// and answers every one with a short streamed reply.
+pub(crate) async fn spawn_answering_capture_endpoint(
+    route: &'static str,
+) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    use axum::{Json, Router, http::header, routing::post};
+
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&bodies);
+    let app = Router::new().route(
+        route,
+        post(move |Json(body): Json<serde_json::Value>| {
+            let captured = Arc::clone(&captured);
+            async move {
+                captured.lock().unwrap().push(body);
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    concat!(
+                        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind capture endpoint");
+    let addr = listener.local_addr().expect("capture endpoint address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve capture endpoint");
+    });
+    (format!("http://{addr}/v1"), bodies)
+}
+
 /// Serves `{route}` on a fresh local port, recording each request body and
 /// answering with a non-retriable rejection so the turn settles at once.
 pub(crate) async fn spawn_rejecting_capture_endpoint(

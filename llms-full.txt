@@ -5101,7 +5101,10 @@ conversation's turn take their models by two rules:
   A model a call names wins over the called agent's own model and its
   `light_work` mark, for a held worker as for `agent()`. A model an agent's
   definition, its agent configuration or a task names is read in that
-  agent's own catalogue.
+  agent's own catalogue. A task's model is the worker's only where nothing
+  else names one: where the call names a model, and for its fallback, the
+  task's other settings apply and its model is left unread, as it is on
+  every turn of a session that holds its own model.
 - **Work a conversation owns never falls to the Default.** Work that names
   no model runs on the conversation's model, recorded as `models.inherited`
   with the scope it came from as `models.inherited_scope` and the provider
@@ -5119,14 +5122,20 @@ A new call, or held worker opening, settles its model in
 `choose_worker_model` (`workflow/agent_call.rs`), which records who chose it
 (`WorkerModelChoice`) where the choice is made; the choice names the
 catalogue the model is read in and the source the worker's turn records
-(`request`, `light_work`, `conversation`, `configured_default`). A held
-worker keeps its opening's choice for every turn, and a replayed opening
-reads the script's names again in the catalogues the opening read them in
-(`held_worker_catalogues`). A worker on its fallback records the fallback's
-catalogue scope while that turn runs. A worker created on a
+(`request`, `light_work`, `conversation`, `configured_default`). The
+journal records the choice beside the request (`model_choice`, outside the
+request's hash), so a replayed call or held worker opening reads its names
+again in the catalogues it read them in (`held_worker_catalogues`) whatever
+its agent's settings say by then. A held worker keeps its opening's choice
+for every turn. A worker created on a
 catalogue other than its own records that scope in its session metadata
 (`model_catalogue_scope`), so its continued turns, delegations and
-workflows read its model, and that model's endpoint, from there.
+workflows read its model, and that model's endpoint, from there. A worker
+holding its own model also records the provider and model id its key named
+(`worker_model`); a continued turn is refused by the model's name, before
+any other refusal, once that key is switched off, gone, or names another
+model. A worker on its fallback records the fallback's scope and model
+while that turn runs.
 
 `workerModel(role)` returns a captured key and is defined before the
 defaults header is evaluated, so the header may call it. A name that is not

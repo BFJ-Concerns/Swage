@@ -940,6 +940,205 @@ async fn a_model_withdrawn_while_a_run_waits_refuses_its_next_worker_by_name() {
     }
 }
 
+/// A worker continued after its model was withdrawn is refused by that
+/// model's name, as a new worker would be: a held worker's second send and
+/// a call continuing an `agentStart()` worker's session, for a model
+/// switched off, one whose key now names another model, and one left the
+/// last its catalogue offered and then switched off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_continued_after_its_model_is_withdrawn_is_refused_by_name() {
+    let hold = "await hold({content: 'Carry on?', verdicts: ['ship', 'stop']});\n";
+    let workers = [
+        (
+            "a held worker's second send",
+            "const w = await session({label: 'w'}); await send(w, 'a');\n",
+            "return await send(w, 'b');",
+        ),
+        (
+            "a call continuing an agentStart() worker",
+            "const w = agentStart('a'); await w.result;\n",
+            "return await agent('b', {session: w.session});",
+        ),
+    ];
+    for (conversation, handed) in [
+        ("a delegated child", true),
+        ("a conversation on its own model", false),
+    ] {
+        for withdrawal in [
+            Withdrawal::SwitchedOff,
+            Withdrawal::Reassigned,
+            Withdrawal::EverythingSwitchedOff,
+        ] {
+            for (worker, first, second) in workers {
+                let case = format!("{conversation}, {withdrawal:?}, {worker}");
+                let catalogues = SharedKeyCatalogues::answering().await;
+                let (session, key) = if handed {
+                    (catalogues.child.id, "handed")
+                } else {
+                    (
+                        catalogues.conversation_on_its_own_shared_model().await,
+                        "shared",
+                    )
+                };
+                GatewayWorkflowLauncher::new(catalogues.state.clone())
+                    .start_inline(
+                        session,
+                        &format!("{first}{hold}{second}"),
+                        Value::Null,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("start");
+                let run = catalogues.latest_run().await;
+                let hold_id = wait_for_open_hold(&catalogues.storage, run.id).await;
+                assert!(
+                    !served_models(if handed {
+                        &catalogues.root_endpoint
+                    } else {
+                        &catalogues.child_endpoint
+                    })
+                    .is_empty(),
+                    "{case}: the worker's first turn ran on the conversation's model"
+                );
+                catalogues.clear_endpoints();
+                if handed {
+                    catalogues.withdraw_handed_model(withdrawal);
+                } else {
+                    catalogues.withdraw_the_childs_shared_model(withdrawal);
+                }
+                answer_open_hold(&catalogues.state, hold_id).await;
+                wait_for_run_state(&catalogues.storage, run.id, "failed").await;
+
+                let run = catalogues
+                    .storage
+                    .get_workflow_run(run.id)
+                    .await
+                    .expect("run")
+                    .expect("present");
+                assert!(
+                    run.error_message.as_deref().is_some_and(|message| {
+                        message.contains(&format!("'{key}'"))
+                            && message.contains(withdrawal.reason())
+                    }),
+                    "{case}: the run says which model was withdrawn: {:?}",
+                    run.error_message
+                );
+                catalogues.assert_nothing_served(&case);
+            }
+        }
+    }
+}
+
+/// A task's own model is the worker's only where nothing else names one:
+/// a worker the script gives a model, directly or as its fallback, runs on
+/// that model under the task's other settings, even where the task names a
+/// model only the worker's agent offers, or one switched off. On `agent()`,
+/// `agentStart()` and a held worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_naming_a_model_yields_to_the_model_the_script_names() {
+    use swage_storage::store::{AgentDefinitionStore, TaskDefinitionStore};
+
+    let sources = [
+        (
+            "agent()",
+            "return await agent('x', {agent: 'reviewer', task: 'review', NAMES: 'shared'});",
+        ),
+        (
+            "agentStart()",
+            "const w = agentStart('x', {agent: 'reviewer', task: 'review', NAMES: 'shared'}); return await w.result;",
+        ),
+        (
+            "a held worker",
+            "const w = await session({agent: 'reviewer', task: 'review', NAMES: 'shared'}); return await send(w, 'x');",
+        ),
+    ];
+    for (names, served) in [("model", false), ("fallbackModel", true)] {
+        for (private, offered) in [("offered", ""), ("switched off", "offered = false\n")] {
+            for (call, source) in sources {
+                let case = format!("{call} naming {names}, task model {private}");
+                let catalogues = SharedKeyCatalogues::new().await;
+                catalogues
+                    .storage
+                    .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                        light_work: false,
+                        id: "reviewer".into(),
+                        topic_id: Some(catalogues.topic_id),
+                        display_name: "Reviewer".into(),
+                        description: String::new(),
+                        instructions: String::new(),
+                        model_id: None,
+                        tool_permissions: None,
+                        skills: Vec::new(),
+                        output_schema: None,
+                        output_max_retries: None,
+                    })
+                    .await
+                    .expect("reviewer definition");
+                catalogues
+                    .storage
+                    .upsert_task_definition(swage_storage::NewTaskDefinition {
+                        id: "review".into(),
+                        instructions: "Review it.".into(),
+                        model_id: Some("private".into()),
+                        tool_permissions: None,
+                        output_schema: None,
+                        output_max_retries: None,
+                    })
+                    .await
+                    .expect("review task");
+                let url = catalogues.root_url();
+                catalogues.agent_layer(
+                    "reviewer",
+                    &format!(
+                        "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+                         [models.entries.private]\nprovider_id = \"own\"\nmodel_id = \"private-wire\"\n{offered}\n\
+                         [models.entries.install-default]\nprovider_id = \"install\"\nmodel_id = \"default-wire\"\n"
+                    ),
+                );
+
+                let outcome = catalogues
+                    .run_for_child(&source.replace("NAMES", names))
+                    .await;
+
+                // Only a fallback that runs after its primary failed reaches
+                // the reviewer's own model; a named model never does.
+                let reviewer = served_models(&catalogues.root_endpoint);
+                let tried_as_primary = served && offered.is_empty();
+                assert!(
+                    reviewer.iter().all(|model| model == "private-wire")
+                        && reviewer.is_empty() != tried_as_primary,
+                    "{case}: the task's model is tried only as the worker's own: {reviewer:?} ({outcome:?})"
+                );
+                if served && !offered.is_empty() {
+                    // The task's own model is the primary, switched off:
+                    // the worker is refused by its name.
+                    let run = catalogues.latest_run().await;
+                    assert!(
+                        run.error_message
+                            .as_deref()
+                            .is_some_and(|error| error.contains("'private'")
+                                && error.contains("switched off")),
+                        "{case}: {:?}",
+                        run.error_message
+                    );
+                    catalogues.assert_nothing_served(&case);
+                    continue;
+                }
+                assert_eq!(
+                    served_models(&catalogues.child_endpoint),
+                    vec!["child-shared-wire".to_owned()],
+                    "{case}: the named model is read in the conversation's own catalogue ({outcome:?})"
+                );
+                assert!(
+                    served_models(&catalogues.default_endpoint).is_empty(),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
 /// A conversation whose model is no longer offered as the model it is on
 /// starts no workflow: the start is refused by the model's name, for a
 /// delegated child whose handed model was switched off, pointed elsewhere
@@ -1058,6 +1257,83 @@ async fn a_declared_fallback_is_read_in_the_starting_conversations_catalogue() {
             );
         }
     }
+}
+
+/// A held worker's opening replayed after its run resumes keeps the choice
+/// of model it opened with, even where its agent's settings have changed
+/// meanwhile: a worker that opened on the conversation's handed model goes
+/// on running on it, read where it came from, after its agent is given a
+/// model of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_held_worker_keeps_the_choice_it_opened_with() {
+    use swage_storage::store::AgentDefinitionStore;
+
+    let catalogues = SharedKeyCatalogues::new().await;
+    let reviewer = |model_id: Option<&str>| swage_storage::NewAgentDefinition {
+        light_work: false,
+        id: "reviewer".into(),
+        topic_id: Some(catalogues.topic_id),
+        display_name: "Reviewer".into(),
+        description: String::new(),
+        instructions: String::new(),
+        model_id: model_id.map(str::to_owned),
+        tool_permissions: None,
+        skills: Vec::new(),
+        output_schema: None,
+        output_max_retries: None,
+    };
+    catalogues
+        .storage
+        .upsert_agent_definition(reviewer(None))
+        .await
+        .expect("reviewer definition");
+    let url = catalogues.root_url();
+    catalogues.agent_layer(
+        "reviewer",
+        &format!(
+            "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+             [models.entries.reviewer-own]\nprovider_id = \"own\"\nmodel_id = \"reviewer-own-wire\"\n\n\
+             [models.entries.install-default]\nprovider_id = \"install\"\nmodel_id = \"default-wire\"\n"
+        ),
+    );
+    let source = "const w = await session({agent: 'reviewer'});\n\
+                  await hold({content: 'Carry on?', verdicts: ['ship', 'stop']});\n\
+                  return await send(w, 'x');";
+    GatewayWorkflowLauncher::new(catalogues.state.clone())
+        .start_inline(catalogues.child.id, source, Value::Null, None, false)
+        .await
+        .expect("start");
+    let run = catalogues.latest_run().await;
+    let hold_id = wait_for_open_hold(&catalogues.storage, run.id).await;
+    catalogues
+        .storage
+        .upsert_agent_definition(reviewer(Some("reviewer-own")))
+        .await
+        .expect("the reviewer is given a model of its own");
+    answer_open_hold(&catalogues.state, hold_id).await;
+    wait_for_run_state(&catalogues.storage, run.id, "failed").await;
+
+    let run = catalogues
+        .storage
+        .get_workflow_run(run.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert!(
+        run.error_message
+            .as_deref()
+            .is_none_or(|message| !message.contains("Nondeterministic")),
+        "the opening replays: {:?}",
+        run.error_message
+    );
+    assert_eq!(
+        served_models(&catalogues.root_endpoint),
+        vec!["handed-wire".to_owned()],
+        "the worker runs on the handed model where it came from: {:?}",
+        run.error_message
+    );
+    assert!(served_models(&catalogues.child_endpoint).is_empty());
+    assert!(served_models(&catalogues.default_endpoint).is_empty());
 }
 
 /// A held worker's opening replayed after its run resumes reads the

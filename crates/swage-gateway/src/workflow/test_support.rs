@@ -1231,16 +1231,30 @@ pub(super) struct SharedKeyCatalogues {
 }
 
 impl SharedKeyCatalogues {
+    /// The catalogues, with every endpoint refusing what reaches it.
     pub(super) async fn new() -> Self {
+        Self::with_endpoints(false).await
+    }
+
+    /// The catalogues, with every endpoint answering what reaches it.
+    pub(super) async fn answering() -> Self {
+        Self::with_endpoints(true).await
+    }
+
+    async fn with_endpoints(answering: bool) -> Self {
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
         let topic = storage.general_scope().await.expect("topic");
         let route = "/v1/chat/completions";
-        let (root_url, root_endpoint) =
-            crate::test_support::spawn_rejecting_capture_endpoint(route).await;
-        let (child_url, child_endpoint) =
-            crate::test_support::spawn_rejecting_capture_endpoint(route).await;
-        let (default_url, default_endpoint) =
-            crate::test_support::spawn_rejecting_capture_endpoint(route).await;
+        let endpoint = async || {
+            if answering {
+                crate::test_support::spawn_answering_capture_endpoint(route).await
+            } else {
+                crate::test_support::spawn_rejecting_capture_endpoint(route).await
+            }
+        };
+        let (root_url, root_endpoint) = endpoint().await;
+        let (child_url, child_endpoint) = endpoint().await;
+        let (default_url, default_endpoint) = endpoint().await;
         let mut config = workflow_test_config();
         config.providers.entries.insert(
             "install".into(),

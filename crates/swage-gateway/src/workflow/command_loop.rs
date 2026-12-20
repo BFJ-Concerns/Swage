@@ -604,6 +604,10 @@ async fn run_host_commands_inner(
                     .and_then(|entry| entry.request.get("catalogue_model"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let recorded_choice = existing_call
+                    .and_then(|entry| entry.request.get("model_choice"))
+                    .cloned()
+                    .and_then(|choice| serde_json::from_value(choice).ok());
                 let settled_call = existing_call.is_some_and(|entry| {
                     entry.kind == "agent_call"
                         && matches!(entry.status.as_str(), "completed" | "failed")
@@ -646,8 +650,13 @@ async fn run_host_commands_inner(
                     ),
                 }
                 .map(|mut chosen| {
+                    // A recorded call keeps the catalogue it was admitted
+                    // in, whatever its agent's settings say now.
                     if let Some(recorded) = recorded_model.clone() {
                         chosen.key = Some(recorded);
+                    }
+                    if let Some(recorded) = recorded_choice {
+                        chosen.choice = recorded;
                     }
                     chosen
                 });
@@ -778,6 +787,9 @@ async fn run_host_commands_inner(
                 }
                 if let Some(model) = &captured_model {
                     journal_request["catalogue_model"] = Value::String(model.clone());
+                }
+                if let Some(chosen) = worker_model.as_ref() {
+                    journal_request["model_choice"] = serde_json::json!(chosen.choice);
                 }
                 if let Some(entry) = existing_call
                     && entry.kind == "wind_down"
@@ -2102,8 +2114,10 @@ async fn run_host_commands_inner(
                     }
                 };
                 // The worker's model is chosen from what the script asked
-                // for, on a replayed opening as on a new one.
-                let chosen = super::agent_call::choose_worker_model(
+                // for; a replayed opening keeps the choice it recorded, so
+                // its names are read in the catalogues they were read in
+                // even where its agent's settings have changed since.
+                let mut chosen = super::agent_call::choose_worker_model(
                     &state,
                     topic_id,
                     &run_models,
@@ -2139,6 +2153,14 @@ async fn run_host_commands_inner(
                                 continue;
                             }
                         };
+                        if let Some(choice) = entry
+                            .request
+                            .get("model_choice")
+                            .cloned()
+                            .and_then(|choice| serde_json::from_value(choice).ok())
+                        {
+                            chosen.choice = choice;
+                        }
                         // The script's names are read again in the
                         // catalogues the opening read them in.
                         let resolved_agent = entry.request["resolved_agent"]
@@ -2155,6 +2177,7 @@ async fn run_host_commands_inner(
                             &chosen,
                             &resolved_agent,
                             recorded.task.as_deref(),
+                            recorded.fallback_model.is_some(),
                         )
                         .await
                         {
@@ -2196,6 +2219,9 @@ async fn run_host_commands_inner(
                     request["resolved_agent"] = serde_json::json!(open.agent);
                 }
                 let hash = journal_args_hash(&request);
+                // Who chose the model is a record of the opening, not part
+                // of what the script asked for.
+                request["model_choice"] = serde_json::json!(chosen.choice);
                 seq.fetch_add(1, Ordering::SeqCst);
                 let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
