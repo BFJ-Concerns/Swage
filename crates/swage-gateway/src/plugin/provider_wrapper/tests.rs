@@ -1083,24 +1083,23 @@ async fn a_turn_a_shutdown_ends_while_a_wrapper_decides_is_recorded_interrupted(
     assert!(seen.lock().unwrap().requests.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_calls_records_are_written_in_the_order_they_were_made() {
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let invocations = crate::plugin::invocation::PluginInvocations::default();
-    let record = super::CallRecord {
+/// A call's record kept in `storage`, its request leaving on `connection`.
+fn call_record(
+    storage: &Arc<SqliteStorage>,
+    invocations: &crate::plugin::invocation::PluginInvocations,
+    connection: swage_protocol::plugin::provider_call::PeerConnection,
+) -> super::CallRecord {
+    super::CallRecord {
         scope: super::CallScope {
             call_id: uuid::Uuid::new_v4(),
             attempt_id: None,
             provider: "openai".to_owned(),
-            url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
+            url: format!("http://{}/v1/chat/completions", connection.address),
             session_id: None,
             turn_id: None,
-            connection: swage_protocol::plugin::provider_call::PeerConnection {
-                address: "127.0.0.1:1".to_owned(),
-                tls: None,
-            },
+            connection,
         },
-        storage: Arc::clone(&storage) as Arc<dyn Storage>,
+        storage: Arc::clone(storage) as Arc<dyn Storage>,
         invocations: invocations.clone(),
         _ticket: invocations.account_ticket(),
         admitted_secrets: Arc::default(),
@@ -1109,7 +1108,21 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
         evidence_origins: Mutex::new(Vec::new()),
         settled: std::sync::atomic::AtomicBool::new(false),
         last_write: Mutex::new(None),
-    };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calls_records_are_written_in_the_order_they_were_made() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let invocations = crate::plugin::invocation::PluginInvocations::default();
+    let record = call_record(
+        &storage,
+        &invocations,
+        swage_protocol::plugin::provider_call::PeerConnection {
+            address: "127.0.0.1:1".to_owned(),
+            tls: None,
+        },
+    );
     let placed = placed("attested-calls", "attested", 1);
     let decided: Vec<_> = (0..40).map(|_| record.of(&placed).admitted(&[])).collect();
     // The first batch's waiter goes away, as a dropped caller's does, and
@@ -1131,6 +1144,82 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
         last_admitted <= abandoned[0].created_at,
         "the abandonment was recorded before the call's admissions"
     );
+}
+
+/// A call to a TLS peer stores its session on every record made before
+/// the request leaves, and the peer's key digest on its evidence reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_calls_records_store_its_session() {
+    use swage_protocol::plugin::provider_call::{PeerConnection, TlsSession, TlsVersion};
+    let session = TlsSession {
+        version: TlsVersion::Tls13,
+        group: "X25519MLKEM768".to_owned(),
+        cipher_suite: "TLS_AES_256_GCM_SHA384".to_owned(),
+        certificates: vec!["bGVhZg==".to_owned(), "cm9vdA==".to_owned()],
+        public_key_sha384: "ab".repeat(48),
+        exporter: Some("cd".repeat(32)),
+    };
+    let connection = PeerConnection {
+        address: "203.0.113.7:443".to_owned(),
+        tls: Some(session.clone()),
+    };
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let invocations = crate::plugin::invocation::PluginInvocations::default();
+    let record = call_record(&storage, &invocations, connection.clone());
+    let placed = placed("attested-calls", "attested", 1);
+    let declared = swage_plugin::EvidenceDeclaration {
+        name: "report".to_owned(),
+        path: "/attestation/report".to_owned(),
+        max_age_seconds: 0,
+    };
+    let published = swage_provider::Published {
+        status: reqwest::StatusCode::OK,
+        headers: reqwest::header::HeaderMap::new(),
+        body: bytes::Bytes::from_static(b"report"),
+    };
+    let headers = std::collections::BTreeMap::new();
+    let call = record.of(&placed);
+    assert!(
+        record
+            .write(vec![
+                super::evidence::read_event(
+                    &record,
+                    &placed,
+                    &declared,
+                    &connection,
+                    &published,
+                    "00",
+                ),
+                call.admitted(&[]),
+                call.rewritten(None, &headers, &[]),
+                call.stopped(super::StoppedAt::Request, "refused", &[]),
+                call.abandoned(super::StoppedAt::Request, &[]),
+            ])
+            .await
+    );
+
+    let read = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    assert_eq!(read[0].metadata["peer_address"], "203.0.113.7:443");
+    assert_eq!(
+        read[0].metadata["peer_public_key_sha384"],
+        session.public_key_sha384
+    );
+    let stored = serde_json::to_value(&connection).unwrap();
+    for kind in [
+        ADMITTED_EVENT,
+        REWRITTEN_EVENT,
+        STOPPED_EVENT,
+        super::ABANDONED_EVENT,
+    ] {
+        let recorded = events(&storage, kind).await;
+        assert_eq!(recorded.len(), 1, "{kind}");
+        assert_eq!(recorded[0].metadata["connection"], stored, "{kind}");
+        assert_eq!(
+            recorded[0].metadata["connection"]["tls"]["public_key_sha384"],
+            session.public_key_sha384,
+            "{kind}"
+        );
+    }
 }
 
 /// Rewrites each request's headers alone, setting the provider's key
