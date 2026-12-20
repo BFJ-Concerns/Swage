@@ -762,12 +762,15 @@ After the provider is saved, every model its listing names is offered
 without being added (key `<provider>/<model>`), less any the listing says
 cannot answer chat; **Read listing** reads it
 again now, and a model the listing does not name can be entered by its
-upstream ID beside **Add model**. Each row's **Offered** switch withholds a
-model everywhere a model is chosen while keeping what is set on it;
+upstream ID beside **Add model**. Each row opens with a switch (`role="switch"`,
+no visible label, accessible name `Offer <key>`) that withholds the model
+everywhere a model is chosen while keeping what is set on it; a model named
+as a diagnosis model is kept on and its switch disabled;
 **Switch on** and **Switch off** above the rows do the same to all the
-provider's models, or to the ones a typed search found. Use
-**Use** on a row (or the **Default model** selector) to choose the default;
-wait for autosave confirmation. Discovery reads the saved credential;
+provider's models, or to the ones a typed search found. **Make default** on
+a row (or the **Default model** selector) chooses the default; on the row
+of a default Swage chose, **Keep as default** makes it the person's choice;
+a chosen default's row has neither. Wait for autosave confirmation. Discovery reads the saved credential;
 an endpoint that lists without one does not prove a credential works.
 Successful Settings saves apply provider/model changes to new turns without
 a gateway restart. Restart the gateway after hand-editing `config.toml`.
@@ -1076,7 +1079,7 @@ settings do not offer it as a provider kind. Codex models reached through a
 supported API provider are unaffected. For GPT/Codex-family models served
 over Responses, use `openai-responses`; use `openai` only for an endpoint
 serving Chat Completions. Add its upstream model ID under that provider and
-select it with **Use**. A CLI sign-in does not enable the disabled app-server
+select it with **Make default**. A CLI sign-in does not enable the disabled app-server
 route or automatically supply an API credential for these routes.
 
 ### Secret manager and backends
@@ -1875,11 +1878,15 @@ has no ID to poll. Closing the stream leaves any accepted submission queued
 or running.
 
 `swage run` uses this stream. Each whitespace-separated word of the prompt
-that is `/<name>` outside Markdown code (optionally after `(` or `[`, with
-trailing punctuation ignored), where `<name>` is an effective skill of the
-session, activates that skill once, in the turn that admits the prompt.
-Code is what a CommonMark reader finds as code: an inline code span, or a
-fenced or indented code block, a block quote's or list item's included. The
+that is `/<name>` outside Markdown code, where `<name>` is an effective
+skill of the session, activates that skill once, in the turn that admits
+the prompt. The word may open with `(` or `[` and end with any run of `.`,
+`,`, `!`, `?`, `:`, `;`, `)` and `]`; any other character before or after
+the name, such as a quotation mark (straight or curly) or `…`, leaves the
+word naming no skill, and so does a word holding a backtick
+(`skill/slash_names.rs`). Code is what a CommonMark reader with tables
+switched on finds as code: an inline code span, or a fenced or indented code
+block, a block quote's, list item's or table cell's included. The
 prompt reaches the model exactly as given, its commands, indentation and
 surrounding whitespace included. A plain
 `POST /api/turns` activates no skills. On an incomplete reply, the command
@@ -2386,7 +2393,11 @@ Pass `timeout_secs` (1–3,600) to override one of these calls.
 `max_output_bytes` can reduce a page of file, web, documentation,
 reference material or stored tool output below the configured `[tools]`
 limit (default 100,000 bytes). Follow `follow_up` for the next
-page, which can repeat a search or fetch.
+page, which can repeat a search or fetch. An HTML `url_fetch` result has no
+`follow_up` and refuses a positive `offset_bytes`; it reports the saved raw
+body in `raw_body_artifact_path`, and where the body ran past the part
+rendered (`truncated: true`, `total_bytes`), `raw_body_follow_up` is a
+`file_read` call for the whole saved body.
 
 Python keeps `output` on failure (`success: false`), with `traceback`
 for exceptions. Stop and time limits set `partial`, and a time limit
@@ -2491,7 +2502,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable` or `disable` with `plugin`. Optional on each change: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). No `scope`: the session's topic, or the install for a session in the general scope. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable` or `disable` with `plugin`. Optional on each change: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 
@@ -2499,7 +2510,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `session_values` | Set or remove a named session value. |
 | `session_effort` | `tool/session_effort/` — `read`, or `set` with `effort` (a level or `null`), for the calling session only; see [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation). In the `session-authoring` bundle with `session_values` |
-| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-256 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)). The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
+| `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-384 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)) only in a sandboxed turn (`GatewayExecutionStrategy::review_subject`); in an unsandboxed turn the same call is asked about as an ordinary `tool_call`, and a remembered skill answer does not cover it. The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
 | `memory_write` | `memory.rs` — held by the platform's memory curator alone; withheld from every other agent |
 | `tool_result_read` | Retrieve stored result content using its exact `full_result_ref` as `reference`. |
@@ -3154,8 +3165,10 @@ field. A section with `varies_by = "model"` has defaults and can override
 them by exact key from the installation's model catalogue. An omitted
 `key` addresses the defaults. The HTTP handlers and `plugin_settings`
 tool share the same validation and save path. The tool's `list` names each
-section's dimension when declared and returns the configured model keys
-in `keys.model`.
+section's dimension when declared and returns the offered model keys
+(`models.entries`) in `keys.model`. A switched-off model's key is refused
+as unknown by both while it is off (`plugin/settings.rs`, `target`); its
+override is kept.
 
 A text field with `selector = "completion_model"` requires `default = ""`.
 To change the selection, send an exact offered catalogue key for a provider
@@ -3170,9 +3183,11 @@ again before it can be selected.
 SQLite keys settings by plugin, section, dimension and catalogue key.
 A save or reset and its `configuration_change` event commit together.
 The audit entity is `plugin_settings` `{name}/{section}` for defaults or
-`{name}/{section}/{dimension}/{key}` for an override. Catalogue saves
-discard removed models' overrides. Startup also discards overrides for
-keys absent from the catalogue. Each discard has an audit event. A model
+`{name}/{section}/{dimension}/{key}` for an override. Catalogue saves and
+startup discard the overrides of keys outside
+`ModelCatalogConfig::keys_with_settings`: every row, switched off
+included, and every model a saved listing has named. Each discard has an
+audit event. A model
 re-added under the same key starts on the section defaults.
 
 `PluginRuntime` snapshots `context.settings[section][field]` on admission

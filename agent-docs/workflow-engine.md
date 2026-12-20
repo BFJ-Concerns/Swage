@@ -112,11 +112,11 @@ override, but `undefined` at the call site falls back to the default.
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
-| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The top-level fields are the fallback ledger's; each configured route's balance is its entry in `per_route`, which is empty without explicit route budgets. |
+| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The top-level fields are the fallback ledger's; each configured route's balance is its entry in `per_route`, which is empty without explicit route budgets. Await it before reading a field: `(await budgetSnapshot()).remaining`; a field read off the unawaited promise is `undefined`. |
 | `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
 | `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present when `capabilities.captured_sources` is true. |
 | `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching (replay sees end-state values). |
-| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `budgetSnapshot().remaining`: counted to that ledger's closing limit once it winds down, and `undefined` without a fallback ceiling or with fallback usage unavailable. A configured route's wind-down does not move it; a route's balance is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
+| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `(await budgetSnapshot()).remaining`: counted to that ledger's closing limit once it winds down, and `undefined` without a fallback ceiling or with fallback usage unavailable. A configured route's wind-down does not move it; a route's balance is in `(await budgetSnapshot()).per_route`. Synchronous, not journalled — NOT safe for branching. |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
 | `phase(title)` | — | Records via `host.record("phase", ...)`. |
 
@@ -331,7 +331,7 @@ configured route ledger.
 allowance is never added into it and is read from that route's entry in
 `per_route`.
 
-`budget.remaining()` and `budgetSnapshot().remaining` follow the fallback
+`budget.remaining()` and the snapshot's `remaining` follow the fallback
 ledger's wind-down and no other (`budget.spent()` only grows, and includes
 every route). They count down to the top-level `max_total_tokens` until
 that ledger winds down

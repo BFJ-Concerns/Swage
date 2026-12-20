@@ -143,12 +143,13 @@ Open `http://localhost:5173`, then **Settings → Providers**:
    and stored credential indicator. Settings stores an encrypted governed
    secret and writes `api_key_secret_ref`; no key export is needed.
 3. Once the provider is saved, Swage reads its model listing and offers
-   every chat model it names, each with an **Offered** switch. Until you
-   choose a default, Swage chooses one, at first the first offered model by
-   key, and Settings says so. Choose **Read listing** to read the listing again.
+   every chat model it names, each on a row that opens with a switch: on,
+   the model is offered wherever a model is chosen. Until you choose a
+   default, Swage chooses one, at first the first offered model by key, and
+   Settings says so. Choose **Read listing** to read the listing again.
    Where the provider serves no listing, enter a model ID it serves beside
-   **Add model**. Choose **Use** on a model's row to make it the default,
-   or pick the model under **Default model** to keep the one Swage chose,
+   **Add model**. Choose **Make default** on a model's row to make it the
+   default, or **Keep as default** on the row Swage chose to keep that one,
    and wait for autosave confirmation.
 
 Provider and model changes saved here apply to new turns without a gateway

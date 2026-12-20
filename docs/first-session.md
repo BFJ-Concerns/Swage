@@ -53,6 +53,12 @@ Each topic has its own memory, knowledge base, folders and settings.
 **General** is the default for sessions and schedules started without
 choosing another topic. You can rename it, but you cannot delete it.
 
+General's memory reaches every topic. A conversation in any topic is given
+the profile kept in General's memory and an index of General's memory
+entries beside its own topic's; it sees no other topic's memory. Keep what
+is true wherever you work, such as how you like answers written, in
+General, and what belongs to one project in that project's topic.
+
 Click the topic name above a session or open **Settings → Topics** and
 choose the topic. You can edit its name and description, choose a starting
 agent, manage folders, default surfaces and tags, browse its sessions and

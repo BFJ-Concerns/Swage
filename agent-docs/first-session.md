@@ -52,6 +52,12 @@ agent and default surfaces. General cannot be deleted. Start a General
 session with `POST /api/conversations`. It carries no `topic_id` on the
 wire. A schedule with no topic also runs in General.
 
+A session's memory context holds General's profile and the index of
+General's entries in every scope, and in a topic the topic's entries too;
+no other topic's entries (`memory.rs`, `load_memory_index`). A workflow
+worker's session is not given it automatically (`turn/context.rs`,
+`session_carries_memory`).
+
 The orientation names the scope and its working directory. A trusted,
 readable active workspace takes precedence. With no active workspace,
 the topic's trusted default is used. Otherwise the session uses

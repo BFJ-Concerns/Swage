@@ -400,8 +400,11 @@ Click a suggestion or use the arrow keys and press Enter or Tab to insert
 it. Add your request if you have one, then send the message. Escape closes
 the list and keeps what you typed. You can use several skills in one message.
 For example, “Please use /research for the comparison” loads the research
-skill and sends the whole sentence. Unknown names, paths, URLs and examples
-in inline code or a code block pass through as ordinary text. A message sent
+skill and sends the whole sentence. A name followed by a full stop, comma,
+question mark or closing bracket still loads its skill; one followed by a
+quotation mark or an ellipsis character (…) loads nothing. Unknown names,
+paths, URLs and examples in inline code or a code block pass through as
+ordinary text. A message sent
 while a reply is running loads its skills when its own turn starts.
 
 The agent sees skill names and descriptions. When a task fits, it can call
@@ -410,11 +413,13 @@ stays active in that session. The agent can read the skill’s reference files
 and run its scripts without asking for separate access to the folder. The
 folder is read-only.
 
-When Swage asks about loading a skill or running one of its scripts in
-the sandbox, **Allow once** covers that call. Choose **Trust** to allow
+In a sandboxed turn, where loading a skill or running one of its scripts
+needs review, Swage asks about the skill. **Allow once** covers that call. Choose **Trust** to allow
 that version of the skill and its scripts for the session, in the topic
 or everywhere. Changing any file in the skill requires fresh approval.
-You can forget the answer in Settings.
+You can forget the answer in Settings. A turn that runs without the
+sandbox offers no skill trust: it asks about the call as it would about any
+other tool call, and a skill you trusted does not answer it.
 
 Scripts run with the session’s sandbox limits. A script run directly by
 its absolute path, with literal arguments, can use the skill’s approval.
@@ -535,8 +540,8 @@ them one by one. **Read listing** beside the provider's models reads it again
 now. A model the listing does not name can still be entered by its upstream ID
 beside **Add model**. Discovery reads the saved credential, but some
 endpoints list their models without one, so a listing does not prove your key
-works. Choose **Use** beside the model you want (or select it under **Default
-model**), then wait for autosave confirmation. These changes apply to new
+works. Choose **Make default** on the row of the model you want (or select it
+under **Default model**), then wait for autosave confirmation. These changes apply to new
 turns without restarting the gateway. A save that changes nothing leaves
 `config.toml` as it is on disk, comments included. A save that changes a
 provider's protocol, or removes a provider or a model, is refused if it
@@ -832,7 +837,8 @@ The models Swage offers are two things combined:
   a default effort, and whether it is offered. A row takes what its model's
   listing declares, matched by provider and model ID, whatever its key.
 
-Every model has an **Offered** switch in Settings. A model switched off
+Each model's row in Settings opens with a switch, labelled for screen
+readers **Offer** and the model's key. A model switched off
 (`offered = false` on its row) is offered nowhere a model is chosen: not in
 the composer's model menu, not as a default, not to an agent or workflow
 that names it. Everything set on it is kept, and switching it on again
@@ -1080,7 +1086,7 @@ provider kind. Codex models stay
 reachable through a supported API provider: use `openai-responses` for a
 GPT/Codex-family model served over Responses, or `openai` for an endpoint
 that serves it over Chat Completions. Add the upstream model ID to that
-provider and choose **Use**. An existing CLI sign-in does not enable the
+provider and choose **Make default** on its row. An existing CLI sign-in does not enable the
 disabled app-server route or automatically supply an API credential for
 these routes.
 
@@ -1983,8 +1989,9 @@ URL fetch or a read of a document, reference material or stored tool result.
 The setting limits the text, excluding metadata. One complete
 UTF-8 character always fits on a text page. Use the returned `follow_up`
 to continue. File searches run again and web pages are requested again,
-so results may shift if the source changes. For HTML, use the saved raw
-body. Python saves a long printout and offers a file read for the
+so results may shift if the source changes. An HTML page has no next
+page: the result gives the path of the saved raw body, and where the page
+was longer than the part shown, a `raw_body_follow_up` call that reads it. Python saves a long printout and offers a file read for the
 rest when it is text. That read needs the usual `file_read` grant. For
 binary output, Python and shell report the path of the saved file so a
 command can inspect it.
@@ -2294,9 +2301,11 @@ when the person asks it to. It has four actions:
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 
 `scope` is `topic`, `install`, or for `install` only `none`, which installs
-without enabling. `topic_id` names a topic other than the conversation's.
-With no `scope`, a change applies where the conversation is: its topic, or
-the whole install for a conversation outside any topic. Each change returns
+without enabling. `topic_id` names a topic other than the conversation's,
+and on its own means `scope` `topic` for that topic; it cannot be given
+with `install` or `none`. With neither `scope` nor `topic_id`, a change
+applies where the conversation is: its topic, or the whole install for a
+conversation outside any topic. Each change returns
 the plugin as `list` shows it, with a sentence saying what changed.
 
 The tool calls the service the HTTP routes call, so its installs meet the
@@ -2843,11 +2852,14 @@ another one or select **Conversation model**.
 A section has shared values unless it declares `varies_by`. Set
 `varies_by = "model"` in `[[provides.settings_sections]]` to give each model
 in the installation's catalogue its own values. Settings → Plugins shows
-the section default and each catalogue key with its effective values and
-whether it overrides the default. **Save override** saves that model's
-whole section. **Use default** clears its override. Removing a model
-discards its overrides, including when the gateway starts with the key absent
-from the catalogue. Adding the key again starts it on the section default.
+the section default and the key of each offered model with its effective
+values and whether it overrides the default. **Save override** saves that
+model's whole section. **Use default** clears its override. A model
+switched off is not shown and its key cannot be set, but its override is
+kept and applies again once the model is switched back on. An override is
+discarded when its key leaves the catalogue for good: its row is removed
+and no saved listing names the model, whether at a save or when the gateway
+starts. Adding the key again starts it on the section default.
 
 `GET /api/plugins/{name}/settings/{section}` reads the section defaults and
 the plugin revision serving. Add `?key=<catalogue-key>` to read one
