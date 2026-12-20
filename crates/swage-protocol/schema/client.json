@@ -7478,6 +7478,14 @@
           "format": "uuid",
           "type": "string"
         },
+        "leaves_out": {
+          "description": "The sessions among those it does not apply to: the lineage of the\nagent that gave the answer in the person's place, that agent's own\nsession first. Work that shares any of them is still asked. Empty\nfor an answer the person gave.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "remembered_at": {
           "description": "When it was given, ISO 8601.",
           "type": "string"

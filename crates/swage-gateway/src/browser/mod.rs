@@ -3174,6 +3174,7 @@ pub(crate) mod tests {
                     RememberedAnswer {
                         subject: subject.clone(),
                         remembered_for,
+                        leaves_out: Vec::new(),
                     },
                     None,
                 )

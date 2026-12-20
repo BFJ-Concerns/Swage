@@ -63,7 +63,8 @@ pub async fn list_approvals(
 /// An agent answering in the person's place ([`crate::stand_in`]) is
 /// answered 409 for a question its own work raised, and for an allowing
 /// answer remembered widely enough to cover its own later questions. Its
-/// answer is recorded as its own.
+/// answer is recorded as its own, and where it is remembered it is kept
+/// with the agent's own work left out.
 pub async fn decide_approval(
     State(state): State<AppState>,
     caller: RouteCaller,
@@ -79,6 +80,7 @@ pub async fn decide_approval(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("approval", approval_id))?;
     stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
+    let leaves_out = stand_in::work_left_out(&state, &caller).await?;
     let allows = req.decision == ApprovalDecisionValue::Approved;
     if allows {
         refuse_scope_over_own_work(&state, &caller, &approval, req.scope).await?;
@@ -88,7 +90,7 @@ pub async fn decide_approval(
         scope: req.scope,
         reason: req.reason.clone(),
     };
-    crate::approval_scope::decide_approval(&state, &approval, decision).await?;
+    crate::approval_scope::decide_approval(&state, &approval, decision, &leaves_out).await?;
     stand_in::record(
         &state,
         &caller,

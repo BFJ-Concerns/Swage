@@ -586,6 +586,7 @@ async fn a_location_allowed_for_reading_is_remembered_with_that_access_alone() {
         RememberedAnswer {
             subject: location_question(location, LocationAccess::Read),
             remembered_for: RememberedFor::Session { session_id },
+            leaves_out: Vec::new(),
         }
     );
 

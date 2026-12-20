@@ -40,7 +40,9 @@
 //! ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
 //!     let approval = /* read what is to be acted on */;
 //!     stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
-//!     /* act, as for the person */
+//!     let leaves_out = stand_in::work_left_out(&state, &caller).await?;
+//!     /* act, as for the person, keeping what outlasts the session with
+//!     `leaves_out` */
 //!     stand_in::record(&state, &caller, Act { /* what was done */ }).await?;
 //!     Ok(Json(response))
 //! }
@@ -53,10 +55,24 @@
 //! `STAND_INS` and `EXPLICIT_GRANT_TOOLS`; every changing operation is
 //! named in its `admits`; and each changing route's handler takes
 //! [`RouteCaller`], refuses the agent's own work before it acts and records
-//! the act after. `pending_question` is the one to copy. Where the act also
-//! reaches further than the one session, as an answer remembered for a
-//! whole topic does, the handler refuses an agent whatever part of that
-//! reach covers its own work.
+//! the act after. `pending_question` is the one to copy.
+//!
+//! # An act that reaches beyond the one session
+//!
+//! Some acts outlast the session they were done in: an answer remembered
+//! for a topic, or everywhere, goes on answering questions asked later and
+//! elsewhere, the agent's own among them. Such an act is kept with the
+//! agent's work left out of its reach, which is what lets it be an agent's
+//! act at all: refused outright, it would be something a person can do and
+//! no agent they allow can. The handler takes the agent's lineage as it
+//! stands when the agent acts ([`work_left_out`]) and hands it to what
+//! keeps the act, and what later applies the act weighs it against the
+//! work then asking. For a remembered answer the lineage is kept as
+//! `RememberedAnswer::leaves_out`, and the one reader of remembered answers
+//! ([`crate::question::SessionAnswers::load`]) applies an answer to no
+//! question asked in work that shares it. The person's own act leaves
+//! nothing out. Another kind of act that outlasts its session keeps the
+//! lineage with whatever it stores and is read the same way.
 
 use serde_json::json;
 use uuid::Uuid;
@@ -84,6 +100,25 @@ pub(crate) async fn refuse_own_work(
         return Err(not_for_own_work());
     }
     Ok(())
+}
+
+/// The work an act of `caller`'s leaves out where it reaches beyond the
+/// session it was done in: nothing for the person, and for an agent its own
+/// lineage, its session first, as it stands now.
+///
+/// An agent whose lineage cannot be followed to its end is refused, as
+/// [`refuse_own_work`] refuses it everywhere: part of a lineage would
+/// leave the rest of the agent's work in reach.
+pub(crate) async fn work_left_out(
+    state: &AppState,
+    caller: &RouteCaller,
+) -> Result<Vec<Uuid>, ApiError> {
+    let Some(own) = caller.session_id() else {
+        return Ok(Vec::new());
+    };
+    crate::session_lineage::whole_lineage(state, own)
+        .await?
+        .ok_or_else(not_for_own_work)
 }
 
 /// The refusal an agent reads when it reaches for its own work, or for
@@ -232,6 +267,31 @@ mod tests {
             refuse_own_work(&state, &agent, Some(stranger))
                 .await
                 .is_ok()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agents_act_leaves_out_its_lineage_and_a_persons_leaves_out_nothing() {
+        let (state, storage, topic) = state().await;
+        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let own = open(
+            &storage,
+            topic,
+            SessionOrigin::Delegation {
+                parent_session_id: conversation,
+            },
+        )
+        .await;
+
+        assert_eq!(
+            work_left_out(&state, &agent_in(own)).await.unwrap(),
+            [own, conversation]
+        );
+        assert!(
+            work_left_out(&state, &RouteCaller::default())
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

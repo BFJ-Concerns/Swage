@@ -183,12 +183,15 @@ pub(crate) async fn switch_from(
     Ok(settled)
 }
 
-/// Settle the person's answer to a session's unrestricted confirmation. The
-/// answer, remembered scope and preset settle in one transaction.
+/// Settle an answer to a session's unrestricted confirmation. The answer,
+/// remembered scope and preset settle in one transaction. `leaves_out` is
+/// the work a remembered answer does not apply to
+/// ([`crate::approval_scope::decide_approval`]).
 pub(crate) async fn decide(
     state: &AppState,
     question: &ApprovalRequest,
     decision: ApprovalDecision,
+    leaves_out: &[Uuid],
 ) -> Result<(), ApiError> {
     let QuestionOwner::Session(session_id) = question.owner else {
         return Err(ApiError::internal(format!(
@@ -228,7 +231,8 @@ pub(crate) async fn decide(
                         ApiError::validation(
                             "this answer cannot be remembered for that scope here".to_string(),
                         )
-                    })?,
+                    })?
+                    .leaving_out(leaves_out.to_vec()),
             )
         };
         (
@@ -545,6 +549,7 @@ mod tests {
                 scope,
                 reason: None,
             },
+            &[],
         )
         .await
     }

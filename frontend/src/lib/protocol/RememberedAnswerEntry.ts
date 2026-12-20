@@ -16,6 +16,13 @@ subject: QuestionSubject,
  */
 remembered_for: RememberedFor,
 /**
+ * The sessions among those it does not apply to: the lineage of the
+ * agent that gave the answer in the person's place, that agent's own
+ * session first. Work that shares any of them is still asked. Empty
+ * for an answer the person gave.
+ */
+leaves_out?: Array<string>,
+/**
  * When it was given, ISO 8601.
  */
 remembered_at: string, };

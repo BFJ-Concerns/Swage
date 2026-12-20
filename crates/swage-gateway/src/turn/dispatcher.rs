@@ -3706,6 +3706,7 @@ mod tests {
             remembered_for: RememberedFor::Session {
                 session_id: place.session_id,
             },
+            leaves_out: Vec::new(),
         };
         let answers = crate::question::SessionAnswers::applying(
             [
@@ -3716,6 +3717,7 @@ mod tests {
                 allowed(&output.join("drafts"), LocationAccess::Read),
             ],
             &place,
+            swage_protocol::client::question::AskingWork::Unread,
         );
         let roots = PolicyRoots {
             home: home.clone(),
@@ -3804,6 +3806,7 @@ mod tests {
             remembered_for: RememberedFor::Session {
                 session_id: place.session_id,
             },
+            leaves_out: Vec::new(),
         };
         let answers = crate::question::SessionAnswers::applying(
             [
@@ -3813,6 +3816,7 @@ mod tests {
                 allowed(&keys, LocationAccess::Read),
             ],
             &place,
+            swage_protocol::client::question::AskingWork::Unread,
         );
         let attachment = |path: &Path, can_write| TrustedWorkspacePath {
             path: path.to_path_buf(),
@@ -4123,8 +4127,10 @@ mod tests {
                 remembered_for: RememberedFor::Session {
                     session_id: place.session_id,
                 },
+                leaves_out: Vec::new(),
             }],
             &place,
+            swage_protocol::client::question::AskingWork::Unread,
         );
         let roots = PolicyRoots {
             home: home.clone(),

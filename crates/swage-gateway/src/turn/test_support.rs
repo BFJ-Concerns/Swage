@@ -32,6 +32,7 @@ pub(super) async fn remember_for_test(
             RememberedAnswer {
                 subject,
                 remembered_for,
+                leaves_out: Vec::new(),
             },
             None,
         )
@@ -65,7 +66,9 @@ pub(super) fn answers_at(
         [RememberedAnswer {
             subject,
             remembered_for,
+            leaves_out: Vec::new(),
         }],
         place,
+        swage_protocol::client::question::AskingWork::Unread,
     )
 }

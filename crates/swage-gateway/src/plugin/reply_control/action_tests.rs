@@ -863,6 +863,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
             scope: AnswerScope::Once,
             reason: None,
         },
+        &[],
     )
     .await
     .expect("the action still waits for the answer");
@@ -986,6 +987,7 @@ async fn reply_location_reach_follows_the_session_preset() {
                 remembered_for: RememberedFor::Session {
                     session_id: fixture.session_id,
                 },
+                leaves_out: Vec::new(),
             },
             None,
         )
@@ -1102,6 +1104,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
                     remembered_for: RememberedFor::Session {
                         session_id: fixture.session_id,
                     },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )

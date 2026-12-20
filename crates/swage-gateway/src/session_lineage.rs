@@ -13,6 +13,12 @@
 //! a stranger's asks that, and never compares two session ids alone, since
 //! a parent can hand its work to a child and a child can reach a sibling
 //! through the parent they share.
+//!
+//! A rule that outlasts the moment it is applied keeps a lineage, since the
+//! sessions it would be read from again may be gone by then
+//! ([`whole_lineage`]): an answer an agent gives is remembered with that
+//! agent's lineage, and applies to no question whose asking session shares
+//! it (`RememberedAnswer::leaves_out`).
 
 use swage_core::GatewayError;
 use swage_storage::SessionOrigin;
@@ -110,6 +116,21 @@ async fn lineage(state: &AppState, session_id: Uuid) -> Result<Lineage, GatewayE
         sessions,
         whole: false,
     })
+}
+
+/// `session_id` and each session above it, nearest first, where the chain
+/// was followed to a session nothing started; `None` where it was not, and
+/// the lineage names only part of the work.
+///
+/// A caller that keeps a lineage, or weighs one against a kept one, treats
+/// `None` as [`share_lineage`] treats a chain too long to read: as no
+/// evidence of a stranger.
+pub(crate) async fn whole_lineage(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<Option<Vec<Uuid>>, GatewayError> {
+    let lineage = lineage(state, session_id).await?;
+    Ok(lineage.whole.then_some(lineage.sessions))
 }
 
 /// Whether two sessions are parts of one piece of work: the same session,
@@ -249,6 +270,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_whole_lineage_names_the_session_and_those_above_it_nearest_first() {
+        let (state, storage, topic) = state().await;
+        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let child = delegated(&storage, topic, conversation).await;
+        let grandchild = delegated(&storage, topic, child).await;
+
+        assert_eq!(
+            whole_lineage(&state, grandchild).await.unwrap(),
+            Some(vec![grandchild, child, conversation])
+        );
+        assert_eq!(
+            whole_lineage(&state, conversation).await.unwrap(),
+            Some(vec![conversation])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_lineage_too_long_to_follow_is_taken_as_shared() {
         let (state, storage, topic) = state().await;
         let stranger = open(&storage, topic, SessionOrigin::Direct).await;
@@ -258,5 +296,6 @@ mod tests {
         }
 
         assert!(share_lineage(&state, stranger, deepest).await.unwrap());
+        assert_eq!(whole_lineage(&state, deepest).await.unwrap(), None);
     }
 }

@@ -416,6 +416,7 @@ pub(crate) async fn dispatch_client_message(
                     scope,
                     reason: reason.clone(),
                 },
+                &[],
             )
             .await
             {
