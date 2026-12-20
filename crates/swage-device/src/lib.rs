@@ -692,6 +692,52 @@ mod tests {
         assert_eq!(device_task.await.unwrap().unwrap(), ConnectionEnd::Shutdown);
     }
 
+    #[tokio::test]
+    async fn registration_follows_no_redirect() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        // Answers every request with a redirect to itself, counting them.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let counted = Arc::clone(&counted);
+                tokio::spawn(async move {
+                    let mut socket = tokio::io::BufReader::new(socket);
+                    let mut line = String::new();
+                    while socket.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        if line.ends_with("\r\n\r\n") || line == "\r\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let reply = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{address}/elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = socket.get_mut().write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let refused = DeviceConnection::register(
+            &format!("http://{address}"),
+            &RegisterDeviceRequest {
+                device_id: "device-a".into(),
+                label: None,
+                kind: "remote".into(),
+                shared_token_secret_ref: "secret:device-a".into(),
+                workspace_root: "/".into(),
+                workspace_roots: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("a redirect is not followed")
+        .to_string();
+        assert!(refused.contains("307"), "{refused}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_shutdown_while_the_gateway_has_not_welcomed_the_device_ends_the_link() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
