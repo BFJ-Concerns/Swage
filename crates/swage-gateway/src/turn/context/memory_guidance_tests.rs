@@ -224,3 +224,69 @@ async fn memory_guidance_follows_the_device_hosts_advertised_tools() {
     );
     assert!(memory.contains("the summaries are all of memory you can read"));
 }
+
+/// The tools that change one entry are offered in a conversation a person
+/// opened, under the ordinary wildcard grant, and the memory text names
+/// them there; a delegated child, a scheduled run and a workflow worker
+/// granted the same are offered none of them and are told they do not
+/// write memory.
+#[tokio::test]
+async fn only_a_person_s_conversation_is_offered_the_tools_that_change_memory() {
+    use crate::tool::memory::{MEMORY_DELETE_TOOL, MEMORY_EDIT_TOOL, MEMORY_SAVE_TOOL};
+    let changing = [MEMORY_SAVE_TOOL, MEMORY_EDIT_TOOL, MEMORY_DELETE_TOOL];
+    for (origin, person) in [
+        (swage_storage::SessionOrigin::Direct, true),
+        (
+            swage_storage::SessionOrigin::Delegation {
+                parent_session_id: uuid::Uuid::new_v4(),
+            },
+            false,
+        ),
+        (
+            swage_storage::SessionOrigin::ScheduleRun {
+                schedule_id: uuid::Uuid::new_v4(),
+            },
+            false,
+        ),
+    ] {
+        let label = origin.kind();
+        let (state, session_id, captured) =
+            make_state_offering_memory_read(&["*"], &[], None, Some(origin)).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            "Hello".to_string(),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .expect("turn should complete");
+
+        let request = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the provider saw one request");
+        for name in changing {
+            assert_eq!(
+                request
+                    .tool_definitions
+                    .iter()
+                    .any(|definition| definition["name"] == name),
+                person,
+                "{label}: {name} in the request's tool list"
+            );
+        }
+        let (memory, _) = memory_text_and_offer_of(&captured);
+        for name in changing {
+            assert_eq!(
+                memory.contains(&format!("`{name}`")),
+                person,
+                "{label}: {name} named in the memory text: {memory}"
+            );
+        }
+    }
+}

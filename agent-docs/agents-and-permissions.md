@@ -150,12 +150,12 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `effort_change_costs_cache` (`true`, `false`, or `null` to clear the model's own answer so `Protocol::effort_change_costs_cache(model_id)` applies; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`, plus `provider` for an output limit the endpoint stated, or null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `effort_change_costs_cache` (`true`, `false`, or `null` to clear the model's own answer so its listing's answer, else `Protocol::effort_change_costs_cache(model_id)`, applies; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`, plus `provider` for an output limit the endpoint stated, or null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `session_effort` (in `session-authoring`, not in the `configuration` bundle) | `read`; `set` with `effort`, a level or `null` for the model's default (`Given`: an absent `effort` is refused) | The calling session's chosen effort only, through `conversation_effort::apply` with a `ConfigChangeCaller::from_tool` caller, so a change is kept, recorded (`set_session_effort`, source `session_effort`) and announced as one from the Effort menu is. Both actions return `effort`, `model` (the catalogue key the next turn runs on: the session's `selected_model_id`, else its agent's model, else the scope's default), `model_default_effort` (the default as that model is served it, as `model_provider` gives it), `effort_levels` with `effort_switches_reasoning: true` for a switch, and `change_costs_cache` (`EffortChoices.change_costs_cache`); where no row and provider describe the model, the default and levels are null and `change_costs_cache` is `true`. `set` adds `previous_effort` and `status` (`changed` or `unchanged`). A level the model does not list is kept and clamped at turn time. |
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. `list` reads and changes nothing, an attachment's stored `is_missing` flag included. Beside each topic's own fields it gives `effective_default_model`, null where the topic's cascade names no default model; `workspaces`, the topic's attachments, each with `permissions`, `is_trusted`, `is_default`, the topic's configured default whether or not a session can use it (a missing or untrusted default is passed over), and `is_missing` as observed at the call, with `path_error` present where the path could not be looked at, so that a folder the gateway cannot read is told from one that is gone; and `security`, the reading `security_settings` `read` gives for that topic's scope. `security` and `security_error` go to a tool caller only where the turn's call policy would allow it a `security_settings` `read` of a topic without review: the caller holds that grant, a grant scoping by domain, and the read is not held for approval. A caller that holds the grant but whose read would be held gets neither field, as an ungranted caller does, and asks for the reading with `security_settings` `read`, where the approval is put to the person. The operator's `GET /api/topics` asks no such question: it always attempts the reading and carries one of the two. A reading that fails for one topic leaves that topic listed and the others whole: `workspaces_error` replaces `workspaces`, `security_error` replaces `security`, and `configuration_error` is the reason the topic's configuration could not be read for its default model, `effective_default_model` then being null. A topic can carry any of the three or none. `update` returns the topic without `workspaces` or `security`. |
 | `security_settings` | `read`, `save` with `scope` (`install`, `topic`, or `session`, with `topic_id` for topic scope only) | Session scope reads `permission_preset` or saves a named preset for the running session, returning `previous_preset`, `permission_preset` and `status` (`changed` or `unchanged`). Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), and `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. `topic` `list` gives the same reading for every topic to a caller whose `read` here would run without approval; a `read` held for approval is asked for here, one scope at a time |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
-| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id`, defaulting to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
+| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id` (`topic_id` alone means `scope` `topic`), defaulting with neither to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
 `list` and `read` are observations (`Tool::effect` returns `Observe`): with
 the tool granted they run in a `read_only` session, where every other action
@@ -172,7 +172,9 @@ also records the arguments it ran with under `admitted_as`
 (`Admission::admitted_as` is absent when they equal the raised ones).
 
 Every applied change is one `configuration_change` event with `source` the
-tool's name and `session_id` the calling session (`config_change.rs`).
+tool's name and `session_id` the calling session (`config_change.rs`),
+except `plugin_package`'s, which are `plugin_installed`, `plugin_enabled`
+and `plugin_disabled` events against the session.
 Changes apply to turns that start after them; a session keeps a model or
 effort chosen for it.
 
@@ -212,8 +214,12 @@ Effort resolves through a three-step fallback:
    config-change audit event with the effort before and after, and
    announces `session_updated`. A session's changes, the model-switch fit
    below included, are made one at a time (`AppState::effort_changes`),
-   each reading the effort it replaces once the one before it is recorded,
-   so the events form one unbroken chain. `ConversationDetail.effort` and
+   each reading the effort it replaces once the one before it has
+   finished. The session's metadata is written first and the audit event
+   after, as a separate write (`conversation_effort.rs`): where the event
+   cannot be recorded the change still stands, the call fails, no
+   `session_updated` is announced, and the next change's event names that
+   unrecorded effort as its prior. `ConversationDetail.effort` and
    `ConversationResponse.effort` carry the chosen effort (a valid level
    only; absent otherwise). Where a person's message makes another model
    the session's own (`turn.rs` as the turn takes the session, and
@@ -248,34 +254,23 @@ among them where the model can switch off. With no levels and no switch,
 or no entry for the model, it offers no level: the menu shows only where a
 session keeps an effort, as a disabled `(not offered by this model)` or
 `(this model's levels are unknown)` option beside **Model's default**.
-Before a session exists the choice is a draft sent with
-`createConversation`, reset to the default when the composer's model does
-not serve it. With a session open, what the browser knows of the session's
-effort is one record in `stores/session-effort.ts` (`sessionEfforts`),
-shared by every composer: `held`, the effort the gateway last said the
-session holds; `changing`, the changes on their way; and `failure`, why
-the last change to end was refused. The composer shows `held`, or
-`ConversationDetail.effort` until the gateway has said. Choices go through
-`changeSessionEffort`, which applies a session's changes one after
-another, so the last one made stands; one that lands sets `held` and
-clears `failure`, one refused sets `failure` and leaves `held`, so the
-outcome reaches whichever composer shows the session when it ends. Either
-way a change ends only once a read asked after its answer has been
-answered, since the browser cannot place the gateway's answer among other
-clients' changes. Every answer that carries the effort is a read through
-`askSessionEffort`: `readSessionEffort` asks `GET` when a composer opens a
-session and on the session's `session_updated`, `lagged` and reconnect
-signals (`openChannel`, the shared work-surface channel), and the
-conversation store records `ConversationDetail.effort` from each read of
-a conversation and the effort a new one was created with. An answer is
-kept unless a read asked later was kept, or a change landed, meanwhile;
-a failed read keeps what was known. Deleting a conversation forgets its
-record. While a
-session has a change on its way, its composer refuses to send
-(`sendBlockedReason`, the Send and Queue buttons, `sendRequest`, and a
-send `prepareSendRequest` handed out earlier, as a branch's is, which
-checks again when it is used) and shows **Changing the effort…**; a
-refused change leaves the draft unsent. A model
+Before a session exists the choice is a draft sent as the creation
+request's `effort`, reset to the default when the composer's model does
+not serve it. With a session open, every composer showing the
+session shows the same effort: the one the gateway last reported for it,
+read with `GET` when a composer opens the session and again on the
+session's `session_updated` and after the client's channel lags or
+reconnects. Until the gateway has answered, the composer shows
+`ConversationDetail.effort`. Changes made in quick succession are sent
+one after another, so the last one made stands. A change that lands
+becomes the shown effort; a refused change leaves the shown effort as it
+was and shows why, in whichever composer shows the session when the
+refusal arrives. A change counts as ended only once a read made after its
+answer has come back, because other clients may change the effort
+meanwhile. While a change is on its way, that session's composer refuses
+to send (Send and Queue are blocked, and a send prepared earlier, as a
+branch's is, checks again when it is used) and shows **Changing the
+effort…**; a refused change leaves the draft unsent. A model
 chosen in the composer but not yet sent changes nothing. The menu shows
 **Model's default** in place of a held effort only where sending makes
 that model the session's own (it differs from `selected_model_id`, or the
@@ -293,7 +288,8 @@ model (`modelFallback`) is checked too, and the question names it.
 The question belongs to the model it was asked for: choosing another model
 drops it, and a confirmation is re-checked against the model's choices.
 `change_costs_cache` is `ModelEndpointConfig::effort_change_costs_cache`:
-the row's `capabilities.effort_change_costs_cache`, else
+the row's `capabilities.effort_change_costs_cache`, else the listing's
+(`listed.effort_change_costs_cache`, from a listing's `swage` block), else
 `Protocol::effort_change_costs_cache(model_id)` — `true` for `anthropic`,
 and for a Claude model id on any other protocol (`names_a_claude_model`:
 `claude-…` after the last `/`, so `anthropic/claude-…`, Vertex's
@@ -636,8 +632,9 @@ current `deny` list. Changes saved in Settings apply to new turns.
    `security_settings` (`EXPLICIT_GRANT_TOOLS`), which needs a direct or
    bundle grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
-   (direct or bundle-expanded), return `RequiresApproval` with optional
-   per-entry `timeout_secs` and `timeout_policy` overrides. An attended turn
+   (direct or bundle-expanded), return `RequiresApproval` carrying the
+   entry's own `timeout` and `timeout_policy`, if it sets them (the
+   variant's fields are `timeout_secs` and `timeout_policy`). An attended turn
    pauses for the operator's decision. Turns with
    `approval_prompts_enabled = false` pass tool and hook review automatically.
    An out-of-grant location request in an unattended turn goes to the
@@ -667,7 +664,8 @@ re-exported by `swage-config/src/model.rs`) is:
   `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
   `knowledge-citation`, `knowledge-orientation-curation`, `materials-read`
-  (`material_read`)
+  (`material_read`), `memory-authoring` (`memory_save`, `memory_edit`,
+  `memory_delete`, offered only in a conversation a person opened)
 
 ### Effect of a restricted allow list
 
@@ -992,9 +990,13 @@ reasons first still answers.
 
 A gate that needs the person raises a question: the turn pauses and an
 `ApprovalRequest` row and an `approval_required` event carry it to the
-connected client. A question's owner (`QuestionOwner`) is a turn or a
-plugin reply action (`reply_action`, with `invocation_id` and
-`message_id`); a reply action's `tool_call` and `location` questions are
+connected client. A question's owner (`QuestionOwner`, flattened into
+the question as one key) is a turn (`turn_id`), a plugin reply action
+(`reply_action`: `invocation_id` and `message_id`), or a session
+(`session_id`), for a decision held with the session and answerable with
+no live waiter, such as the confirmation of a switch to Unrestricted
+(`permission_preset.rs`); only a turn-owned question suspends a turn. A
+reply action's `tool_call` and `location` questions are
 raised by `plugin/reply_control/action.rs` and wait beside the
 conversation's turns without pausing them. Question and answer types are
 defined in `swage-protocol/src/client/question.rs`.
@@ -1057,7 +1059,12 @@ A remembered answer covers a later question only by the subject's own rule
   access it was given: `write` includes `read`, `read` never includes
   `write`;
 - a site answer covers that host;
-- the sandbox answer covers the sandbox question.
+- a skill answer covers a question about the same skill `name`,
+  `directory` and `digest` alone, so a changed file in the bundle asks
+  again;
+- the sandbox answer covers the sandbox question;
+- the unrestricted answer covers the question that confirms a switch to
+  the Unrestricted preset.
 
 A turn applies remembered answers in three places. When it is configured,
 `SessionAnswers::load` reads those that apply to the session: a tool they
@@ -1101,7 +1108,7 @@ composer and Stop stay usable while a question waits.
 | Setting | Default |
 |---|---|
 | `hitl.timeout` | absent: no timer, a question waits until answered |
-| `hitl.timeout_policy` | `Reject` |
+| `hitl.timeout_policy` | `"reject"` |
 | `hitl.<kind>.timeout`, `hitl.<kind>.timeout_policy` | taken from `hitl` |
 
 `<kind>` is a `QuestionKind`: `tool_call`, `location`, `site`,
@@ -1135,21 +1142,26 @@ plain string:
 
 ```toml
 [tools]
-require_approval = ["file_write", { tool = "shell", timeout = 600 }]
+require_approval = [
+  "file_write",
+  { tool = "shell", timeout = 600, timeout_policy = "interrupt" },
+]
 ```
 
 The object form accepts `tool` (required), `timeout` (seconds), and
-`timeout_policy` for individual tools.
+`timeout_policy` for individual tools. The same two keys, `timeout` and
+`timeout_policy`, set the `[hitl]` and `[hitl.<kind>]` defaults; neither
+place reads a `timeout_secs` key.
 
 **Timeout policies:**
 
-- `Reject` — treat timeout as rejection; the agent receives feedback and the
-  turn continues. For an `unsandboxed` question a rejection, timed out or
+- `"reject"` (`ApprovalTimeoutPolicy::Reject`) — treat timeout as
+  rejection; the agent receives feedback and the turn continues. For an `unsandboxed` question a rejection, timed out or
   answered, settles the turn `Failed` (`SandboxDegradationApproval::Rejected`
   in `turn/dispatcher_settlement.rs`). For a reply action's question it
   fails that one call.
-- `Interrupt` — mark the turn as Interrupted; no further tool calls or
-  completions are issued. For a reply action's question it ends the action
+- `"interrupt"` (`ApprovalTimeoutPolicy::Interrupt`) — mark the turn as
+  Interrupted; no further tool calls or completions are issued. For a reply action's question it ends the action
   as `interrupted`.
 
 At startup `shutdown::recover_expired_approvals` marks every question still
@@ -1301,6 +1313,11 @@ elides last) and `prompts.delivered_material_frame`
 result, a platform notice — drawn once per session). Constants:
 `LOCATION_*` in `swage-gateway/src/experimentation.rs`, and
 `SNAPSHOT_PRIORITY_LOCATION` in `swage-gateway/src/browser/lifecycle.rs`.
+Plugin packages add locations by their `variant_of` declarations:
+`slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
+`hooks.<point>.<function>` and `provider_wrappers.<name>`
+(`WRAPPER_LOCATION` in `swage-gateway/src/plugin/function.rs`), each
+controlled by the same `enabled` and `forced_variant` keys.
 
 The request judge is configured at install scope. Set
 `prompts.request_judge` in the install's experimentation settings. Topic

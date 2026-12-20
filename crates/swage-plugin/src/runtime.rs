@@ -1736,6 +1736,7 @@ mod tests {
         .expect("starts");
         let call_id = uuid::Uuid::new_v4();
         let request = |url: &str| ProviderCallRequest {
+            purpose: swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
             call_id,
             provider: "hosted".to_owned(),
             method: "POST".to_owned(),
@@ -1848,6 +1849,7 @@ mod tests {
         .await
         .expect("starts");
         let request = |body: &str| ProviderCallRequest {
+            purpose: swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
             call_id: uuid::Uuid::new_v4(),
             provider: "hosted".to_owned(),
             method: "POST".to_owned(),

@@ -54,7 +54,7 @@ a Svelte 5 web UI and an Electron desktop shell.
 
 | Area | What's there |
 |---|---|
-| **Providers** | Anthropic, OpenAI Chat Completions and Responses, Google, OpenRouter, plugin adapters, and the built-in Codex app server (temporarily disabled); retries; interactive turns honour the selected model's provider; per-model reasoning effort, and how far a model's earlier reasoning is sent back to it |
+| **Providers** | Anthropic, OpenAI Chat Completions and Responses, Google, OpenRouter and plugin adapters; retries; interactive turns honour the selected model's provider; per-model reasoning effort, and how far a model's earlier reasoning is sent back to it |
 | **Tools** | File read/write/edit/search, shell, URL fetch, web search¹, a Chromium browser¹, Python execution¹, memory, a knowledge base with citations, schedules, workflows, and agent-built *surfaces* |
 | **Safety** | Per-tool permissions with interactive approvals, grants that narrow as work is delegated, per-turn bubblewrap sandboxing with Landlock on supported kernels, and credential leak detection with redaction |
 | **Workflows** | A JavaScript workflow engine (V8, one isolate per run) whose runs are journalled: a run interrupted by a crash or restart replays and carries on. Token budgets per provider route, durable parking on long timers, and runs that pause on a decision until an agent answers it |
@@ -143,12 +143,13 @@ Open `http://localhost:5173`, then **Settings → Providers**:
    and stored credential indicator. Settings stores an encrypted governed
    secret and writes `api_key_secret_ref`; no key export is needed.
 3. Once the provider is saved, Swage reads its model listing and offers
-   every chat model it names, each with an **Offered** switch. Until you
-   choose a default, Swage chooses one, at first the first offered model by
-   key, and Settings says so. Choose **Read listing** to read the listing again.
+   every chat model it names, each on a row that opens with a switch: on,
+   the model is offered wherever a model is chosen. Until you choose a
+   default, Swage chooses one, at first the first offered model by key, and
+   Settings says so. Choose **Read listing** to read the listing again.
    Where the provider serves no listing, enter a model ID it serves beside
-   **Add model**. Choose **Use** on a model's row to make it the default,
-   or pick the model under **Default model** to keep the one Swage chose,
+   **Add model**. Choose **Make default** on a model's row to make it the
+   default, or **Keep as default** on the row Swage chose to keep that one,
    and wait for autosave confirmation.
 
 Provider and model changes saved here apply to new turns without a gateway

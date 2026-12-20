@@ -325,6 +325,9 @@ pub(crate) async fn make_state_offering_memory_read(
         config,
         crate::tool::ToolDispatcher::allow_all(vec![
             Arc::new(crate::tool::memory::MemoryReadTool) as Arc<dyn crate::tool::Tool>,
+            Arc::new(crate::tool::memory::MemorySaveTool),
+            Arc::new(crate::tool::memory::MemoryEditTool),
+            Arc::new(crate::tool::memory::MemoryDeleteTool),
             Arc::new(crate::tool::file_read::FileReadTool {
                 max_output_bytes: 64 * 1024,
             }),

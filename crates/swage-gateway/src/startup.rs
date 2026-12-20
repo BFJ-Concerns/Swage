@@ -95,11 +95,10 @@ pub async fn run_gateway(
         |error: &swage_core::StorageError| describe(storage_open_error(&db_path, error));
     let checked = async {
         launch.reading_store();
-        let carry_owed = swage_storage::SqliteStorage::check_known(&db_path)
-            .map_err(|error| store_error(&error))?;
+        swage_storage::SqliteStorage::check_known(&db_path).map_err(|error| store_error(&error))?;
         launch.checking();
-        let (config, managed_secret_key) =
-            read_launch_config(&root, port, host, carry_owed.is_some(), &stop).await?;
+        let (config, managed_secret_key, listing_problem) =
+            read_launch_config(&root, port, host, &stop).await?;
         let opened_placement = open_provider_call_placement(held)?;
         let address = gateway_bind_address(&config.server.host, config.server.port)
             .map_err(|error| error.to_string())?;
@@ -114,6 +113,7 @@ pub async fn run_gateway(
                 root: &io_root,
                 named_root: &root,
                 config: &config,
+                listing_problem: listing_problem.as_ref(),
                 managed_secret_key: &managed_secret_key,
             },
             |release| {
@@ -198,9 +198,15 @@ async fn read_launch_config(
     root: &std::path::Path,
     port: Option<u16>,
     host: Option<String>,
-    carrying: bool,
     stop: &CancellationToken,
-) -> Result<(swage_config::ResolvedConfig, ManagedSecretKey), String> {
+) -> Result<
+    (
+        swage_config::ResolvedConfig,
+        ManagedSecretKey,
+        Option<swage_config::ConfigProblem>,
+    ),
+    String,
+> {
     let root = root.to_owned();
     let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -209,19 +215,16 @@ async fn read_launch_config(
             let result = (|| {
                 let (port, host) = crate::cli::install::with_saved_defaults(&root, port, host)
                     .map_err(|error| error.to_string())?;
-                let mut config = if carrying {
-                    swage_config::load_running_config_for_carry(&root)
-                } else {
-                    swage_config::load_running_config_from(&root)
-                }
-                .map_err(|error| error.to_string())?;
+                let (mut config, listing_problem) =
+                    swage_config::load_running_config_with_listing_problem(&root)
+                        .map_err(|error| error.to_string())?;
                 if let Some(port) = port {
                     config.server.port = port;
                 }
                 if let Some(host) = host {
                     config.server.host = host;
                 }
-                Ok((config, read_managed_secret_key(&root)?))
+                Ok((config, read_managed_secret_key(&root)?, listing_problem))
             })();
             let _ = send.send(result);
         })
@@ -1182,6 +1185,7 @@ struct DataRootAtStart<'a> {
     named_root: &'a std::path::Path,
     /// The installation's configuration as loaded at start.
     config: &'a swage_config::ResolvedConfig,
+    listing_problem: Option<&'a swage_config::ConfigProblem>,
     managed_secret_key: &'a ManagedSecretKey,
 }
 
@@ -1191,6 +1195,11 @@ impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
         scope: &swage_core::ScopeLocation,
         agent: &str,
     ) -> Result<swage_config::ResolvedConfig, String> {
+        if let Some(problem) = self.listing_problem {
+            return Err(format!(
+                "{problem}. Restore or repair model-listings.json before upgrading so Swage can identify the saved model."
+            ));
+        }
         swage_config::overlay_scope_layers(self.config.clone(), self.root, scope, agent)
             .map_err(|error| error.to_string())
     }
@@ -1211,10 +1220,7 @@ impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
         let Ok(relative) = std::path::Path::new(directory).strip_prefix(self.named_root) else {
             return Ok(None);
         };
-        Ok(crate::skill::bundle_digests_as_carried(
-            self.root,
-            &self.root.join(relative),
-        ))
+        crate::skill::bundle_digests_as_carried(self.root, relative)
     }
 }
 
@@ -1367,7 +1373,8 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         hold::WorkflowHoldTool, knowledge::KnowledgeCiteTool,
         knowledge::KnowledgeCurateOrientationTool, knowledge::KnowledgeCurateTool,
         knowledge::KnowledgeOrientTool, knowledge::KnowledgeRecordTool,
-        knowledge::KnowledgeSearchTool, memory::MemoryReadTool, memory::MemoryWriteTool,
+        knowledge::KnowledgeSearchTool, memory::MemoryDeleteTool, memory::MemoryEditTool,
+        memory::MemoryReadTool, memory::MemorySaveTool, memory::MemoryWriteTool,
         run_event::RunEventPostTool, schedule::ScheduleTool, schedule::WakeMeLaterTool,
         session_variable::SessionVariableTool, surface::SurfaceLibraryTool,
         surface::SurfaceReadTool, surface::SurfaceWriteTool, task_definition::TaskDefinitionTool,
@@ -1397,9 +1404,14 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(crate::tool::workflow_save::WorkflowSaveTool),
         // The operator's memory follows the calling session's scope on the
         // gateway host: every session may read; the curator alone holds the
-        // write tool (`Tool::platform_holder`).
+        // whole-entry write (`Tool::platform_holder`); the agent a person is
+        // talking to saves, edits and deletes an entry when it means to,
+        // and no other session is offered those (`Tool::person_conversation_only`).
         Arc::new(MemoryReadTool),
         Arc::new(MemoryWriteTool),
+        Arc::new(MemorySaveTool),
+        Arc::new(MemoryEditTool),
+        Arc::new(MemoryDeleteTool),
         // Schedule tools reach the gateway's schedule service through the host
         // tool context; both are host-only (requires_device_execution).
         Arc::new(ScheduleTool),
@@ -2310,6 +2322,102 @@ mod tests {
 
     use swage_agent::fixtures::TraceRecorder;
 
+    /// A 0.0.7 store names a skill's directory beneath the data root as
+    /// its path read; start reaches the root through the directory it
+    /// holds. The answer for an unchanged skill is carried through that
+    /// rejoining, and a skill whose files cannot be read stops the carry,
+    /// leaving the store as 0.0.7 made it for the next start.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_answer_is_carried_beneath_the_held_root_at_start() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let hold = crate::data_root_hold::DataRootHold::acquire(directory.path()).unwrap();
+        let io_root = hold.io_root();
+        assert_ne!(io_root, hold.path());
+        let skill = hold.path().join("general/skills/demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: Demo\n---\n").unwrap();
+        std::fs::write(skill.join("helper.sh"), "echo").unwrap();
+        let digests = crate::skill::bundle_digests_as_carried(
+            hold.path(),
+            std::path::Path::new("general/skills/demo"),
+        )
+        .unwrap()
+        .unwrap();
+        let subject = |digest: &str| {
+            serde_json::to_string(&swage_protocol::client::question::QuestionSubject::Skill {
+                name: "demo".into(),
+                directory: skill.to_str().unwrap().into(),
+                digest: digest.into(),
+            })
+            .unwrap()
+        };
+        let path = io_root.join(super::STORE_FILE);
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(include_str!(
+                    "../../swage-storage/src/sqlite/release_steps/0.0.7.sql"
+                ))
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO remembered_answers (id, subject, created_at)
+                     VALUES ('answer', ?1, '2026-12-01T09:00:00Z')",
+                    [subject(&digests.release)],
+                )
+                .unwrap();
+        }
+        let config = swage_config::ResolvedConfig::default();
+        let data_root = super::DataRootAtStart {
+            root: &io_root,
+            named_root: hold.path(),
+            config: &config,
+            listing_problem: None,
+            managed_secret_key: &super::ManagedSecretKey::Missing,
+        };
+
+        let helper = skill.join("helper.sh");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&helper).is_err() {
+            let refused = SqliteStorage::prepare_in_data_root(&path, &data_root, |_| {})
+                .err()
+                .expect("a skill that cannot be read stops the carry");
+            assert!(
+                refused.to_string().contains("could not be read"),
+                "{refused}"
+            );
+            assert_eq!(
+                super::check_data_root_store(&io_root).unwrap(),
+                Some("0.0.7"),
+                "the store is left for the next start"
+            );
+        }
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let storage = SqliteStorage::prepare_in_data_root(&path, &data_root, |release| {
+            assert_eq!(release, "0.0.7");
+        })
+        .unwrap()
+        .commit()
+        .unwrap()
+        .open()
+        .unwrap();
+        let carried: String = storage
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT subject FROM remembered_answers WHERE id = 'answer'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(carried, subject(&digests.current));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn startup_failures_name_the_files_beneath_the_held_directory() {
@@ -2636,6 +2744,31 @@ mod tests {
         state.worktree_host.shutdown().await;
     }
 
+    #[test]
+    fn a_carry_without_model_choices_needs_no_saved_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(swage_config::ModelListings::path(root), "{broken").unwrap();
+        let path = root.join(STORE_FILE);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(include_str!(
+                "../../swage-storage/src/sqlite/release_steps/0.0.2.sql"
+            ))
+            .unwrap();
+        let (config, problem) =
+            swage_config::load_running_config_with_listing_problem(root).unwrap();
+        assert!(problem.is_some());
+        let data_root = DataRootAtStart {
+            root,
+            named_root: root,
+            config: &config,
+            listing_problem: problem.as_ref(),
+            managed_secret_key: &ManagedSecretKey::Missing,
+        };
+        SqliteStorage::prepare_in_data_root(&path, &data_root, |_| {}).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_carried_store_keys_model_choices_using_real_scope_files() {
         use swage_storage::store::SessionStore;
@@ -2722,6 +2855,8 @@ mod tests {
                     Some("disabled-model"),
                 ),
             ];
+            let queued_session = cases[0].0;
+            let queued_thread = Uuid::new_v4();
             {
                 let connection = rusqlite::Connection::open(&path).unwrap();
                 connection
@@ -2749,6 +2884,19 @@ mod tests {
                         rusqlite::params![id.to_string(), scopes[slug], agent, choice],
                     ).unwrap();
                 }
+                connection
+                    .execute(
+                        "INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+                     VALUES (?1, ?2, 'gateway', '2026-12-01T09:00:00Z', '2026-12-01T09:00:00Z')",
+                        rusqlite::params![queued_thread.to_string(), queued_session.to_string()],
+                    )
+                    .unwrap();
+                connection.execute(
+                    "INSERT INTO turn_queue (id, session_id, thread_id, seq, origin, content,
+                        created_at, attended, unattended_only, requested_model)
+                     VALUES (?1, ?2, ?3, 0, 'user', 'waiting', '2026-12-01T09:00:00Z', 0, 1, 'general-alias')",
+                    rusqlite::params![Uuid::new_v4().to_string(), queued_session.to_string(), queued_thread.to_string()],
+                ).unwrap();
             }
             assert_eq!(check_data_root_store(root).unwrap(), Some("0.0.2"));
             let config = swage_config::load_running_config_from(root).unwrap();
@@ -2756,6 +2904,7 @@ mod tests {
                 root,
                 named_root: root,
                 config: &config,
+                listing_problem: None,
                 managed_secret_key: &ManagedSecretKey::Missing,
             };
             let storage = if carried_by_start {
@@ -2783,6 +2932,19 @@ mod tests {
                     assert!(updated.unmatched_model_choice.is_none());
                 }
             }
+            let drained = swage_storage::TurnQueueStore::drain_queued_turn_inputs(
+                &storage,
+                queued_session,
+                "gateway",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let requested = drained.inputs[0].requested_model.as_deref().unwrap();
+            assert_eq!(
+                crate::turn::resolve_offered_model_key(&config, requested).unwrap(),
+                "general-model"
+            );
             drop(storage);
             assert!(
                 SqliteStorage::open(&path).is_ok(),
@@ -4829,7 +4991,7 @@ mod tests {
             false,
         );
 
-        let mut registry = dispatcher.registry().for_agent("gateway");
+        let mut registry = dispatcher.registry().for_agent("gateway", true);
         for name in ["shell", "browser_act"] {
             assert!(registry.register(Arc::new(PluginTool(name))).is_err());
         }

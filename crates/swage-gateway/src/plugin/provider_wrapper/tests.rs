@@ -311,6 +311,106 @@ async fn events(storage: &SqliteStorage, kind: &str) -> Vec<swage_storage::model
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wrapper_can_select_listings_by_purpose_and_describe_every_native_shape() {
+    use swage_config::Protocol;
+    use swage_provider::{
+        OpenAiVoiceProvider, ProviderConfig, SpeechRequest, VoiceModelRoutes, VoiceProvider,
+    };
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = Router::new().fallback(|| async { "{}" });
+    let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let script = r#"swage.provide.providerWrapper("attested", {
+        request(call) {
+            if (call.purpose === "listing") return {action: "continue"};
+            return {action: "veto", reason: "Purpose " + call.purpose};
+        },
+        reply({part}) {
+            if (part.kind === "body") return {action: "rewrite", bytes: {text: ""}};
+            if (part.kind !== "end") return {action: "continue"};
+            const swage = {name: "Chosen name", supports_tools: false};
+            const page = {
+                data: [{id: "chat", display_name: "Claude", swage}],
+                models: [{name: "models/chat", supportedGenerationMethods: ["generateContent"], swage}]
+            };
+            return {action: "rewrite", bytes: {text: JSON.stringify(page)}};
+        }
+    });"#;
+    let (state, storage) = gateway(
+        &base_url,
+        &[(ATTESTED.0, script)],
+        vec![placed("attested-calls", "attested", 1)],
+    )
+    .await;
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    for protocol in [
+        Protocol::OpenAi,
+        Protocol::OpenAiResponses,
+        Protocol::OpenRouter,
+        Protocol::Anthropic,
+        Protocol::Google,
+    ] {
+        let provider = swage_config::ProviderEndpointConfig {
+            protocol,
+            base_url: Some(base_url.clone()),
+            ..Default::default()
+        };
+        let models = crate::settings::list_models(
+            &state,
+            &keys,
+            "hosted",
+            &provider,
+            Some("fixture-key".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(models[0].id, "chat");
+        assert_eq!(models[0].listed.name.as_deref(), Some("Chosen name"));
+        assert_eq!(models[0].listed.supports_tools, Some(false));
+    }
+    let round = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .unwrap_err();
+    let voice = OpenAiVoiceProvider::new(
+        ProviderConfig::new("fixture-key", "chat", &base_url)
+            .with_call_wrapper(state.provider_call_wrapper()),
+        VoiceModelRoutes {
+            transcription_model: None,
+            speech_model: Some("voice".into()),
+        },
+    );
+    let speech = voice
+        .synthesise(SpeechRequest {
+            text: "hi".into(),
+            voice: None,
+            format: None,
+        })
+        .await
+        .unwrap_err();
+    server.abort();
+    for (error, purpose) in [(round, "round"), (speech, "speech")] {
+        assert!(
+            matches!(&error, ProviderError::CallStopped { reason, .. }
+                if reason == &format!("Purpose {purpose}")),
+            "{error:?}"
+        );
+    }
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    for purpose in ["round", "speech"] {
+        assert!(
+            stopped
+                .iter()
+                .any(|event| event.metadata["purpose"] == purpose)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse() {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
@@ -555,9 +655,15 @@ async fn a_call_before_the_wrappers_are_served_is_stopped_not_sent_unwrapped() {
     let request = reqwest::Client::new()
         .post(format!("{base_url}/chat/completions"))
         .body("{}");
-    let error = swage_provider::call_wrapper::send(Some(&wrapper), "hosted", &base_url, request)
-        .await
-        .expect_err("stopped");
+    let error = swage_provider::call_wrapper::send(
+        swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        &base_url,
+        request,
+    )
+    .await
+    .expect_err("stopped");
     assert!(
         matches!(error, swage_provider::call_wrapper::SendError::Stopped(_)),
         "{error:?}"
@@ -1091,6 +1197,7 @@ fn call_record(
 ) -> super::CallRecord {
     super::CallRecord {
         scope: super::CallScope {
+            purpose: swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
             call_id: uuid::Uuid::new_v4(),
             attempt_id: None,
             provider: "openai".to_owned(),
@@ -1839,6 +1946,7 @@ async fn reply_bytes_from_the_last_placed_wrapper_reach_the_first() {
     )
     .await;
     let reply = swage_provider::call_wrapper::send(
+        swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
         state.provider_call_wrapper().as_ref(),
         "hosted",
         "",

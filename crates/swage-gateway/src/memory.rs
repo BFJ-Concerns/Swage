@@ -1,5 +1,6 @@
-//! The operator's memory: pages the platform's curator writes from what the
-//! operator stated, indexed one line each.
+//! The operator's memory: pages holding what the operator stated, indexed
+//! one line each. The platform's curator writes most of them; the agent a
+//! person is talking to can change one when it means to.
 //!
 //! Memory is a set of markdown entries under a scope's data directory —
 //! `<root>/general/memory/` for general memory (the profile, interests,
@@ -18,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use swage_core::ScopeLocation;
 
-/// The one agent definition that may write memory: the platform's curator.
-/// Every other definition is offered reading alone.
+/// The platform's curator: the agent definition that holds `memory_write`,
+/// the tool that replaces an entry whole.
 pub const MEMORY_CURATOR_AGENT_ID: &str = "memory-curator";
 
 /// The general-memory entry carried whole into every turn: the operator's
@@ -237,8 +238,25 @@ pub async fn read_entry(
     }
 }
 
+/// Every change to memory on this gateway waits its turn here: a tool
+/// takes it before reading the entry it will change and keeps it until
+/// that change is written, so two changes to one entry — two saves, an
+/// edit and a deletion, the curator's write and a conversation's — each
+/// see what the other left. One lock for the whole store, not one per
+/// entry, because a deletion removes directories another entry's write
+/// may be creating; memory changes are few, so nothing waits long.
+pub async fn hold_changes() -> tokio::sync::MutexGuard<'static, ()> {
+    static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    CHANGES.lock().await
+}
+
 /// Write an entry whole — its summary line and body — creating it or
-/// replacing what was there. The curator's route; nothing else writes.
+/// replacing what was there. Every tool that changes an entry's text
+/// writes through here, holding [`hold_changes`] from its read on.
+///
+/// The text goes to a file beside the entry first and then takes the
+/// entry's place in one rename, so a reader at any moment sees the entry
+/// as it was or as it now is, never part of it.
 pub async fn write_entry(
     root: &Path,
     scope_location: &ScopeLocation,
@@ -256,9 +274,58 @@ pub async fn write_entry(
                 error,
             })?;
     }
-    tokio::fs::write(&file, render_entry(summary, body))
-        .await
-        .map_err(|error| MemoryError::Io { path: file, error })
+    let file_name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // A leading dot and an extension other than `.md` keep the file out of
+    // the index while it is being written.
+    let staged = file.with_file_name(format!(".{file_name}.writing-{}", uuid::Uuid::new_v4()));
+    if let Err(error) = tokio::fs::write(&staged, render_entry(summary, body)).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(MemoryError::Io {
+            path: staged,
+            error,
+        });
+    }
+    if let Err(error) = tokio::fs::rename(&staged, &file).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(MemoryError::Io { path: file, error });
+    }
+    Ok(())
+}
+
+/// Remove one entry — its file, and with it its line in the index — and
+/// return what it held; `None` when nothing is recorded under that path.
+/// The caller holds [`hold_changes`].
+/// Directories the removal leaves empty, between the entry and its scope's
+/// memory directory, go with it, so that the store holds no trace of a
+/// subject nobody keeps.
+pub async fn delete_entry(
+    root: &Path,
+    scope_location: &ScopeLocation,
+    reference: &MemoryReference,
+) -> Result<Option<MemoryEntry>, MemoryError> {
+    let Some(entry) = read_entry(root, scope_location, reference).await? else {
+        return Ok(None);
+    };
+    let file = entry_file(root, scope_location, &reference.path);
+    match tokio::fs::remove_file(&file).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(MemoryError::Io { path: file, error }),
+    }
+    let memory = memory_dir(root, scope_location);
+    let mut parent = file.parent();
+    while let Some(dir) = parent.filter(|dir| *dir != memory && dir.starts_with(&memory)) {
+        // A directory that still holds anything, or cannot be removed,
+        // stays: an empty directory is untidy, never wrong.
+        if tokio::fs::remove_dir(dir).await.is_err() {
+            break;
+        }
+        parent = dir.parent();
+    }
+    Ok(Some(entry))
 }
 
 /// One line of the index: the reference and the curator's summary.
@@ -281,12 +348,17 @@ pub async fn list_entries(
     files.sort();
     let mut lines = Vec::with_capacity(files.len());
     for (path, file) in files {
-        let text = tokio::fs::read_to_string(&file)
-            .await
-            .map_err(|error| MemoryError::Io {
-                path: file.clone(),
-                error,
-            })?;
+        let text = match tokio::fs::read_to_string(&file).await {
+            Ok(text) => text,
+            // Deleted between the walk and the read: no longer an entry.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(MemoryError::Io {
+                    path: file.clone(),
+                    error,
+                });
+            }
+        };
         let (summary, _) = parse_entry(&text);
         lines.push(MemoryIndexLine {
             reference: MemoryReference { scope, path },

@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use swage_protocol::plugin::provider_call::ProviderCallPurpose;
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
@@ -886,15 +887,20 @@ impl ResponsesProvider {
     ) -> Result<ResponsesResponse, ProviderError> {
         let client = self.make_http_client(false)?;
         let response: ResponsesResponse = client
-            .post_json(RESPONSES_PATH, body, |rewritten: Option<bytes::Bytes>| {
-                report(CallObservation::RequestSent {
-                    model: body.model.clone(),
-                    request: crate::call_wrapper::as_sent(
-                        Self::request_document(body, false),
-                        rewritten.as_ref(),
-                    ),
-                });
-            })
+            .post_json(
+                ProviderCallPurpose::Round,
+                RESPONSES_PATH,
+                body,
+                |rewritten: Option<bytes::Bytes>| {
+                    report(CallObservation::RequestSent {
+                        model: body.model.clone(),
+                        request: crate::call_wrapper::as_sent(
+                            Self::request_document(body, false),
+                            rewritten.as_ref(),
+                        ),
+                    });
+                },
+            )
             .await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
@@ -1048,6 +1054,7 @@ impl LlmProvider for ResponsesProvider {
             let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
                 .post_stream(
+                    ProviderCallPurpose::Round,
                     RESPONSES_PATH,
                     &body,
                     HeaderMap::new(),

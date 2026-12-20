@@ -974,9 +974,8 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
             outcome: swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 },
         })
         .unwrap();
-    drop(event_tx);
-
-    let _ = crate::turn::projection::project_agent_events(
+    // A listener still owns a sender after the runtime has returned.
+    let projection = crate::turn::projection::project_agent_events(
         &state,
         crate::turn::projection::TurnProjection {
             session_id,
@@ -994,8 +993,13 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
             workflow_observer: None,
         },
         event_rx,
-    )
-    .await;
+        tokio::spawn(async { 42 }),
+    );
+    let (_, joined) = tokio::time::timeout(std::time::Duration::from_secs(5), projection)
+        .await
+        .expect("the runtime ended with a sender still held");
+    assert_eq!(joined.unwrap(), 42);
+    assert!(event_tx.is_closed());
 
     assert_eq!(
         storage.snapshot_write_count(),

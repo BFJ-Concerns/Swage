@@ -16,6 +16,7 @@ struct Page {
 
 #[derive(Deserialize)]
 struct Model {
+    swage: Option<serde_json::Value>,
     id: String,
     display_name: String,
 }
@@ -52,10 +53,13 @@ pub(super) async fn discover_models(
             .map_err(|error| call.unreadable(error))?;
         models.extend(page.data.into_iter().map(|model| DiscoveredModel {
             id: model.id,
-            listed: ListedCapabilities {
-                name: super::model_listing::string_value(&model.display_name),
-                ..ListedCapabilities::default()
-            },
+            listed: super::model_listing::read_swage_block(
+                model.swage.as_ref(),
+                [ListedCapabilities {
+                    name: super::model_listing::string_value(&model.display_name),
+                    ..ListedCapabilities::default()
+                }],
+            ),
         }));
         if !page.has_more {
             return Ok(models);

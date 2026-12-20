@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderValue};
 use swage_core::ProviderError;
+use swage_protocol::plugin::provider_call::ProviderCallPurpose;
 use tokio::sync::mpsc;
 
 use super::super::tests::{request, serve_once};
@@ -185,9 +186,15 @@ async fn a_wrapper_that_reads_no_reply_is_handed_what_leaves_and_told_the_replys
     watching.replaces = Some("sealed");
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
 
-    let response = send(Some(&wrapper), "hosted", "", request(&base_url, "/"))
-        .await
-        .expect("sent");
+    let response = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(&base_url, "/"),
+    )
+    .await
+    .expect("sent");
     assert!(
         !crate::http::reply_is_wrapped(&response),
         "a watch alone reads no reply, so the adapter reads no further than it would unwrapped"
@@ -220,6 +227,7 @@ async fn a_watch_that_stops_the_request_as_it_leaves_sends_nothing() {
     let endpoint = Unanswering::start();
 
     let error = send(
+        ProviderCallPurpose::Round,
         Some(&wrapper),
         "hosted",
         "",
@@ -259,6 +267,7 @@ async fn a_rewrite_the_transport_refuses_never_leaves_and_its_watch_is_told_why(
     let endpoint = Unanswering::start();
 
     let error = send(
+        ProviderCallPurpose::Round,
         Some(&wrapper),
         "hosted",
         "",
@@ -293,9 +302,15 @@ async fn an_endpoint_no_connection_can_be_made_to_is_never_put_to_the_wrapper() 
     let (watching, mut heard) = Watching::new();
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
 
-    let error = send(Some(&wrapper), "hosted", "", request(NOWHERE, "/"))
-        .await
-        .expect_err("nothing listens");
+    let error = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(NOWHERE, "/"),
+    )
+    .await
+    .expect_err("nothing listens");
     assert!(
         matches!(&error, SendError::Connection(error)
             if error.stage == super::super::ConnectionStage::Opening && !error.request_left()),
@@ -325,9 +340,15 @@ async fn a_request_whose_connection_fails_once_it_is_handed_over_ends_at_dispatc
     let (watching, mut heard) = Watching::new();
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
 
-    let error = send(Some(&wrapper), "hosted", "", request(&base_url, "/"))
-        .await
-        .expect_err("no reply");
+    let error = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(&base_url, "/"),
+    )
+    .await
+    .expect_err("no reply");
     assert!(
         matches!(&error, SendError::Connection(error) if error.request_left()),
         "{error:?}"
@@ -375,7 +396,13 @@ async fn a_request_let_go_before_its_connection_takes_it_ends_at_admission() {
     watching.holds_connection = Some(read);
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
 
-    let sending = send(Some(&wrapper), "hosted", "", request(&base_url, "/"));
+    let sending = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(&base_url, "/"),
+    );
     tokio::time::timeout(Duration::from_millis(300), sending)
         .await
         .expect_err("the connection never takes the request");
@@ -399,9 +426,15 @@ async fn a_reply_let_go_before_its_end_is_told_as_released() {
     let (watching, mut heard) = Watching::new();
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
 
-    let response = send(Some(&wrapper), "hosted", "", request(&base_url, "/"))
-        .await
-        .expect("sent");
+    let response = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(&base_url, "/"),
+    )
+    .await
+    .expect("sent");
     drop(response);
 
     assert_eq!(
@@ -417,9 +450,15 @@ async fn a_reply_its_reader_stops_is_told_with_the_readers_reason() {
     watching.stops_reply = true;
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
 
-    let response = send(Some(&wrapper), "hosted", "", request(&base_url, "/"))
-        .await
-        .expect("sent");
+    let response = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(&base_url, "/"),
+    )
+    .await
+    .expect("sent");
     let error = response.text().await.expect_err("the reply is stopped");
     assert_eq!(
         stopped_in(&error).map(|stopped| stopped.reason).as_deref(),
@@ -443,7 +482,13 @@ async fn a_wrapper_is_handed_the_name_of_the_attempt_its_request_is_sent_for() {
 
     Box::pin(during_attempt(
         attempt.clone(),
-        send(Some(&wrapper), "hosted", "", request(&base_url, "/")),
+        send(
+            ProviderCallPurpose::Round,
+            Some(&wrapper),
+            "hosted",
+            "",
+            request(&base_url, "/"),
+        ),
     ))
     .await
     .expect("sent");

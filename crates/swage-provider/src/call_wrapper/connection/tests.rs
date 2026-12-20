@@ -9,6 +9,7 @@ use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use swage_outbound_tls::test_peer;
+use swage_protocol::plugin::provider_call::ProviderCallPurpose;
 use swage_protocol::plugin::provider_call::{PeerConnection, TlsVersion};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -181,12 +182,18 @@ async fn a_wrapper_is_told_the_tls_session_its_request_then_leaves_on() {
     let checking = Checking::trusting(test_peer::trusting(&[test_peer::P384_CA]));
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
 
-    let reply = send(Some(&wrapper), "hosted", "", request(port))
-        .await
-        .expect("sent")
-        .text()
-        .await
-        .expect("read");
+    let reply = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(port),
+    )
+    .await
+    .expect("sent")
+    .text()
+    .await
+    .expect("read");
     assert_eq!(reply, "/v1/messages");
 
     let told = checking.told.lock().unwrap();
@@ -236,12 +243,18 @@ async fn a_later_wrapped_call_to_the_same_peer_makes_a_full_handshake() {
     let checking = Checking::trusting(test_peer::trusting(&[test_peer::P384_CA]));
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
     for _ in 0..2 {
-        send(Some(&wrapper), "hosted", "", request(port))
-            .await
-            .expect("sent")
-            .text()
-            .await
-            .expect("read");
+        send(
+            ProviderCallPurpose::Round,
+            Some(&wrapper),
+            "hosted",
+            "",
+            request(port),
+        )
+        .await
+        .expect("sent")
+        .text()
+        .await
+        .expect("read");
     }
     assert_eq!(
         saw.lock().unwrap().handshakes,
@@ -282,9 +295,15 @@ async fn two_peers_at_one_address_are_told_apart() {
     ]));
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
     for _ in 0..2 {
-        send(Some(&wrapper), "hosted", "", request(port))
-            .await
-            .expect("sent");
+        send(
+            ProviderCallPurpose::Round,
+            Some(&wrapper),
+            "hosted",
+            "",
+            request(port),
+        )
+        .await
+        .expect("sent");
     }
     let told = checking.told.lock().unwrap();
     let [(first, _), (second, _)] = told.as_slice() else {
@@ -310,9 +329,15 @@ async fn a_tls_1_2_session_is_described_without_a_channel_binding() {
     let checking = Checking::trusting(test_peer::trusting(&[test_peer::P384_CA]));
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
 
-    send(Some(&wrapper), "hosted", "", request(port))
-        .await
-        .expect("sent");
+    send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(port),
+    )
+    .await
+    .expect("sent");
 
     let told = checking.told.lock().unwrap();
     let session = told[0].0.tls.as_ref().expect("a TLS session");
@@ -331,9 +356,15 @@ async fn a_peer_the_machine_cannot_verify_is_refused_before_any_wrapper_is_asked
     let checking = Checking::trusting(PeerTrust::machine_store());
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
 
-    let error = send(Some(&wrapper), "hosted", "", request(port))
-        .await
-        .expect_err("refused");
+    let error = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(port),
+    )
+    .await
+    .expect_err("refused");
     assert!(
         matches!(&error, SendError::Connection(error)
             if error.stage == ConnectionStage::Opening
@@ -382,6 +413,7 @@ async fn a_reply_that_outlasts_its_requests_timeout_fails_on_a_held_connection()
     let wrapper: Arc<dyn CallWrapper> = Arc::new(Passing);
 
     let reply = send(
+        ProviderCallPurpose::Round,
         Some(&wrapper),
         "hosted",
         "",
@@ -578,6 +610,7 @@ async fn a_connection_closed_after_its_evidence_answer_sends_nothing() {
     let wrapper = Checking::trusting(PeerTrust::for_address("http://127.0.0.1"));
     let as_wrapper: Arc<dyn CallWrapper> = wrapper.clone();
     let error = send(
+        ProviderCallPurpose::Round,
         Some(&as_wrapper),
         "hosted",
         "",

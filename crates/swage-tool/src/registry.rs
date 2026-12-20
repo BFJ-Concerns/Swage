@@ -41,6 +41,9 @@ const PROTECTED_NAMES: &[&str] = &[
     "skill_activate",
     "memory_read",
     "memory_write",
+    "memory_save",
+    "memory_edit",
+    "memory_delete",
     "shell",
     "file_edit",
     "file_read",
@@ -99,9 +102,11 @@ impl ToolRegistry {
         }
     }
 
-    /// The registry as one agent sees it: every tool except those a different
-    /// platform agent holds (`Tool::platform_holder`).
-    pub fn for_agent(&self, agent_id: &str) -> Self {
+    /// The registry as one agent sees it in one session: every tool except
+    /// those a different platform agent holds (`Tool::platform_holder`) and,
+    /// unless a person opened the session to talk to the agent, those that
+    /// serve only such a conversation (`Tool::person_conversation_only`).
+    pub fn for_agent(&self, agent_id: &str, person_conversation: bool) -> Self {
         Self {
             tools: self
                 .tools
@@ -109,6 +114,7 @@ impl ToolRegistry {
                 .filter(|(_, tool)| {
                     tool.platform_holder()
                         .is_none_or(|holder| holder == agent_id)
+                        && (person_conversation || !tool.person_conversation_only())
                 })
                 .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
                 .collect(),
@@ -316,17 +322,62 @@ mod tests {
             .unwrap();
         registry.register(Arc::new(HeldTool)).unwrap();
 
-        let curator = registry.for_agent("memory-curator");
+        let curator = registry.for_agent("memory-curator", false);
         assert!(curator.get("held_by_curator").is_some());
         assert!(curator.get("open_tool").is_some());
 
-        let other = registry.for_agent("gateway");
+        let other = registry.for_agent("gateway", true);
         assert!(
             other.get("held_by_curator").is_none(),
             "no other agent sees a held tool, before any permission is consulted"
         );
         assert!(other.get("open_tool").is_some());
         assert_eq!(other.list().len(), 1);
+    }
+
+    /// A tool that serves only a conversation a person opened.
+    struct PersonConversationTool;
+
+    #[async_trait]
+    impl Tool for PersonConversationTool {
+        fn name(&self) -> &str {
+            "for_the_person"
+        }
+
+        fn description(&self) -> &str {
+            "For the person."
+        }
+
+        fn parameters(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+
+        fn person_conversation_only(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+            Ok(json!({}))
+        }
+    }
+
+    #[test]
+    fn a_person_conversation_tool_is_offered_only_where_a_person_is_talking() {
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(NamedTool::new("open_tool")))
+            .unwrap();
+        registry.register(Arc::new(PersonConversationTool)).unwrap();
+
+        let conversation = registry.for_agent("gateway", true);
+        assert!(conversation.get("for_the_person").is_some());
+
+        let unattended = registry.for_agent("gateway", false);
+        assert!(
+            unattended.get("for_the_person").is_none(),
+            "a session nobody opened to talk in never sees it, before any permission"
+        );
+        assert!(unattended.get("open_tool").is_some());
     }
 
     #[async_trait]

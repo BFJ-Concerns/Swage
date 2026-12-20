@@ -469,9 +469,14 @@ pub async fn discover_models(
         get = get.bearer_auth(key);
     }
     let read = async {
-        let response =
-            swage_provider::call_wrapper::send(wrapper.as_ref(), provider_id, base_url, get)
-                .await?;
+        let response = swage_provider::call_wrapper::send(
+            swage_protocol::plugin::provider_call::ProviderCallPurpose::Listing,
+            wrapper.as_ref(),
+            provider_id,
+            base_url,
+            get,
+        )
+        .await?;
         let status = response.status();
         if !status.is_success() {
             return Err(ProviderError::HttpError {

@@ -477,6 +477,7 @@ impl GoogleProvider {
     ) -> Result<GenerateContentResponse, ProviderError> {
         let request = self.http_request(model, false, body)?;
         let response = crate::call_wrapper::send_observed(
+            swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
             self.config.call_wrapper(),
             self.config.provider_id_or(ADAPTER),
             &self.config.base_url,
@@ -1326,6 +1327,7 @@ impl LlmProvider for GoogleProvider {
             };
             let departure = crate::call_wrapper::StreamDeparture::default();
             let response = match crate::call_wrapper::send_observed(
+                swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
                 wrapper.as_ref(),
                 &provider_id,
                 &address,

@@ -24,6 +24,7 @@ struct Page {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Model {
+    swage: Option<serde_json::Value>,
     name: String,
     display_name: Option<String>,
     input_token_limit: Option<u64>,
@@ -46,18 +47,23 @@ impl Model {
             .strip_prefix("models/")
             .unwrap_or(&self.name)
             .to_owned();
-        let tokens = |limit: Option<u64>| limit.and_then(|value| u32::try_from(value).ok());
+        let tokens = |limit: Option<u64>| {
+            limit.and_then(|value| u32::try_from(value).ok().filter(|limit| *limit > 0))
+        };
         Some(DiscoveredModel {
             id,
-            listed: ListedCapabilities {
-                name: self
-                    .display_name
-                    .as_deref()
-                    .and_then(super::model_listing::string_value),
-                context_window: tokens(self.input_token_limit),
-                output_limit: tokens(self.output_token_limit),
-                ..ListedCapabilities::default()
-            },
+            listed: super::model_listing::read_swage_block(
+                self.swage.as_ref(),
+                [ListedCapabilities {
+                    name: self
+                        .display_name
+                        .as_deref()
+                        .and_then(super::model_listing::string_value),
+                    context_window: tokens(self.input_token_limit),
+                    output_limit: tokens(self.output_token_limit),
+                    ..ListedCapabilities::default()
+                }],
+            ),
         })
     }
 }
@@ -157,6 +163,11 @@ mod tests {
                                 "models": [{
                                     "name": "models/gemini-flash",
                                     "displayName": "  ",
+                                    "outputTokenLimit": 256, "inputTokenLimit": 8192,
+                                    "swage": {
+                                        "context_window": 16384, "output_limit": 0,
+                                        "supports_tools": true
+                                    },
                                     "supportedGenerationMethods": ["generateContent"]
                                 }]
                             }),
@@ -183,6 +194,9 @@ mod tests {
         assert_eq!(models[0].listed.context_window, Some(1_048_576));
         assert_eq!(models[0].listed.output_limit, Some(65_536));
         assert_eq!(models[1].listed.name, None);
+        assert_eq!(models[1].listed.context_window, Some(16384));
+        assert_eq!(models[1].listed.output_limit, Some(256));
+        assert_eq!(models[1].listed.supports_tools, Some(true));
         assert_eq!(
             *seen.lock().unwrap(),
             [
