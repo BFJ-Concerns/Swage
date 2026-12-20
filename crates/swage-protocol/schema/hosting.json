@@ -1896,6 +1896,205 @@
       ],
       "type": "object"
     },
+    "PromptCacheChange": {
+      "description": "How often an opening changed at one part of a request.",
+      "properties": {
+        "calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "changed_at": {
+          "description": "The first part that differed: `tools`, `system`, `settings` (the\nrequest's other fields, such as its model's thinking or effort) or\n`message <n>`, counting from 0.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "changed_at",
+        "calls"
+      ],
+      "type": "object"
+    },
+    "PromptCacheModelRecord": {
+      "description": "One provider and model's record of prompt-cache use.",
+      "properties": {
+        "cache_read_tokens": {
+          "description": "Of `input_tokens`, those the cache served, which the provider\ncharges at its cached rate rather than its full one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_hour_tokens": {
+          "description": "Of the writes, those kept for an hour.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_tokens": {
+          "description": "Of `input_tokens`, those written to the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "calls": {
+          "description": "Calls whose provider reported their usage.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "changes": {
+          "description": "Where the openings of the `changed` calls first differed, most\nfrequent first.",
+          "items": {
+            "$ref": "#/$defs/PromptCacheChange"
+          },
+          "type": "array"
+        },
+        "input_tokens": {
+          "description": "Every input token those calls sent, cached or not.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "longest_wait_served_seconds": {
+          "description": "The longest wait after an earlier request that a cache still served,\na floor for how long it lasts as this installation reaches it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider_id": {
+          "type": "string"
+        },
+        "shortest_wait_missed_seconds": {
+          "description": "The shortest wait after an earlier request, within any lifetime the\nprovider stated, after which an unchanged opening was served nothing.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stated_lifetime_seconds": {
+          "description": "The lifetime the provider said its latest writes got, where it says.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verdicts": {
+          "description": "The calls of each verdict.",
+          "items": {
+            "$ref": "#/$defs/PromptCacheVerdictCount"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "provider_id",
+        "model",
+        "calls",
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "cache_write_hour_tokens",
+        "verdicts",
+        "changes"
+      ],
+      "type": "object"
+    },
+    "PromptCacheRecordQuery": {
+      "description": "`GET /api/operator/prompt-cache`: the record of prompt-cache use by\nprovider and model over the last `days` days (30 unless given).",
+      "properties": {
+        "days": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PromptCacheRecordResponse": {
+      "properties": {
+        "models": {
+          "items": {
+            "$ref": "#/$defs/PromptCacheModelRecord"
+          },
+          "type": "array"
+        },
+        "since": {
+          "description": "The record's start: calls since then are counted.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "since",
+        "models"
+      ],
+      "type": "object"
+    },
+    "PromptCacheVerdict": {
+      "description": "How one provider call fared with the prompt cache it could expect: the\nearlier requests of its conversation on the same provider and model are\nwhat it could read from the cache, as far as it opens the way one of\nthem did.",
+      "oneOf": [
+        {
+          "const": "served",
+          "description": "The cache served some of it: where it belongs to a conversation,\nas the earlier request it opened as could leave it.",
+          "type": "string"
+        },
+        {
+          "const": "missed",
+          "description": "It opened as an earlier request did, within that request's cache\nlifetime where the provider said what it was, and the cache served\nnone of it.",
+          "type": "string"
+        },
+        {
+          "const": "lapsed",
+          "description": "It opened as an earlier request did, after the lifetime that\nrequest's cache was written for had run out.",
+          "type": "string"
+        },
+        {
+          "const": "changed",
+          "description": "Its opening differed from that of every earlier request it could\nhave read, at the part `changed_at` names.",
+          "type": "string"
+        },
+        {
+          "const": "nothing_to_read",
+          "description": "No earlier request could have left it anything to read: it is its\nconversation's first on this provider and model since the gateway\nstarted, outside a conversation, or follows only prompts too short\nto cache.",
+          "type": "string"
+        },
+        {
+          "const": "unreported",
+          "description": "The provider said nothing of its cache for this call.",
+          "type": "string"
+        }
+      ]
+    },
+    "PromptCacheVerdictCount": {
+      "properties": {
+        "calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verdict": {
+          "$ref": "#/$defs/PromptCacheVerdict"
+        }
+      },
+      "required": [
+        "verdict",
+        "calls"
+      ],
+      "type": "object"
+    },
     "PythonExecuteToolConfig": {
       "additionalProperties": false,
       "description": "Child-process Python execution, shared by python-backed features.",
@@ -3419,6 +3618,12 @@
     "presence": {
       "$ref": "#/$defs/PresenceSnapshotResponse"
     },
+    "prompt_cache_query": {
+      "$ref": "#/$defs/PromptCacheRecordQuery"
+    },
+    "prompt_cache_record": {
+      "$ref": "#/$defs/PromptCacheRecordResponse"
+    },
     "rotate_secret_request": {
       "$ref": "#/$defs/RotateSecretRequest"
     },
@@ -3462,6 +3667,8 @@
     "run_detail",
     "operator_usage_query",
     "operator_usage",
+    "prompt_cache_query",
+    "prompt_cache_record",
     "audit_events",
     "agent_definition_scope",
     "agent_definition_list",
