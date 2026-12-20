@@ -205,12 +205,13 @@ link code an agent asks for with a `home_target` (`handlers::channels`): it
 would send the linked chat's replies to a second destination the person
 redeeming the code never sees, and `list_channel_links` gives an agent a
 link's `home_target` with its `url` cut to its origin. `skill` switches a skill for the
-install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`). `settings`
-also reads a provider's sign-in, starts one and signs the provider out
-(`/api/settings/providers/{id}/sign-in`, Codex alone): a started sign-in answers
-the address, and for a device code the code, that the agent passes to the
-person, who finishes it; `provider_sign_out` records `sign_out_provider`
-under `model_provider` with the calling session.
+install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`). Provider
+sign-in (`/api/settings/providers/{id}/sign-in`, Codex alone) is in no
+resource: `swage-config` validation refuses every Codex provider while the
+built-in Codex app server is disabled, so no provider takes one, and
+`catalogue::WITHOUT_A_RESOURCE` holds `start_provider_sign_in` and
+`sign_out_provider` until it is enabled. `provider_sign_out` already records
+`sign_out_provider` under `model_provider` with its caller.
 `EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`,
 `channel`, the stand-ins `conversation_turn` and `pending_question`, and
 `secret`.
