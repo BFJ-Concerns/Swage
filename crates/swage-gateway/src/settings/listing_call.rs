@@ -9,7 +9,9 @@ use swage_provider::call_wrapper::{SendError, stopped_in};
 
 use crate::error::ApiError;
 
-/// The longest one request of a model listing may take.
+/// The longest a model listing may take, from its first request to its
+/// last reply read to the end: every page, and for a wrapped listing the
+/// connection, the evidence read and the wrapper's decision too.
 const LISTING_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Where a listing goes and what stands around it.
@@ -21,6 +23,9 @@ pub(super) struct ListingCall {
     /// wrapper reads and in what a failure reply says.
     address: String,
     wrapper: Option<Arc<dyn CallWrapper>>,
+    /// When the listing gives up, whatever it is doing then.
+    deadline: tokio::time::Instant,
+    limit: std::time::Duration,
 }
 
 impl ListingCall {
@@ -52,6 +57,19 @@ impl ListingCall {
             endpoint: super::endpoint_origin(url),
             address: address.to_owned(),
             wrapper,
+            deadline: tokio::time::Instant::now() + LISTING_TIME_LIMIT,
+            limit: LISTING_TIME_LIMIT,
+        }
+    }
+
+    /// The listing, giving up `limit` from now in place of
+    /// [`LISTING_TIME_LIMIT`].
+    #[cfg(test)]
+    fn within(self, limit: std::time::Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + limit,
+            limit,
+            ..self
         }
     }
 
@@ -77,40 +95,53 @@ impl ListingCall {
         })
     }
 
-    /// Send one request of the listing, which gives up once
-    /// [`LISTING_TIME_LIMIT`] has passed without its reply read to the end.
-    /// The limit is set on the request, not its client, so that it also
-    /// binds a request a wrapper sends on a connection of its own.
+    /// Send one request of the listing, which gives up at the listing's
+    /// deadline, [`LISTING_TIME_LIMIT`] after the listing began, whether
+    /// its connection is being made, a wrapper is deciding on it or its
+    /// reply is being read. What is left of the limit is set on the request,
+    /// not its client, so that it also binds a reply a wrapper's transport
+    /// reads on a connection of its own.
     pub(super) async fn send(
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ApiError> {
-        swage_provider::call_wrapper::send(
+        let left = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        let sending = swage_provider::call_wrapper::send(
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.address,
-            request.timeout(LISTING_TIME_LIMIT),
-        )
-        .await
-        .map_err(|error| match error {
-            SendError::Stopped(stopped) | SendError::ReplyStopped(stopped) => {
-                self.stopped(&stopped.reason)
-            }
-            SendError::Redirect { status, .. } => ApiError::validation(format!(
-                "model discovery at {} returned a redirect (HTTP {status})",
-                self.endpoint
-            )),
-            SendError::Withdrawn { .. } => ApiError::validation(format!(
-                "model discovery at {} was withdrawn before it was sent",
-                self.endpoint
-            )),
-            SendError::Transport(error) => self.failed(error),
-            SendError::Connection(error) => ApiError::validation(format!(
-                "model discovery at {} failed: {}",
-                self.endpoint,
-                error.without_url()
-            )),
-        })
+            request.timeout(left),
+        );
+        tokio::time::timeout_at(self.deadline, Box::pin(sending))
+            .await
+            .map_err(|_| {
+                ApiError::validation(format!(
+                    "model discovery at {} gave no listing within {} seconds",
+                    self.endpoint,
+                    self.limit.as_secs_f32()
+                ))
+            })?
+            .map_err(|error| match error {
+                SendError::Stopped(stopped) | SendError::ReplyStopped(stopped) => {
+                    self.stopped(&stopped.reason)
+                }
+                SendError::Redirect { status, .. } => ApiError::validation(format!(
+                    "model discovery at {} returned a redirect (HTTP {status})",
+                    self.endpoint
+                )),
+                SendError::Withdrawn { .. } => ApiError::validation(format!(
+                    "model discovery at {} was withdrawn before it was sent",
+                    self.endpoint
+                )),
+                SendError::Transport(error) => self.failed(error),
+                SendError::Connection(error) => ApiError::validation(format!(
+                    "model discovery at {} failed: {}",
+                    self.endpoint,
+                    error.without_url()
+                )),
+            })
     }
 
     /// A reply that could not be read: stopped part-way, or not a listing.
@@ -273,6 +304,48 @@ mod tests {
         let error = call.send(client.get(moved)).await.unwrap_err();
         assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
         assert_eq!(*redirected.lock().unwrap(), 0);
+        server.abort();
+    }
+
+    /// Lets every request go once a second has passed.
+    #[derive(Debug)]
+    struct Busy;
+
+    #[async_trait]
+    impl CallWrapper for Busy {
+        async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Ok(Admitted::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listings_limit_counts_the_time_its_wrapper_takes() {
+        let endpoint = axum::Router::new().fallback(|| async { "{\"data\":[]}" });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://{}/v1/models",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let call = ListingCall::new("hosted", &url, url.as_str(), Some(Arc::new(Busy)))
+            .within(std::time::Duration::from_millis(250));
+        let client = call
+            .client(&url, reqwest::redirect::Policy::default)
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = call.send(client.get(url)).await.unwrap_err().to_string();
+        assert!(
+            error.contains("gave no listing within 0.25 seconds"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "it gave up before the wrapper let the request go"
+        );
         server.abort();
     }
 

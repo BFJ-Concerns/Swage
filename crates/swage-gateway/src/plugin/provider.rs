@@ -461,23 +461,35 @@ pub async fn discover_models(
         provider: serving.declaration.name.clone(),
         message: reason,
     })?;
-    let mut get = client.get(&url).timeout(std::time::Duration::from_secs(30));
+    // One limit binds the whole read: the connection, what stands around
+    // the call deciding on it, and the reply read to its end.
+    let limit = std::time::Duration::from_secs(30);
+    let mut get = client.get(&url).timeout(limit);
     if let Some(key) = api_key {
         get = get.bearer_auth(key);
     }
-    let response =
-        swage_provider::call_wrapper::send(wrapper.as_ref(), provider_id, base_url, get).await?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(ProviderError::HttpError {
-            status: status.as_u16(),
-            body: swage_provider::http::failure_text(response, base_url).await?,
-        });
-    }
-    let listing: Value = swage_provider::http::reply_json(response, base_url, |error| {
-        ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}"))
-    })
-    .await?;
+    let read = async {
+        let response =
+            swage_provider::call_wrapper::send(wrapper.as_ref(), provider_id, base_url, get)
+                .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ProviderError::HttpError {
+                status: status.as_u16(),
+                body: swage_provider::http::failure_text(response, base_url).await?,
+            });
+        }
+        swage_provider::http::reply_json(response, base_url, |error| {
+            ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}"))
+        })
+        .await
+    };
+    let listing: Value = tokio::time::timeout(limit, Box::pin(read))
+        .await
+        .map_err(|_| ProviderError::Timeout {
+            provider: provider_id.to_owned(),
+            duration: limit,
+        })??;
     match serving
         .runtime
         .provider_models(&serving.declaration.name, &listing, serving.host()?)
