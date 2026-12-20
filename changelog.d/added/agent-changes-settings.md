@@ -13,6 +13,8 @@
   already given a provider or web search, and every later call to an
   address an agent set reaches only a public address, or the host and
   port the person already uses, wherever the address comes to lead. No
+  address this machine holds counts as public, a global IPv6 address
+  included. No
   plugin sends such an address a secret the person granted it. Settings
   marks such an address until the person chooses to trust it. A wildcard grant does not include it.
 - An install upgraded from 0.0.7 whose `config.toml` holds the

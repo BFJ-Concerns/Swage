@@ -680,6 +680,12 @@ fn ensure_public_ip(ip: IpAddr, tool_name: &str) -> Result<(), ToolError> {
             message: format!("Blocked private or metadata destination: {ip}"),
         });
     }
+    if swage_provider::endpoint_reach::is_this_machines_address(ip) {
+        return Err(ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message: format!("Blocked destination on this machine: {ip}"),
+        });
+    }
     Ok(())
 }
 

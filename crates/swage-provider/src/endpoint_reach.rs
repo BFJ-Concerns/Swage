@@ -5,8 +5,10 @@
 //! the search backend's. An address the owner chose is called wherever it
 //! leads. One an agent set (`swage_config::agent_set_endpoints`) is called
 //! only where the peer the connection reaches is public
-//! ([`is_private_or_metadata_address`]), whatever the address resolved to
-//! when it was saved and wherever a redirect points.
+//! ([`is_closed_to_agents`]): of no private, loopback, link-local or
+//! metadata class, and no address this machine holds, a global one among
+//! them. That holds whatever the address resolved to when it was saved and
+//! wherever a redirect points.
 //!
 //! The peer is judged where the connection is opened, before any of the
 //! request is written to it, so a name that resolves somewhere else at
@@ -97,6 +99,24 @@ fn is_private_or_metadata_ipv6(ip: Ipv6Addr) -> bool {
         || ip.is_unicast_link_local()
 }
 
+/// Whether `ip` is an address this machine holds: one a socket here can be
+/// bound to. That is every address of every interface, a global IPv6 or
+/// IPv4 address among them, and any range the machine's routes deliver to
+/// itself, so a connection to it reaches a service on this machine however
+/// public its class.
+pub fn is_this_machines_address(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
+}
+
+/// Whether no call made for an agent's choosing may reach `ip`: an address
+/// of a class that is not public ([`is_private_or_metadata_address`]), or
+/// one of this machine's own ([`is_this_machines_address`]). Another
+/// machine on the person's network that holds a global address is reached
+/// as any public address is; only its class tells it apart.
+pub fn is_closed_to_agents(ip: IpAddr) -> bool {
+    is_private_or_metadata_address(ip) || is_this_machines_address(ip)
+}
+
 /// A connection made for an address an agent set reached a peer it may not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRefused {
@@ -111,7 +131,7 @@ impl fmt::Display for PeerRefused {
             Some(peer) => write!(
                 f,
                 "this address was set by an agent, and it connects to {peer}, a private, \
-                 loopback, link-local or metadata address"
+                 loopback, link-local or metadata address or one of this machine's own"
             )?,
             None => f.write_str(
                 "this address was set by an agent, and the peer it connects to could not be \
@@ -130,7 +150,7 @@ impl std::error::Error for PeerRefused {}
 /// `peer`, where a call made for an address an agent set may reach it.
 fn public_peer(peer: Option<SocketAddr>) -> Result<(), PeerRefused> {
     match peer.map(|peer| peer.ip()) {
-        Some(ip) if !is_private_or_metadata_address(ip) => Ok(()),
+        Some(ip) if !is_closed_to_agents(ip) => Ok(()),
         peer => Err(PeerRefused { peer }),
     }
 }
@@ -541,6 +561,73 @@ mod tests {
                 "{public}"
             );
         }
+    }
+
+    #[test]
+    fn this_machines_addresses_are_closed_to_agents_and_others_are_not() {
+        for own in ["127.0.0.1", "127.0.0.2", "::1"] {
+            let own: IpAddr = own.parse().unwrap();
+            assert!(is_this_machines_address(own), "{own}");
+            assert!(is_closed_to_agents(own), "{own}");
+        }
+        // Addresses set aside for documentation, which no machine holds.
+        for other in ["203.0.113.7", "2001:db8::7"] {
+            assert!(
+                !is_this_machines_address(other.parse().unwrap()),
+                "{other}"
+            );
+        }
+    }
+
+    /// The addresses this machine sends from to reach the public internet,
+    /// as its routes choose them; a connected UDP socket sends nothing.
+    fn outbound_addresses() -> Vec<IpAddr> {
+        [
+            ("0.0.0.0:0", "1.1.1.1:53"),
+            ("[::]:0", "[2606:4700:4700::1111]:53"),
+        ]
+        .into_iter()
+        .filter_map(|(bind, public)| {
+            let socket = std::net::UdpSocket::bind(bind).ok()?;
+            socket.connect(public).ok()?;
+            Some(socket.local_addr().ok()?.ip())
+        })
+        .collect()
+    }
+
+    /// An address of this machine's own whose class is public, such as a
+    /// global IPv6 address, reaches a service on this machine, so a call to
+    /// an agent's address that leads there is refused as loopback is.
+    #[tokio::test]
+    async fn a_client_for_an_agents_address_refuses_this_machines_global_address() {
+        let own = outbound_addresses();
+        for ip in &own {
+            assert!(is_closed_to_agents(*ip), "{ip}");
+        }
+        let Some(global) = own
+            .into_iter()
+            .find(|ip| !is_private_or_metadata_address(*ip))
+        else {
+            eprintln!("this machine holds no public-class address to listen on; skipped");
+            return;
+        };
+        let listener = tokio::net::TcpListener::bind(SocketAddr::new(global, 0))
+            .await
+            .unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = tokio::spawn(async move { listener.accept().await.map(|_| ()) });
+
+        let error = build_client_for_endpoint(EndpointChosenBy::Agent, &address, |builder| builder)
+            .unwrap()
+            .get(&address)
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused_peer_in(&error).map(|refused| refused.peer),
+            Some(Some(global))
+        );
+        accepted.abort();
     }
 
     #[tokio::test]

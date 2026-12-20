@@ -986,7 +986,8 @@ fn endpoints_named(document: &serde_json::Map<String, Value>) -> Vec<(String, &s
 
 /// Refuse an agent's change that points a service the gateway calls, a
 /// provider or the search backend, at a private, loopback, link-local or
-/// metadata address, as `url_fetch` and the browser refuse to reach one.
+/// metadata address or one this machine holds, as `url_fetch` and the
+/// browser refuse to reach one.
 /// An origin the person has already given one of those services is theirs
 /// to have chosen and stays open to the agent, so it can add a model
 /// provider beside a local one the person runs.
