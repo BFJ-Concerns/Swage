@@ -84,16 +84,18 @@ impl Tool for ShellTool {
          `success` and `exit_code`, and on failure read `diagnostic` for what ended the command. \
          A command still running at its time limit, or stopped before it finishes, is ended \
          with the shell's whole process group. Its result still carries what it had written, \
-         marked `partial`, with `timed_out` set where the limit ended it. `partial` also marks \
-         output that could not all be collected. Whatever a failed or unfinished command \
-         changed stays changed, so check that before running it again.\n\n\
+         marked `partial`, with `timed_out` set where the limit ended it. A stopped command \
+         has only a moment to answer, and where that passes first its result carries none of \
+         its output. `partial` also marks output that could not all be collected, with \
+         `output_incomplete` saying why. Whatever a failed or unfinished command changed \
+         stays changed, so check that before running it again.\n\n\
          A stream too long to return whole keeps its beginning and end in `output`, with the \
          cut marked between them. `stdout_artifact_path` or `stderr_artifact_path`, when \
          present, names the file holding everything that stream wrote. Where that file is \
          text, `stdout_follow_up` or `stderr_follow_up` gives the `file_read` call that reads \
          it: use it to see what was left out, without running the command again. A saved \
-         stream with no follow-up holds binary data, which `file_read` refuses; it stays at \
-         its path for a later command to examine."
+         stream with no follow-up is not plain text: it holds a NUL byte, or is not text as \
+         `file_read` judges one. It stays at its path for a later command to examine."
     }
 
     fn execution_outcome(

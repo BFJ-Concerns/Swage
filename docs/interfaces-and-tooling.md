@@ -1504,8 +1504,9 @@ write can leave a gap.
 
 When a turn is cancelled, the gateway sends a Cancel frame for each
 in-flight device operation. For local shell commands, cancellation kills the
-entire process group — the command and all its descendants are stopped
-immediately.
+entire process group — the command and every descendant still in that group
+are stopped immediately. A process that left the group, as `setsid` does, is
+not stopped.
 
 ## Tool-call recording and replay
 
@@ -1883,7 +1884,10 @@ explain why the program needs access.
 Open a failed Python call to see what the program printed before it
 stopped. An exception also gives the traceback. Python and shell calls
 mark output collected before Stop or a time limit as `partial`. A time
-limit also sets `timed_out`. Changes the program made can still be on disk.
+limit also sets `timed_out`. Stop and a time limit end every process the
+program started. A program or command that cannot answer a Stop in the
+moment it is given returns no output. Either way, changes it made can
+still be on disk.
 
 The interpreter is the one `runtime_path` names under `[tools.python_execute]`
 when it is set. Otherwise the gateway looks for a bundled runtime — a `python`
@@ -2010,10 +2014,10 @@ The setting limits the text, excluding metadata. One complete
 UTF-8 character always fits on a text page. Use the returned `follow_up`
 to continue. File searches run again and web pages are requested again,
 so results may shift if the source changes. For HTML, use the saved raw
-body. Python saves a long printout and offers a file read for the
-rest when it is text. That read needs the usual `file_read` grant. For
-binary output, Python and shell report the path of the saved file so a
-command can inspect it.
+body. Python saves a long printout, as the bytes the program wrote, and
+offers a file read for the rest when it is text. That read needs the usual
+`file_read` grant. For output that is not plain text, Python and shell
+report the path of the saved file so a command can inspect it.
 
 ### Workspace tool output
 

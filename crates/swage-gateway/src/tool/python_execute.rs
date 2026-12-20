@@ -73,17 +73,21 @@ impl Tool for PythonExecuteTool {
          `success` says whether the program ran to its end. A program that raises returns \
          `success` false with its `traceback`, and `output` still holds what it printed before \
          the exception. A program still running at the call's time limit, or stopped before it \
-         finishes, is ended, and what it had printed comes back marked `partial`, with \
-         `timed_out` set where the limit ended it. Whatever a failed or unfinished program \
-         changed stays changed, so read `output` for how far it got before running it again. \
+         finishes, is ended with every process it started, and what it had printed comes back \
+         marked `partial`, with `timed_out` set where the limit ended it. A stopped program \
+         has only a moment to answer, and where that passes first its result carries none of \
+         its printout. `partial` also marks a printout that could not all be collected, with \
+         `output_incomplete` saying why. Whatever a failed or unfinished program changed \
+         stays changed, so read `output` for how far it got before running it again. \
          Use `timeout_secs` for a longer run; time the program spends waiting on a tool it \
          called is not counted.\n\n\
          Printed output too long to return whole is cut and marked `truncated`, and \
          `stdout_artifact_path`, when present, names the file holding all of it. Where that \
          file is text, `follow_up` is the `file_read` call that carries on from the cut: use \
          it for the rest, and do not run the program again to get it. A saved printout with \
-         no `follow_up` holds characters `file_read` refuses as binary; it stays at its path \
-         for a `shell` command to examine.\n\n\
+         no `follow_up` is not plain text: it holds a NUL byte, or is not text as `file_read` \
+         judges one. It is saved as the bytes the program wrote and stays at its path for a \
+         `shell` command to examine.\n\n\
          The program starts in the session's working directory \
          and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
          can change files under the working directory and little outside it, and it reaches \

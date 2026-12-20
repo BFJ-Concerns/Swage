@@ -270,8 +270,11 @@ impl Tool for AgentDefinitionTool {
          `output_max_retries` are optional. `update` changes the fields it is given on an \
          existing definition: a field left out keeps its stored value, and an optional field \
          given as null is cleared. `delete` removes one. Deleting is permanent, though the \
-         definition can be created again, and a session already running under a deleted \
-         definition falls back to the configuration's defaults. `list` returns every \
+         definition can be created again. A session already running under a deleted \
+         definition falls back to the configuration's defaults, except where a topic's \
+         definition is deleted and a global one has the same id: the global one then governs \
+         that session, and stands as the starting agent wherever the deleted one was \
+         chosen. `list` returns every \
          definition this session's topic can see, the shipped ones included. Each row's \
          `selectable` says whether the new-session picker offers it, and `is_default` marks \
          the one new conversations in this topic start with.\n\n\
