@@ -4,16 +4,11 @@ description: First-session walkthrough — start a session with or without a top
 
 # First session
 
-After the gateway is running and a provider is configured (README), a
-first session needs nothing else. A topic and an attached workspace are
-optional — they give agents their own memory, file access and
-project guidance, but a conversation can start without any of them.
-
-Configure a provider and choose its default model through
-[Provider setup](interfaces-and-tooling.md#provider-setup) before sending a
-message. Provider setup comes before any sandbox or tool approval. A small
-first tool request, such as asking the shell to print its working directory,
-checks that the configured route can answer and run a tool.
+Prerequisite: a running gateway with a provider and a default model
+([Provider setup](interfaces-and-tooling.md#provider-setup)). A topic and a
+workspace are optional. The session-creation routes' accepted fields and
+refusals are in [Topic-targeted session
+creation](agents-and-permissions.md#topic-targeted-session-creation).
 
 ## Starting a session
 
@@ -52,6 +47,12 @@ agent and default surfaces. General cannot be deleted. Start a General
 session with `POST /api/conversations`. It carries no `topic_id` on the
 wire. A schedule with no topic also runs in General.
 
+A session's memory context holds General's profile and the index of
+General's entries in every scope, and in a topic the topic's entries too;
+no other topic's entries (`memory.rs`, `load_memory_index`). A workflow
+worker's session is not given it automatically (`turn/context.rs`,
+`session_carries_memory`).
+
 The orientation names the scope and its working directory. A trusted,
 readable active workspace takes precedence. With no active workspace,
 the topic's trusted default is used. Otherwise the session uses
@@ -75,8 +76,11 @@ The path must exist on the gateway host and is canonicalised. Use an
 absolute path. The attach request also accepts `label`, `set_as_default`
 (default false), `active_session_id` (a session in the same topic),
 and `permissions` (default `["read","write"]`; use `["read"]` to disallow
-writes). Set `set_as_default: true` to make the attachment the topic's
-default.
+writes; `[]` also means read only). Set `set_as_default: true` to make the
+attachment the topic's default. Omitted, the attachment is not made the
+default, even as the topic's first; the web UI sends `set_as_default: true`
+for a topic's first attachment and `false` for later ones
+(`TopicSettingsPage.svelte`).
 
 Attaching a folder trusts it: the file tools can work in it from the
 agent's next call, a running turn included, and its workspace guidance

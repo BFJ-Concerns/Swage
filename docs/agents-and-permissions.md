@@ -257,7 +257,9 @@ message stays in the composer unsent. Whether a model says so is its
 `effort_change_costs_cache` capability, set on the model's row in
 **Settings → Providers** (**Prompt cache after an effort change**) or under
 `[models.entries.<model>.capabilities]`. Where the row sets nothing, the
-answer is yes for a Claude model wherever it is served — on Anthropic, or
+provider's model listing can answer for the model (see [What a model
+listing declares](interfaces-and-tooling.md#what-a-model-listing-declares)).
+Where neither does, the answer is yes for a Claude model wherever it is served — on Anthropic, or
 relayed by OpenRouter (`anthropic/claude-…`), Bedrock
 (`anthropic.claude-…`, or a regional profile such as
 `us.anthropic.claude-…`), Vertex AI or any other endpoint, whichever API
@@ -1157,7 +1159,12 @@ a model that reads images is sent as images, where no count is set),
 `browser.snapshot_priority` (what a browser snapshot
 too large for its limit keeps) and `prompts.delivered_material_frame` (the
 frame around material another conversation wrote, such as a delegated
-agent's result, when it reaches the model).
+agent's result, when it reaches the model). Installed plugins add their
+own locations, named by what they share: `slot.<slot>`, `tools.<name>`,
+`providers.<name>`, `reply_controls.<name>`, `hooks.<point>.<function>` and
+`provider_wrappers.<name>` (see
+[plugins](interfaces-and-tooling.md#plugins)); the same `enabled` and
+`forced_variant` keys control them.
 
 The request judge is configured at install scope. Set
 `prompts.request_judge` in the install's experimentation settings. Topic
