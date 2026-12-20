@@ -699,8 +699,9 @@ current `deny` list. Changes saved in Settings apply to new turns.
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches
-   `security_settings`, `turn_graph`, `settings` or `channel`
-   (`EXPLICIT_GRANT_TOOLS`), which need a direct or bundle grant. No match → `PermissionDenied(NotAllowed)`.
+   `security_settings`, `turn_graph`, `settings`, `channel`,
+   `conversation_turn` or `pending_question` (`EXPLICIT_GRANT_TOOLS`),
+   which need a direct or bundle grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` carrying the
    entry's own `timeout` and `timeout_policy`, if it sets them (the

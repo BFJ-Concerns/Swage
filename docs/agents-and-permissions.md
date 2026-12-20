@@ -557,8 +557,9 @@ still refuses changes.
 ### Default grants
 
 A fresh configuration allows all tools (`allow: ["*"]`) but
-`security_settings`, which a wildcard never grants and must be granted by
-name or bundle; it denies none and requires approval for none: inside the workspace, the sandbox and the preset
+`security_settings`, `settings`, `channel`, `turn_graph`,
+`conversation_turn` and `pending_question`, which a wildcard never grants
+and must each be granted by name or bundle; it denies none and requires approval for none: inside the workspace, the sandbox and the preset
 decide what runs. A `require_approval` list adds a review to a granted tool
 — an attended session pauses each call until you approve or reject it. A
 Python program's own calls through the `swage` module meet the same review:
