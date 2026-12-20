@@ -194,16 +194,25 @@ Two kinds of connection keep their own TLS and are not covered:
   browser tools drive, and any other command an agent runs or plugin
   process Swage starts. Each uses the TLS it was built with.
 
-To see which key exchange and certificate these connections use against
-servers of each kind, `just secured-connection-peers` starts four local
-servers with OpenSSL — one offering only post-quantum cryptography, one
-offering post-quantum and classical together, one offering classical with
-P-384, one classical with neither P-384 nor P-521 — points a gateway on a
-fresh data root at each, and prints what each server recorded.
+To see which key exchange and certificate the gateway's HTTPS connections
+use against servers of each kind, `just secured-connection-peers` starts
+four local servers with OpenSSL — one offering only post-quantum
+cryptography, one offering post-quantum and classical together, one
+offering classical with P-384, one classical with neither P-384 nor
+P-521 — and has a gateway on a fresh data root read a model listing from
+each, printing what each server recorded of the handshake. It drives model
+listings only, not a secure WebSocket link. It fails unless every server
+the machine's OpenSSL can provide served its whole listing and, for the
+first three, recorded one handshake with the exchange and certificate that
+server is there to show; a server the OpenSSL cannot provide is named and
+skipped.
 
 `just data-root-algorithms <data root>` names the algorithm of each hash
 and key Swage keeps in a data root that protects something, and fails on
-one other than SHA-384 or SHA-512 for a hash.
+one other than SHA-384 or SHA-512 for a hash. A key or certificate of your
+own under the data root's `secrets` directory keeps the algorithm you chose:
+the check names each one, every key in a file that holds several, and fails
+on none. Anything it could not read, it lists as unread.
 
 ## Settings memory view
 

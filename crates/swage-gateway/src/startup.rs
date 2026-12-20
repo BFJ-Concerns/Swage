@@ -1220,10 +1220,7 @@ impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
         let Ok(relative) = std::path::Path::new(directory).strip_prefix(self.named_root) else {
             return Ok(None);
         };
-        Ok(crate::skill::bundle_digests_as_carried(
-            self.root,
-            &self.root.join(relative),
-        ))
+        crate::skill::bundle_digests_as_carried(self.root, relative)
     }
 }
 
@@ -2324,6 +2321,102 @@ mod tests {
     use tokio::net::TcpListener;
 
     use swage_agent::fixtures::TraceRecorder;
+
+    /// A 0.0.7 store names a skill's directory beneath the data root as
+    /// its path read; start reaches the root through the directory it
+    /// holds. The answer for an unchanged skill is carried through that
+    /// rejoining, and a skill whose files cannot be read stops the carry,
+    /// leaving the store as 0.0.7 made it for the next start.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_answer_is_carried_beneath_the_held_root_at_start() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let hold = crate::data_root_hold::DataRootHold::acquire(directory.path()).unwrap();
+        let io_root = hold.io_root();
+        assert_ne!(io_root, hold.path());
+        let skill = hold.path().join("general/skills/demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: Demo\n---\n").unwrap();
+        std::fs::write(skill.join("helper.sh"), "echo").unwrap();
+        let digests = crate::skill::bundle_digests_as_carried(
+            hold.path(),
+            std::path::Path::new("general/skills/demo"),
+        )
+        .unwrap()
+        .unwrap();
+        let subject = |digest: &str| {
+            serde_json::to_string(&swage_protocol::client::question::QuestionSubject::Skill {
+                name: "demo".into(),
+                directory: skill.to_str().unwrap().into(),
+                digest: digest.into(),
+            })
+            .unwrap()
+        };
+        let path = io_root.join(super::STORE_FILE);
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(include_str!(
+                    "../../swage-storage/src/sqlite/release_steps/0.0.7.sql"
+                ))
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO remembered_answers (id, subject, created_at)
+                     VALUES ('answer', ?1, '2026-12-01T09:00:00Z')",
+                    [subject(&digests.release)],
+                )
+                .unwrap();
+        }
+        let config = swage_config::ResolvedConfig::default();
+        let data_root = super::DataRootAtStart {
+            root: &io_root,
+            named_root: hold.path(),
+            config: &config,
+            listing_problem: None,
+            managed_secret_key: &super::ManagedSecretKey::Missing,
+        };
+
+        let helper = skill.join("helper.sh");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&helper).is_err() {
+            let refused = SqliteStorage::prepare_in_data_root(&path, &data_root, |_| {})
+                .err()
+                .expect("a skill that cannot be read stops the carry");
+            assert!(
+                refused.to_string().contains("could not be read"),
+                "{refused}"
+            );
+            assert_eq!(
+                super::check_data_root_store(&io_root).unwrap(),
+                Some("0.0.7"),
+                "the store is left for the next start"
+            );
+        }
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let storage = SqliteStorage::prepare_in_data_root(&path, &data_root, |release| {
+            assert_eq!(release, "0.0.7");
+        })
+        .unwrap()
+        .commit()
+        .unwrap()
+        .open()
+        .unwrap();
+        let carried: String = storage
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT subject FROM remembered_answers WHERE id = 'answer'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(carried, subject(&digests.current));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

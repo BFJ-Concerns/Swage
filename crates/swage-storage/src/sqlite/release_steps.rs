@@ -151,8 +151,9 @@ pub trait DataRoot {
     fn managed_secret_key(&self) -> Result<Option<String>, String>;
 
     /// The digests of the skill bundle in `directory`, a directory beneath
-    /// the data root, as the bundle stands now: `None` where no bundle can
-    /// be taken there.
+    /// the data root, as the files a skill there would run from stand now:
+    /// `None` where no bundle is there to run, and an error where files
+    /// that are there could not be read, which stops the carry.
     fn skill_bundle_digests(&self, directory: &str) -> Result<Option<SkillBundleDigests>, String>;
 }
 
