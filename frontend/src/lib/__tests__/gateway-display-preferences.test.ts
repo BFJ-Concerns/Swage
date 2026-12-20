@@ -51,6 +51,39 @@ describe("display preferences the gateway holds", () => {
     expect(client.changeSettings).toHaveBeenCalledWith({ change: { display: { motion: "off" } } });
   });
 
+  it("draws the latest read when the read begun at start answers after a signal's", async () => {
+    type Settings = Awaited<ReturnType<typeof client.getSettings>>;
+    let answerFirst!: (settings: Settings) => void;
+    vi.mocked(client.getSettings)
+      .mockReturnValueOnce(new Promise<Settings>((resolve) => { answerFirst = resolve; }))
+      .mockResolvedValueOnce(settingsHolding({ theme: "dark", motion: "off" }));
+    let signal: (() => Promise<void>) | undefined;
+    const stop = followGatewayDisplayPreferences((_, refresh) => {
+      signal = refresh;
+      return () => {};
+    });
+
+    // An agent's change is announced while the first read is still out.
+    await signal!();
+    expect(readDisplayPreferences()).toMatchObject({ theme: "dark", motion: "off" });
+    answerFirst(settingsHolding({ theme: "light", motion: "on" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(readDisplayPreferences()).toMatchObject({ theme: "dark", motion: "off" });
+    stop();
+  });
+
+  it("draws nothing a read answers once following has stopped", async () => {
+    type Settings = Awaited<ReturnType<typeof client.getSettings>>;
+    let answer!: (settings: Settings) => void;
+    vi.mocked(client.getSettings).mockReturnValueOnce(new Promise<Settings>((resolve) => { answer = resolve; }));
+    const stop = followGatewayDisplayPreferences(() => () => {});
+    stop();
+    answer(settingsHolding({ theme: "dark" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(readDisplayPreferences().theme).toBe(DEFAULT_DISPLAY_PREFERENCES.theme);
+  });
+
   it("redraws a second tab of the browser once the first stores the gateway's choices", async () => {
     // Two tabs share one store; the first has already stored the agent's change.
     writeDisplayPreferences({ ...DEFAULT_DISPLAY_PREFERENCES, text_size: "largest" });

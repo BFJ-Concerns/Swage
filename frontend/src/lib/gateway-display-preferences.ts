@@ -46,20 +46,27 @@ const SETTINGS_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["settings_ch
  * cannot be read, this browser keeps drawing as it did. Tabs of one browser
  * share what it stores, so each draws the stored choices again whenever
  * another tab stores them: a tab that finds the gateway's choices already
- * stored has nothing left to store, and draws them all the same. Returns
- * the function that stops following.
+ * stored has nothing left to store, and draws them all the same. Reads
+ * can answer out of order, as the first read at start can answer after a
+ * signal's; only the latest read begun is drawn. Returns the function that
+ * stops following.
  */
 export function followGatewayDisplayPreferences(
   watch: typeof watchGatewaySignals = watchGatewaySignals,
 ): () => void {
+  let latestRead = 0;
+  let stopped = false;
   async function follow(): Promise<void> {
+    const read = ++latestRead;
     let held: DisplayConfig;
     try {
       held = (await getSettings()).display;
     } catch (error) {
+      if (read !== latestRead || stopped) return;
       console.warn("The display preferences the gateway holds could not be read; this browser keeps its own.", error);
       return;
     }
+    if (read !== latestRead || stopped) return;
     const own = readDisplayPreferences();
     const next = withGatewayChoices(own, held);
     if (JSON.stringify(next) === JSON.stringify(own)) announceDisplayPreferences(next);
@@ -74,6 +81,7 @@ export function followGatewayDisplayPreferences(
   void follow();
   const stopWatching = watch(SETTINGS_SIGNALS, follow);
   return () => {
+    stopped = true;
     stopWatching();
     window.removeEventListener("storage", storedElsewhere);
   };
