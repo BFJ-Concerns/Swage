@@ -45,6 +45,39 @@ pub fn trusting(roots: &[&[u8]]) -> PeerTrust {
     }))
 }
 
+/// The machine's certificate store as this process reads it, holding
+/// `roots`, each in PEM, until this is dropped.
+///
+/// rustls reads the store from the file `SSL_CERT_FILE` names when a client
+/// is made, so a test can show a client that trusts nothing but the
+/// machine's store reaching a test peer. Every client the process makes
+/// while this is held reads the same store, so a test that holds it runs in
+/// a process of its own: an integration test file with that one test.
+pub struct MachineStore(std::path::PathBuf);
+
+impl MachineStore {
+    /// Point the store at `roots`.
+    ///
+    /// # Safety
+    ///
+    /// This sets an environment variable, so no other thread may be
+    /// running: call it before the test starts its runtime.
+    pub unsafe fn holding(roots: &[&[u8]]) -> Self {
+        let file =
+            std::env::temp_dir().join(format!("swage-machine-store-{}.pem", std::process::id()));
+        std::fs::write(&file, roots.concat()).expect("write the test store");
+        // SAFETY: the caller runs no other thread.
+        unsafe { std::env::set_var("SSL_CERT_FILE", &file) };
+        Self(file)
+    }
+}
+
+impl Drop for MachineStore {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// What a test peer saw of the one connection it accepted.
 #[derive(Debug)]
 pub struct PeerRecord {

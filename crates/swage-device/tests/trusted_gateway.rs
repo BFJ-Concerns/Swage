@@ -1,7 +1,6 @@
 //! A device's link to a gateway over TLS that the machine's certificate
 //! store vouches for. It runs in a process of its own, since it points the
-//! store at a test root through `SSL_CERT_FILE`, which every client the
-//! process makes afterwards would read.
+//! store at a test root (`test_peer::MachineStore`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,24 +13,11 @@ use swage_tool::dispatch::ToolDispatcher;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-/// A file removed when it goes out of scope, whether the test passed or not.
-struct Removed(std::path::PathBuf);
-
-impl Drop for Removed {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 #[test]
 fn a_device_links_to_a_gateway_the_machines_store_vouches_for() {
-    let store = Removed(
-        std::env::temp_dir().join(format!("swage-device-trusted-{}.pem", std::process::id())),
-    );
-    std::fs::write(&store.0, test_peer::P384_CA).unwrap();
     // SAFETY: no other thread is running yet; this test is its process's
     // only one.
-    unsafe { std::env::set_var("SSL_CERT_FILE", &store.0) };
+    let _store = unsafe { test_peer::MachineStore::holding(&[test_peer::P384_CA]) };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
