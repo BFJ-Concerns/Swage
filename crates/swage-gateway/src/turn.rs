@@ -2368,6 +2368,8 @@ mod cancellation_tests;
 #[cfg(test)]
 mod completed_turn_tests;
 #[cfg(test)]
+mod stopped_program_tests;
+#[cfg(test)]
 mod succession_slot_tests;
 #[cfg(test)]
 mod test_support;
