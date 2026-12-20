@@ -43,7 +43,8 @@
 # post-quantum exchange and an ML-DSA signature for the first two peers, and
 # a P-384 or P-521 exchange with an ECDSA P-384 or P-521 signature for the
 # third. 1 otherwise, including when a certificate whose key the OpenSSL
-# offers could not be made, and when the OpenSSL provides no peer at all; 2
+# offers could not be made, when asking whether it offers a key failed
+# for any reason but its saying it has no such algorithm, and when the OpenSSL provides no peer at all; 2
 # when the gateway cannot start.
 
 set -euo pipefail
@@ -99,7 +100,17 @@ else
     ! grep -q 'SSL_CONF_cmd(-groups' <<<"$said"
   }
 fi
-offers_key() { openssl genpkey "$@" -out /dev/null >/dev/null 2>&1; }
+# Whether the OpenSSL offers keys of the kind `$@` (genpkey arguments). It
+# is taken not to only on its own word: genpkey's error saying the
+# algorithm is unsupported or the curve invalid. Any other failure of the
+# probe is recorded, with what OpenSSL said, and fails the run.
+offers_key() {
+  local said
+  said="$(openssl genpkey "$@" -out /dev/null 2>&1)" && return 0
+  grep -Eqi ':unsupported:|invalid curve|unknown (algorithm|curve)' <<<"$said" && return 1
+  printf '%s: %s\n' "$*" "$(tr '\n' ' ' <<<"$said")" >>"$work/probe-failed"
+  return 1
+}
 
 # Keep the groups of `$@` the OpenSSL offers, joined for `-groups`.
 offered() {
@@ -152,10 +163,12 @@ certificate() {
 
 : >"$work/authorities.pem"
 : >"$work/unmade"
+: >"$work/probe-failed"
 pq_certificate="$(certificate ml-dsa-87 -algorithm ML-DSA-87)"
 p384_certificate="$(certificate p-384 -algorithm EC -pkeyopt ec_paramgen_curve:P-384)"
 p256_certificate="$(certificate p-256 -algorithm EC -pkeyopt ec_paramgen_curve:P-256)"
 mapfile -t unmade <"$work/unmade"
+mapfile -t probe_failed <"$work/probe-failed"
 
 # Every ML-KEM group this script knows, and any other the OpenSSL lists:
 # each is a post-quantum exchange, alone or paired with a classical one.
@@ -205,6 +218,10 @@ else
 fi
 
 failed=0
+for failure in "${probe_failed[@]}"; do
+  echo "asking this OpenSSL whether it offers the key $failure"
+  failed=1
+done
 for name in "${unmade[@]}"; do
   echo "the $name certificate was NOT made though this OpenSSL offers its key; see $work/certs/$name/errors"
   failed=1
