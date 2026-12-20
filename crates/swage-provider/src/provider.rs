@@ -390,11 +390,12 @@ pub enum ChatPromptCache {
     /// The session's id is sent as `prompt_cache_key`, which OpenAI's own
     /// endpoint routes a conversation's requests to its cache by.
     SessionKey,
-    /// Every model is sent `cache_control` breakpoints, which OpenRouter
-    /// passes to the providers that cache only what a request marks
-    /// (Anthropic, Alibaba, Gemini's explicit cache) and makes OpenAI's own
-    /// breakpoints, and the session's id as `prompt_cache_key`, which
-    /// keeps a conversation's requests on the provider holding its cache.
+    /// Every model but Gemini, which caches a repeated prefix by itself, is
+    /// sent `cache_control` breakpoints, which OpenRouter passes to the
+    /// providers that cache only what a request marks (Anthropic, Alibaba)
+    /// and makes OpenAI's own breakpoints; every model is sent the
+    /// session's id as `prompt_cache_key`, which keeps a conversation's
+    /// requests on the provider holding its cache.
     RoutedBreakpoints,
 }
 

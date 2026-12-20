@@ -601,36 +601,74 @@ impl CacheWrites {
     }
 }
 
-/// The terms of the cache a model's marked prompt reaches through
-/// OpenRouter, as its documentation gives them: Anthropic keeps the hour
-/// each breakpoint asks for and restarts it on each read; Gemini's
-/// explicit cache keeps a write five minutes from the write, whatever
-/// reads it; Alibaba's keeps a write five minutes from its latest read.
-/// Any other model's cache reports its own terms or none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The breakpoint a request through OpenRouter marks its prompt with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoutedBreakpoint {
+    /// The cache's own lifetime.
+    Ephemeral,
+    /// Anthropic's hour.
+    Hour,
+}
+
+impl RoutedBreakpoint {
+    fn marker(self) -> serde_json::Value {
+        match self {
+            Self::Ephemeral => serde_json::json!({ "type": "ephemeral" }),
+            Self::Hour => crate::anthropic::cache_breakpoint(),
+        }
+    }
+}
+
+/// How a request through OpenRouter asks a model's cache, and the terms
+/// of that cache, as OpenRouter's documentation gives them:
+///
+/// - Claude: each breakpoint asks for Anthropic's hour, restarted by each
+///   read.
+/// - Gemini: no breakpoint. Gemini's explicit cache uses only a request's
+///   last breakpoint, which falls on its newest message, so no turn could
+///   read what the turn before it wrote, and each would pay for a write
+///   kept five minutes; Gemini 2.5 and later cache a repeated prefix by
+///   themselves, with no write to charge, for a lifetime the
+///   documentation gives only as three to five minutes on average.
+/// - Qwen (Alibaba): breakpoints kept five minutes from the latest read.
+/// - Any other model: breakpoints, and the terms its own report gives, or
+///   none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RoutedCacheTerms {
+    breakpoint: Option<RoutedBreakpoint>,
     write_lifetime_seconds: Option<u32>,
     renewed_by_reads: Option<bool>,
 }
 
 impl RoutedCacheTerms {
+    /// Terms that add nothing to what an endpoint reports, and ask for no
+    /// breakpoint.
+    const UNSTATED: Self = Self {
+        breakpoint: None,
+        write_lifetime_seconds: None,
+        renewed_by_reads: None,
+    };
+
     fn for_model(model: &str) -> Self {
-        let (write_lifetime_seconds, renewed_by_reads) =
-            if swage_config::model::names_a_claude_model(model) {
-                (
-                    Some(crate::anthropic::BREAKPOINT_LIFETIME_SECONDS),
-                    Some(true),
-                )
-            } else if model.starts_with("google/gemini") {
-                (Some(5 * 60), Some(false))
-            } else if model.starts_with("qwen/") {
-                (Some(5 * 60), Some(true))
-            } else {
-                (None, None)
-            };
-        Self {
-            write_lifetime_seconds,
-            renewed_by_reads,
+        if swage_config::model::names_a_claude_model(model) {
+            Self {
+                breakpoint: Some(RoutedBreakpoint::Hour),
+                write_lifetime_seconds: Some(crate::anthropic::BREAKPOINT_LIFETIME_SECONDS),
+                renewed_by_reads: Some(true),
+            }
+        } else if model.starts_with("google/gemini") {
+            Self::UNSTATED
+        } else if model.starts_with("qwen/") {
+            Self {
+                breakpoint: Some(RoutedBreakpoint::Ephemeral),
+                write_lifetime_seconds: Some(5 * 60),
+                renewed_by_reads: Some(true),
+            }
+        } else {
+            Self {
+                breakpoint: Some(RoutedBreakpoint::Ephemeral),
+                ..Self::UNSTATED
+            }
         }
     }
 
@@ -1174,7 +1212,7 @@ impl OpenAiProvider {
     fn cache_terms(&self, model: &str) -> RoutedCacheTerms {
         match self.config.chat_prompt_cache {
             ChatPromptCache::RoutedBreakpoints => RoutedCacheTerms::for_model(model),
-            ChatPromptCache::Automatic | ChatPromptCache::SessionKey => RoutedCacheTerms::default(),
+            ChatPromptCache::Automatic | ChatPromptCache::SessionKey => RoutedCacheTerms::UNSTATED,
         }
     }
 
@@ -1185,15 +1223,9 @@ impl OpenAiProvider {
             ChatPromptCache::Automatic => None,
             ChatPromptCache::SessionKey => crate::attribution::prompt_cache_key(),
             ChatPromptCache::RoutedBreakpoints => {
-                // Only Anthropic sells a longer lifetime for a breakpoint
-                // to ask; the others keep a marked prefix for a lifetime
-                // of their own.
-                let breakpoint = if swage_config::model::names_a_claude_model(model) {
-                    crate::anthropic::cache_breakpoint()
-                } else {
-                    serde_json::json!({ "type": "ephemeral" })
-                };
-                mark_breakpoints(messages, &breakpoint);
+                if let Some(breakpoint) = RoutedCacheTerms::for_model(model).breakpoint {
+                    mark_breakpoints(messages, &breakpoint.marker());
+                }
                 crate::attribution::prompt_cache_key()
             }
         }
@@ -2381,10 +2413,11 @@ mod tests {
         );
     }
 
-    /// Every model reached through OpenRouter is sent cache breakpoints on
-    /// the system prompt, the message before the latest reply and the last
-    /// message, a Claude model's asking for Anthropic's hour, and the
-    /// session's key, which keeps the conversation on one provider.
+    /// Every model but Gemini reached through OpenRouter is sent cache
+    /// breakpoints on the system prompt, the message before the latest
+    /// reply and the last message, a Claude model's asking for Anthropic's
+    /// hour, and the session's key, which keeps the conversation on one
+    /// provider.
     #[tokio::test]
     async fn every_model_through_openrouter_is_marked_for_its_cache() {
         use crate::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
@@ -2400,7 +2433,7 @@ mod tests {
             ),
             ("qwen/qwen3-max", serde_json::json!({ "type": "ephemeral" })),
             (
-                "google/gemini-2.5-pro",
+                "deepseek/deepseek-v3.2",
                 serde_json::json!({ "type": "ephemeral" }),
             ),
         ] {
@@ -2426,6 +2459,45 @@ mod tests {
                 );
             }
             assert_eq!(body["messages"][2]["content"], "hi");
+            assert_eq!(body["prompt_cache_key"], session_id.to_string());
+        }
+    }
+
+    /// Gemini through OpenRouter caches with only a request's last
+    /// breakpoint, which would fall on the newest message and so move with
+    /// every turn; it caches a repeated prefix by itself, so two successive
+    /// turns of a conversation to it carry no breakpoint at all, and the
+    /// session's key still keeps them on one provider.
+    #[tokio::test]
+    async fn gemini_through_openrouter_is_sent_no_breakpoint_that_moves_each_turn() {
+        use crate::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+        let provider = OpenAiProvider::from_config(
+            ProviderConfig::new("key", "x", "https://openrouter.ai/api/v1")
+                .with_chat_prompt_cache(ChatPromptCache::RoutedBreakpoints),
+        );
+        let session_id = uuid::Uuid::new_v4();
+        let first = conversation("google/gemini-2.5-pro");
+        let mut second = conversation("google/gemini-2.5-pro");
+        second.messages.extend([
+            ChatMessage::new(Role::Assistant, "hello again"),
+            ChatMessage::new(Role::User, "and once more"),
+        ]);
+        for (turn, request) in [("first", first), ("second", second)] {
+            let body = COMPLETION_ATTRIBUTION
+                .scope(
+                    CompletionAttribution {
+                        session_id,
+                        turn_id: None,
+                    },
+                    async { serde_json::to_value(provider.build_request(&request, true)) },
+                )
+                .await
+                .unwrap();
+            assert!(
+                !body.to_string().contains("cache_control"),
+                "{turn} turn: {body}"
+            );
+            assert_eq!(body["messages"][1]["content"], "hello", "{turn} turn");
             assert_eq!(body["prompt_cache_key"], session_id.to_string());
         }
     }
@@ -2474,11 +2546,12 @@ mod tests {
     }
 
     /// Through OpenRouter, a write is given the lifetime of the cache the
-    /// model's marked prompt reaches, and a read is said to restart it or
-    /// not as that cache's provider documents: Claude's hour restarted by
-    /// reads, Gemini's five minutes from the write, Alibaba's five minutes
-    /// from the latest read. A model whose cache reports its own terms, as
-    /// OpenAI's does, keeps them, and so does a call that wrote nothing.
+    /// model's marked prompt reaches, and a read is said to restart it as
+    /// that cache's provider documents: Claude's hour and Alibaba's five
+    /// minutes are restarted by reads. Gemini, sent no breakpoint, is held
+    /// to no explicit cache's terms. A model whose cache reports its own
+    /// terms, as OpenAI's does, keeps them, and so does a call that wrote
+    /// nothing.
     #[test]
     fn a_routed_models_cache_writes_carry_their_providers_terms() {
         let wrote = |details: &str| {
@@ -2500,10 +2573,7 @@ mod tests {
             terms("anthropic/claude-sonnet-5-5", &plain),
             (Some(3600), Some(true))
         );
-        assert_eq!(
-            terms("google/gemini-2.5-pro", &plain),
-            (Some(300), Some(false))
-        );
+        assert_eq!(terms("google/gemini-2.5-pro", &plain), (None, None));
         assert_eq!(terms("qwen/qwen3-max", &plain), (Some(300), Some(true)));
         assert_eq!(terms("meta-llama/llama-5", &plain), (None, None));
         let openai = wrote(
@@ -2511,12 +2581,9 @@ mod tests {
         );
         assert_eq!(terms("openai/gpt-5.6", &openai), (Some(12 * 60 * 60), None));
         let read_only = wrote(r#"{"cached_tokens":880,"cache_write_tokens":0}"#);
-        assert_eq!(
-            terms("google/gemini-2.5-pro", &read_only),
-            (None, Some(false))
-        );
+        assert_eq!(terms("qwen/qwen3-max", &read_only), (None, Some(true)));
         let unreported = swage_core::TokenUsage::new(900, 10);
-        assert_eq!(terms("google/gemini-2.5-pro", &unreported), (None, None));
+        assert_eq!(terms("qwen/qwen3-max", &unreported), (None, None));
     }
 
     /// A streamed call through OpenRouter reports its writes under the
@@ -2533,7 +2600,7 @@ mod tests {
         .collect::<String>();
         let server = crate::test_support::serve_sse_once(body);
         let provider = OpenAiProvider::from_config(
-            ProviderConfig::new("key", "google/gemini-2.5-pro", server.base_url())
+            ProviderConfig::new("key", "qwen/qwen3-max", server.base_url())
                 .with_chat_prompt_cache(ChatPromptCache::RoutedBreakpoints),
         );
         let chunks: Vec<StreamChunk> = provider
@@ -2555,7 +2622,7 @@ mod tests {
             swage_core::TokenUsage::new(900, 3)
                 .with_cache(Some(0), Some(880), None)
                 .with_write_lifetime(Some(300))
-                .with_lifetime_renewed_by_reads(Some(false))
+                .with_lifetime_renewed_by_reads(Some(true))
         );
     }
 
