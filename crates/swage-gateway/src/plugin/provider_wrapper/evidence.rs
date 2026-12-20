@@ -22,6 +22,11 @@
 //! it was read, and a later read may answer otherwise; its age, and the
 //! read its decision records name, say which it was.
 //!
+//! The read of an answer that may be kept is recorded under no
+//! conversation, though it names the call it was made for: decisions in
+//! other conversations name it, and it outlives the deletion of the one
+//! it was read for.
+//!
 //! A path that cannot be read, or a read that cannot be recorded, stops
 //! the call, as every other failure around a wrapped call does. An endpoint
 //! that answers, with whatever status, has been read.
@@ -220,7 +225,8 @@ impl KeptEvidence {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let event = record.of(&wrapper.placed).event(
+        let keeps = Duration::from_secs(declared.max_age_seconds);
+        let mut event = record.of(&wrapper.placed).event(
             EVIDENCE_READ_EVENT,
             format!(
                 "What provider {} publishes at {} was read for a wrapper",
@@ -240,6 +246,12 @@ impl KeptEvidence {
             }),
             &record.secret_values(),
         );
+        // An answer that may be kept is handed to calls in any
+        // conversation, and the read their decisions name outlives the
+        // deletion of the one it was made for.
+        if !keeps.is_zero() {
+            event.session_id = None;
+        }
         let answer = Answer {
             published,
             read: arrived,
@@ -252,7 +264,6 @@ impl KeptEvidence {
         if !record.write(vec![event]).await {
             return Err(audit_failure());
         }
-        let keeps = Duration::from_secs(declared.max_age_seconds);
         if !keeps.is_zero() {
             self.keep(source, &answer, keeps);
         }

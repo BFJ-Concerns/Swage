@@ -703,6 +703,11 @@ impl CallWrapper for InstallCallWrapper {
                 Err(reason) => return Err(wrapped.stop_request(&fallback, reason).await),
             };
             let placed = &wrapper.placed;
+            // The wrapper is reached once its evidence is read: a call
+            // dropped from here leaves it an abandonment, and no
+            // termination until its handler is entered.
+            let entered = Arc::new(AtomicU64::new(0));
+            wrapped.deciding = Some((placed.clone(), Arc::clone(&entered)));
             // Each wrapper is handed what it declared and no other's.
             let gathered = match serving
                 .evidence
@@ -720,8 +725,6 @@ impl CallWrapper for InstallCallWrapper {
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((placed.clone(), gathered.origins));
             }
-            let entered = Arc::new(AtomicU64::new(0));
-            wrapped.deciding = Some((placed.clone(), Arc::clone(&entered)));
             let host = match wrapper_host(&record, &wrapper) {
                 Ok(host) => host,
                 Err(reason) => return Err(wrapped.stop_request(placed, reason).await),

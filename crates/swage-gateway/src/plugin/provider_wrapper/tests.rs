@@ -20,6 +20,7 @@ use super::{
     REWRITTEN_EVENT, STOPPED_EVENT,
 };
 use crate::state::AppState;
+use uuid::Uuid;
 
 /// Adds `"attested": true` to each request's JSON body under a header of
 /// its own, refuses a request that asks it to, and marks the reply's text.
@@ -143,14 +144,14 @@ async fn a_call_to_an_endpoint_no_connection_reaches_is_not_put_to_its_wrappers(
     assert!(events(&storage, super::ABANDONED_EVENT).await.is_empty());
 }
 
-/// An endpoint that takes sealed requests only, and answers each with a
-/// sealed completion, whole or as an event stream as the request asks.
 /// The address a connection to `base_url` reaches, as a wrapper is told it.
 fn endpoint_address(base_url: &str) -> String {
     let url = reqwest::Url::parse(base_url).unwrap();
     format!("{}:{}", url.host_str().unwrap(), url.port().unwrap())
 }
 
+/// An endpoint that takes sealed requests only, and answers each with a
+/// sealed completion, whole or as an event stream as the request asks.
 async fn spawn_sealed_endpoint(seen: Arc<Mutex<Seen>>) -> String {
     spawn_endpoint(seen, true).await
 }
@@ -2289,6 +2290,36 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
         vec![placed("evidenced-calls", "evidenced", 1)],
     )
     .await;
+    // The provider has a key, which its requests carry and its evidence
+    // reads do not.
+    const KEY_VARIABLE: &str = "SWAGE_TEST_EVIDENCED_PROVIDER_KEY";
+    const KEY: &str = "sk-evidenced-0123456789abcdef";
+    // SAFETY: the variable is this test's own, read by nothing else.
+    unsafe { std::env::set_var(KEY_VARIABLE, KEY) };
+    let key = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Evidenced provider key".into(),
+            material_kind: "provider_key".into(),
+            owner_kind: "service".into(),
+            backend_kind: "env".into(),
+            scope_kind: "gateway".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(KEY_VARIABLE.into()),
+        })
+        .await
+        .unwrap();
+    let mut keyed = config(&base_url);
+    keyed
+        .providers
+        .entries
+        .get_mut("hosted")
+        .unwrap()
+        .api_key_secret_ref = Some(key.reference);
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    state.replace_provider(crate::startup::create_state_provider(&state, &keyed, &keys).await);
 
     for _ in 0..2 {
         let whole = state
@@ -2324,8 +2355,16 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
                 !headers.contains_key("authorization"),
                 "{path}: {headers:?}"
             );
+            assert!(
+                !headers.values().any(|value| value
+                    .as_bytes()
+                    .windows(KEY.len())
+                    .any(|run| run == KEY.as_bytes())),
+                "{path}: {headers:?}"
+            );
             continue;
         }
+        assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
         assert_eq!(
             headers["x-report"],
             connection.to_string(),
@@ -2402,6 +2441,110 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
             "call {call}, {name}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_while_its_evidence_is_read_is_recorded_abandoned() {
+    use axum::extract::Request;
+    // Answers the report and never the keys, and says when the keys are
+    // asked for.
+    let (asked, mut keys_asked) = tokio::sync::watch::channel(false);
+    let endpoint = Router::new().fallback(move |request: Request| {
+        let asked = asked.clone();
+        async move {
+            if request.uri().path() == "/attestation/keys" {
+                asked.send_replace(true);
+                std::future::pending::<()>().await;
+            }
+            "report".to_owned()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, storage) = gateway(
+        &base_url,
+        &[EVIDENCED],
+        vec![placed("evidenced-calls", "evidenced", 1)],
+    )
+    .await;
+
+    let provider = state.active_provider();
+    let call = tokio::spawn(async move { provider.complete(request("hi")).await });
+    keys_asked.wait_for(|asked| *asked).await.unwrap();
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+
+    // The report's read is recorded, and so is how the call it was read
+    // for ended, though the wrapper's handler was never entered.
+    eventually(|| async { !events(&storage, super::ABANDONED_EVENT).await.is_empty() }).await;
+    let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+    assert_eq!(abandoned.len(), 1, "{abandoned:?}");
+    assert_eq!(abandoned[0].entity_id, "evidenced-calls");
+    assert_eq!(abandoned[0].metadata["stopped_at"], "request");
+    assert_eq!(
+        abandoned[0].metadata["call_id"],
+        reads[0].metadata["call_id"]
+    );
+    assert!(
+        events(&storage, "plugin_terminated").await.is_empty(),
+        "no handler was running to be ended"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_answers_read_outlives_the_conversation_it_was_read_for() {
+    let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
+    let (base_url, _) = spawn_evidence_endpoint(Arc::clone(&seen), false).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[EVIDENCED],
+        vec![placed("evidenced-calls", "evidenced", 1)],
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        sessions.push(storage.create_session(new_session(topic.id)).await.unwrap());
+    }
+    let call_in = |session: Uuid| {
+        let provider = state.active_provider();
+        swage_provider::attribution::COMPLETION_ATTRIBUTION.scope(
+            swage_provider::attribution::CompletionAttribution {
+                session_id: session,
+                turn_id: None,
+            },
+            async move { provider.complete(request("hi")).await },
+        )
+    };
+
+    call_in(sessions[0].id).await.expect("the first call");
+    assert!(storage.delete_session(sessions[0].id).await.unwrap());
+    call_in(sessions[1].id).await.expect("the second call");
+
+    // The second conversation's decision was made on the keys the first
+    // conversation's call read, and that read is still on record.
+    let decided = events(&storage, REWRITTEN_EVENT).await;
+    assert_eq!(decided.len(), 1, "the first's went with it: {decided:?}");
+    assert_eq!(decided[0].session_id, Some(sessions[1].id));
+    let keys = &decided[0].metadata["evidence"]["keys"];
+    assert_eq!(keys["kept"], true);
+    let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    let read = reads
+        .iter()
+        .find(|read| read.id == keys["read_event"].as_str().unwrap())
+        .expect("the read the decision names");
+    assert_eq!(read.metadata["evidence"], "keys");
+    assert_eq!(read.session_id, None);
+    // A source read afresh for every call is the conversation's own.
+    let report = &decided[0].metadata["evidence"]["report"];
+    let report_read = reads
+        .iter()
+        .find(|read| read.id == report["read_event"].as_str().unwrap())
+        .expect("the fresh read");
+    assert_eq!(report_read.session_id, Some(sessions[1].id));
 }
 
 #[tokio::test(flavor = "multi_thread")]
