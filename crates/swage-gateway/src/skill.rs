@@ -229,7 +229,8 @@ pub(crate) fn discover_every_skill_for_scope(
 }
 
 /// The skill named `name` wherever the install resolves one: the general
-/// scope first, then each topic. A switch is install-wide, so any of them is
+/// scope first, then each topic, and in each the skills every agent there
+/// resolves, its own included. A switch is install-wide, so any of them is
 /// the skill it switches.
 pub(crate) async fn find_skill_by_name(
     state: &AppState,
@@ -242,10 +243,26 @@ pub(crate) async fn find_skill_by_name(
         .await?
         .iter()
         .find_map(|scope| {
-            discover_every_skill_for_scope(&root, &scope.location(), None)
-                .into_iter()
-                .find(|skill| skill.name == name)
+            let location = scope.location();
+            std::iter::once(None)
+                .chain(agents_with_an_overlay(&root, &location).map(Some))
+                .find_map(|agent| {
+                    discover_every_skill_for_scope(&root, &location, agent.as_deref())
+                        .into_iter()
+                        .find(|skill| skill.name == name)
+                })
         }))
+}
+
+/// The id of each agent with an overlay directory beneath `scope`, where its
+/// own skills live.
+fn agents_with_an_overlay(root: &Path, scope: &ScopeLocation) -> impl Iterator<Item = String> {
+    std::fs::read_dir(scope.agents_dir(root))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
 }
 
 pub(crate) async fn discover_available_for_topic_from_config(

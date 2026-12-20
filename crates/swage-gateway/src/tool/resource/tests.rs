@@ -329,12 +329,65 @@ async fn a_skill_switched_on_by_an_agent_is_offered_and_recorded_against_its_ses
     assert!(error.to_string().contains("no-such-skill"), "{error}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_only_one_agent_has_can_be_switched_off() {
+    let (state, session_id, _home) = sqlite_state().await;
+    state
+        .storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "scout".into(),
+            topic_id: None,
+            display_name: "Scout".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("an agent definition");
+    let skill_dir = swage_core::ScopeLocation::General
+        .agents_dir(&state.config_root)
+        .join("scout/skills/scouting");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\ndescription: Scout ahead.\n---\n",
+    )
+    .unwrap();
+    assert!(
+        offered_to(&state, Some("scout"))
+            .await
+            .contains(&"scouting".to_owned())
+    );
+
+    resource_tool("skill")
+        .execute(
+            json!({"operation": "switch_skill", "path": {"name": "scouting"}, "body": {"switched_on": false}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("the agent's own skill is found and switched off");
+    assert!(
+        !offered_to(&state, Some("scout"))
+            .await
+            .contains(&"scouting".to_owned())
+    );
+}
+
 /// The skills a turn in the general scope is offered.
 async fn offered(state: &AppState) -> Vec<String> {
+    offered_to(state, None).await
+}
+
+/// The skills a turn in the general scope is offered, running as `agent`.
+async fn offered_to(state: &AppState, agent: Option<&str>) -> Vec<String> {
     crate::skill::discover_available_for_topic_from_config(
         state,
         state.topic_store.general_scope().await.unwrap().id,
-        None,
+        agent,
     )
     .await
     .unwrap()
@@ -345,25 +398,7 @@ async fn offered(state: &AppState) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_code_an_agent_issues_is_recorded_against_its_session() {
-    use swage_storage::{SessionStore, SqliteStorage, TopicStore};
-
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let general = storage.general_scope().await.unwrap();
-    let session_id = storage
-        .create_session(swage_storage::fixtures::new_session(general.id))
-        .await
-        .unwrap()
-        .id;
-    let home = tempfile::tempdir().unwrap();
-    let state = AppState::new_with_config_root(
-        Arc::clone(&storage) as Arc<dyn Storage>,
-        storage as Arc<dyn TopicStore>,
-        Arc::new(crate::test_support::MockProvider::new(vec![])),
-        swage_config::ResolvedConfig::default(),
-        crate::tool::ToolDispatcher::allow_all(vec![]),
-        None,
-        home.path().to_path_buf(),
-    );
+    let (state, session_id, _home) = sqlite_state().await;
     let tool = resource_tool("channel");
     let context = context(&state, session_id);
 
@@ -394,4 +429,29 @@ async fn a_link_code_an_agent_issues_is_recorded_against_its_session() {
             .contains(issued["link_code"].as_str().unwrap()),
         "the code itself is never in the record"
     );
+}
+
+/// An app over an in-memory SQLite store, with a session in the general
+/// scope and its configuration root in a directory of its own.
+async fn sqlite_state() -> (AppState, Uuid, tempfile::TempDir) {
+    use swage_storage::{SessionStore, SqliteStorage, TopicStore};
+
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let general = storage.general_scope().await.unwrap();
+    let session_id = storage
+        .create_session(swage_storage::fixtures::new_session(general.id))
+        .await
+        .unwrap()
+        .id;
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        storage as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        home.path().to_path_buf(),
+    );
+    (state, session_id, home)
 }
