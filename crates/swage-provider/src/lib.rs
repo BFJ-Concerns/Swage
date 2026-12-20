@@ -10,6 +10,7 @@ pub mod anthropic;
 pub mod attribution;
 pub mod call_wrapper;
 pub mod credential_transport;
+pub mod endpoint_reach;
 pub mod google;
 pub mod http;
 pub mod openai;
