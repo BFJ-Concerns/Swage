@@ -226,7 +226,7 @@ fn config(base_url: &str) -> swage_config::ResolvedConfig {
     config
 }
 
-fn placed(plugin: &str, wrapper: &str, revision: u32) -> PlacedWrapper {
+pub(crate) fn placed(plugin: &str, wrapper: &str, revision: u32) -> PlacedWrapper {
     PlacedWrapper {
         plugin: plugin.to_owned(),
         wrapper: wrapper.to_owned(),
@@ -236,7 +236,7 @@ fn placed(plugin: &str, wrapper: &str, revision: u32) -> PlacedWrapper {
 
 /// A gateway with `packages` installed and `placement` placed around its
 /// provider calls, its provider chain built as a settings save builds it.
-async fn gateway(
+pub(crate) async fn gateway(
     base_url: &str,
     packages: &[(&str, &str)],
     placement: Vec<PlacedWrapper>,

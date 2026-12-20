@@ -416,6 +416,69 @@ mod tests {
         server.abort();
     }
 
+    /// A placed plugin wrapper declaring one source the provider is slow to
+    /// publish.
+    const SLOW_EVIDENCE: (&str, &str) = (
+        r#"
+        name = "slow-evidence-calls"
+        version = "1"
+        description = "Lets every call go once it has read the provider's report."
+        script = "plugin.js"
+        [[provides.provider_wrappers]]
+        name = "slow-evidence"
+        [[provides.provider_wrappers.evidence]]
+        name = "report"
+        path = "/report"
+        "#,
+        r#"swage.provide.providerWrapper("slow-evidence", {
+            request(call) { return { action: "continue" }; },
+        });"#,
+    );
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listings_limit_counts_a_placed_wrappers_evidence_read() {
+        use crate::plugin::provider_wrapper::tests::{gateway, placed};
+        let endpoint = axum::Router::new()
+            .route(
+                "/report",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    "report"
+                }),
+            )
+            .fallback(|| async { "{\"data\":[]}" });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let (state, _storage) = gateway(
+            &base_url,
+            &[SLOW_EVIDENCE],
+            vec![placed("slow-evidence-calls", "slow-evidence", 1)],
+        )
+        .await;
+        let provider = state.runtime_config.read().unwrap().providers.entries["hosted"].clone();
+        let call = ListingCall::for_provider("hosted", &provider, state.provider_call_wrapper())
+            .unwrap()
+            .within(std::time::Duration::from_millis(500));
+        let url = super::super::listing_url(&provider).unwrap();
+        let client = call
+            .client(&url, reqwest::redirect::Policy::default)
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = call.send(client.get(url)).await.unwrap_err().to_string();
+        assert!(
+            error.contains("gave no listing within 0.5 seconds"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "it gave up before the evidence was read"
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_wrapped_listings_reply_is_cut_off_at_the_listings_deadline() {
         use futures::StreamExt as _;
