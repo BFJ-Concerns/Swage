@@ -1094,109 +1094,283 @@ async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
     assert!(!sent.iter().any(|text| text.contains("Hello")), "{sent:?}");
 }
 
-#[tokio::test]
-async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
-    for limit in [1, 2] {
-        let _home = SwageHomeGuard::new();
-        let rounds = (0..4)
-            .map(|n| {
-                vec![
-                    StreamChunk::Delta {
-                        content: format!("Trying the tool ({n}). "),
-                    },
-                    StreamChunk::ToolUse {
-                        call_id: format!("failure-{n}"),
-                        name: "unavailable_tool".into(),
-                        arguments: serde_json::json!({"same":"arguments"}),
-                    },
-                    StreamChunk::Done {
-                        finish_reason: None,
-                    },
-                ]
-            })
-            .chain(std::iter::once(vec![
+/// A tool that runs and fails every time, as a test command does while the
+/// work it checks is still wrong.
+struct AlwaysFailingTool;
+
+#[async_trait]
+impl Tool for AlwaysFailingTool {
+    fn name(&self) -> &str {
+        "failing_check"
+    }
+
+    fn description(&self) -> &str {
+        "Runs a check that fails."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"same": {"type": "string"}}})
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        Err(swage_core::ToolError::ExecutionFailed {
+            name: self.name().into(),
+            message: "the check failed".into(),
+        })
+    }
+}
+
+/// What a turn that asks for `tool` four times with the same arguments,
+/// and then would reply, leaves behind under the bound `limit`.
+struct RepeatedCalls {
+    state: TurnState,
+    provider_rounds: usize,
+    reply: Option<swage_protocol::client::conversation::MessageView>,
+}
+
+async fn repeat_the_same_call(
+    tool: &str,
+    attendance: TurnAttendance,
+    limit: usize,
+    tools: Vec<Arc<dyn Tool>>,
+) -> RepeatedCalls {
+    repeat_a_call(
+        tool,
+        attendance,
+        limit,
+        tools,
+        |_| serde_json::json!({"same":"arguments"}),
+    )
+    .await
+}
+
+/// As `repeat_the_same_call`, with round `n`'s arguments `arguments(n)`.
+async fn repeat_a_call(
+    tool: &str,
+    attendance: TurnAttendance,
+    limit: usize,
+    tools: Vec<Arc<dyn Tool>>,
+    arguments: impl Fn(usize) -> serde_json::Value,
+) -> RepeatedCalls {
+    let _home = SwageHomeGuard::new();
+    let rounds = (0..4)
+        .map(|n| {
+            vec![
                 StreamChunk::Delta {
-                    content: "finished despite failures".into(),
+                    content: format!("Trying the tool ({n}). "),
+                },
+                StreamChunk::ToolUse {
+                    call_id: format!("failure-{n}"),
+                    name: tool.into(),
+                    arguments: arguments(n),
                 },
                 StreamChunk::Done {
                     finish_reason: None,
                 },
-            ]))
-            .collect();
-        let (provider, captured) = CapturingMultiRoundProvider::new(rounds);
-        let storage = Arc::new(MockStorage::new());
-        let (state, session_id) = make_state_with_provider_and_root(
-            Arc::new(provider),
-            storage.clone(),
-            Some(_home.path().to_path_buf()),
-        )
-        .await;
-        let mut config = state.active_config();
-        config.runtime.tools.max_identical_failures = u32::try_from(limit).unwrap();
-        std::fs::write(
-            _home.path().join("config.toml"),
-            toml::to_string(&swage_config::PartialConfig::from(config)).unwrap(),
-        )
-        .unwrap();
-        let config = swage_config::load_resolved_config_from(
-            _home.path(),
-            &swage_core::ScopeLocation::General,
-            "default",
-        )
-        .unwrap();
-        state.replace_runtime(
-            config,
-            state.active_provider(),
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-        );
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let _ = process_turn_with_composition(
-            &state,
-            session_id,
-            None,
-            "Try the call".to_string(),
-            tx,
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-            None,
-            None,
-            None,
-            crate::turn::TurnAuthority::New(None),
-            TurnAttendance::Unattended,
-            DispatchContextComposition::default(),
-            None,
-        )
-        .await;
-        let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
-        let turn = storage
-            .list_turns_by_thread(thread.id)
-            .await
-            .unwrap()
-            .remove(0);
-        assert_eq!(
-            turn.state,
-            TurnState::Failed,
-            "identical failures must end the turn at {limit}"
-        );
-        assert_eq!(
-            captured.lock().unwrap().len(),
-            limit,
-            "no further provider round after the bound"
-        );
-        let reply = read_failed_reply(&state, session_id, &mut rx).await;
-        assert!(reply.content.starts_with("Trying the tool (0). "));
-        assert!(
-            reply
-                .failure_message
-                .as_deref()
-                .unwrap()
-                .contains("unavailable_tool")
-        );
-        assert_eq!(reply.tool_calls().count(), limit);
-        for (n, call) in reply.tool_calls().enumerate() {
-            assert_eq!(call.call_id, format!("failure-{n}"));
-            assert_eq!(call.status.as_deref(), Some("error"));
-        }
+            ]
+        })
+        .chain(std::iter::once(vec![
+            StreamChunk::Delta {
+                content: "finished despite failures".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]))
+        .collect();
+    let (provider, captured) = CapturingMultiRoundProvider::new(rounds);
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(provider),
+        storage.clone(),
+        Some(_home.path().to_path_buf()),
+    )
+    .await;
+    let mut config = state.active_config();
+    config.runtime.tools.max_identical_failures = u32::try_from(limit).unwrap();
+    std::fs::write(
+        _home.path().join("config.toml"),
+        toml::to_string(&swage_config::PartialConfig::from(config)).unwrap(),
+    )
+    .unwrap();
+    let config = swage_config::load_resolved_config_from(
+        _home.path(),
+        &swage_core::ScopeLocation::General,
+        "default",
+    )
+    .unwrap();
+    state.replace_runtime(
+        config,
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(tools),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _ = process_turn_with_composition(
+        &state,
+        session_id,
+        None,
+        "Try the call".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+        None,
+        None,
+        crate::turn::TurnAuthority::New(None),
+        attendance,
+        DispatchContextComposition::default(),
+        None,
+    )
+    .await;
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let reply = if turn.state == TurnState::Failed {
+        Some(read_failed_reply(&state, session_id, &mut rx).await)
+    } else {
+        None
+    };
+    let provider_rounds = captured.lock().unwrap().len();
+    RepeatedCalls {
+        state: turn.state,
+        provider_rounds,
+        reply,
     }
+}
+
+fn assert_ended_at_bound(outcome: &RepeatedCalls, limit: usize, says: &str) {
+    assert_eq!(
+        outcome.state,
+        TurnState::Failed,
+        "the same failing call must end the turn at {limit}"
+    );
+    assert_eq!(
+        outcome.provider_rounds, limit,
+        "no further provider round after the bound"
+    );
+    let reply = outcome.reply.as_ref().expect("a failed turn's reply");
+    assert!(reply.content.starts_with("Trying the tool (0). "));
+    let failure = reply.failure_message.as_deref().unwrap();
+    assert!(failure.contains(says), "{failure}");
+    assert_eq!(reply.tool_calls().count(), limit);
+    for (n, call) in reply.tool_calls().enumerate() {
+        assert_eq!(call.call_id, format!("failure-{n}"));
+        assert_eq!(call.status.as_deref(), Some("error"));
+    }
+}
+
+/// The failure names what the last call answered, not only that it failed.
+fn assert_last_result_shown(outcome: &RepeatedCalls, result: &str) {
+    let reply = outcome.reply.as_ref().expect("a failed turn's reply");
+    let failure = reply.failure_message.as_deref().unwrap();
+    let (_, last) = failure
+        .split_once("The last ")
+        .unwrap_or_else(|| panic!("no last result in {failure}"));
+    assert!(last.contains(result), "{failure}");
+}
+
+#[tokio::test]
+async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
+    for limit in [1, 2] {
+        let outcome = repeat_the_same_call(
+            "unavailable_tool",
+            TurnAttendance::Unattended,
+            limit,
+            vec![],
+        )
+        .await;
+        assert_ended_at_bound(&outcome, limit, "`unavailable_tool` was refused");
+        assert_last_result_shown(&outcome, "`unavailable_tool` is not available");
+    }
+}
+
+#[tokio::test]
+async fn an_unattended_turn_ends_when_a_call_that_ran_keeps_failing() {
+    let outcome = repeat_the_same_call(
+        "failing_check",
+        TurnAttendance::Unattended,
+        2,
+        vec![Arc::new(AlwaysFailingTool)],
+    )
+    .await;
+    assert_ended_at_bound(
+        &outcome,
+        2,
+        "Stopped after `failing_check` failed twice with the same arguments. The last call's result: ",
+    );
+    assert_last_result_shown(&outcome, "the check failed");
+}
+
+/// A person watching a turn cannot tell a model correcting a refused call
+/// from one that will never stop, so an attended turn ends at the same
+/// bound when the same call keeps being refused without running, and says
+/// what was refused.
+#[tokio::test]
+async fn an_attended_turn_ends_when_the_same_call_keeps_being_refused() {
+    for limit in [1, 3] {
+        let outcome =
+            repeat_the_same_call("unavailable_tool", TurnAttendance::Attended, limit, vec![]).await;
+        let times = if limit == 1 { "once" } else { "3 times" };
+        assert_ended_at_bound(
+            &outcome,
+            limit,
+            &format!(
+                "Stopped after `unavailable_tool` was refused {times} for the same arguments without running. The last refusal: "
+            ),
+        );
+        assert_last_result_shown(&outcome, "`unavailable_tool` is not available");
+    }
+}
+
+/// Arguments whose keys arrive in another order, at the top or inside a
+/// nested object, are the same arguments, so the turn ends at the bound
+/// however the model orders them.
+#[tokio::test]
+async fn the_same_arguments_in_another_key_order_count_as_the_same_call() {
+    let outcome = repeat_a_call(
+        "unavailable_tool",
+        TurnAttendance::Attended,
+        3,
+        vec![],
+        |n| {
+            if n % 2 == 0 {
+                serde_json::json!({"path": "stock.txt", "start_line": 1, "window": {"from": 1, "to": 2}})
+            } else {
+                serde_json::json!({"window": {"to": 2, "from": 1}, "start_line": 1, "path": "stock.txt"})
+            }
+        },
+    )
+    .await;
+    assert_ended_at_bound(
+        &outcome,
+        3,
+        "Stopped after `unavailable_tool` was refused 3 times for the same arguments",
+    );
+}
+
+/// A call that ran and failed may fairly be run again once the work it
+/// checks has changed, and a person is there to stop it, so an attended
+/// turn goes on past the bound.
+#[tokio::test]
+async fn an_attended_turn_goes_on_when_a_call_that_ran_keeps_failing() {
+    let outcome = repeat_the_same_call(
+        "failing_check",
+        TurnAttendance::Attended,
+        2,
+        vec![Arc::new(AlwaysFailingTool)],
+    )
+    .await;
+    assert_eq!(outcome.state, TurnState::Completed);
+    assert_eq!(
+        outcome.provider_rounds, 5,
+        "every round the provider offered"
+    );
 }
 
 /// Every failed state the store was given carried its reason as it was

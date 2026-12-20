@@ -283,7 +283,10 @@ impl Tool for MemoryReadTool {
 
     fn description(&self) -> &str {
         "Read one entry of the operator's memory and return its one-sentence summary and \
-         its body as they are recorded. An entry is named by its reference: \
+         its body as they are recorded, with the entry's `revision`: a code that stands for \
+         exactly that summary and body. Two reads that return the same revision returned \
+         the same text, and a tool that replaces an entry whole takes the revision to show \
+         which text its replacement was built from. An entry is named by its reference: \
          `general/<entry>` for what the operator has stated about themselves, \
          `topic/<entry>` for what they have stated about this session's topic. References \
          come from the memory index in your context, or from a notice in the conversation \
@@ -311,20 +314,12 @@ impl Tool for MemoryReadTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let tool = self.name();
         let target = EntryTarget::resolve(tool, &params, ctx).await?;
-        let read = target.read().await;
-        if let Ok(found) = &read {
-            // A look, found or not, is what a later whole write is held to.
-            target.state.memory_looks.record(
-                ctx.session_id(),
-                &target.reference,
-                found.as_ref().map(last_look::Revision::of),
-            );
-        }
-        match read {
+        match target.read().await {
             Ok(Some(entry)) => Ok(json!({
                 "reference": target.reference.to_string(),
                 "summary": entry.summary,
                 "body": entry.body,
+                "revision": revision::Revision::of(&entry).as_str(),
             })),
             Ok(None) => Err(failed(
                 tool,
@@ -339,7 +334,7 @@ impl Tool for MemoryReadTool {
 // memory_write
 // ---------------------------------------------------------------------------
 
-pub(crate) mod last_look;
+mod revision;
 
 pub struct MemoryWriteTool;
 
@@ -356,14 +351,20 @@ impl Tool for MemoryWriteTool {
          is written again; a new reference opens a new entry. `general/<entry>` is memory \
          about the operator, and `topic/<entry>` is memory about this session's topic, which \
          a session with no topic cannot write. Memory is also changed from outside this \
-         session, so a write goes through only where the reference stands as this session \
-         last saw it, by reading it with `memory_read` or by writing it. Where an entry is \
-         recorded that this session has not read, or the entry was changed or deleted after \
-         this session last read it, the call fails saying which and nothing is changed: read \
-         the reference with `memory_read` again, then write the entry whole from what it now \
-         holds with your own change made to it, or, where it was deleted, only what a new \
-         entry there should hold. The memory index every session reads shows each entry's \
-         reference and summary, and every write is recorded."
+         session, so a write that replaces an entry gives `revision`, the code `memory_read` \
+         returned with the summary and body the new text was built from, and the entry is \
+         replaced only while it still holds exactly that summary and body. Where the entry \
+         has been changed or deleted since, or an entry is recorded and no revision is \
+         given, the call fails saying which and nothing is changed. After a change, or for \
+         an entry you have not read, read the reference with `memory_read`, then in a later \
+         response write the entry whole from what that read returned, with your own change \
+         made to it and that read's revision. The write waits for a later response because \
+         one sent beside the read is composed without what the read returns. After a \
+         deletion, write without a revision only what a new entry there should hold. \
+         Returns the reference, the entry's revision as the write left it, which is the one \
+         to give if you write the same entry again, and the body's size in bytes. The \
+         memory index every session reads shows each entry's reference and summary, and \
+         every write is recorded."
     }
 
     fn parameters(&self) -> Value {
@@ -381,6 +382,10 @@ impl Tool for MemoryWriteTool {
                 "body": {
                     "type": "string",
                     "description": "The entry's whole body as it should now read."
+                },
+                "revision": {
+                    "type": "string",
+                    "description": "Which text of the entry this write replaces: the revision copied exactly from the latest result that showed you the entry, either the `memory_read` this write was built from or your own `memory_write` to this reference since. Required to replace an entry. Leave it out to open a new entry."
                 }
             },
             "required": ["reference", "summary", "body"]
@@ -400,29 +405,28 @@ impl Tool for MemoryWriteTool {
         let summary = single_line_summary(tool, required_str(tool, &params, "summary")?)?;
         let body = required_str(tool, &params, "body")?;
         let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        let built_from = revision::Revision::given(&params);
         let _changes = hold_changes().await;
         // The write replaces everything the entry holds, so it goes through
-        // only where the entry stands as this session last saw it.
+        // only where the entry still stands in the state its body was built
+        // from, compared inside the change lock so nothing lands between.
         let stands = target
             .read_before_change(tool)
             .await?
             .as_ref()
-            .map(last_look::Revision::of);
-        let looks = &target.state.memory_looks;
-        let last_seen = looks.last_seen(ctx.session_id(), &target.reference);
-        if let Some(unseen) = last_look::Unseen::between(last_seen.as_ref(), stands.as_ref()) {
+            .map(revision::Revision::of);
+        if let Some(unseen) = revision::Unseen::between(built_from.as_ref(), stands.as_ref()) {
             return Err(unchanged(tool, unseen.refusal(&target.reference)));
         }
         target.write(tool, summary, body).await?;
-        // The session's own write is its latest look: it has seen what it
-        // wrote, as the store now holds it.
-        if let Ok(written) = target.read().await {
-            looks.record(
-                ctx.session_id(),
-                &target.reference,
-                written.as_ref().map(last_look::Revision::of),
-            );
-        }
+        // What the write left, read back from the store, which trims what it
+        // records: the revision a further write to this entry gives.
+        let left = target
+            .read()
+            .await
+            .ok()
+            .flatten()
+            .map(|entry| revision::Revision::of(&entry));
         record_entry_change(
             tool,
             &target,
@@ -432,10 +436,22 @@ impl Tool for MemoryWriteTool {
             json!({ "summary": summary, "bytes": body.len() }),
         )
         .await?;
+        let Some(left) = left else {
+            return Err(failed(
+                tool,
+                format!(
+                    "the entry at '{}' was written but could not be read back for its revision: \
+                     read it with memory_read before writing it again",
+                    target.reference
+                ),
+            )
+            .after_execution());
+        };
         Ok(json!({
             "reference": target.reference.to_string(),
             "recorded": true,
             "bytes": body.len(),
+            "revision": left.as_str(),
         }))
     }
 }
@@ -1364,34 +1380,45 @@ mod tests {
         }
     }
 
-    fn whole_write(body: &str) -> Value {
-        json!({ "reference": "general/pets", "summary": "The operator's pets.", "body": body })
+    fn whole_write(body: &str, revision: Option<&Value>) -> Value {
+        let mut call =
+            json!({ "reference": "general/pets", "summary": "The operator's pets.", "body": body });
+        if let Some(revision) = revision {
+            call["revision"] = revision.clone();
+        }
+        call
     }
 
-    async fn body_at(ctx: &GatewayToolContext) -> Option<String> {
+    async fn read_pets(ctx: &GatewayToolContext) -> Option<Value> {
         MemoryReadTool
             .execute(json!({ "reference": "general/pets" }), ctx)
             .await
             .ok()
-            .map(|entry| entry["body"].as_str().unwrap().to_owned())
     }
 
-    /// A conversation's save that lands between the curator's read and its
-    /// whole write is kept: the write is refused until the curator reads
-    /// again, and its next write is made from what the entry then holds.
+    fn body_of(entry: &Value) -> &str {
+        entry["body"].as_str().unwrap()
+    }
+
+    /// A conversation's save that lands after the curator's read is kept:
+    /// a write built from that read carries its revision and is refused,
+    /// and so is the same write sent with a fresh read beside it, which
+    /// it was composed without. A write built from the fresh read goes
+    /// through, and the revision it returns lets a further write through.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_whole_write_over_a_change_made_since_its_read_is_refused() {
+    async fn a_whole_write_built_from_an_older_state_is_refused() {
         let dir = TempDir::new().unwrap();
         let fixture = session_fixture(&dir, false).await;
         let curator = fixture.ctx(None);
         let conversation = fixture.ctx_in(fixture.another_session().await, None);
-        MemoryWriteTool
-            .execute(whole_write("A cat called Mog."), &curator)
+        let opened = MemoryWriteTool
+            .execute(whole_write("A cat called Mog.", None), &curator)
             .await
             .expect("the curator opens the entry");
+        let read = read_pets(&curator).await.unwrap();
         assert_eq!(
-            body_at(&curator).await.as_deref(),
-            Some("A cat called Mog.")
+            read["revision"], opened["revision"],
+            "a write returns what a read would"
         );
 
         MemorySaveTool
@@ -1401,50 +1428,62 @@ mod tests {
             )
             .await
             .expect("the conversation adds to it");
+        let stale = whole_write("A cat called Mog, who is twelve.", Some(&read["revision"]));
         let refused = MemoryWriteTool
-            .execute(whole_write("A cat called Mog, who is twelve."), &curator)
+            .execute(stale.clone(), &curator)
             .await
-            .expect_err("the curator has not seen the save");
-        let refused = refused.to_string();
-        assert!(
-            refused.contains("was changed after this session last read it"),
-            "{refused}"
-        );
+            .expect_err("built before the save")
+            .to_string();
+        assert!(refused.contains("revision"), "{refused}");
         assert!(refused.ends_with("Nothing was changed."), "{refused}");
-        assert!(body_at(&conversation).await.unwrap().contains("Rex"));
 
-        let now = body_at(&curator).await.unwrap();
-        MemoryWriteTool
+        // A read and the stale write in one response: the read runs first,
+        // and the write still carries the revision it was built from.
+        let (fresh, beside) = tokio::join!(read_pets(&curator), async {
+            MemoryWriteTool.execute(stale.clone(), &curator).await
+        });
+        beside.expect_err("a read beside the write does not vouch for it");
+        let again = MemoryWriteTool.execute(stale, &curator).await;
+        again.expect_err("nor does a read that ran before it in the same response");
+        assert!(body_of(&read_pets(&conversation).await.unwrap()).contains("Rex"));
+
+        let fresh = fresh.unwrap();
+        let rewritten = MemoryWriteTool
             .execute(
-                whole_write(&now.replace("Mog.", "Mog, who is twelve.")),
+                whole_write(
+                    &body_of(&fresh).replace("Mog.", "Mog, who is twelve."),
+                    Some(&fresh["revision"]),
+                ),
                 &curator,
             )
             .await
-            .expect("after a fresh read the write goes through");
-        let kept = body_at(&conversation).await.unwrap();
-        assert!(kept.contains("twelve") && kept.contains("Rex"), "{kept}");
+            .expect("built from the fresh read");
+        let kept = read_pets(&conversation).await.unwrap();
+        assert!(body_of(&kept).contains("twelve") && body_of(&kept).contains("Rex"));
 
         MemoryWriteTool
-            .execute(whole_write(&format!("{kept}\n\nThree hens.")), &curator)
+            .execute(
+                whole_write(
+                    &format!("{}\n\nThree hens.", body_of(&kept)),
+                    Some(&rewritten["revision"]),
+                ),
+                &curator,
+            )
             .await
-            .expect("the session's own write is its latest look");
+            .expect("the revision a write returns lets the next write through");
     }
 
-    /// A whole write over an entry the session never read, or over one
-    /// opened since its read found none, or after the entry it read was
-    /// deleted, is refused, each saying what it did not see.
+    /// A write with no revision over an entry, and a write with a revision
+    /// over a reference whose entry was deleted, are refused whatever the
+    /// gateway remembers: a fresh gateway state, as after a restart, refuses
+    /// the stale write that would bring the deleted text back.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_whole_write_is_refused_over_an_entry_or_a_deletion_it_has_not_seen() {
+    async fn a_whole_write_is_refused_over_an_entry_or_a_deletion_it_was_not_built_from() {
         let dir = TempDir::new().unwrap();
         let fixture = session_fixture(&dir, false).await;
         let conversation = fixture.ctx(None);
         let curator = fixture.ctx_in(fixture.another_session().await, None);
 
-        assert_eq!(
-            body_at(&curator).await,
-            None,
-            "the curator looks and finds none"
-        );
         MemorySaveTool
             .execute(
                 json!({ "reference": "general/pets", "text": "A dog called Rex.", "summary": "The operator's pets." }),
@@ -1453,47 +1492,39 @@ mod tests {
             .await
             .expect("the conversation opens it");
         let refused = MemoryWriteTool
-            .execute(whole_write("A cat called Mog."), &curator)
+            .execute(whole_write("A cat called Mog.", None), &curator)
             .await
-            .expect_err("opened since the curator looked")
+            .expect_err("an entry stands and no revision was given")
             .to_string();
-        assert!(
-            refused.contains("has not read the entry now recorded"),
-            "{refused}"
-        );
+        assert!(refused.contains("no revision was given"), "{refused}");
 
-        let unread = fixture.ctx_in(fixture.another_session().await, None);
-        let refused = MemoryWriteTool
-            .execute(whole_write("A cat called Mog."), &unread)
-            .await
-            .expect_err("a session that never looked has seen nothing")
-            .to_string();
-        assert!(
-            refused.contains("has not read the entry now recorded"),
-            "{refused}"
-        );
-
-        body_at(&curator).await.expect("the curator reads it now");
+        let read = read_pets(&curator).await.unwrap();
         MemoryDeleteTool
             .execute(json!({ "reference": "general/pets" }), &conversation)
             .await
             .expect("the conversation deletes it");
-        let refused = MemoryWriteTool
-            .execute(whole_write("A dog called Rex. A cat called Mog."), &curator)
-            .await
-            .expect_err("deleted since the curator read it")
-            .to_string();
-        assert!(
-            refused.contains("was deleted after this session last read it"),
-            "{refused}"
+        let restarted = session_fixture(&dir, false).await;
+        let stale = whole_write(
+            &format!("{} A cat called Mog.", body_of(&read)),
+            Some(&read["revision"]),
         );
-        assert_eq!(body_at(&conversation).await, None, "the deletion stands");
-
-        assert_eq!(body_at(&curator).await, None, "the curator reads again");
         MemoryWriteTool
-            .execute(whole_write("A cat called Mog."), &curator)
+            .execute(stale.clone(), &restarted.ctx(None))
             .await
-            .expect("after the read that finds nothing, a new entry opens");
+            .expect_err("deleted since the read, on a fresh gateway state");
+        MemoryWriteTool
+            .execute(stale, &curator)
+            .await
+            .expect_err("deleted since the read");
+        assert!(
+            read_pets(&conversation).await.is_none(),
+            "the deletion stands"
+        );
+
+        MemoryWriteTool
+            .execute(whole_write("A cat called Mog.", None), &curator)
+            .await
+            .expect("with nothing standing, a write without a revision opens an entry");
     }
 
     #[tokio::test(flavor = "multi_thread")]

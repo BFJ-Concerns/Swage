@@ -556,9 +556,6 @@ pub struct GatewayState {
     /// Whatever changes a grant in the record calls `changed()` on it, and
     /// every running turn's sandbox follows (turn/sandbox_policy.rs).
     pub(crate) sandbox_grants: crate::turn::SandboxGrants,
-    /// Each session's last look at each memory entry, which a whole-entry
-    /// write is held to (tool/memory/last_look.rs).
-    pub(crate) memory_looks: Arc<crate::tool::memory::last_look::LastLooks>,
     /// Session routing map for external channels.
     pub channel_routes: Arc<AsyncMutex<HashMap<ChannelOrigin, Uuid>>>,
     /// Runtime presence for recent clients and registered devices.
@@ -811,7 +808,6 @@ impl AppState {
             provider_call_placement_file: None,
             turn_graph,
             sandbox_grants: crate::turn::SandboxGrants::default(),
-            memory_looks: Default::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),
             presence: Arc::new(AsyncMutex::new(PresenceRuntime::default())),
             devices: Arc::new(AsyncMutex::new(DeviceRuntime::default())),

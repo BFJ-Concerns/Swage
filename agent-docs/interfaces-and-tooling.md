@@ -745,6 +745,12 @@ provider entry receives its `api_key_secret_ref`. No shell export is needed.
 | Google | `google` | Google generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
 
+The Responses adapter sends each tool with `"strict": false`. The API takes
+a function whose `strict` is omitted as strict, which makes the model fill in
+every property, so an optional argument would arrive with an invented value
+and two that exclude one another would arrive together. The tool's own
+`required` list and its local validation decide what a call must carry.
+
 For a GPT-family Responses route choose **OpenAI Responses**. An OpenAI-family
 proxy's **Base URL** must include its API prefix (for example
 `https://api.example.com/v1`); a Responses route must serve Responses.
@@ -1979,6 +1985,15 @@ is what the conversation shows after a reload. `MessageView` has no
 `incomplete_reason` field — the cause is in the platform message's content.
 The partial text the model produced is retained on the assistant message.
 
+The agent loop ends a turn as `Failed` (`AgentError::RepeatedToolFailure`)
+once one call, the same tool with the same arguments, has failed
+`tools.max_identical_failures` times (default 3, from 1 to 100). A call
+refused without running (`ToolOutcome::Refused`) counts in every turn; a
+call that ran and failed counts only where approval prompts are off, an
+unattended turn. The failure message names the tool, how many times, and
+the last call's result; it says the call never ran only when every one of
+those failures was a refusal.
+
 A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. A `MessageView` carries its
 reply text, readable reasoning and tool calls as `parts` in arrival order.
@@ -2486,7 +2501,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 | `session_effort` | `tool/session_effort/` — `read`, or `set` with `effort` (a level or `null`), for the calling session only; see [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation). In the `session-authoring` bundle with `session_values` |
 | `skill_activate` | Loads an effective skill by `name`, returns its instructions and directory immediately and activates it for the calling session. Resolve bundled files and scripts against that directory. The gateway gives file tools and sandboxed commands read-only access to the active directory without a location prompt. Where review is required, remembering approval for activation or a standalone sandboxed script covers the same directory and SHA-256 digest of the whole bundle. Use a single `shell` call with an absolute script path and literal arguments, optionally prefixed by `sh`, `bash`, `python`, `python3`, `node`, `ruby` or `perl`; behind an interpreter the script must sit under the skill's `scripts/` or end in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.rb` or `.pl`. Such a review asks about the `skill` question subject ([Questions and remembered answers](agents-and-permissions.md#questions-and-remembered-answers)). The gateway checks the version again and runs a read-only copy. Compound commands, remote or unconfined execution and bundles that cannot be copied safely retain ordinary tool review. The orientation lists names and descriptions. The tools channel's `skills_loaded` event and the recorded message part of the same name identify the skills included at assembly. |
 | `memory_read` | `memory.rs` — reads a memory entry by its reference (`general/...` or `topic/...`); offered to every session |
-| `memory_write` | `memory.rs` — replaces an entry whole; held by the platform's memory curator alone, withheld from every other agent; refused, with nothing changed, unless the entry stands as the calling session last saw it by `memory_read` or its own write (`memory/last_look.rs`) |
+| `memory_write` | `memory.rs` — replaces an entry whole; held by the platform's memory curator alone, withheld from every other agent; takes the `revision` its body was built from, as `memory_read` or its own last write returned it, and is refused with nothing changed unless the entry still stands at that revision, or, given none, unless no entry stands (`memory/revision.rs`) |
 | `memory_save` | `memory.rs` — adds to an entry or opens one, citing the operator message the turn answers; `Tool::person_conversation_only` |
 | `memory_edit` | `memory.rs` — replaces or removes one quoted passage of an entry, citing the operator message for new text; `Tool::person_conversation_only` |
 | `memory_delete` | `memory.rs` — removes an entry whole and returns what it held, recorded as `memory_entry_deleted`; `Tool::person_conversation_only` |

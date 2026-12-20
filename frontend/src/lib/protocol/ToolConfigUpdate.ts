@@ -8,7 +8,7 @@ import type { SearchProviderConfig } from "./SearchProviderConfig";
  */
 export type ToolConfigUpdate = {
 /**
- * Identical failing calls permitted within one unattended turn.
+ * Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.
  */
 max_identical_failures: number,
 /**
