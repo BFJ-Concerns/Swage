@@ -188,6 +188,16 @@ pub(crate) async fn accept_submission(
         .claim_or_holder()
         .await
     {
+        // Check under the claim. Shutdown either sees the new owner
+        // when it takes its snapshot or prevents this submission.
+        _ if state
+            .turn_shutdown_started
+            .load(std::sync::atomic::Ordering::Acquire) =>
+        {
+            return Err(ApiError::conflict(
+                "The gateway is shutting down. Send the request again after it starts.".into(),
+            ));
+        }
         Ok(claim) => (
             state
                 .storage

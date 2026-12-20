@@ -17,6 +17,29 @@ use super::{
     WorkflowAttemptResolution, shutdown_sandbox_guard,
 };
 
+/// Identify a slow step while the session is still held. A delay is
+/// diagnostic only: abandoning a record or letting the next turn overtake
+/// its predecessor's delivery would change what a reconnecting view sees.
+pub(super) fn await_ending<T>(
+    session_id: Uuid,
+    turn_id: Uuid,
+    step: &'static str,
+    work: impl Future<Output = T>,
+) -> std::pin::Pin<Box<impl Future<Output = T>>> {
+    // The timer and the pending write must not enlarge every caller's turn.
+    crate::heap_future::build(move || async move {
+        let mut work = std::pin::pin!(work);
+        if let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(1), &mut work).await
+        {
+            return result;
+        }
+        tracing::info!(%session_id, %turn_id, step, "turn waiting to hand on");
+        let result = work.await;
+        tracing::info!(%session_id, %turn_id, step, "turn resumed hand-off");
+        result
+    })
+}
+
 /// Hand the session on from the turn `owner` holds. Settle a turn that is
 /// still open, then flush its relayed events. If the coordinator ended on
 /// an error, tell the session's views whether the turn failed or a Stop
@@ -48,7 +71,14 @@ pub(super) async fn hand_off_with_hooks(
     let error = error
         .filter(|error| !matches!(error, GatewayError::TurnInProgress { .. }))
         .map(crate::websocket::classify_gateway_error);
-    match settle_handoff(state, &owner, &reason).await {
+    match await_ending(
+        owner.session_id(),
+        owner.id(),
+        "settling the turn",
+        settle_handoff(state, &owner, &reason),
+    )
+    .await
+    {
         Ok(recorded) => finish_handoff(state, owner, recorded, error, end).await,
         Err(storage) => {
             tracing::warn!(turn_id = %owner.id(), %storage, "retaining the turn while its ending cannot be recorded");
@@ -56,8 +86,21 @@ pub(super) async fn hand_off_with_hooks(
             tokio::spawn(async move {
                 let mut delay = tokio::time::Duration::from_millis(100);
                 loop {
-                    tokio::time::sleep(delay).await;
-                    match settle_handoff(&state, &owner, &reason).await {
+                    // A shutdown snapshots the owner and seals the ending
+                    // before waking its token. Give that ending one last try.
+                    let last = tokio::select! {
+                        biased;
+                        () = state.turn_endings_sealed.cancelled() => true,
+                        () = tokio::time::sleep(delay) => false,
+                    };
+                    match await_ending(
+                        owner.session_id(),
+                        owner.id(),
+                        "retrying settlement",
+                        settle_handoff(&state, &owner, &reason),
+                    )
+                    .await
+                    {
                         Ok(recorded) => {
                             publish_recorded_ending(&state, owner.session_id(), owner.id(), true)
                                 .await;
@@ -66,6 +109,10 @@ pub(super) async fn hand_off_with_hooks(
                             {
                                 crate::turn_queue::spawn_drain_after(state.clone(), permission);
                             }
+                            return;
+                        }
+                        Err(storage) if last => {
+                            tracing::warn!(turn_id = %owner.id(), %storage, "turn settlement unavailable at shutdown");
                             return;
                         }
                         Err(storage) => {
@@ -141,8 +188,9 @@ async fn settle_handoff(
             .settle_queued_input(turn_id, swage_storage::QueuedInputAdmission::Refused)
             .await?;
     }
-    if matches!(turn.state, TurnState::Failed | TurnState::Cancelled)
-        && let Some(thread) = state.storage.get(turn.thread_id).await?
+    // A runtime may have persisted its ending but failed the following
+    // idle write. Repair it while this turn still owns the session.
+    if let Some(thread) = state.storage.get(turn.thread_id).await?
         && thread.state == swage_storage::ThreadState::Processing
     {
         state
@@ -162,10 +210,28 @@ async fn release_recorded(
     let (session_id, turn_id) = (owner.session_id(), owner.id());
     // Freeze Stop before releasing and keep any Stop already acknowledged,
     // even where the runtime's successful terminal write won the store.
-    let handoff = owner.conclude(recorded.clone()).await;
-    let relayed = flush_turn_events(state, turn_id).await;
+    let handoff = await_ending(
+        session_id,
+        turn_id,
+        "confirming the ending",
+        owner.conclude(recorded.clone()),
+    )
+    .await;
+    let relayed = await_ending(
+        session_id,
+        turn_id,
+        "delivering session events",
+        flush_turn_events(state, turn_id),
+    )
+    .await;
     if !matches!(
-        state.storage.queued_api_request(turn_id).await,
+        await_ending(
+            session_id,
+            turn_id,
+            "checking the submission queue",
+            state.storage.queued_api_request(turn_id),
+        )
+        .await,
         Ok(Some(swage_storage::QueuedApiRequest::Waiting))
     ) {
         state.turn_followers.finish(turn_id);
@@ -587,9 +653,20 @@ pub(crate) async fn publish_recorded_ending(
     turn_id: Uuid,
     announce_request_with_reply: bool,
 ) {
-    flush_turn_events(state, turn_id).await;
-    if let Err(error) =
-        announce_ending_rows(state, session_id, turn_id, announce_request_with_reply).await
+    await_ending(
+        session_id,
+        turn_id,
+        "delivering session events",
+        flush_turn_events(state, turn_id),
+    )
+    .await;
+    if let Err(error) = await_ending(
+        session_id,
+        turn_id,
+        "publishing recorded messages",
+        announce_ending_rows(state, session_id, turn_id, announce_request_with_reply),
+    )
+    .await
     {
         tracing::warn!(%error, %turn_id, "the turn's ending rows could not be announced");
     }
