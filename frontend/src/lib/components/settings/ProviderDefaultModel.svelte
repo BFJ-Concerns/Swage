@@ -85,7 +85,7 @@
       {/if}
     </div>
   </div>
-  {#if modelIds.length > 0}
+  {#if modelIds.length > 0 || lightModel}
     <div class="setting">
       <div class="setting-text">
         <label for="light-model">{settingsLabels["light_model"]}</label>

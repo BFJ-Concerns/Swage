@@ -1499,6 +1499,21 @@ describe("SettingsPage", () => {
     expect(sent.model_baseline?.light_model).toBe("");
   });
 
+  it("removing the Light work model's provider leaves light work on the conversation's model", async () => {
+    const settings = configuredProvider();
+    settings.light_model = settings.default_model;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
+    const name = settings.providers[settings.models[settings.default_model].provider_id].display_name;
+
+    flushSync(() => buttonNamed("Remove this provider…").click());
+    document.querySelector<HTMLButtonElement>(`[aria-label="Remove provider ${name}"]`)!.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(sent.light_model).toBe("");
+    expect(sent.model_baseline?.light_model).toBe(settings.default_model);
+  });
+
   it("orders provider and model choices deterministically despite input insertion order", async () => {
     const settings = configuredProvider();
     settings.providers = { zulu: { ...settings.providers.proxy, display_name: "Zulu" }, alpha: { ...settings.providers.proxy, display_name: "Alpha" } };

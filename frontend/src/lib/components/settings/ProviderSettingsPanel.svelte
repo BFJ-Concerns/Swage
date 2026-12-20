@@ -471,6 +471,9 @@
       settings.default_model = "";
       settings.default_model_automatic = true;
     }
+    // Removing the Light work model leaves light work on each
+    // conversation's own model, as choosing none does.
+    if (settings.light_model === id) settings.light_model = "";
   }
 </script>
 
