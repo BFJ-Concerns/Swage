@@ -313,22 +313,26 @@ impl Unanswering {
 
     /// Everything that reached the endpoint over `connections`
     /// connections, once each has been accepted and has closed; it fails
-    /// the test where they have not after five seconds. A connection the
-    /// client made can wait in the listener's queue before it is accepted,
-    /// so how many are open at a moment says nothing of how many there are.
+    /// the test where they have not after five seconds, or where there were
+    /// more. A connection the client made can wait in the listener's queue
+    /// before it is accepted, so how many are open at a moment says nothing
+    /// of how many there are: a connection of the fixture's own, made now
+    /// and accepted after every one queued before it, is counted with them.
     pub(crate) async fn received(&self, connections: usize) -> Vec<u8> {
+        drop(std::net::TcpStream::connect(self.address).expect("the endpoint takes connections"));
+        let with_own = connections + 1;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             {
                 let seen = self.seen.lock().unwrap();
-                if seen.opened == connections && seen.closed == connections {
+                if seen.opened == with_own && seen.closed == with_own {
                     return seen.bytes.clone();
                 }
                 assert!(
-                    seen.opened <= connections && std::time::Instant::now() < deadline,
+                    seen.opened <= with_own && std::time::Instant::now() < deadline,
                     "{} connection(s) made, {} closed, {connections} expected",
-                    seen.opened,
-                    seen.closed
+                    seen.opened.saturating_sub(1),
+                    seen.closed.saturating_sub(1)
                 );
             }
             // The test's runtime closes a dropped connection on a task of its

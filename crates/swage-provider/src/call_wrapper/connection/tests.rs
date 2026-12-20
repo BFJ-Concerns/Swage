@@ -307,3 +307,59 @@ async fn a_reply_that_outlasts_its_requests_timeout_fails_on_a_held_connection()
     );
     peer.abort();
 }
+
+/// An endpoint on loopback answering every read on a connection with
+/// `length` bytes of `x`.
+async fn answering_with(length: usize) -> reqwest::Url {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = reqwest::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line != "\r\n" {
+                        continue;
+                    }
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
+                    let socket = socket.get_mut();
+                    if socket.write_all(head.as_bytes()).await.is_err()
+                        || socket.write_all(&vec![b'x'; length]).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn an_answer_up_to_a_mebibyte_is_read_and_a_longer_one_is_not() {
+    const MEBIBYTE: usize = 1024 * 1024;
+    let url = answering_with(MEBIBYTE).await;
+    let connection = super::HeldConnection::open(&url, &PeerTrust::for_address(url.as_str()))
+        .await
+        .unwrap();
+    let published = connection
+        .read("/evidence")
+        .await
+        .expect("a mebibyte is read");
+    assert_eq!(published.body.len(), MEBIBYTE);
+
+    let url = answering_with(MEBIBYTE + 1).await;
+    let connection = super::HeldConnection::open(&url, &PeerTrust::for_address(url.as_str()))
+        .await
+        .unwrap();
+    let error = connection
+        .read("/evidence")
+        .await
+        .expect_err("one byte more is not");
+    assert_eq!(error.stage, ConnectionStage::Evidence, "{error}");
+}
