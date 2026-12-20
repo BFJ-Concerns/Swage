@@ -2990,3 +2990,108 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
         assert_eq!(evidence[name]["kept"], false, "{name}");
     }
 }
+
+/// A wrapper that keeps one source named `report`, read from `path`, and
+/// passes the answer it was handed on in header `header`.
+fn reporting(plugin: &str, wrapper: &str, path: &str, header: &str) -> (String, String) {
+    (
+        format!(
+            r#"
+    name = "{plugin}"
+    version = "1"
+    description = "Passes on what the provider publishes."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "{wrapper}"
+    [[provides.provider_wrappers.evidence]]
+    name = "report"
+    path = "{path}"
+    max_age_seconds = 300
+    "#
+        ),
+        format!(
+            r#"swage.provide.providerWrapper("{wrapper}", {{
+        request(call) {{
+            return {{ action: "rewrite", headers: {{ "{header}": call.evidence.report.body.text }} }};
+        }},
+    }});"#
+        ),
+    )
+}
+
+/// Two placed wrappers that declare a source by the same name, read from
+/// different paths, are each handed and recorded against their own read,
+/// on the call that read it and on the next that keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_placed_wrapper_is_handed_and_recorded_against_its_own_reads() {
+    let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
+    let (base_url, _) = spawn_evidence_endpoint(Arc::clone(&seen), false).await;
+    let outer = reporting("outer-calls", "outer", "/attestation/keys", "x-outer");
+    let inner = reporting(
+        "inner-calls",
+        "inner",
+        "/attestation/report?fresh=1",
+        "x-inner",
+    );
+    let (state, storage) = gateway(
+        &base_url,
+        &[(&outer.0, &outer.1), (&inner.0, &inner.1)],
+        vec![
+            placed("outer-calls", "outer", 1),
+            placed("inner-calls", "inner", 1),
+        ],
+    )
+    .await;
+    for _ in 0..2 {
+        state
+            .active_provider()
+            .complete(request("hi"))
+            .await
+            .expect("the wrapped call completes");
+    }
+
+    let requests = std::mem::take(&mut seen.lock().unwrap().requests);
+    let paths: Vec<_> = requests.iter().map(|(path, ..)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/attestation/keys",
+            "/attestation/report?fresh=1",
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+        ],
+        "each source is read once and kept for the next call"
+    );
+    let (_, first_connection, _) = &requests[0];
+    for (_, _, headers) in &requests[2..] {
+        assert_eq!(headers["x-outer"], format!("keys-for-{first_connection}"));
+        assert_eq!(headers["x-inner"], first_connection.to_string());
+    }
+
+    let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    let read_by = |plugin: &str| {
+        let read = reads
+            .iter()
+            .find(|event| event.entity_id == plugin)
+            .unwrap_or_else(|| panic!("{plugin}: {reads:?}"));
+        (read.id.clone(), read.metadata["path"].clone())
+    };
+    let (outer_read, outer_path) = read_by("outer-calls");
+    let (inner_read, inner_path) = read_by("inner-calls");
+    assert_eq!(outer_path, "/attestation/keys");
+    assert_eq!(inner_path, "/attestation/report?fresh=1");
+    let rewritten = events(&storage, REWRITTEN_EVENT).await;
+    assert_eq!(rewritten.len(), 4, "{rewritten:?}");
+    for event in &rewritten {
+        let expected = match event.entity_id.as_str() {
+            "outer-calls" => &outer_read,
+            "inner-calls" => &inner_read,
+            other => panic!("{other}"),
+        };
+        assert_eq!(
+            event.metadata["evidence"]["report"]["read_event"],
+            expected.as_str(),
+            "{event:?}"
+        );
+    }
+}
