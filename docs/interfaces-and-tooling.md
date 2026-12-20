@@ -313,8 +313,9 @@ sections appear when there is something to show:
 - **Turn graph** — the revision, the context programme and succession
   fillers and fallbacks, and hooks that were available or skipped at setup.
 - **Compaction** — each compacted element, the strategy used, the token
-  count before and after, and each model call compaction made: its stage,
-  model, token usage, stop or failure reason, and its request and reply.
+  count before and after, how long the pass took where it was recorded, and
+  each model call compaction made: its stage, model, token usage, how long
+  it took, stop or failure reason, and its request and reply.
 - **Declared omissions** — elements the assembly left out, each with its
   reason.
 - **Fallbacks** — errors during assembly, and which fallback assembly was

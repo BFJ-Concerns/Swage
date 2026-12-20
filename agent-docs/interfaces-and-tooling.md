@@ -161,12 +161,6 @@ RSA key exchange, only CBC suites, or only TLS 1.0 or 1.1 is refused.
 P-521 is a group of the crate's own (`SECP521R1`), built on aws-lc-rs's
 agreement API.
 
-The crate's `test-fixtures` feature exports `test_peer`: a TLS peer on
-loopback that offers the groups, suites and certificates a test names,
-answers one HTTP request and records what the connection used, with the
-roots that signed its certificates (`test_peer::trusting`). A crate's tests
-of a client it builds here take it as a dev-dependency.
-
 Outside the provider:
 
 - The desktop shell's connection to a gateway is Chromium's, inside
@@ -3087,6 +3081,58 @@ a wrapper holds no grants, provides nothing else an isolate serves, and
 declares no settings section that varies by model. Every handler
 invocation gets a `SecretOnlyHost` with its own invocation lifetime, so a
 dropped caller or a shutdown stops it.
+
+A wrapped call's connection is opened before any wrapper is asked
+(`HeldConnection::open`, within 30 seconds, `OPENING_TIME_LIMIT`), and an
+endpoint that cannot be reached or whose peer fails verification fails the
+attempt with no wrapper asked. Every handler's request carries it as
+`connection` (`PeerConnection`, `swage_protocol::plugin::provider_call`):
+
+| Field | Holds |
+|---|---|
+| `address` | IP address and port reached, as `203.0.113.7:443` or `[2001:db8::7]:443` |
+| `tls` | `null` over plain `http`; otherwise `TlsSession` below |
+| `tls.version` | `"1.2"` or `"1.3"` |
+| `tls.group`, `tls.cipher_suite` | IANA names, as `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384` |
+| `tls.certificates` | The peer's chain, its own first, each standard padded base64 of the DER |
+| `tls.public_key_sha384` | SHA-384 of the peer certificate's DER SubjectPublicKeyInfo, lower-case hex |
+| `tls.exporter` | RFC 9266 `tls-exporter` (label `EXPORTER-Channel-Binding`, empty context, 32 bytes), lower-case hex; `null` on TLS 1.2 |
+
+The peer is verified against the `PeerTrust` the wrapper names, the
+machine's store, for the endpoint's host, with resumption off. The request
+leaves on that connection or not at all, over HTTP/1.1, with no redirect
+followed and no proxy from the environment (`HTTPS_PROXY` and the rest);
+a read waits at most `READ_IDLE_LIMIT` (300 seconds) for the next bytes.
+No connection is reused, and a retry opens its own and asks the wrappers
+again.
+
+A wrapper's manifest may declare evidence sources
+(`swage_plugin::EvidenceDeclaration`, `deny_unknown_fields`):
+
+```toml
+[[provides.provider_wrappers.evidence]]
+name = "report"                    # lower-case identifier; the key in `evidence`
+path = "/v1/attestation/report"    # begins with one `/`; may carry a query
+max_age_seconds = 0                # 0 or omitted: read afresh for every call
+```
+
+Before the `request` handler is entered, `plugin::provider_wrapper::evidence`
+(`KeptEvidence::for_call`) gives each source an answer: a kept one read
+from the same peer (same `public_key_sha384` over TLS, same `address`
+without it) younger than `max_age_seconds`, or a `GET` of `path` on the
+call's own connection carrying no credential and none of the request's
+headers (`HeldConnection::read`). The handler gets `evidence.<name>`
+(`ProviderEvidence`: `path`, `status`, `headers`, `body`, `age_seconds`,
+whole seconds before the handler was entered) whatever the status. A kept
+answer that reaches `max_age_seconds` while the call's other sources are
+read is read again once, so `age_seconds` can exceed `max_age_seconds`
+where the reads, or waiting for the wrapper, take longer. A read over 10
+seconds (`EVIDENCE_TIME_LIMIT`) or with an answer over 1 MiB
+(`EVIDENCE_BYTE_LIMIT`), or one that cannot be recorded, stops the call.
+Each read is recorded as `provider_evidence_read` (source, path, peer
+address and key digest, status, size, SHA-384 of the body); an answer
+handed on from the cache is not recorded again, and the decision's record
+names the read it came from.
 
 A reply part runs only in the program that decided the call's request
 (`PluginRuntime::wrapper_request` returns its `ProgramId`, `wrapper_reply`
