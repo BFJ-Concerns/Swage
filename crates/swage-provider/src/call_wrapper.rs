@@ -306,6 +306,9 @@ pub async fn send_observed(
     .await
     .ok_or_else(withdrawal)?
     .map_err(|error| SendError::Connection(naming_request(error, request.url(), address)))?;
+    // The wrapper is handed a clone of the connection and may keep it; the
+    // transport closes it on every way out before its request is sent.
+    let mut unsent = Unsent(Some(connection.clone()));
     let asked = wrapper.before_send(OutgoingCall {
         attempt: crate::attribution::current_attempt(),
         provider: provider.to_owned(),
@@ -376,8 +379,8 @@ pub async fn send_observed(
         watched.over(EndCause::Released).await;
         return Err(withdrawal());
     }
-    watched.reach(Reached::Dispatch);
     let departure = Departure::new(replacement, sent);
+    watched.dispatching(Arc::clone(&departure.connecting));
     let outcome = transmit_on(
         &connection,
         request,
@@ -387,7 +390,10 @@ pub async fn send_observed(
     )
     .await;
     let response = match departure.settle(outcome, provider, address) {
-        Ok(response) => response,
+        Ok(response) => {
+            unsent.0 = None;
+            response
+        }
         Err(error) => {
             let cause = match &error {
                 SendError::Withdrawn { sent, .. } => {
@@ -443,6 +449,18 @@ pub async fn send_observed(
     Ok(response)
 }
 
+/// A held connection whose request has not left on it, closed as it is
+/// dropped unless the transport took it back for the reply.
+struct Unsent(Option<HeldConnection>);
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            connection.close();
+        }
+    }
+}
+
 /// `waited`'s outcome, or `None` where `withdrawn` is cancelled first: what
 /// was waited for is dropped there, unfinished.
 async fn unless_withdrawn<T>(
@@ -488,6 +506,11 @@ struct Connecting {
 }
 
 impl Connecting {
+    /// Whether the transport was handed the request.
+    fn was_handed(&self) -> bool {
+        self.handed.load(Ordering::SeqCst)
+    }
+
     /// Whether the request is known to have reached an endpoint: it went
     /// on a connection the connector opened for it, or an endpoint answered
     /// it with a redirect. Whatever later hops of the same request do, it
@@ -1245,6 +1268,7 @@ async fn read_ahead(
     provider: String,
 ) -> Result<reqwest::Response, CallStopped> {
     let status = response.status();
+    let url = response.url().clone();
     let mut headers = response.headers().clone();
     let first = match &mut reader {
         Some(reader) => match reader
@@ -1298,12 +1322,26 @@ async fn read_ahead(
         |mut reply| async move { Ok::<_, Failure>(reply.next().await?.map(|bytes| (bytes, reply))) },
     );
     let mut passed = http::Response::new(reqwest::Body::wrap_stream(body));
+    passed.extensions_mut().extend(naming(url));
     if let Some(wrapped) = wrapped {
         passed.extensions_mut().insert(wrapped);
     }
     *passed.status_mut() = status;
     *passed.headers_mut() = headers;
     Ok(reqwest::Response::from(passed))
+}
+
+/// What a reply built from its parts holds so that it names `url` as its
+/// request's, as a reply a client receives does: an error reading its body
+/// then says which URL it was for, where it would otherwise name a
+/// placeholder.
+fn naming(url: reqwest::Url) -> http::Extensions {
+    use reqwest::ResponseBuilderExt as _;
+    let mut named = http::Response::builder().url(url);
+    named
+        .extensions_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
 }
 
 /// Where the reading of a reply's body has got to.
@@ -1607,6 +1645,11 @@ mod tests {
         )
         .await
         .expect("sent");
+        assert_eq!(
+            response.url().as_str(),
+            format!("{base_url}/path-key?token=query-key"),
+            "a wrapped reply names its request's URL, as an unwrapped one does"
+        );
         assert_eq!(response.text().await.expect("reply"), "HELLO!");
 
         let received = received.recv().expect("request");

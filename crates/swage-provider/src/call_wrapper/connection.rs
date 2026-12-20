@@ -81,6 +81,9 @@ pub struct HeldConnection {
     authority: HeaderValue,
     /// Taken as the request is sent, so nothing follows it.
     sender: Arc<tokio::sync::Mutex<Option<SendRequest<reqwest::Body>>>>,
+    /// The task reading and writing the connection, which [`Self::close`]
+    /// ends whoever holds a clone.
+    driver: tokio::task::AbortHandle,
 }
 
 impl fmt::Debug for HeldConnection {
@@ -211,23 +214,23 @@ impl HeldConnection {
                 .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
             match tls {
                 None => {
-                    let sender = drive(stream)
+                    let (sender, driver) = drive(stream)
                         .await
                         .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
-                    Ok((sender, address, None))
+                    Ok((sender, driver, address, None))
                 }
                 Some(config) => {
                     let (stream, session) = tls::handshake(config, host, stream)
                         .await
                         .map_err(|error| failed(&format_args!("could not be secured: {error}")))?;
-                    let sender = drive(stream)
+                    let (sender, driver) = drive(stream)
                         .await
                         .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
-                    Ok((sender, address, Some(session)))
+                    Ok((sender, driver, address, Some(session)))
                 }
             }
         };
-        let (sender, address, tls) = tokio::time::timeout(OPENING_TIME_LIMIT, opening)
+        let (sender, driver, address, tls) = tokio::time::timeout(OPENING_TIME_LIMIT, opening)
             .await
             .map_err(|_| {
                 failed(&format_args!(
@@ -242,7 +245,16 @@ impl HeldConnection {
             }),
             authority,
             sender: Arc::new(tokio::sync::Mutex::new(Some(sender))),
+            driver,
         })
+    }
+
+    /// Close the connection, whoever else holds it: a request not yet sent
+    /// on it never is, and a read on it fails. The transport closes a
+    /// connection whose request does not leave on it, so a wrapper that
+    /// keeps the call it was handed keeps no connection open with it.
+    pub(super) fn close(&self) {
+        self.driver.abort();
     }
 
     /// Who the connection reached.
@@ -311,6 +323,7 @@ impl HeldConnection {
         let Some(mut sender) = self.sender.lock().await.take() else {
             return Err(unsent(&"has already carried its request"));
         };
+        let url = request.url().clone();
         let bounds = ReadBounds::new(request.timeout().copied());
         let request = self
             .on_the_wire(request)
@@ -340,7 +353,8 @@ impl HeldConnection {
         tokio::spawn(async move {
             let _ = sender.ready().await;
         });
-        let (head, body) = reply.into_parts();
+        let (mut head, body) = reply.into_parts();
+        head.extensions.extend(super::naming(url));
         Ok(reqwest::Response::from(http::Response::from_parts(
             head,
             reqwest::Body::wrap_stream(bounds.over(body)),
@@ -438,19 +452,22 @@ impl ReadBounds {
 }
 
 /// HTTP/1.1 over `stream`, whose reading and writing run on a task of their
-/// own that ends when the sender is dropped and the exchange is over.
-async fn drive<S>(stream: S) -> Result<SendRequest<reqwest::Body>, hyper::Error>
+/// own that ends when the sender is dropped and the exchange is over, or
+/// when it is aborted.
+async fn drive<S>(
+    stream: S,
+) -> Result<(SendRequest<reqwest::Body>, tokio::task::AbortHandle), hyper::Error>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let (sender, driver) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
-    tokio::spawn(async move {
+    let driving = tokio::spawn(async move {
         if let Err(error) = driver.await {
             tracing::debug!(%error, "a held provider connection ended on an error");
         }
     });
-    Ok(sender)
+    Ok((sender, driving.abort_handle()))
 }
 
 /// Why a read gave no answer, in words.

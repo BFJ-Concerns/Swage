@@ -145,6 +145,10 @@ pub enum RewriteTarget {
 pub(super) struct Watched {
     watch: Option<Box<dyn AttemptWatch>>,
     reached: Reached,
+    /// Once the request is on its way to the transport, whether the
+    /// transport has been handed it: until then the attempt is still at
+    /// [`Reached::Admission`].
+    departure: Option<std::sync::Arc<super::Connecting>>,
     finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -153,6 +157,7 @@ impl Watched {
         Self {
             watch,
             reached: Reached::Admission,
+            departure: None,
             finished: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -171,6 +176,22 @@ impl Watched {
         self.reached = reached;
     }
 
+    /// The request is on its way to the transport, which `departure` says
+    /// has been handed it: the attempt reaches [`Reached::Dispatch`] then,
+    /// and not before, however it ends.
+    pub(super) fn dispatching(&mut self, departure: std::sync::Arc<super::Connecting>) {
+        self.reached = Reached::Dispatch;
+        self.departure = Some(departure);
+    }
+
+    /// How far the attempt has got.
+    fn reached(&self) -> Reached {
+        match (&self.departure, self.reached) {
+            (Some(departure), Reached::Dispatch) if !departure.was_handed() => Reached::Admission,
+            (_, reached) => reached,
+        }
+    }
+
     pub(super) async fn leaving(&mut self, request: &LeavingRequest) -> Result<(), CallStopped> {
         match &mut self.watch {
             Some(watch) => watch.leaving(request).await,
@@ -183,7 +204,7 @@ impl Watched {
         if let Some(watch) = self.watch.take() {
             watch
                 .over(AttemptEnd {
-                    reached: self.reached,
+                    reached: self.reached(),
                     cause,
                 })
                 .await;
@@ -202,7 +223,7 @@ impl Drop for Watched {
             EndCause::Released
         };
         let end = AttemptEnd {
-            reached: self.reached,
+            reached: self.reached(),
             cause,
         };
         match tokio::runtime::Handle::try_current() {

@@ -2171,15 +2171,15 @@ mod tests {
                 assert!(!String::from_utf8_lossy(&call.body).contains("test-key"));
             }
         }
-        // The wrapper keeps every call it was handed, and with each the
-        // connection its request would have left on.
-        drop(provider);
-        drop(wrapper);
+        // The wrapper keeps every call it was handed, and with each a
+        // handle on the connection its request would have left on, which
+        // the transport has closed all the same.
         assert_eq!(
             endpoint.received(2).await,
             b"",
-            "nothing of either request left"
+            "nothing of either request left, and neither connection is open"
         );
+        assert_eq!(wrapper.0.lock().unwrap().len(), 2);
     }
 
     /// The chunks a wrapped Gemini stream of `frames` gives, under a
