@@ -356,8 +356,11 @@ async fn topic_list_reports_settings_and_isolates_attachment_failures() {
     assert!(other["security"].is_object());
 }
 
+/// An agent's listing of the topics carries no topic's security checks,
+/// whatever it is granted: those are `security_settings`'s to read, under
+/// that grant and its review, which a listing would otherwise go around.
 #[tokio::test(flavor = "multi_thread")]
-async fn topic_list_tool_uses_the_callers_security_grant_and_review_policy() {
+async fn an_agents_topic_listing_leaves_security_checks_to_security_settings() {
     use serde_json::{Value, json};
     use swage_config::model::RequireApprovalEntry;
     use swage_core::StreamChunk;
@@ -414,7 +417,7 @@ async fn topic_list_tool_uses_the_callers_security_grant_and_review_policy() {
         let mut requests = vec![StreamChunk::ToolUse {
             call_id: "list".into(),
             name: "topic".into(),
-            arguments: json!({"action": "list"}),
+            arguments: json!({"operation": "list_topics"}),
         }];
         if can_read {
             requests.push(StreamChunk::ToolUse {
@@ -489,12 +492,12 @@ async fn topic_list_tool_uses_the_callers_security_grant_and_review_policy() {
             let current = calls.iter().find(|call| call.call_id == "current").unwrap();
             assert_eq!(current.status.as_deref(), Some("success"));
             let reading: Value = serde_json::from_str(current.result.as_deref().unwrap()).unwrap();
-            assert_eq!(reading, result["general"]["security"]);
+            assert!(reading["effective"].is_object(), "{reading}");
         }
         for topic in topics.iter().chain([&result["general"]]) {
             let broken = topic["slug"] == "broken";
-            assert_eq!(topic.get("security").is_some(), can_read && !broken);
-            assert_eq!(topic.get("security_error").is_some(), can_read && broken);
+            assert!(topic.get("security").is_none(), "{topic}");
+            assert!(topic.get("security_error").is_none(), "{topic}");
             assert_eq!(topic.get("configuration_error").is_some(), broken);
             assert_eq!(topic["workspaces"], json!([]));
         }

@@ -1877,8 +1877,6 @@ impl DispatcherEnvironment {
         let state = &self.state;
         let call_policy = self.call_policy;
         let permissions = self.permissions.clone();
-        let can_read_topic_security =
-            crate::tool::topic::can_read_topic_security(&registry, &permissions, call_policy);
         let strategy = || {
             GatewayExecutionStrategy::new(
                 self.inner_strategy.clone(),
@@ -1892,7 +1890,6 @@ impl DispatcherEnvironment {
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
             .with_admission(admission.clone())
             .with_call_policy(call_policy)
-            .with_topic_security_read(can_read_topic_security)
         };
         let dispatcher = ToolDispatcher::new(
             Arc::clone(&registry),
@@ -3718,6 +3715,7 @@ mod tests {
             remembered_for: RememberedFor::Session {
                 session_id: place.session_id,
             },
+            leaves_out: Vec::new(),
         };
         let answers = crate::question::SessionAnswers::applying(
             [
@@ -3728,6 +3726,7 @@ mod tests {
                 allowed(&output.join("drafts"), LocationAccess::Read),
             ],
             &place,
+            swage_protocol::client::question::AskingWork::Unread,
         );
         let roots = PolicyRoots {
             home: home.clone(),
@@ -3816,6 +3815,7 @@ mod tests {
             remembered_for: RememberedFor::Session {
                 session_id: place.session_id,
             },
+            leaves_out: Vec::new(),
         };
         let answers = crate::question::SessionAnswers::applying(
             [
@@ -3825,6 +3825,7 @@ mod tests {
                 allowed(&keys, LocationAccess::Read),
             ],
             &place,
+            swage_protocol::client::question::AskingWork::Unread,
         );
         let attachment = |path: &Path, can_write| TrustedWorkspacePath {
             path: path.to_path_buf(),
@@ -4135,8 +4136,10 @@ mod tests {
                 remembered_for: RememberedFor::Session {
                     session_id: place.session_id,
                 },
+                leaves_out: Vec::new(),
             }],
             &place,
+            swage_protocol::client::question::AskingWork::Unread,
         );
         let roots = PolicyRoots {
             home: home.clone(),

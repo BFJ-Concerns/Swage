@@ -45,7 +45,7 @@ const TOOLS_SCRIPT: &str = r#"
       return { message: result.output };
     });
     swage.provide.replyControl("read_with_extra", async () => {
-      const result = await swage.callTool("topic", { action: "list", name: "ignored" });
+      const result = await swage.callTool("model_provider", { action: "list", provider: "ignored" });
       return { message: JSON.stringify(result) };
     });
 "#;
@@ -93,7 +93,7 @@ async fn a_control_call_handed_over_as_normalised_records_what_it_ran_as() {
     .expect("the control runs");
     assert!(!ran.message.is_empty());
 
-    let ran_as = json!({ "tool": "topic", "arguments": { "action": "list" } });
+    let ran_as = json!({ "tool": "model_provider", "arguments": { "action": "list" } });
     let events = fixture.storage.list_audit_events().await.unwrap();
     let raised = events
         .iter()
@@ -101,7 +101,7 @@ async fn a_control_call_handed_over_as_normalised_records_what_it_ran_as() {
         .expect("the call's intent");
     assert_eq!(
         raised.metadata["arguments"],
-        json!({ "action": "list", "name": "ignored" })
+        json!({ "action": "list", "provider": "ignored" })
     );
     let call_id = &raised.metadata["call_id"];
     let handed_over = events
@@ -863,6 +863,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
             scope: AnswerScope::Once,
             reason: None,
         },
+        &[],
     )
     .await
     .expect("the action still waits for the answer");
@@ -986,6 +987,7 @@ async fn reply_location_reach_follows_the_session_preset() {
                 remembered_for: RememberedFor::Session {
                     session_id: fixture.session_id,
                 },
+                leaves_out: Vec::new(),
             },
             None,
         )
@@ -1102,6 +1104,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
                     remembered_for: RememberedFor::Session {
                         session_id: fixture.session_id,
                     },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )

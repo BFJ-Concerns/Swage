@@ -146,6 +146,23 @@ pub struct CreateConversationRequest {
     pub effort: Option<Effort>,
 }
 
+/// Request body for `PUT /api/conversations/{id}/model`: the model the
+/// conversation's turns run on from its next turn, by a key or an alias the
+/// conversation's catalogue offers.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct SetConversationModelRequest {
+    pub model: String,
+}
+
+/// The model a conversation's next turn runs on, by its catalogue key.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationModelResponse {
+    pub model: String,
+}
+
 /// Request body for `PUT /api/conversations/{id}/effort`: the effort the
 /// conversation's turns ask for from its next turn on. `null` leaves each
 /// turn to its model's default effort.

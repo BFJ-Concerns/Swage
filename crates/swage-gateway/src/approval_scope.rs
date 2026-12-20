@@ -97,10 +97,16 @@ fn restore_approval_waiter(
 
 /// Storage settlement owns the decision. Delivery and retained scope follow
 /// only a successful pending-to-decided write, on both client routes.
+///
+/// `leaves_out` is the work an allowing answer does not apply to where it
+/// is remembered: empty for the person's own answer, and the answering
+/// agent's lineage where an agent answers in their place
+/// ([`crate::stand_in::work_left_out`]).
 pub(crate) async fn decide_approval(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
+    leaves_out: &[uuid::Uuid],
 ) -> Result<(), ApiError> {
     use swage_storage::ApprovalState;
 
@@ -120,7 +126,7 @@ pub(crate) async fn decide_approval(
         // A session's question has no live waiter: the answer itself makes
         // the change it asked about, or records its refusal.
         QuestionOwner::Session(_) => {
-            return crate::permission_preset::decide(state, approval, decision).await;
+            return crate::permission_preset::decide(state, approval, decision, leaves_out).await;
         }
     };
     // The waiter is claimed first, so that an answer to a question whose
@@ -168,7 +174,7 @@ pub(crate) async fn decide_approval(
     // it (`SandboxGrants::changed` in `remember_answer`). An answer that
     // cannot be kept still settles the question it was given to.
     let remembered = if decision.decision == ApprovalDecisionValue::Approved {
-        crate::question::remember_answer(state, approval, decision.scope).await
+        crate::question::remember_answer(state, approval, decision.scope, leaves_out).await
     } else {
         Ok(())
     };

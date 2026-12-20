@@ -837,7 +837,13 @@ mod tests {
                                     &args,
                                     TurnAttendance::Attended,
                                     explicitly_reviewed,
-                                    |asked| answer.covers(asked, at),
+                                    |asked| {
+                                        answer.covers(
+                                            asked,
+                                            at,
+                                            swage_protocol::client::question::AskingWork::Unread,
+                                        )
+                                    },
                                 )
                                 .unwrap()
                                 == PermissionCheckResult::Allowed

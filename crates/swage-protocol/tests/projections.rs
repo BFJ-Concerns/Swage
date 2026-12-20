@@ -98,6 +98,10 @@ fn typescript_bindings_are_regenerated() {
         .expect("export conversation effort request");
     client::conversation::ConversationEffortResponse::export_all(&cfg)
         .expect("export conversation effort");
+    client::conversation::SetConversationModelRequest::export_all(&cfg)
+        .expect("export conversation model request");
+    client::conversation::ConversationModelResponse::export_all(&cfg)
+        .expect("export conversation model");
     client::websocket::ClientEvent::export_all(&cfg).expect("export client events");
     client::websocket::ServerEvent::export_all(&cfg).expect("export server events");
     client::websocket::ConversationSocketQuery::export_all(&cfg)
@@ -252,6 +256,8 @@ fn typescript_bindings_are_regenerated() {
         .expect("export workflow update");
     client::workflow::WorkflowScriptListResponse::export_all(&cfg)
         .expect("export workflow scripts");
+    client::workflow::WorkflowScriptDetail::export_all(&cfg)
+        .expect("export workflow script detail");
     client::workflow::WorkflowArgumentContract::export_all(&cfg)
         .expect("export workflow argument contract");
     client::workflow::StartWorkflowRunRequest::export_all(&cfg)
@@ -282,6 +288,7 @@ fn typescript_bindings_are_regenerated() {
     hosting::PresenceSnapshotResponse::export_all(&cfg).expect("export hosting presence");
     hosting::ApprovalListResponse::export_all(&cfg).expect("export hosting approvals");
     hosting::ApprovalDecisionRequest::export_all(&cfg).expect("export hosting approval decision");
+    hosting::ApprovalDecisionResponse::export_all(&cfg).expect("export hosting approval answer");
     hosting::OperatorOverviewResponse::export_all(&cfg).expect("export operator overview");
     hosting::OperatorHistoryResponse::export_all(&cfg).expect("export operator history");
     hosting::RunListQuery::export_all(&cfg).expect("export supervised run query");

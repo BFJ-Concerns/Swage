@@ -2412,6 +2412,7 @@ mod tests {
             output_schema: None,
             compaction_focus: None,
             model: None,
+            retry_of: None,
         };
         let id = Uuid::new_v4();
         let claim = state

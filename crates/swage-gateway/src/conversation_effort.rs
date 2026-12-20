@@ -115,8 +115,8 @@ pub(crate) async fn apply(
 }
 
 /// Return the conversation's chosen effort to its model's default where
-/// the model a person's message has just made the conversation's own, `key`
-/// in `config`, does not take it. A change of model already costs the
+/// the model just made the conversation's own, `key` in `config`, does not
+/// take it. A change of model already costs the
 /// provider's whole cache, so the person is not asked again. An effort the
 /// new model takes, and a model the catalogue cannot describe, leave it.
 /// Returns the session as it now stands.
@@ -125,6 +125,7 @@ pub(crate) async fn fit_to_selected_model(
     session: Session,
     config: &swage_config::ResolvedConfig,
     key: &str,
+    caller: ConfigChangeCaller<'_>,
 ) -> Result<Session, GatewayError> {
     let Some(model) = config.models.entries.get(key) else {
         return Ok(session);
@@ -133,12 +134,9 @@ pub(crate) async fn fit_to_selected_model(
         return Ok(session);
     };
     let choices = model.effort_choices(&provider.protocol);
-    let fitted = change(
-        state,
-        session.id,
-        ConfigChangeCaller::MODEL_CHOICE,
-        |current| chosen_effort(current).filter(|level| choices.serves(*level)),
-    )
+    let fitted = change(state, session.id, caller, |current| {
+        chosen_effort(current).filter(|level| choices.serves(*level))
+    })
     .await?;
     Ok(fitted.map_or(session, |fitted| fitted.session))
 }

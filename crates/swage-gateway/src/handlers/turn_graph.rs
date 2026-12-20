@@ -9,6 +9,7 @@ use swage_protocol::client::turn_graph::{
 };
 
 use crate::{
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     state::AppState,
 };
@@ -32,11 +33,12 @@ pub async fn get_turn_graph(
 /// revision that served before keeps serving.
 pub async fn propose_turn_graph(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Json(request): Json<ProposeTurnGraphRequest>,
 ) -> Result<Json<TurnGraphRevision>, ApiError> {
     let revision = state
         .turn_graph
-        .propose(request.graph, None)
+        .propose(request.graph, caller.session_id())
         .await
         .map_err(turn_graph_error)?;
     Ok(Json(revision))
@@ -59,12 +61,13 @@ pub async fn get_turn_graph_revision(
 /// revision the one that serves, re-validated against what is installed now.
 pub async fn activate_turn_graph_revision(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(revision): Path<String>,
 ) -> Result<Json<TurnGraphRevision>, ApiError> {
     let number = parse_revision(&revision)?;
     let revision = state
         .turn_graph
-        .activate(number, None)
+        .activate(number, caller.session_id())
         .await
         .map_err(turn_graph_error)?;
     Ok(Json(revision))
