@@ -15,7 +15,7 @@ use crate::error::AgentError;
 
 /// Constructs an [`Agent`] with all required and optional dependencies.
 pub struct AgentBuilder {
-    config: Option<AgentConfig>,
+    config: Option<Arc<AgentConfig>>,
     provider: Option<Arc<dyn LlmProvider>>,
     storage: Option<Arc<dyn Storage>>,
     tool_dispatcher: Option<ToolDispatcher>,
@@ -53,8 +53,8 @@ impl AgentBuilder {
         }
     }
 
-    pub fn config(mut self, config: AgentConfig) -> Self {
-        self.config = Some(config);
+    pub fn config(mut self, config: impl Into<Arc<AgentConfig>>) -> Self {
+        self.config = Some(config.into());
         self
     }
 

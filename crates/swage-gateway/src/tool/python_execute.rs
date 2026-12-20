@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use swage_core::ToolError;
-use swage_python::{PythonWorkerRuntime, WorkerBoundary, WorkerPool};
+use swage_python::{PythonWorkerError, PythonWorkerRuntime, WorkerBoundary, WorkerPool};
 
 use crate::tool_executor::PythonBoundary;
 use swage_storage::store::Storage;
@@ -68,10 +68,21 @@ impl Tool for PythonExecuteTool {
          computation: arithmetic, parsing, working over data, anything a few lines of code \
          settle more surely than reasoning does. Each call is a new interpreter, so nothing \
          defined in one call exists in the next, and only what the program prints comes \
-         back. The standard library can be imported and third-party packages cannot. An \
-         exception fails the call with its traceback, and so does running past the \
-         call's time limit. Use `timeout_secs` for a longer run. If printed output is \
-         cut, `follow_up` reads the rest from the saved output without rerunning the program. \
+         back. The standard library can be imported and third-party packages cannot.\n\n\
+         `success` says whether the program ran to its end. A program that raises returns \
+         `success` false with its `traceback`, and `output` still holds what it printed before \
+         the exception. A program still running at the call's time limit, or stopped before it \
+         finishes, is ended, and what it had printed comes back marked `partial`, with \
+         `timed_out` set where the limit ended it. Whatever a failed or unfinished program \
+         changed stays changed, so read `output` for how far it got before running it again. \
+         Use `timeout_secs` for a longer run; time the program spends waiting on a tool it \
+         called is not counted.\n\n\
+         Printed output too long to return whole is cut and marked `truncated`, and \
+         `stdout_artifact_path`, when present, names the file holding all of it. Where that \
+         file is text, `follow_up` is the `file_read` call that carries on from the cut: use \
+         it for the rest, and do not run the program again to get it. A saved printout with \
+         no `follow_up` holds characters `file_read` refuses as binary; it stays at its path \
+         for a `shell` command to examine.\n\n\
          The program starts in the session's working directory \
          and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
          can change files under the working directory and little outside it, and it reaches \
@@ -82,11 +93,20 @@ impl Tool for PythonExecuteTool {
          `swage.read_file(path)`, `swage.write_file(path, content)`, \
          `swage.edit_files(changes)`, `swage.list_files(path=\".\")`, \
          `swage.search_files(pattern, path=\".\")`, `swage.shell(command, timeout_secs=None)`, \
-         `swage.fetch_url(url)` and `swage.web_search(query)`. Optional keyword arguments match the \
-         direct tools, including `glob`, `files_only`, `case_sensitive`, `start_line`, `line_count`, \
-         `offset_bytes`, `append`, `page` and `max_results` where applicable. A tool call that fails raises \
-         `swage.ToolError`. Where one tool call is all that is wanted, calling the tool \
-         directly is simpler."
+         `swage.fetch_url(url)` and `swage.web_search(query)`. Each also takes its tool's \
+         optional arguments as keyword arguments of the same names, `justification` among \
+         them where the tool has one. A tool call that fails raises `swage.ToolError`. Its \
+         `result` holds what the tool returned with the failure, which for a `shell` command \
+         that failed or was cut off is the command's result with the output it had written, \
+         and is `None` where the tool returned nothing. Where one tool call is all that is \
+         wanted, calling the tool directly is simpler."
+    }
+
+    fn execution_outcome(
+        &self,
+        result: &Value,
+    ) -> swage_protocol::client::conversation::ToolExecution {
+        super::program_outcome(result)
     }
 
     fn parameters(&self) -> Value {
@@ -215,6 +235,7 @@ impl Tool for PythonExecuteTool {
                 message: error.to_string(),
             })?;
 
+        let mut attended = ctx.call_stop().map(|stop| stop.attend());
         let result = engine
             .runtime
             .execute_python_with_timeout(
@@ -223,6 +244,9 @@ impl Tool for PythonExecuteTool {
                 ctx.working_directory(),
                 nested_host.as_ref(),
                 timeout,
+                async {
+                    super::program_stop(&mut attended).await;
+                },
             )
             .await;
         lease.mark_spent().await;
@@ -232,16 +256,34 @@ impl Tool for PythonExecuteTool {
             message: error.to_string(),
         })?;
 
-        if let Some(traceback) = result.traceback {
-            return Err(ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: traceback,
-            }
-            .after_execution());
+        let answer = program_result(ctx, result, execution.max_output_bytes).await;
+        if let Some(stop) = attended {
+            stop.answered();
         }
-
-        Ok(printed_output(ctx, result.stdout, execution.max_output_bytes).await)
+        Ok(answer)
     }
+}
+
+async fn program_result(
+    ctx: &dyn ToolContext,
+    run: swage_python::PythonExecutionResult,
+    limit: usize,
+) -> Value {
+    let mut result = printed_output(ctx, run.stdout, limit).await;
+    result["success"] = Value::Bool(run.traceback.is_none() && run.interruption.is_none());
+    if let Some(traceback) = run.traceback {
+        result["traceback"] = Value::String(traceback);
+    }
+    if let Some(reason) = run.interruption {
+        result["partial"] = Value::Bool(true);
+        result["diagnostic"] = Value::String(reason.to_string());
+        match reason {
+            PythonWorkerError::Stopped => result["stopped"] = Value::Bool(true),
+            PythonWorkerError::ExecutionTimeout(_) => result["timed_out"] = Value::Bool(true),
+            _ => {}
+        }
+    }
+    result
 }
 
 /// A program may change state. Continue from the saved printout, never by
@@ -273,13 +315,16 @@ async fn printed_output(ctx: &dyn ToolContext, stdout: String, limit: usize) -> 
     match saved {
         Ok(()) => {
             result["stdout_artifact_path"] = json!(path.reported);
-            result["follow_up"] =
-                json!({"tool":"file_read","arguments":{"path":path.reported,"offset_bytes":end}});
+            let mut sample = super::workspace::OutputSample::default();
+            sample.record(stdout.as_bytes());
+            if sample.is_text() {
+                result["follow_up"] = json!({"tool":"file_read","arguments":{"path":path.reported,"offset_bytes":end}});
+            }
         }
         Err(error) => {
-            result["stdout_artifact_error"] = json!(format!(
-                "The program completed but the full output could not be saved: {error}"
-            ))
+            result["partial"] = json!(true);
+            result["stdout_artifact_error"] =
+                json!(format!("The full output could not be saved: {error}"))
         }
     }
     result
@@ -288,6 +333,48 @@ async fn printed_output(ctx: &dyn ToolContext, stdout: String, limit: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn an_interrupted_binary_printout_keeps_the_file_without_a_text_follow_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        use swage_protocol::client::conversation::ToolExecution;
+        for (reason, expected, timed_out) in [
+            (
+                PythonWorkerError::Stopped,
+                ToolExecution::cancelled(true),
+                false,
+            ),
+            (
+                PythonWorkerError::ExecutionTimeout(1),
+                ToolExecution::failed(),
+                true,
+            ),
+            (
+                PythonWorkerError::Protocol("closed".into()),
+                ToolExecution::failed(),
+                false,
+            ),
+        ] {
+            let run = swage_python::PythonExecutionResult {
+                stdout: "before\0after".into(),
+                interruption: Some(reason),
+                ..Default::default()
+            };
+            let page = program_result(&ctx, run, 4).await;
+            assert_eq!(super::super::program_outcome(&page), expected);
+            assert_eq!(page["partial"], true);
+            assert_eq!(page["success"], false);
+            assert_eq!(page.get("timed_out").is_some(), timed_out);
+            assert_eq!(page["output"], "befo");
+            assert!(page.get("follow_up").is_none());
+            let path = dir
+                .path()
+                .join(page["stdout_artifact_path"].as_str().unwrap());
+            assert_eq!(std::fs::read(path).unwrap(), b"before\0after");
+        }
+    }
+
     #[tokio::test]
     async fn printed_output_continues_without_rerunning_the_program() {
         let dir = tempfile::tempdir().unwrap();

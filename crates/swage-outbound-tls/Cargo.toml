@@ -1,0 +1,38 @@
+[package]
+name = "swage-outbound-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The TLS peer this crate's own tests connect to (`test_peer`), for another
+# crate's tests of a client it builds here.
+test-fixtures = ["dep:tokio", "dep:tokio-rustls"]
+
+[dependencies]
+rustls = { version = "0.23.43", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-webpki = { version = "0.103.14", default-features = false, features = ["aws-lc-rs", "std"] }
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
+# Verifies a peer as the machine it runs on does. reqwest builds on the same
+# release, so a client's peer is verified as it was when reqwest configured
+# its own TLS.
+rustls-platform-verifier = "0.7"
+# `http2` is named here because `http_client_builder` offers a peer HTTP/2:
+# a client built from it must be able to speak what it offered, whichever
+# crate's features it is compiled with.
+reqwest = { workspace = true, features = ["http2"] }
+# The feature is the one that compiles tungstenite's rustls connector. The
+# connector is always handed a configuration made here, so tungstenite's own
+# loading of the machine's roots never runs.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { version = "0.26", default-features = false, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false }

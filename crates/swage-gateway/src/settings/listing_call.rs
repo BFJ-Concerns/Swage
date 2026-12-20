@@ -9,6 +9,9 @@ use swage_provider::call_wrapper::{SendError, stopped_in};
 
 use crate::error::ApiError;
 
+/// The longest one request of a model listing may take.
+const LISTING_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Where a listing goes and what stands around it.
 pub(super) struct ListingCall {
     provider_id: String,
@@ -56,17 +59,15 @@ impl ListingCall {
         &self.endpoint
     }
 
-    /// The client `builder` describes for requests to `url`, following
-    /// redirects as `follows` decides, and none where a wrapper stands
-    /// around the listing.
+    /// The client for requests to `url`, following redirects as `follows`
+    /// decides, and none where a wrapper stands around the listing.
     pub(super) fn client(
         &self,
         url: &reqwest::Url,
-        builder: impl Fn() -> reqwest::ClientBuilder,
         follows: impl Fn() -> reqwest::redirect::Policy,
     ) -> Result<reqwest::Client, ApiError> {
-        swage_provider::http::build_client_for(url.as_str(), || {
-            swage_provider::http::under_wrapper(self.wrapper.as_ref(), builder(), follows())
+        swage_provider::http::build_client_for(url.as_str(), |builder| {
+            swage_provider::http::under_wrapper(self.wrapper.as_ref(), builder, follows())
         })
         .map_err(|reason| {
             ApiError::validation(format!(
@@ -76,7 +77,10 @@ impl ListingCall {
         })
     }
 
-    /// Send one request of the listing.
+    /// Send one request of the listing, which gives up once
+    /// [`LISTING_TIME_LIMIT`] has passed without its reply read to the end.
+    /// The limit is set on the request, not its client, so that it also
+    /// binds a request a wrapper sends on a connection of its own.
     pub(super) async fn send(
         &self,
         request: reqwest::RequestBuilder,
@@ -85,7 +89,7 @@ impl ListingCall {
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.address,
-            request,
+            request.timeout(LISTING_TIME_LIMIT),
         )
         .await
         .map_err(|error| match error {
@@ -101,6 +105,11 @@ impl ListingCall {
                 self.endpoint
             )),
             SendError::Transport(error) => self.failed(error),
+            SendError::Connection(error) => ApiError::validation(format!(
+                "model discovery at {} failed: {}",
+                self.endpoint,
+                error.without_url()
+            )),
         })
     }
 
@@ -247,11 +256,7 @@ mod tests {
             Some(Arc::clone(&wrapper)),
         );
         let client = call
-            .client(
-                &failing,
-                reqwest::Client::builder,
-                reqwest::redirect::Policy::default,
-            )
+            .client(&failing, reqwest::redirect::Policy::default)
             .unwrap();
         let response = call.send(client.get(failing)).await.unwrap();
         let error = call.failed_status(response).await;
@@ -263,16 +268,35 @@ mod tests {
         let moved = reqwest::Url::parse(&format!("{base_url}/moved")).unwrap();
         let call = ListingCall::new("hosted", &moved, moved.as_str(), Some(wrapper));
         let client = call
-            .client(
-                &moved,
-                reqwest::Client::builder,
-                reqwest::redirect::Policy::default,
-            )
+            .client(&moved, reqwest::redirect::Policy::default)
             .unwrap();
         let error = call.send(client.get(moved)).await.unwrap_err();
         assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
         assert_eq!(*redirected.lock().unwrap(), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_listing_that_cannot_connect_names_its_endpoint_by_origin() {
+        // A port nothing listens on: bound, then let go.
+        let origin = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let url = reqwest::Url::parse(&format!("{origin}/key-in-path/v1/models")).unwrap();
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(Probe);
+        let call = ListingCall::new("hosted", &url, &origin, Some(wrapper));
+        let client = call
+            .client(&url, reqwest::redirect::Policy::default)
+            .unwrap();
+        let error = call.send(client.get(url)).await.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "model discovery at {origin} failed: the connection to"
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("key-in-path"), "{error}");
     }
 
     #[tokio::test]
@@ -300,11 +324,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
         let call = ListingCall::new("hosted", &url, url.as_str(), None);
         let client = call
-            .client(
-                &url,
-                reqwest::Client::builder,
-                reqwest::redirect::Policy::default,
-            )
+            .client(&url, reqwest::redirect::Policy::default)
             .unwrap();
         let response = call.send(client.get(url)).await.unwrap();
         let error = tokio::time::timeout(
@@ -392,11 +412,7 @@ mod tests {
                     .unwrap();
                 let url = super::super::listing_url(&provider).unwrap();
                 let client = call
-                    .client(
-                        &url,
-                        reqwest::Client::builder,
-                        reqwest::redirect::Policy::default,
-                    )
+                    .client(&url, reqwest::redirect::Policy::default)
                     .unwrap();
                 let response = call.send(client.get(url)).await.unwrap();
                 let error = call.failed_status(response).await;

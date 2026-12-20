@@ -194,7 +194,7 @@ impl OpenAiVoiceProvider {
             &self.provider,
             &self.base_url,
             self.call_wrapper.as_ref(),
-            reqwest::Client::builder,
+            std::convert::identity,
             reqwest::redirect::Policy::default,
         )
     }
@@ -213,6 +213,10 @@ impl OpenAiVoiceProvider {
         .await
         .map_err(|error| match error {
             crate::call_wrapper::SendError::Transport(error) => ProviderError::Network {
+                provider: self.provider.clone(),
+                message: error.to_string(),
+            },
+            crate::call_wrapper::SendError::Connection(error) => ProviderError::Network {
                 provider: self.provider.clone(),
                 message: error.to_string(),
             },

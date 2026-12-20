@@ -58,8 +58,9 @@ mod transcript;
 pub(crate) mod test_support;
 
 pub use call_wrapper::{
-    Admitted, AttemptEnd, AttemptWatch, CallStopped, CallWrapper, EndCause, LeavingRequest,
-    OutgoingCall, Reached, ReplyReader, RewriteTarget,
+    Admitted, AttemptEnd, AttemptWatch, CallStopped, CallWrapper, ConnectionError, ConnectionStage,
+    EndCause, HeldConnection, LeavingRequest, OutgoingCall, PeerTrust, Published, Reached,
+    ReplyReader, RewriteTarget,
 };
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
 pub use provider::{

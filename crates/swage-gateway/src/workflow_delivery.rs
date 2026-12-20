@@ -232,10 +232,9 @@ impl WebhookDeliveryCapability {
             }
             None => None,
         };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|error| error.to_string())?;
+        let client = swage_provider::http::build_client_for(&url, |builder| {
+            builder.timeout(Duration::from_secs(15))
+        })?;
         Ok(Self {
             client,
             url,

@@ -264,7 +264,7 @@ impl DelegationExecutor {
         sender_turn_id: Option<Uuid>,
         sender_session_id: Option<Uuid>,
         topic_id: Uuid,
-        target_config: AgentConfig,
+        target_config: Arc<AgentConfig>,
         target_context_transfer_config: swage_config::ContextTransferConfig,
         target_tool_dispatcher: Option<ToolDispatcher>,
         session_metadata: serde_json::Value,
@@ -535,8 +535,9 @@ impl DelegationExecutor {
 
             // 4. Build agent config with schema override.
             let mut agent_config = target_config;
-            agent_config.output_schema = delegation_output.schema;
-            agent_config.max_output_retries = delegation_output.max_retries;
+            let overridden = Arc::make_mut(&mut agent_config);
+            overridden.output_schema = delegation_output.schema;
+            overridden.max_output_retries = delegation_output.max_retries;
 
             // 5. Construct the target agent. Nothing but the child's own agent
             // settles its turn once it runs; it records why the turn failed,
@@ -1146,7 +1147,7 @@ mod tests {
             None,
             None,
             topic.id,
-            config,
+            Arc::new(config),
             swage_config::ContextTransferConfig::default(),
             None,
             serde_json::json!({}),
@@ -1286,7 +1287,7 @@ mod tests {
             None,
             None,
             topic.id,
-            config,
+            Arc::new(config),
             swage_config::ContextTransferConfig::default(),
             None,
             serde_json::json!({}),
@@ -1376,7 +1377,7 @@ mod tests {
             None,
             None,
             topic.id,
-            AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]),
+            Arc::new(AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![])),
             swage_config::ContextTransferConfig::default(),
             None,
             serde_json::json!({}),
@@ -1520,7 +1521,10 @@ mod tests {
                         None,
                         None,
                         topic.id,
-                        AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]),
+                        Arc::new(
+                            AgentConfig::new("agent-b")
+                                .with_workspace(std::env::temp_dir(), vec![]),
+                        ),
                         swage_config::ContextTransferConfig::default(),
                         None,
                         serde_json::json!({}),

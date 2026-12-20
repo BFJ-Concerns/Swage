@@ -160,7 +160,7 @@
           "type": "object"
         },
         {
-          "description": "Host asks the child to stop an in-flight tool invocation.\n\nThe child drops a matching execution and returns a `ToolCallResult`\nwith the error \"tool call cancelled\". Processes that left the\nexecution's process group may survive. The child ignores a cancel\nfor a call already answered. A host still waiting for the call\ntakes its reply. A host that abandoned the call discards the reply.",
+          "description": "Host asks the child to stop an in-flight tool invocation.\n\nA tool attending Stop has a bounded time to return its result,\nwhich can include partial output. Otherwise the child drops the\nexecution and returns a `ToolCallResult` with the error\n\"tool call cancelled\". Processes that left the\nexecution's process group may survive. The child ignores a cancel\nfor a call already answered. A host still waiting for the call\ntakes its reply. A host that abandoned the call discards the reply.",
           "properties": {
             "kind": {
               "const": "tool_call_cancel",

@@ -225,7 +225,7 @@ fn read_window(
         Some(total_bytes)
     };
     let mut offset = selection.offset;
-    if let Some(line) = selection.start_line {
+    if let Some(line) = selection.start_line.filter(|&line| line > 1) {
         use std::io::{BufRead, BufReader};
         source
             .seek(SeekFrom::Start(0))
@@ -354,6 +354,20 @@ mod tests {
         ] {
             assert!(tool.validate_call(&args).is_err());
         }
+        std::fs::write(dir.path().join("notes"), "").unwrap();
+        let empty = tool
+            .execute(
+                json!({"path":"notes","start_line":1,"line_count":1}),
+                &ctx(&dir),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty, json!({"output":""}));
+        assert!(
+            tool.execute(json!({"path":"notes","start_line":2}), &ctx(&dir))
+                .await
+                .is_err()
+        );
         std::fs::write(dir.path().join("notes"), "😀a\n").unwrap();
         let first = tool
             .execute(json!({"path":"notes","start_line":1}), &ctx(&dir))
@@ -407,10 +421,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ToolError::RequiresLocationApproval {
-                    access: LocationAccess::Read,
-                    ..
-                }
+                ToolError::RequiresLocationApproval { ref request } if request.access == LocationAccess::Read
             ),
             "got: {err}"
         );

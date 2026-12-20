@@ -65,6 +65,7 @@ pub mod experimentation;
 #[cfg(feature = "test-fixtures")]
 pub mod fixtures;
 pub mod handlers;
+mod heap_future;
 pub mod host_sandbox;
 pub mod knowledge;
 pub mod knowledge_mirror;
@@ -75,7 +76,6 @@ pub mod memory;
 pub mod memory_curation;
 pub mod onboarding;
 pub mod operator;
-pub mod outbound_tls;
 pub mod page_token;
 mod permission_preset;
 pub mod plugin;

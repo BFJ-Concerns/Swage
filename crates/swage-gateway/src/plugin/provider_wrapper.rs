@@ -23,6 +23,16 @@
 //! nothing else, and carries the stop of an invocation the gateway owns, so
 //! a caller going away or a shutdown ends a running handler.
 //!
+//! # The connection and the provider's evidence
+//!
+//! The transport opens the connection a request will leave on before the
+//! wrappers are asked (`swage_provider::call_wrapper::connection`), and
+//! every handler is handed who its peer is in the request's `connection`.
+//! A wrapper whose package declares paths the provider publishes evidence
+//! at is handed their answers in the request's `evidence`, read by the
+//! gateway outside any handler and recorded ([`evidence`]). A request the
+//! wrappers let go leaves on that connection and no other.
+//!
 //! # Whatever goes wrong, the call is stopped
 //!
 //! A placement that cannot be met — the plugin is not installed, serves
@@ -69,7 +79,8 @@ use serde_json::json;
 use swage_config::{PlacedWrapper, ProviderCallPlacement, ResolvedConfig};
 use swage_plugin::{PluginError, PluginHost, PluginRuntime};
 use swage_protocol::plugin::provider_call::{
-    CallBytes, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart, RequestDecision,
+    CallBytes, PeerConnection, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart,
+    RequestDecision,
 };
 use swage_provider::{
     Admitted, AttemptEnd, AttemptWatch, CallStopped, CallWrapper, EndCause, LeavingRequest,
@@ -82,6 +93,8 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use uuid::Uuid;
 
 use super::{Execution, PluginService, invocation::PluginInvocations, secrets::SecretOnlyHost};
+
+pub(crate) mod evidence;
 
 /// The audit event kind of a provider call a placed wrapper stopped.
 pub(crate) const STOPPED_EVENT: &str = "provider_call_stopped";
@@ -128,6 +141,7 @@ struct WrapperServing {
     config: Arc<RwLock<ResolvedConfig>>,
     root: PathBuf,
     topics: Arc<dyn swage_storage::TopicStore>,
+    evidence: evidence::KeptEvidence,
 }
 
 impl std::fmt::Debug for InstallCallWrapper {
@@ -163,6 +177,7 @@ impl InstallCallWrapper {
             config: Arc::clone(&state.runtime_config),
             root: state.config_root.clone(),
             topics: Arc::clone(&state.topic_store),
+            evidence: evidence::KeptEvidence::default(),
         });
     }
 
@@ -234,6 +249,8 @@ struct ServingWrapper {
     placed: PlacedWrapper,
     runtime: Arc<PluginRuntime>,
     function: Option<String>,
+    /// What the wrapper's declaration asks to be handed of each provider.
+    evidence: Vec<swage_plugin::EvidenceDeclaration>,
 }
 
 impl PluginService {
@@ -262,21 +279,22 @@ impl PluginService {
                 placed.revision, active.record.revision
             )));
         }
-        if !active
+        let Some(declared) = active
             .manifest
             .provides
             .provider_wrappers
             .iter()
-            .any(|declared| declared.name == placed.wrapper)
-        {
+            .find(|declared| declared.name == placed.wrapper)
+        else {
             return Err(unmet(format!(
                 "is not one that revision {} declares",
                 placed.revision
             )));
-        }
+        };
         match &active.execution {
             Ok(Execution::Isolate(runtime)) => Ok(ServingWrapper {
                 placed: placed.clone(),
+                evidence: declared.evidence.clone(),
                 runtime: Arc::clone(runtime),
                 function: {
                     let location =
@@ -461,6 +479,9 @@ struct CallScope {
     url: String,
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
+    /// The connection the request leaves on, as each wrapper is told of
+    /// it, kept on every record of what was decided before it is sent.
+    connection: PeerConnection,
 }
 
 /// Where one call's records go, and whether what became of the call is
@@ -473,6 +494,9 @@ struct CallRecord {
     admitted_secrets: Arc<Vec<String>>,
     delivered_secrets: Arc<Mutex<Vec<String>>>,
     reply_actor: Mutex<Option<PlacedWrapper>>,
+    /// For each wrapper handed evidence, the read each answer came from,
+    /// which every record of its decision names.
+    evidence_origins: Mutex<Vec<(PlacedWrapper, serde_json::Map<String, serde_json::Value>)>>,
     /// Set once a record of the call's end — a stop or an abandonment —
     /// is written, or the reply was read to its end.
     settled: AtomicBool,
@@ -510,9 +534,17 @@ impl CallRecord {
     }
 
     fn of<'a>(&'a self, placed: &'a PlacedWrapper) -> WrappedCall<'a> {
+        let evidence = self
+            .evidence_origins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(handed, _)| handed == placed)
+            .map(|(_, origins)| origins.clone());
         WrappedCall {
             scope: &self.scope,
             placed,
+            evidence,
         }
     }
 
@@ -614,6 +646,7 @@ impl CallWrapper for InstallCallWrapper {
             url: call.url.to_string(),
             session_id: attribution.map(|scope| scope.session_id),
             turn_id: attribution.and_then(|scope| scope.turn_id),
+            connection: call.connection.peer().clone(),
         };
         let Some(serving) = self.serving.get() else {
             return Err(CallStopped {
@@ -630,6 +663,8 @@ impl CallWrapper for InstallCallWrapper {
             body: call_bytes(&call.body),
             session_id: scope.session_id,
             turn_id: scope.turn_id,
+            connection: scope.connection.clone(),
+            evidence: std::collections::BTreeMap::new(),
         };
         let mut admitted = Admitted::default();
         // The call's state from here: dropped at any point — a stop, a
@@ -644,6 +679,7 @@ impl CallWrapper for InstallCallWrapper {
                 admitted_secrets: serving.storage.registered_secret_values().current(),
                 delivered_secrets: Arc::default(),
                 reply_actor: Mutex::new(None),
+                evidence_origins: Mutex::new(Vec::new()),
                 settled: AtomicBool::new(false),
                 last_write: Mutex::new(None),
             }),
@@ -667,6 +703,23 @@ impl CallWrapper for InstallCallWrapper {
                 Err(reason) => return Err(wrapped.stop_request(&fallback, reason).await),
             };
             let placed = &wrapper.placed;
+            // Each wrapper is handed what it declared and no other's.
+            let gathered = match serving
+                .evidence
+                .for_call(&wrapper, &call.connection, &record)
+                .await
+            {
+                Ok(gathered) => gathered,
+                Err(reason) => return Err(wrapped.stop_request(placed, reason).await),
+            };
+            request.evidence = gathered.evidence;
+            if !gathered.origins.is_empty() {
+                record
+                    .evidence_origins
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((placed.clone(), gathered.origins));
+            }
             let entered = Arc::new(AtomicU64::new(0));
             wrapped.deciding = Some((placed.clone(), Arc::clone(&entered)));
             let host = match wrapper_host(&record, &wrapper) {
@@ -683,7 +736,15 @@ impl CallWrapper for InstallCallWrapper {
             }
             let decision = wrapper
                 .runtime
-                .wrapper_request_entering(&placed.wrapper, &request, Some(host), entered)
+                .wrapper_request_entering(
+                    &placed.wrapper,
+                    &swage_plugin::HandedRequest {
+                        request: &request,
+                        evidence_read: gathered.read,
+                    },
+                    Some(host),
+                    entered,
+                )
                 .await;
             match decision {
                 Ok((RequestDecision::Continue, _)) => {
@@ -1631,6 +1692,9 @@ impl StoppedAt {
 struct WrappedCall<'a> {
     scope: &'a CallScope,
     placed: &'a PlacedWrapper,
+    /// The read each answer this wrapper was handed came from, where it
+    /// declares evidence.
+    evidence: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl WrappedCall<'_> {
@@ -1640,7 +1704,7 @@ impl WrappedCall<'_> {
         self.event(
             STOPPED_EVENT,
             format!("A call to provider {} was stopped", self.scope.provider),
-            json!({ "stopped_at": at.name(), "reason": reason }),
+            self.with_connection(at, json!({ "stopped_at": at.name(), "reason": reason })),
             secret_values,
         )
     }
@@ -1663,7 +1727,7 @@ impl WrappedCall<'_> {
                 "A call to provider {} ended before its reply was read to the end",
                 self.scope.provider
             ),
-            json!({ "stopped_at": at.name(), "cause": cause }),
+            self.with_connection(at, json!({ "stopped_at": at.name(), "cause": cause })),
             secret_values,
         )
     }
@@ -1676,7 +1740,7 @@ impl WrappedCall<'_> {
                 "A request to provider {} was let go unchanged",
                 self.scope.provider
             ),
-            json!({}),
+            self.with_connection(StoppedAt::Request, json!({})),
             secret_values,
         )
     }
@@ -1700,7 +1764,10 @@ impl WrappedCall<'_> {
                 "A request to provider {} was rewritten",
                 self.scope.provider
             ),
-            json!({ "body": body, "headers": headers }),
+            self.with_connection(
+                StoppedAt::Request,
+                json!({ "body": body, "headers": headers }),
+            ),
             secret_values,
         )
     }
@@ -1748,6 +1815,23 @@ impl WrappedCall<'_> {
             json!({ "parts": parts }),
             secret_values,
         )
+    }
+
+    /// `outcome`, where it is recorded before the request is sent, with
+    /// what the wrapper was told when it decided: the connection the
+    /// request leaves on, and for each answer it was handed, the read that
+    /// fetched it (`evidence`). A record made later concerns a call whose
+    /// earlier records already hold both.
+    fn with_connection(&self, at: StoppedAt, mut outcome: serde_json::Value) -> serde_json::Value {
+        if matches!(at, StoppedAt::Request)
+            && let Some(outcome) = outcome.as_object_mut()
+        {
+            outcome.insert("connection".to_owned(), json!(self.scope.connection));
+            if let Some(evidence) = &self.evidence {
+                outcome.insert("evidence".to_owned(), json!(evidence));
+            }
+        }
+        outcome
     }
 
     fn event(

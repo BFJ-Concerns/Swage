@@ -121,7 +121,10 @@ async fn settle_handoff(
         .is_some_and(|turn| !turn.state.is_terminal())
     {
         let ending = owner.conclude(TurnState::Failed).await;
-        write_ending(state, owner.session_id(), turn_id, ending, reason).await?;
+        crate::heap_future::build(|| {
+            write_ending(state, owner.session_id(), turn_id, ending, reason)
+        })
+        .await?;
         recorded = state.storage.get_turn(turn_id).await?;
     }
     let Some(turn) = recorded else {
@@ -247,7 +250,10 @@ pub(crate) async fn record_failed_state(
         .session(session_id)
         .conclude_failure(turn_id, reason)
         .await;
-    write_ending(state, session_id, turn_id, turn_state.clone(), reason).await?;
+    crate::heap_future::build(|| {
+        write_ending(state, session_id, turn_id, turn_state.clone(), reason)
+    })
+    .await?;
     let recorded = state.storage.get_turn(turn_id).await?;
     Ok(recorded.map_or(turn_state, |turn| turn.state))
 }
@@ -367,7 +373,10 @@ pub(crate) async fn record_terminal_state(
             .end_turn_with_reason(turn_id, TurnState::Interrupted, reason)
             .await?;
     } else {
-        write_ending(state, session_id, turn_id, turn_state.clone(), "").await?;
+        crate::heap_future::build(|| {
+            write_ending(state, session_id, turn_id, turn_state.clone(), "")
+        })
+        .await?;
     }
     let recorded = state.storage.get_turn(turn_id).await?;
     Ok(recorded.map_or(turn_state, |turn| turn.state))
@@ -413,7 +422,8 @@ pub(super) async fn record_inbound_refusal(
         .session(session_id)
         .conclude_veto(turn_id, explanation)
         .await;
-    write_ending(state, session_id, turn_id, ending, explanation).await?;
+    crate::heap_future::build(|| write_ending(state, session_id, turn_id, ending, explanation))
+        .await?;
     Ok(())
 }
 

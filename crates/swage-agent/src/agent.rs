@@ -507,10 +507,11 @@ mod approval_tests {
             crate::approval::ApprovalChannelRegistration::default()
         }))
         .await;
-        agent.config.question_timers.tool_call = Some(swage_config::model::QuestionTimerConfig {
-            timeout: None,
-            timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
-        });
+        Arc::make_mut(&mut agent.config).question_timers.tool_call =
+            Some(swage_config::model::QuestionTimerConfig {
+                timeout: None,
+                timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+            });
         let one_second = Some(std::time::Duration::from_secs(1));
         assert_eq!(
             agent.question_timer(QuestionKind::ToolCall, one_second, None),
@@ -639,7 +640,9 @@ mod approval_tests {
             .await
             .expect("turn");
         let agent = Agent {
-            config: AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]),
+            config: Arc::new(
+                AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]),
+            ),
             provider: Arc::new(swage_provider::UnsupportedLlmProvider::new("not called")),
             storage: Arc::clone(&storage) as Arc<dyn Storage>,
             tool_dispatcher: None,
@@ -1184,7 +1187,9 @@ mod approval_tests {
                 .register_builtin(Arc::new(swage_tool::delegate::DelegateTool))
                 .unwrap();
             let agent = Agent {
-                config: AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]),
+                config: Arc::new(
+                    AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]),
+                ),
                 provider: Arc::new(DelegateThenWait(AtomicBool::new(false))),
                 storage: storage.clone(),
                 tool_dispatcher: Some(ToolDispatcher::new(
@@ -1498,7 +1503,7 @@ mod compaction_caller_tests {
         configure(&mut config);
         let provider = Arc::new(NoNativeCountingProvider::default());
         let agent = Agent {
-            config,
+            config: Arc::new(config),
             provider: provider.clone(),
             storage: Arc::clone(&storage) as Arc<dyn Storage>,
             tool_dispatcher: None,
@@ -1765,7 +1770,9 @@ impl TurnApprovalScope {
 
 /// A single-agent runtime that processes messages through an LLM.
 pub struct Agent {
-    pub(crate) config: AgentConfig,
+    /// Shared, so that what an agent's configuration comes to hold never
+    /// changes the size of the agent or of the futures that carry it.
+    pub(crate) config: Arc<AgentConfig>,
     pub(crate) provider: Arc<dyn LlmProvider>,
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) tool_dispatcher: Option<ToolDispatcher>,
@@ -3849,13 +3856,13 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
                 _ => format!("{refused} It gave no reason."),
             }
         }
-        ToolError::RequiresApproval { name, .. } => {
-            format!("Tool error: `{name}` requires approval before it can run.")
-        }
-        ToolError::RequiresLocationApproval {
-            name, path, access, ..
-        } => format!(
-            "Tool error: `{name}` requires {access} approval for `{path}` before it can run."
+        ToolError::RequiresApproval { call } => format!(
+            "Tool error: `{}` requires approval before it can run.",
+            call.name
+        ),
+        ToolError::RequiresLocationApproval { request } => format!(
+            "Tool error: `{}` requires {} approval for `{}` before it can run.",
+            request.name, request.access, request.path
         ),
         ToolError::RequiresDelegation { request } => format!(
             "Tool error: `{}` requires delegation to `{}`, but delegation was not completed.",
@@ -4398,23 +4405,25 @@ impl Agent {
             )
             .await?;
         match result {
-            Err(swage_core::ToolError::RequiresLocationApproval {
-                path,
-                access,
-                holds,
-                within_private,
-                timeout_secs,
-                timeout_policy,
-                ..
-            }) if !reached_ctx.allowed_paths.iter().any(|reached| {
-                use std::path::Path;
-                swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
-                    reached,
-                    Path::new(&path),
-                    within_private.as_deref().map(Path::new),
-                )
-            }) =>
+            Err(swage_core::ToolError::RequiresLocationApproval { request })
+                if !reached_ctx.allowed_paths.iter().any(|reached| {
+                    use std::path::Path;
+                    swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
+                        reached,
+                        Path::new(&request.path),
+                        request.within_private.as_deref().map(Path::new),
+                    )
+                }) =>
             {
+                let swage_core::LocationRequest {
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                    ..
+                } = *request;
                 Box::pin(self.handle_location_approval_and_dispatch(
                     dispatcher,
                     call,
@@ -4683,13 +4692,14 @@ impl Agent {
             .await?
         {
             Ok(output) => tool_dispatch_result(Ok(output)),
-            Err(swage_core::ToolError::RequiresApproval {
-                name: gated_name,
-                arguments: gated_arguments,
-                subject,
-                timeout_secs,
-                timeout_policy,
-            }) => {
+            Err(swage_core::ToolError::RequiresApproval { call: paused }) => {
+                let swage_core::PausedCall {
+                    name: gated_name,
+                    arguments: gated_arguments,
+                    subject,
+                    timeout_secs,
+                    timeout_policy,
+                } = *paused;
                 // Config-driven approval gate. The call the gate paused is
                 // the one the dispatcher's gates saw — a hook may have
                 // rewritten the model's — so the approval, and the approved
@@ -4707,7 +4717,6 @@ impl Agent {
                 };
                 // The question is about the subject the dispatcher gave
                 // the paused call, never one made here from its name.
-                let subject = *subject;
                 if approval_scope.passes_review(&subject) {
                     match self
                         .race_tool_dispatch(
@@ -4726,15 +4735,16 @@ impl Agent {
                         .await?
                     {
                         Ok(output) => return tool_dispatch_result(Ok(output)),
-                        Err(swage_core::ToolError::RequiresLocationApproval {
-                            path,
-                            access,
-                            holds,
-                            within_private,
-                            timeout_secs,
-                            timeout_policy,
-                            ..
-                        }) => {
+                        Err(swage_core::ToolError::RequiresLocationApproval { request }) => {
+                            let swage_core::LocationRequest {
+                                path,
+                                access,
+                                holds,
+                                within_private,
+                                timeout_secs,
+                                timeout_policy,
+                                ..
+                            } = *request;
                             return self
                                 .handle_location_approval_and_dispatch(
                                     dispatcher,
@@ -4812,15 +4822,16 @@ impl Agent {
                             .await?
                         {
                             Ok(output) => tool_dispatch_result(Ok(output)),
-                            Err(swage_core::ToolError::RequiresLocationApproval {
-                                path,
-                                access,
-                                holds,
-                                within_private,
-                                timeout_secs,
-                                timeout_policy,
-                                ..
-                            }) => {
+                            Err(swage_core::ToolError::RequiresLocationApproval { request }) => {
+                                let swage_core::LocationRequest {
+                                    path,
+                                    access,
+                                    holds,
+                                    within_private,
+                                    timeout_secs,
+                                    timeout_policy,
+                                    ..
+                                } = *request;
                                 self.handle_location_approval_and_dispatch(
                                     dispatcher,
                                     call,
@@ -4866,15 +4877,16 @@ impl Agent {
                     ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
                 }
             }
-            Err(swage_core::ToolError::RequiresLocationApproval {
-                path,
-                access,
-                holds,
-                within_private,
-                timeout_secs,
-                timeout_policy,
-                ..
-            }) => {
+            Err(swage_core::ToolError::RequiresLocationApproval { request }) => {
+                let swage_core::LocationRequest {
+                    path,
+                    access,
+                    holds,
+                    within_private,
+                    timeout_secs,
+                    timeout_policy,
+                    ..
+                } = *request;
                 // A location is asked for from inside the call's execution,
                 // so the call has already passed the hook and every gate:
                 // what the person is asked about, and what runs once they
@@ -5881,7 +5893,7 @@ mod judge_seam_tests {
             {
                 Ok(json!({ "read": path }))
             } else {
-                Err(ToolError::RequiresLocationApproval {
+                Err(ToolError::from(swage_core::LocationRequest {
                     name: "outside_read".into(),
                     path,
                     access: LocationAccess::Read,
@@ -5889,7 +5901,7 @@ mod judge_seam_tests {
                     within_private: None,
                     timeout_secs: None,
                     timeout_policy: None,
-                })
+                }))
             }
         }
     }
@@ -6026,7 +6038,7 @@ mod judge_seam_tests {
         let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
         config.approval_prompts_enabled = false;
         let agent = Agent {
-            config,
+            config: Arc::new(config),
             provider: Arc::new(swage_provider::UnsupportedLlmProvider::new("not called")),
             storage: Arc::clone(&storage) as Arc<dyn Storage>,
             tool_dispatcher: Some(outside_read_dispatcher()),
@@ -6131,7 +6143,7 @@ mod judge_seam_tests {
                     .iter()
                     .any(|granted| std::path::Path::new(place).starts_with(granted))
                 {
-                    return Err(ToolError::RequiresLocationApproval {
+                    return Err(ToolError::from(swage_core::LocationRequest {
                         name: "two_place_write".into(),
                         path: place.into(),
                         access: LocationAccess::Write,
@@ -6139,7 +6151,7 @@ mod judge_seam_tests {
                         within_private: None,
                         timeout_secs: None,
                         timeout_policy: None,
-                    });
+                    }));
                 }
             }
             Ok(json!({ "written": [FIRST_PLACE, SECOND_PLACE] }))
@@ -6758,7 +6770,7 @@ mod judge_seam_tests {
         // skip_permissions pre-approves every gate: the judge is never asked.
         let judge = scripted(JudgeVerdict::Refused, "would refuse");
         let (mut agent, execution, storage) = unattended_fixture(Some(judge.clone())).await;
-        agent.config.skip_permissions = true;
+        Arc::make_mut(&mut agent.config).skip_permissions = true;
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut scope = TurnApprovalScope::default();
         scope.bypass_permissions();
@@ -6812,7 +6824,7 @@ mod judge_seam_tests {
         let (mut agent, execution, storage) =
             unattended_fixture(judge.clone().map(|judge| judge as SharedRequestJudge)).await;
         let executions = observe_outside_reads(&mut agent);
-        agent.config.approval_prompts_enabled = true;
+        Arc::make_mut(&mut agent.config).approval_prompts_enabled = true;
         agent.approval_registrar = Some(Arc::new(|_, sender| {
             sender
                 .send(crate::approval::ApprovalDecision {
@@ -6917,7 +6929,7 @@ mod judge_seam_tests {
         let judge = scripted(JudgeVerdict::Allowed, "the task names this plan");
         let (mut agent, execution, storage) = unattended_fixture(Some(judge.clone())).await;
         let executions = observe_outside_reads(&mut agent);
-        agent.config.approval_prompts_enabled = attended;
+        Arc::make_mut(&mut agent.config).approval_prompts_enabled = attended;
         storage
             .with_conn(|conn| {
                 conn.execute_batch(
@@ -7041,7 +7053,7 @@ mod judge_seam_tests {
             "the task names this plan",
         )))
         .await;
-        agent.config.approval_prompts_enabled = true;
+        Arc::make_mut(&mut agent.config).approval_prompts_enabled = true;
         agent.tool_dispatcher = Some(ToolDispatcher::allow_all(vec![Arc::new(AuditCheckedRead {
             storage,
             session_id: execution.session_id,

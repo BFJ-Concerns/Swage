@@ -2593,12 +2593,11 @@ async fn wait_for_devtools_endpoint(
     child: &mut ChildProcessManager,
     error_output: &mut BrowserErrorOutput,
 ) -> Result<String, ToolError> {
-    let client =
-        swage_provider::http::build_client_for("http://127.0.0.1", reqwest::Client::builder)
-            .map_err(|message| ToolError::ExecutionFailed {
-                name: "browser".into(),
-                message: format!("Could not create the Chromium DevTools client ({message})"),
-            })?;
+    let client = swage_provider::http::build_client_for("http://127.0.0.1", std::convert::identity)
+        .map_err(|message| ToolError::ExecutionFailed {
+            name: "browser".into(),
+            message: format!("Could not create the Chromium DevTools client ({message})"),
+        })?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if !child.is_running() {

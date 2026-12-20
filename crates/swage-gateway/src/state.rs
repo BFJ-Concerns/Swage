@@ -403,9 +403,34 @@ impl ViewLiveness {
 
 /// Shared application state available to all route handlers via axum's `State` extractor.
 ///
-/// All fields are wrapped in `Arc` so that cloning the state is cheap.
+/// A handle to one [`GatewayState`], read through it as its fields. A
+/// handler, task or turn holds the handle and not the state, so what the
+/// gateway's state comes to hold never changes the size of the futures that
+/// carry it. A change made through a handle is that handle's own: where
+/// other handles share the state, it is copied first, as a clone of the
+/// state always was.
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<GatewayState>);
+
+impl std::ops::Deref for AppState {
+    type Target = GatewayState;
+
+    fn deref(&self) -> &GatewayState {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut GatewayState {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// What every handler and turn of the gateway shares. All fields are
+/// wrapped in `Arc`, or are cheap to copy, so that copying the state for a
+/// handle that changes it is cheap.
+#[derive(Clone)]
+pub struct GatewayState {
     #[cfg(feature = "test-fixtures")]
     pub(crate) test_root: Option<Arc<tempfile::TempDir>>,
     /// Configuration root selected when this gateway instance was constructed.
@@ -744,7 +769,7 @@ impl AppState {
             ),
             Arc::clone(&storage),
         ));
-        Self {
+        Self(Arc::new(GatewayState {
             #[cfg(feature = "test-fixtures")]
             test_root: None,
             config_root,
@@ -821,7 +846,7 @@ impl AppState {
             dispatcher_build_failures_remaining: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_sandbox_enabled: false,
-        }
+        }))
     }
 
     #[cfg(test)]

@@ -450,10 +450,10 @@ pub async fn discover_models(
         serving.declaration.models_path
     );
     let wrapper = state.provider_call_wrapper();
-    let client = swage_provider::http::build_client_for(&url, || {
+    let client = swage_provider::http::build_client_for(&url, |builder| {
         swage_provider::http::under_wrapper(
             wrapper.as_ref(),
-            reqwest::Client::builder(),
+            builder,
             reqwest::redirect::Policy::default(),
         )
     })
