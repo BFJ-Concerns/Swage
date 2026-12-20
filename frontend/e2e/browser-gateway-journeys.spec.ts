@@ -475,24 +475,29 @@ test("follows a long reply to its end as it streams and leaves a reader who scro
 /** What a reply shows, top to bottom: a passage's text, or a run of calls' tool names. */
 type DrawnReply = (string | string[])[];
 
-/** The reply the conversation ends on, as it is drawn now; empty before it has drawn anything. */
-async function drawnReply(page: Page): Promise<DrawnReply> {
-  const reply: Locator = page.getByLabel("Assistant message").last();
-  if (await reply.count() === 0) return [];
-  return reply.evaluate((bubble) => {
-    const shown: (string | string[])[] = [];
-    for (const child of bubble.querySelectorAll(":scope > .body > *")) {
-      if (child.matches(".tool-run")) {
-        shown.push([...child.querySelectorAll(":scope > button .tool")].map((name) => name.textContent ?? ""));
-      } else if (child.matches(".message-content")) {
-        const passage = child.cloneNode(true) as Element;
-        passage.querySelector(".cursor")?.remove();
-        const text = passage.textContent?.replace(/\s+/g, " ").trim() ?? "";
-        if (text) shown.push(text);
-      }
+/**
+ * The reply the conversation ends on, as the document holds it now; empty
+ * before it has drawn anything. Runs inside the page, so it names nothing
+ * from this file.
+ */
+function readDrawnReply(): DrawnReply {
+  const bubble = [...document.querySelectorAll('[aria-label="Assistant message"]')].at(-1);
+  const shown: DrawnReply = [];
+  for (const child of bubble?.querySelectorAll(":scope > .body > *") ?? []) {
+    if (child.matches(".tool-run")) {
+      shown.push([...child.querySelectorAll(":scope > button .tool")].map((name) => name.textContent ?? ""));
+    } else if (child.matches(".message-content")) {
+      const passage = child.cloneNode(true) as Element;
+      passage.querySelector(".cursor")?.remove();
+      const text = passage.textContent?.replace(/\s+/g, " ").trim() ?? "";
+      if (text) shown.push(text);
     }
-    return shown;
-  });
+  }
+  return shown;
+}
+
+async function drawnReply(page: Page): Promise<DrawnReply> {
+  return page.evaluate(readDrawnReply);
 }
 
 // The scripted provider's "narrate" turn: three passages with a call after
@@ -516,14 +521,36 @@ function isStartOf(drawn: DrawnReply, whole: DrawnReply): boolean {
   });
 }
 
-/** Watches the reply until the turn ends, returning each distinct drawing of it seen on the way. */
+/**
+ * Watches the reply until the turn ends, returning each distinct drawing of
+ * it on the way. The page records a drawing on every change to its document,
+ * so none is missed however slowly this process polls; `onDrawing` sees each
+ * one in order, at most one poll after the page drew it.
+ */
 async function watchReply(page: Page, onDrawing?: (drawn: DrawnReply) => Promise<void>): Promise<DrawnReply[]> {
+  const watch = `replyDrawings-${randomUUID()}`;
+  await page.evaluate(`(() => {
+    const read = ${readDrawnReply.toString()};
+    const seen = [];
+    const record = () => {
+      const drawn = read();
+      if (JSON.stringify(seen.at(-1)) !== JSON.stringify(drawn)) seen.push(drawn);
+    };
+    record();
+    const observer = new MutationObserver(record);
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    window[${JSON.stringify(watch)}] = { seen, stop: () => { observer.disconnect(); record(); } };
+  })()`);
   const seen: DrawnReply[] = [];
   const sendButton = page.getByRole("button", { name: "Send", exact: true });
   for (;;) {
     const ended = await sendButton.isVisible();
-    const drawn = await drawnReply(page);
-    if (JSON.stringify(seen.at(-1)) !== JSON.stringify(drawn)) {
+    const drawings = await page.evaluate(([key, ended, from]) => {
+      const watched = (window as unknown as Record<string, { seen: DrawnReply[]; stop(): void }>)[key];
+      if (ended) watched.stop();
+      return watched.seen.slice(from);
+    }, [watch, ended, seen.length] as const);
+    for (const drawn of drawings) {
       seen.push(drawn);
       await onDrawing?.(drawn);
     }
