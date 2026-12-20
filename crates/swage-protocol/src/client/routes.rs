@@ -53,8 +53,9 @@ use super::{
     settings::{
         ModelDiscoveryQuery, ModelDiscoveryResponse, ProviderCapabilitiesRequest,
         ProviderCapabilitiesResponse, RestartStatusResponse, SaveProviderSettings,
-        SaveSettingsRequest, SettingsResponse,
+        SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
     },
+    skill::{SkillListQuery, SkillListResponse, SkillSwitchRequest, SkillSwitchResponse},
     surface::{
         CreateSurfaceAnnotationRequest, CreateSurfaceRequest, DeleteSurfaceAnnotationResponse,
         DeleteSurfaceModuleResponse, LibraryEntryResponse, LibraryListResponse,
@@ -1746,6 +1747,51 @@ pub fn routes() -> Vec<Route> {
             request_optional: false,
 
             request: schema::<SaveSettingsRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<SettingsResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_skills",
+            method: Method::Get,
+            path: "/api/skills",
+            path_parameters: vec![],
+            query_parameters: query_parameters::<SkillListQuery>(),
+            summary: "Read the skills a topic, or the general scope without one, resolves to, each with whether it is switched on.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SkillListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "switch_skill",
+            method: Method::Put,
+            path: "/api/skills/{name}/switch",
+            path_parameters: vec![Parameter {
+                name: "name",
+                kind: ParameterType::String,
+            }],
+            query_parameters: vec![],
+            summary: "Switch a skill on or off for the install, by its name.",
+            request_optional: false,
+            request: schema::<SkillSwitchRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<SkillSwitchResponse>(),
+            },
+        },
+        Route {
+            operation_id: "change_settings",
+            method: Method::Post,
+            path: "/api/settings/changes",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Change the settings named in the body, as a merge patch over the saved settings, and keep the rest as they stand.",
+            request_optional: false,
+            request: schema::<SettingsChangeRequest>(),
             response: Response {
                 status: 200,
                 body: schema::<SettingsResponse>(),

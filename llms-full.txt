@@ -146,7 +146,25 @@ is refused with HTTP 422, including when its value is an empty list.
 Each configurable domain is one tool whose name is also its grant and the
 `entity_kind` of its `configuration_change` records
 (`swage-tool/src/configuration.rs`). The shipped `configuration` bundle is
-`agent_definition`, `model_provider`, `topic`, and `security_settings`.
+`agent_definition`, `model_provider`, `topic`, `security_settings`,
+`settings`, `skill`, `channel` and `turn_graph`.
+
+`settings`, `skill`, `channel` and `turn_graph` are made from the routes
+their Settings pages call (`swage-gateway/src/tool/resource/`): a call names
+an `operation` (a manifest `operation_id`) with its `path`, `query` and
+`body`, and the tool sends the request the page would send to the route's
+own handler inside the process (`server::agent_router`). `explain: true`
+returns an operation's parameters and body schema and runs nothing. The
+handler takes `RouteCaller`, so the `configuration_change` record carries the
+tool as `source` and the calling session. `settings` changes the Settings
+document through `change_settings` (`POST /api/settings/changes`), a JSON
+merge patch over the document a save takes, laid over it under the
+configuration write lock; a runtime section the patch names is first filled
+with its running general-save fields (`general_save_fields`), so naming one
+setting keeps the rest of its section. `skill` switches a skill for the
+install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
+`EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`
+and `channel`.
 
 | Tool | Actions | Changes |
 |---|---|---|
@@ -634,8 +652,8 @@ current `deny` list. Changes saved in Settings apply to new turns.
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches
-   `security_settings` (`EXPLICIT_GRANT_TOOLS`), which needs a direct or
-   bundle grant. No match → `PermissionDenied(NotAllowed)`.
+   `security_settings`, `turn_graph`, `settings` or `channel`
+   (`EXPLICIT_GRANT_TOOLS`), which need a direct or bundle grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` with optional
    per-entry `timeout_secs` and `timeout_policy` overrides. An attended turn
@@ -4032,7 +4050,8 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 ### Configuration
 
-`model_provider`, `topic`, `security_settings` and `plugin_settings`: see
+`model_provider`, `topic`, `security_settings`, `plugin_settings`,
+`settings`, `skill`, `channel` and `turn_graph`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins
@@ -6006,7 +6025,10 @@ pipelines and waves, and the research skill carries its sweep. A
 session's effective workflows (`workflow::list_scripts_for_session`) are
 the topic's saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only
-activated. `workflow_list` projects that list, and `workflow_run` starts
+activated. Discovery leaves out a skill switched off
+(`skill::switches::SkillSwitches::is_on`), so its workflows are not listed
+and do not start; the development-process skills ship off
+(`ShippedSkill::on_by_default`). `workflow_list` projects that list, and `workflow_run` starts
 any entry by `name`. Starting a carried workflow does not activate its
 skill. The research skill (`shipped/skills/research/`) carries
 `research-sweep`.

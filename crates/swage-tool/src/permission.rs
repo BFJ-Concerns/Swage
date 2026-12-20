@@ -88,9 +88,24 @@ pub struct PermissionConfig {
 // check_permission
 // ---------------------------------------------------------------------------
 
-/// Security policy changes require a deliberate grant. Both the live check and
-/// intersections of worker grants use this list so narrowing cannot add authority.
-pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[crate::configuration::SECURITY_SETTINGS.kind()];
+/// Tools a wildcard never grants: each can loosen what holds every agent
+/// back, so a person grants it by name or through a bundle. Both the live
+/// check and intersections of worker grants use this list so narrowing
+/// cannot add authority.
+///
+/// - `security_settings` changes the security checks themselves.
+/// - `turn_graph` can remove a plugin's veto hook, or replace the step that
+///   judges a request the session's grants do not cover.
+/// - `settings` saves the tool allow and deny lists and the bundles, and
+///   chooses the model that judges such a request.
+/// - `channel` issues the code that links a messaging account, which can
+///   then talk to an agent as the person does.
+pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[
+    crate::configuration::SECURITY_SETTINGS.kind(),
+    crate::configuration::TURN_GRAPH.kind(),
+    crate::configuration::SETTINGS.kind(),
+    crate::configuration::CHANNEL.kind(),
+];
 
 pub fn allows_name(
     allow: &[String],
@@ -246,8 +261,18 @@ mod tests {
     }
 
     #[test]
-    fn security_settings_requires_a_named_grant_and_honours_denials() {
-        let name = "security_settings";
+    fn a_tool_that_can_loosen_what_holds_an_agent_back_requires_a_named_grant() {
+        for name in ["security_settings", "turn_graph", "settings", "channel"] {
+            a_named_grant_is_required_and_denials_honoured(name);
+        }
+        let wildcard = PermissionConfig {
+            allow: vec!["*".into()],
+            ..Default::default()
+        };
+        assert!(check_permission(&wildcard, "skill").is_ok());
+    }
+
+    fn a_named_grant_is_required_and_denials_honoured(name: &str) {
         let mut permissions = PermissionConfig {
             allow: vec!["*".into()],
             ..Default::default()

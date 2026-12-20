@@ -142,3 +142,256 @@ async fn a_refusal_from_the_route_is_a_refused_call() {
     );
     assert!(error.to_string().contains("4096"), "{error}");
 }
+
+fn resource_tool(name: &str) -> Arc<dyn Tool> {
+    resource_tools()
+        .into_iter()
+        .find(|tool| tool.name() == name)
+        .unwrap_or_else(|| panic!("{name} has a tool"))
+}
+
+/// A gateway whose Settings hold one provider serving one model, with its
+/// configuration under a home of its own.
+async fn configured_state() -> (AppState, Uuid, crate::test_support::SwageHomeGuard) {
+    let home = crate::test_support::SwageHomeGuard::new();
+    let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
+        vec![],
+        Arc::new(crate::test_support::MockStorage::new()),
+        Some(home.path().to_path_buf()),
+    )
+    .await;
+    let document = serde_json::from_value(json!({
+        "default_provider": "local",
+        "providers": {"local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"}},
+        "default_model": "local:fast",
+        "models": {"local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": []}},
+        "generation_presets": {},
+    }))
+    .unwrap();
+    crate::settings::save_settings(&state, document)
+        .await
+        .expect("the fixture's settings save");
+    (state, session_id, home)
+}
+
+async fn changes_by(state: &AppState, tool: &str) -> Vec<swage_storage::AuditEvent> {
+    state
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.metadata["source"] == tool)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_change_names_what_it_changes_and_keeps_the_rest() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let change =
+        |change: Value| json!({"operation": "change_settings", "body": {"change": change}});
+
+    tool.execute(
+        change(json!({"sessions": {"max_delegation_depth": 6}})),
+        &context,
+    )
+    .await
+    .expect("one setting of a section changes");
+    let changed = tool
+        .execute(
+            change(json!({
+                "sessions": {"archive_after_days": 30},
+                "generation_presets": {"careful": {"temperature": 0.2}},
+            })),
+            &context,
+        )
+        .await
+        .expect("a second setting of the section, and a preset");
+
+    // What the screen reads shows both, and the first change is kept.
+    let read = tool
+        .execute(json!({"operation": "get_settings"}), &context)
+        .await
+        .expect("a reading");
+    assert_eq!(read, changed);
+    assert_eq!(read["sessions"]["archive_after_days"], 30);
+    assert_eq!(read["sessions"]["max_delegation_depth"], 6);
+    assert_eq!(read["generation_presets"]["careful"]["temperature"], 0.2);
+    assert_eq!(read["default_model"], "local:fast");
+    assert_eq!(
+        state.active_config().runtime.sessions.archive_after_days,
+        30
+    );
+
+    // A preset removed by null is gone, and nothing else moves.
+    let removed = tool
+        .execute(
+            change(json!({"generation_presets": {"careful": null}})),
+            &context,
+        )
+        .await
+        .expect("a preset removed");
+    assert!(removed["generation_presets"].get("careful").is_none());
+    assert_eq!(removed["sessions"]["archive_after_days"], 30);
+
+    let recorded = changes_by(&state, "settings").await;
+    assert_eq!(recorded.len(), 3, "{recorded:?}");
+    assert!(
+        recorded
+            .iter()
+            .all(|event| event.session_id == Some(session_id)
+                && event.entity_kind == "settings"
+                && event.metadata["action"] == "change_settings"),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothing() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    for (change, says) in [
+        (json!({"sandbox": {"mode": "off"}}), "sandbox"),
+        (
+            json!({"sessions": {"archive_after_days": 0}}),
+            "archive_after_days",
+        ),
+        (json!({}), "names no setting"),
+    ] {
+        let error = tool
+            .execute(
+                json!({"operation": "change_settings", "body": {"change": change}}),
+                &context,
+            )
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(error, ToolError::BeforeExecution { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(says), "{error}");
+    }
+    assert!(changes_by(&state, "settings").await.is_empty());
+    assert_eq!(state.active_config().runtime.sessions.archive_after_days, 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_switched_on_by_an_agent_is_offered_and_recorded_against_its_session() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("skill");
+    let context = context(&state, session_id);
+    let switched_on = |listing: &Value, name: &str| {
+        listing["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|skill| skill["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is listed: {listing}"))["switched_on"]
+            .clone()
+    };
+
+    let listed = tool
+        .execute(json!({"operation": "list_skills"}), &context)
+        .await
+        .expect("a listing");
+    assert_eq!(switched_on(&listed, "assembly"), false);
+    assert_eq!(switched_on(&listed, "research"), true);
+    assert!(!offered(&state).await.contains(&"assembly".to_owned()));
+
+    tool.execute(
+        json!({"operation": "switch_skill", "path": {"name": "assembly"}, "body": {"switched_on": true}}),
+        &context,
+    )
+    .await
+    .expect("switched on");
+    let listed = tool
+        .execute(json!({"operation": "list_skills"}), &context)
+        .await
+        .unwrap();
+    assert_eq!(switched_on(&listed, "assembly"), true);
+    assert!(offered(&state).await.contains(&"assembly".to_owned()));
+
+    let recorded = changes_by(&state, "skill").await;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].session_id, Some(session_id));
+    assert_eq!(recorded[0].entity_id, "assembly");
+
+    let error = tool
+        .execute(
+            json!({"operation": "switch_skill", "path": {"name": "no-such-skill"}, "body": {"switched_on": true}}),
+            &context,
+        )
+        .await
+        .expect_err("no such skill");
+    assert!(error.to_string().contains("no-such-skill"), "{error}");
+}
+
+/// The skills a turn in the general scope is offered.
+async fn offered(state: &AppState) -> Vec<String> {
+    crate::skill::discover_available_for_topic_from_config(
+        state,
+        state.topic_store.general_scope().await.unwrap().id,
+        None,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|skill| skill.name)
+    .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_code_an_agent_issues_is_recorded_against_its_session() {
+    use swage_storage::{SessionStore, SqliteStorage, TopicStore};
+
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let general = storage.general_scope().await.unwrap();
+    let session_id = storage
+        .create_session(swage_storage::fixtures::new_session(general.id))
+        .await
+        .unwrap()
+        .id;
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        storage as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        home.path().to_path_buf(),
+    );
+    let tool = resource_tool("channel");
+    let context = context(&state, session_id);
+
+    let issued = tool
+        .execute(
+            json!({"operation": "create_channel_link_code", "body": {"integration": "telegram"}}),
+            &context,
+        )
+        .await
+        .expect("a code");
+    let codes = tool
+        .execute(json!({"operation": "list_channel_link_codes"}), &context)
+        .await
+        .expect("a reading");
+    assert!(
+        codes
+            .to_string()
+            .contains(issued["link_code"].as_str().unwrap())
+    );
+
+    let recorded = changes_by(&state, "channel").await;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].session_id, Some(session_id));
+    assert!(
+        !recorded[0]
+            .metadata
+            .to_string()
+            .contains(issued["link_code"].as_str().unwrap()),
+        "the code itself is never in the record"
+    );
+}

@@ -24,13 +24,13 @@ use crate::model::{
     PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
     QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun,
     ScheduleRunUpdate, SecretRecord, Session, SessionActivity, SessionDispatchBounds,
-    SessionListing, SessionRuntime, SessionVariable, SourceCapture, SourceObservation,
-    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
-    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
-    TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowHoldSettlement,
-    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
-    WorkspaceAttachment,
+    SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture,
+    SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
+    TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
+    TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule,
+    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
+    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
+    WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
 
@@ -1436,6 +1436,22 @@ pub trait ThreadStore: Send + Sync {
     -> Result<Option<ThreadBranch>, StorageError>;
 }
 
+/// The install's choices of which skills are switched on.
+#[async_trait]
+pub trait SkillSwitchStore: Send + Sync {
+    /// Every skill a person has switched on or off, by name.
+    async fn list_skill_switches(&self) -> Result<Vec<SkillSwitchRecord>, StorageError>;
+
+    /// Switch `skill_name` on or off for the install, writing `event`, which
+    /// records the change, in the same transaction.
+    async fn set_skill_switch(
+        &self,
+        skill_name: &str,
+        switched_on: bool,
+        event: NewAuditEvent,
+    ) -> Result<SkillSwitchRecord, StorageError>;
+}
+
 /// Store for per-session skill activation state.
 ///
 /// Tracks which skills are currently active for a session. State survives
@@ -1567,6 +1583,7 @@ pub trait TurnGraphStore: Send + Sync {
     async fn record_turn_graph_revision(
         &self,
         revision: NewTurnGraphRevision,
+        event: Option<NewAuditEvent>,
     ) -> Result<TurnGraphRevisionRecord, StorageError>;
     /// Every revision, oldest first.
     async fn list_turn_graph_revisions(&self)
@@ -1587,7 +1604,6 @@ pub trait TurnGraphStore: Send + Sync {
 /// `TurnState::AwaitingApproval` until the request reaches a terminal state
 /// (Approved / Rejected / Expired).
 #[async_trait]
-        event: Option<NewAuditEvent>,
 pub trait ApprovalStore: Send + Sync {
     /// Persist a new approval request. Assigns `id`, sets `state = Pending`,
     /// and leaves `decided_at` as `None`. Returns the stored record.
@@ -2446,6 +2462,7 @@ pub trait Storage:
     + ToolCallStore
     + ContextSnapshotStore
     + SkillActivationStore
+    + SkillSwitchStore
     + ApprovalStore
     + AgentMessageStore
     + ScheduleStore
@@ -2487,6 +2504,7 @@ impl<T> Storage for T where
         + ToolCallStore
         + ContextSnapshotStore
         + SkillActivationStore
+        + SkillSwitchStore
         + ApprovalStore
         + AgentMessageStore
         + ScheduleStore
@@ -3798,6 +3816,21 @@ mod tests {
     }
 
     #[async_trait]
+    impl SkillSwitchStore for StubStorage {
+        async fn list_skill_switches(&self) -> Result<Vec<SkillSwitchRecord>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn set_skill_switch(
+            &self,
+            _: &str,
+            _: bool,
+            _: NewAuditEvent,
+        ) -> Result<SkillSwitchRecord, StorageError> {
+            Err(StorageError::QueryFailed("stub".into()))
+        }
+    }
+
+    #[async_trait]
     impl SkillActivationStore for StubStorage {
         async fn activate_skill(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
             unimplemented!()
@@ -3898,6 +3931,7 @@ mod tests {
         async fn record_turn_graph_revision(
             &self,
             _: NewTurnGraphRevision,
+            _: Option<NewAuditEvent>,
         ) -> Result<TurnGraphRevisionRecord, StorageError> {
             Err(StorageError::QueryFailed("stub".into()))
         }
@@ -3935,7 +3969,6 @@ mod tests {
         }
 
         async fn create_approval(
-            _: Option<NewAuditEvent>,
             &self,
             _: NewApprovalRequest,
         ) -> Result<ApprovalRequest, StorageError> {

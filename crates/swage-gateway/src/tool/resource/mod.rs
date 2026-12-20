@@ -17,6 +17,11 @@
 //!   resource's file. A route the manifest lacks goes into the manifest
 //!   first, beside its handler. `catalogue`'s tests refuse a route that
 //!   changes something and belongs to no resource.
+//! - **A route that suits a screen and not an agent**, as a save of a whole
+//!   document does, gains a sibling route that makes the same change in a
+//!   shape an agent can call, beside it and served by the same service, and
+//!   the sibling joins the resource (`change_settings` beside
+//!   `save_settings`, a merge patch over the saved document).
 //! - **A resource** is a kind registered in `swage_tool::configuration`, a
 //!   file here holding its [`ResourceRoutes`] (`turn_graph` is the one to
 //!   copy), and a line in [`catalogue::RESOURCES`]. It is granted,
@@ -38,8 +43,10 @@
 //! - **The grant.** The tool's name is the resource's kind, so a grant
 //!   names the resource in `allow`, `deny` or `require_approval`, and
 //!   dispatch refuses an agent without it before the tool runs. A resource
-//!   that no wildcard should grant joins
-//!   `swage_tool::permission::EXPLICIT_GRANT_TOOLS`. A person asked to
+//!   whose changes can loosen what holds an agent back, as the turn graph's
+//!   and the Settings document's can, joins
+//!   `swage_tool::permission::EXPLICIT_GRANT_TOOLS`, which no wildcard
+//!   grants. A person asked to
 //!   approve a call is asked about its one operation, and an answer they
 //!   have remembered covers that operation alone.
 //! - **The record.** The request carries the calling session
@@ -57,8 +64,11 @@
 //! route's `summary` in the manifest.
 
 mod catalogue;
+mod channel;
 mod definition;
 mod route_call;
+mod settings;
+mod skill;
 #[cfg(test)]
 mod tests;
 mod turn_graph;

@@ -1,15 +1,29 @@
 //! Which resource each route belongs to.
 //!
-//! Every manifest route that changes something is in exactly one of three
+//! Every manifest route that changes something is in exactly one of four
 //! places, and the tests here hold the manifest to that: a resource in
 //! [`RESOURCES`], whose tool offers it to an allowed agent;
-//! [`NOT_A_PERSONS_CHANGE`], with the reason; or [`WITHOUT_A_RESOURCE`].
-//! A route added to the manifest therefore cannot be left out unnoticed.
+//! [`SERVED_BY_A_SIBLING`], where a sibling route in a resource makes the
+//! same change in a shape an agent can call; [`NOT_A_PERSONS_CHANGE`], with
+//! the reason; or [`WITHOUT_A_RESOURCE`]. A route added to the manifest
+//! therefore cannot be left out unnoticed.
 
 use super::ResourceRoutes;
 
 /// Every resource whose tool is made from its routes.
-pub(super) const RESOURCES: &[ResourceRoutes] = &[super::turn_graph::TURN_GRAPH];
+pub(super) const RESOURCES: &[ResourceRoutes] = &[
+    super::channel::CHANNEL,
+    super::settings::SETTINGS,
+    super::skill::SKILL,
+    super::turn_graph::TURN_GRAPH,
+];
+
+/// Routes whose change an agent makes through a sibling route, each with
+/// the sibling's operation: the route suits a screen and not an agent, as a
+/// save of a whole document does, which would have an agent restate every
+/// setting it does not mean to change.
+#[cfg(test)]
+const SERVED_BY_A_SIBLING: &[(&str, &str)] = &[("save_settings", "change_settings")];
 
 /// Routes that change nothing a person changes by hand, each with why: a
 /// client's own plumbing, which no agent acts through.
@@ -27,7 +41,6 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
 /// reaches.
 #[cfg(test)]
 const WITHOUT_A_RESOURCE: &[&str] = &[
-    "create_channel_link_code",
     "create_topic",
     "set_default_agent",
     "update_topic",
@@ -36,6 +49,7 @@ const WITHOUT_A_RESOURCE: &[&str] = &[
     "create_conversation",
     "create_topic_session",
     "switch_permission_preset",
+    "set_conversation_effort",
     "create_conversation_branch",
     "abandon_thread",
     "delete_conversation",
@@ -70,16 +84,12 @@ const WITHOUT_A_RESOURCE: &[&str] = &[
     "revoke_secret",
     "restore_secret",
     "validate_secret",
-    "save_settings",
     "issue_pairing_code",
     "save_install_security_settings",
     "save_topic_security_settings",
     "forget_remembered_answer",
-    "discover_draft_provider_models",
-    "describe_provider_capabilities",
     "start_provider_sign_in",
     "sign_out_provider",
-    "restart_gateway",
 ];
 
 #[cfg(test)]
@@ -102,6 +112,12 @@ mod tests {
                     .or_default()
                     .push(resource.resource.kind());
             }
+        }
+        for (operation, _) in SERVED_BY_A_SIBLING {
+            placed
+                .entry(operation)
+                .or_default()
+                .push("SERVED_BY_A_SIBLING");
         }
         for (operation, _) in NOT_A_PERSONS_CHANGE {
             placed
@@ -130,6 +146,18 @@ mod tests {
                 places.len(),
                 1,
                 "{operation} is catalogued more than once: {places:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_sibling_is_an_operation_of_a_resource() {
+        for (route, sibling) in SERVED_BY_A_SIBLING {
+            assert!(
+                RESOURCES
+                    .iter()
+                    .any(|resource| resource.operations.contains(sibling)),
+                "{route} is served by {sibling}, which no resource offers"
             );
         }
     }

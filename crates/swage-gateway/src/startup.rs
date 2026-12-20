@@ -392,6 +392,10 @@ async fn run_admitted(
     if let Err(error) = state.turn_graph.load().await {
         return Err(format!("Failed to load the turn graph: {error}"));
     }
+    // Which skills a person has switched on or off.
+    if let Err(error) = state.skill_switches.load().await {
+        return Err(format!("Failed to load the skill switches: {error}"));
+    }
 
     // Step 8: Requeue channel messages claimed by a crashed gateway before
     // interrupting the orphaned turns they were attached to. A running process

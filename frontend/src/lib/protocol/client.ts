@@ -74,7 +74,11 @@ import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
 import type { SetConversationEffortRequest } from "./SetConversationEffortRequest";
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
+import type { SettingsChangeRequest } from "./SettingsChangeRequest";
 import type { SettingsResponse } from "./SettingsResponse";
+import type { SkillListResponse } from "./SkillListResponse";
+import type { SkillSwitchRequest } from "./SkillSwitchRequest";
+import type { SkillSwitchResponse } from "./SkillSwitchResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
 import type { StartProviderSignInResponse } from "./StartProviderSignInResponse";
 import type { SurfaceAnnotationView } from "./SurfaceAnnotationView";
@@ -581,6 +585,25 @@ export async function getSettings(): Promise<SettingsResponse> {
 /** Save gateway settings. */
 export async function saveSettings(body: SaveSettingsRequest): Promise<SettingsResponse> {
   return request<SettingsResponse>("PUT", `/api/settings`, body);
+}
+
+/** Read the skills a topic, or the general scope without one, resolves to, each with whether it is switched on. */
+export async function listSkills(agentId?: string | null, topicId?: string | null): Promise<SkillListResponse> {
+  const query = new URLSearchParams();
+  if (agentId != null) query.set("agent_id", agentId);
+  if (topicId != null) query.set("topic_id", topicId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<SkillListResponse>("GET", `/api/skills${suffix}`);
+}
+
+/** Switch a skill on or off for the install, by its name. */
+export async function switchSkill(name: string, body: SkillSwitchRequest): Promise<SkillSwitchResponse> {
+  return request<SkillSwitchResponse>("PUT", `/api/skills/${encodeURIComponent(name)}/switch`, body);
+}
+
+/** Change the settings named in the body, as a merge patch over the saved settings, and keep the rest as they stand. */
+export async function changeSettings(body: SettingsChangeRequest): Promise<SettingsResponse> {
+  return request<SettingsResponse>("POST", `/api/settings/changes`, body);
 }
 
 /** Whether the gateway gates this connection and whether it is admitted. */

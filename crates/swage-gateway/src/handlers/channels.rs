@@ -84,11 +84,15 @@ pub async fn create_channel_link(
 /// `POST /api/onboarding/channels/link-codes` — issue a one-time channel link code.
 pub async fn create_channel_link_code(
     State(state): State<AppState>,
+    caller: crate::config_change::RouteCaller,
     Json(req): Json<channel_wire::CreateChannelLinkCodeRequest>,
 ) -> Result<(StatusCode, Json<channel_wire::ChannelLinkCodeResponse>), ApiError> {
     Ok((
         StatusCode::CREATED,
-        Json(crate::onboarding::create_channel_link_code(&state, req).await?),
+        Json(
+            crate::onboarding::create_channel_link_code(&state, req, caller.config_change())
+                .await?,
+        ),
     ))
 }
 

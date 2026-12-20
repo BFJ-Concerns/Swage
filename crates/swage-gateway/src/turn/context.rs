@@ -16,6 +16,8 @@ use swage_core::ScopeLocation;
 #[cfg(test)]
 use swage_config::RESERVED_WORKFLOW_AGENT_ID;
 
+use crate::skill::switches::SkillSwitches;
+
 /// Build the context assembly elements for a turn.
 ///
 /// Constructs typed elements from the resolved turn inputs:
@@ -236,11 +238,12 @@ pub(crate) fn available_skills_for_agent(
     scope: &ScopeLocation,
     agent_id: &str,
     swage_root: Option<&Path>,
+    switches: &SkillSwitches,
 ) -> Vec<AvailableSkill> {
     let Some(root) = swage_root else {
         return vec![];
     };
-    crate::skill::discover_available_for_scope(root, scope, Some(agent_id))
+    crate::skill::discover_available_for_scope(root, scope, Some(agent_id), switches)
         .into_iter()
         .map(|skill| AvailableSkill {
             name: skill.name,
@@ -274,6 +277,7 @@ pub(crate) fn resolve_requested_skills_for_agent(
     scope: &ScopeLocation,
     agent_id: &str,
     swage_root: Option<&Path>,
+    switches: &SkillSwitches,
     requested_skills: &[String],
 ) -> Result<Vec<ActiveSkill>, String> {
     if requested_skills.is_empty() {
@@ -285,7 +289,8 @@ pub(crate) fn resolve_requested_skills_for_agent(
             requested_skills[0]
         ));
     };
-    let available = crate::skill::discover_available_for_scope(root, scope, Some(agent_id));
+    let available =
+        crate::skill::discover_available_for_scope(root, scope, Some(agent_id), switches);
     requested_skills
         .iter()
         .enumerate()
@@ -333,10 +338,18 @@ pub(crate) async fn load_active_skills_for_agent(
     declared_skills: &[String],
     requested_skills: &[String],
 ) -> Result<Vec<ActiveSkill>, String> {
+    let switches = state.skill_switches.current();
     let Some(root) = swage_root else {
-        return resolve_requested_skills_for_agent(scope, agent_id, swage_root, requested_skills);
+        return resolve_requested_skills_for_agent(
+            scope,
+            agent_id,
+            swage_root,
+            &switches,
+            requested_skills,
+        );
     };
-    let available = crate::skill::discover_available_for_scope(root, scope, Some(agent_id));
+    let available =
+        crate::skill::discover_available_for_scope(root, scope, Some(agent_id), &switches);
 
     // Agent-level skills are automatic for the current agent context. Store
     // them idempotently so the normal activation ordering and filtering path is
@@ -393,9 +406,13 @@ pub(crate) async fn load_active_skills_for_agent(
         active.push(active_skill_from_definition(skill, active.len() as u32));
     }
 
-    for requested in
-        resolve_requested_skills_for_agent(scope, agent_id, Some(root), requested_skills)?
-    {
+    for requested in resolve_requested_skills_for_agent(
+        scope,
+        agent_id,
+        Some(root),
+        &switches,
+        requested_skills,
+    )? {
         if !active.iter().any(|skill| skill.name == requested.name) {
             active.push(ActiveSkill {
                 activation_order: active.len() as u32,
@@ -446,25 +463,30 @@ mod shipped_skill_tests {
     }
 
     #[test]
-    fn fresh_orientation_catalogue_contains_all_shipped_skills() {
+    fn a_fresh_orientation_catalogue_holds_the_shipped_skills_switched_on() {
         let root = tempfile::tempdir().expect("temporary root");
-        let available =
-            available_skills_for_agent(&ScopeLocation::General, "gateway", Some(root.path()));
-        assert_eq!(available.len(), 7);
+        let names = |switches: &SkillSwitches| {
+            available_skills_for_agent(
+                &ScopeLocation::General,
+                "gateway",
+                Some(root.path()),
+                switches,
+            )
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>()
+        };
         assert_eq!(
-            available
-                .iter()
-                .map(|skill| skill.name.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "assembly",
-                "commission",
-                "maestro",
-                "project-docs",
-                "research",
-                "shakedown",
-                "workflow-authoring"
-            ]
+            names(&SkillSwitches::default()),
+            ["project-docs", "research", "workflow-authoring"]
+        );
+        assert_eq!(
+            names(
+                &SkillSwitches::default()
+                    .with("assembly", true)
+                    .with("research", false)
+            ),
+            ["assembly", "project-docs", "workflow-authoring"]
         );
     }
 
@@ -483,6 +505,7 @@ mod shipped_skill_tests {
             &ScopeLocation::General,
             "worker",
             Some(root.path()),
+            &SkillSwitches::default(),
             &["dispatch-proof".into()],
         )
         .expect("available requested skill");
@@ -493,6 +516,7 @@ mod shipped_skill_tests {
             &ScopeLocation::General,
             "worker",
             Some(root.path()),
+            &SkillSwitches::default(),
             &["absent-skill".into()],
         )
         .expect_err("missing requested skill must reject dispatch");
@@ -558,11 +582,13 @@ mod shipped_skill_tests {
             &ScopeLocation::topic("dispatch"),
             RESERVED_WORKFLOW_AGENT_ID,
             Some(root.path()),
+            &SkillSwitches::default(),
         );
         let ordinary_skills = available_skills_for_agent(
             &ScopeLocation::topic("dispatch"),
             "reviewer",
             Some(root.path()),
+            &SkillSwitches::default(),
         );
         assert!(
             reserved_skills

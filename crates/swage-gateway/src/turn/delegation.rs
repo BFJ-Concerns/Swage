@@ -592,6 +592,7 @@ impl GatewayDelegatedContextAssembler {
             &self.topic.location(),
             &self.agent_id,
             Some(&self.swage_root),
+            &self.state.skill_switches.current(),
         );
         let operator_guidance = operator_guidance_rules(Some(&self.swage_root), &workspace_policy);
         let hierarchy = configuration_hierarchy(
@@ -1590,6 +1591,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             &topic.location(),
             target_agent_id,
             Some(resolve_swage_root(&self.state)),
+            &self.state.skill_switches.current(),
             skills.as_deref().unwrap_or_default(),
         )
         .map_err(AgentError::InvalidConfig)?;

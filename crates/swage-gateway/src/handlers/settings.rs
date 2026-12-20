@@ -6,6 +6,7 @@ use axum::extract::State;
 use uuid::Uuid;
 
 use crate::{
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     settings::{SaveSettingsRequest, SettingsResponse},
     state::AppState,
@@ -22,6 +23,18 @@ pub async fn save_settings(
     Json(request): Json<SaveSettingsRequest>,
 ) -> Result<Json<SettingsResponse>, ApiError> {
     Ok(Json(crate::settings::save_settings(&state, request).await?))
+}
+
+/// Change the settings a request names, keeping the rest as they stand.
+pub async fn change_settings(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Json(request): Json<swage_protocol::client::settings::SettingsChangeRequest>,
+) -> Result<Json<SettingsResponse>, ApiError> {
+    Ok(Json(
+        crate::settings::apply_settings_change(&state, caller.config_change(), request.change)
+            .await?,
+    ))
 }
 
 pub async fn get_install_security_settings(

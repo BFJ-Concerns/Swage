@@ -160,6 +160,46 @@ macro_rules! runtime_settings {
     };
 }
 
+/// The fields of each runtime section that a general Settings save
+/// carries, by section: what [`RuntimeSettingsUpdate`] accepts of the
+/// running section. A section saved only through Security has none, and a
+/// field Security saves is left out of its section. The browser's Settings
+/// page reads the same declaration (`settings-controls.ts`).
+pub fn general_save_fields()
+-> &'static std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    static FIELDS: std::sync::LazyLock<
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    > = std::sync::LazyLock::new(|| {
+        let schema = schemars::generate::SchemaSettings::draft2020_12()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<RuntimeSettings>()
+            .to_value();
+        let general = |definition: &serde_json::Value| {
+            definition
+                .get("x-settings-save-route")
+                .is_none_or(|route| route == "general")
+        };
+        schema["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, section)| general(section))
+            .map(|(name, section)| {
+                let fields = section["properties"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, field)| general(field))
+                    .map(|(field, _)| field.clone())
+                    .collect();
+                (name.clone(), fields)
+            })
+            .collect()
+    });
+    &FIELDS
+}
+
 /// The longest idle wait before a memory curation pass, in minutes: a week.
 pub const MAX_CURATOR_IDLE_MINUTES: u64 = 10_080;
 
@@ -665,6 +705,30 @@ runtime_settings! {
 mod tests {
     use super::super::settings::SaveSettingsRequest;
     use serde_json::json;
+
+    #[test]
+    fn the_general_save_fields_are_what_a_general_save_accepts() {
+        let fields = super::general_save_fields();
+        let running = serde_json::to_value(super::RuntimeSettings::default()).unwrap();
+        let mut body = json!({
+            "providers": {}, "default_provider": "", "models": {}, "default_model": "",
+        });
+        for (section, names) in fields {
+            let values: serde_json::Map<_, _> = names
+                .iter()
+                .map(|name| (name.clone(), running[section][name].clone()))
+                .collect();
+            body[section] = values.into();
+        }
+        serde_json::from_value::<SaveSettingsRequest>(body)
+            .expect("every general field of every general section is accepted");
+        assert!(fields["sessions"].contains("archive_after_days"));
+        assert!(fields["tools"].contains("deny"));
+        assert!(
+            !fields["tools"].contains("require_approval"),
+            "approvals are Security's"
+        );
+    }
 
     #[test]
     fn collecting_runtime_sections_keeps_the_save_envelope_closed() {

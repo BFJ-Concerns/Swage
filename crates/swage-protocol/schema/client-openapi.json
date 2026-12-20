@@ -10626,6 +10626,21 @@
           }
         ]
       },
+      "SettingsChangeRequest": {
+        "additionalProperties": false,
+        "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `listed_model_counts`,\n`model_effort_choices`, `sandbox`, `restart_required`, `can_restart`, a\nprovider's `has_credential`, and the security checks, which are changed\nthrough their own routes. A field given a value\ntakes it; an object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. A list is replaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.",
+        "properties": {
+          "change": {
+            "additionalProperties": true,
+            "description": "The settings to change, as a merge patch over the saved document.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "change"
+        ],
+        "type": "object"
+      },
       "SettingsResponse": {
         "properties": {
           "attachments": {
@@ -10841,6 +10856,10 @@
             "description": "True when the definition is compiled into Swage rather than authored.",
             "type": "boolean"
           },
+          "switched_on": {
+            "description": "Whether the skill is switched on for the install. A skill switched\noff is listed here and nowhere else: no turn is offered it, and it\nhas no slash command.",
+            "type": "boolean"
+          },
           "tools": {
             "items": {
               "type": "string"
@@ -10854,8 +10873,30 @@
           "level",
           "tools",
           "always_active",
-          "shipped"
+          "shipped",
+          "switched_on"
         ],
+        "type": "object"
+      },
+      "SkillListQuery": {
+        "description": "Which scope's skills to list.",
+        "properties": {
+          "agent_id": {
+            "description": "An agent whose own skills to include, from its directory's `skills/`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic_id": {
+            "description": "The topic whose hierarchy to resolve skills against; absent resolves\nthe general scope.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "SkillListResponse": {
@@ -10869,6 +10910,36 @@
         },
         "required": [
           "skills"
+        ],
+        "type": "object"
+      },
+      "SkillSwitchRequest": {
+        "additionalProperties": false,
+        "description": "Switch a skill on or off for the install.",
+        "properties": {
+          "switched_on": {
+            "description": "True switches the skill on, false off.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "switched_on"
+        ],
+        "type": "object"
+      },
+      "SkillSwitchResponse": {
+        "description": "A skill's switch as it now stands.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "switched_on": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "switched_on"
         ],
         "type": "object"
       },
@@ -18244,6 +18315,38 @@
         "summary": "Save gateway settings."
       }
     },
+    "/api/settings/changes": {
+      "post": {
+        "operationId": "change_settings",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsChangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the settings named in the body, as a merge patch over the saved settings, and keep the rest as they stand."
+      }
+    },
     "/api/settings/provider-capabilities": {
       "post": {
         "operationId": "describe_provider_capabilities",
@@ -18555,6 +18658,87 @@
           }
         },
         "summary": "Replace the install's security overrides."
+      }
+    },
+    "/api/skills": {
+      "get": {
+        "operationId": "list_skills",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "topic_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the skills a topic, or the general scope without one, resolves to, each with whether it is switched on."
+      }
+    },
+    "/api/skills/{name}/switch": {
+      "put": {
+        "operationId": "switch_skill",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SkillSwitchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillSwitchResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Switch a skill on or off for the install, by its name."
       }
     },
     "/api/surface-annotations/{annotation_id}": {

@@ -7,6 +7,7 @@
 
 mod files;
 mod slash_names;
+pub(crate) mod switches;
 mod trust;
 pub(crate) use files::TurnSkillFiles;
 pub(crate) use slash_names::slash_skill_names;
@@ -190,14 +191,30 @@ pub(crate) async fn discover_available_for_topic(
         root,
         &topic.location(),
         agent_id,
+        &state.skill_switches.current(),
     ))
 }
 
-/// Discover the effective skills for a configured topic and optional agent.
+/// Discover the skills switched on for a configured topic and optional
+/// agent: what a turn, a slash command or a call that names a skill can
+/// load.
 ///
 /// The filesystem layout and reserved workflow-agent rule are shared by
 /// context assembly, the HTTP catalogue, and storage-backed discovery.
 pub(crate) fn discover_available_for_scope(
+    root: &Path,
+    scope: &ScopeLocation,
+    agent_id: Option<&str>,
+    switches: &switches::SkillSwitches,
+) -> Vec<SkillDefinition> {
+    let mut skills = discover_every_skill_for_scope(root, scope, agent_id);
+    skills.retain(|skill| switches.is_on(skill));
+    skills
+}
+
+/// Discover every skill a configured topic and optional agent resolve to,
+/// switched on or off: what Settings lists.
+pub(crate) fn discover_every_skill_for_scope(
     root: &Path,
     scope: &ScopeLocation,
     agent_id: Option<&str>,
@@ -209,6 +226,26 @@ pub(crate) fn discover_available_for_scope(
         .map(|(level, path)| (level.clone(), path.as_path()))
         .collect::<Vec<_>>();
     SkillManager::discover_available(&levels).0
+}
+
+/// The skill named `name` wherever the install resolves one: the general
+/// scope first, then each topic. A switch is install-wide, so any of them is
+/// the skill it switches.
+pub(crate) async fn find_skill_by_name(
+    state: &AppState,
+    name: &str,
+) -> Result<Option<SkillDefinition>, swage_core::StorageError> {
+    let root = state.config_root.clone();
+    Ok(state
+        .topic_store
+        .list_scopes()
+        .await?
+        .iter()
+        .find_map(|scope| {
+            discover_every_skill_for_scope(&root, &scope.location(), None)
+                .into_iter()
+                .find(|skill| skill.name == name)
+        }))
 }
 
 pub(crate) async fn discover_available_for_topic_from_config(

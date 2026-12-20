@@ -187,6 +187,10 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
                 "model_provider",
                 "topic",
                 "security_settings",
+                "settings",
+                "skill",
+                "channel",
+                "turn_graph",
             ],
         ),
         // Knowledge-base access at registry grain: reading the topic's

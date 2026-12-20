@@ -752,6 +752,81 @@ pub async fn save_settings(
     .await
 }
 
+/// Change the settings `change` names and keep the rest as they stand: the
+/// sibling of [`save_settings`] for a caller that knows what it changes and
+/// not the whole document, as an agent does
+/// ([`swage_protocol::client::settings::SettingsChangeRequest`]).
+///
+/// The change is laid over the document read under the configuration write
+/// lock. A runtime section it names is first filled with the section's
+/// running values, so naming one setting of a section keeps the others.
+/// The result is then checked, saved, applied and recorded as a save of the
+/// whole is, attributed to `caller`.
+pub async fn apply_settings_change(
+    state: &AppState,
+    caller: ConfigChangeCaller<'_>,
+    change: serde_json::Map<String, Value>,
+) -> Result<SettingsResponse, ApiError> {
+    if change.is_empty() {
+        return Err(ApiError::validation(
+            "The change names no setting. Name each setting to change under its section, as \
+             get_settings shows it."
+                .to_owned(),
+        ));
+    }
+    let named: Vec<String> = change.keys().cloned().collect();
+    change_settings(state, caller, SettingsEntity::Document, |document| {
+        let mut base = serde_json::to_value(&*document)
+            .map_err(|error| ApiError::validation(error.to_string()))?;
+        let running = serde_json::to_value(state.active_config().runtime)
+            .map_err(|error| ApiError::validation(error.to_string()))?;
+        let general = swage_protocol::client::runtime_settings::general_save_fields();
+        for section in &named {
+            if let Some(fields) = general.get(section) {
+                let values: serde_json::Map<String, Value> = fields
+                    .iter()
+                    .filter_map(|field| {
+                        running[section.as_str()]
+                            .get(field)
+                            .map(|value| (field.clone(), value.clone()))
+                    })
+                    .collect();
+                base[section.as_str()] = Value::Object(values);
+            }
+        }
+        merge_patch(&mut base, Value::Object(change));
+        *document = serde_json::from_value(base).map_err(|error| {
+            ApiError::validation(format!(
+                "The change does not fit the Settings document: {error}."
+            ))
+        })?;
+        Ok(SettingsEdit {
+            action: "change_settings",
+            summary: format!("changed {}", named.join(", ")),
+        })
+    })
+    .await
+}
+
+/// Lay `patch` over `target` as a JSON merge patch (RFC 7396) does.
+fn merge_patch(target: &mut Value, patch: Value) {
+    let Value::Object(patch) = patch else {
+        *target = patch;
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(serde_json::Map::new());
+    }
+    let fields = target.as_object_mut().expect("made an object above");
+    for (key, value) in patch {
+        if value.is_null() {
+            fields.remove(&key);
+        } else {
+            merge_patch(fields.entry(key).or_insert(Value::Null), value);
+        }
+    }
+}
+
 fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
     entity: &str,
     baseline: HashMap<String, Row>,

@@ -37,6 +37,8 @@ const fn resource(kind: &'static str) -> ConfigurationResource {
 
 /// The durable agents a person chooses when starting a session.
 pub const AGENT_DEFINITION: ConfigurationResource = resource("agent_definition");
+/// The chat links that let a messaging account reach an agent.
+pub const CHANNEL: ConfigurationResource = resource("channel");
 /// The model providers Settings configures, each with the models it serves.
 pub const MODEL_PROVIDER: ConfigurationResource = resource("model_provider");
 /// The settings sections installed plugins declare.
@@ -49,6 +51,11 @@ pub const SECURITY_SETTINGS: ConfigurationResource = resource("security_settings
 pub const SESSION_EFFORT: ConfigurationResource = resource("session_effort");
 /// The values a session keeps for its own context.
 pub const SESSION_VALUES: ConfigurationResource = resource("session_values");
+/// The install's Settings document: providers, models and their defaults,
+/// generation presets, voice, and the runtime sections Settings saves.
+pub const SETTINGS: ConfigurationResource = resource("settings");
+/// The skills an agent can load, and which of them are switched on.
+pub const SKILL: ConfigurationResource = resource("skill");
 /// The contracts a delegated child runs under.
 pub const TASK_DEFINITION: ConfigurationResource = resource("task_definition");
 /// Topics and each topic's own settings.
@@ -59,12 +66,15 @@ pub const TURN_GRAPH: ConfigurationResource = resource("turn_graph");
 /// Every registered configuration resource.
 pub const RESOURCES: &[ConfigurationResource] = &[
     AGENT_DEFINITION,
+    CHANNEL,
     MODEL_PROVIDER,
     PLUGIN_SETTINGS,
     SCHEDULE,
     SECURITY_SETTINGS,
     SESSION_EFFORT,
     SESSION_VALUES,
+    SETTINGS,
+    SKILL,
     TASK_DEFINITION,
     TOPIC,
     TURN_GRAPH,

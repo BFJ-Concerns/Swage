@@ -145,7 +145,25 @@ is refused with HTTP 422, including when its value is an empty list.
 Each configurable domain is one tool whose name is also its grant and the
 `entity_kind` of its `configuration_change` records
 (`swage-tool/src/configuration.rs`). The shipped `configuration` bundle is
-`agent_definition`, `model_provider`, `topic`, and `security_settings`.
+`agent_definition`, `model_provider`, `topic`, `security_settings`,
+`settings`, `skill`, `channel` and `turn_graph`.
+
+`settings`, `skill`, `channel` and `turn_graph` are made from the routes
+their Settings pages call (`swage-gateway/src/tool/resource/`): a call names
+an `operation` (a manifest `operation_id`) with its `path`, `query` and
+`body`, and the tool sends the request the page would send to the route's
+own handler inside the process (`server::agent_router`). `explain: true`
+returns an operation's parameters and body schema and runs nothing. The
+handler takes `RouteCaller`, so the `configuration_change` record carries the
+tool as `source` and the calling session. `settings` changes the Settings
+document through `change_settings` (`POST /api/settings/changes`), a JSON
+merge patch over the document a save takes, laid over it under the
+configuration write lock; a runtime section the patch names is first filled
+with its running general-save fields (`general_save_fields`), so naming one
+setting keeps the rest of its section. `skill` switches a skill for the
+install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
+`EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`
+and `channel`.
 
 | Tool | Actions | Changes |
 |---|---|---|
@@ -633,8 +651,8 @@ current `deny` list. Changes saved in Settings apply to new turns.
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches
-   `security_settings` (`EXPLICIT_GRANT_TOOLS`), which needs a direct or
-   bundle grant. No match → `PermissionDenied(NotAllowed)`.
+   `security_settings`, `turn_graph`, `settings` or `channel`
+   (`EXPLICIT_GRANT_TOOLS`), which need a direct or bundle grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` with optional
    per-entry `timeout_secs` and `timeout_policy` overrides. An attended turn

@@ -16,6 +16,10 @@ pub(crate) struct ShippedSkill {
     pub(crate) name: &'static str,
     pub(crate) source: &'static str,
     pub(crate) files: &'static [ShippedFile],
+    /// Whether the skill is on in an install where nobody has switched it
+    /// (`crate::skill::switches`). A skill that serves only a niche group
+    /// ships off, for the person to switch on.
+    pub(crate) on_by_default: bool,
 }
 
 macro_rules! shipped_file {
@@ -126,36 +130,43 @@ pub(crate) const SHIPPED_SKILLS: &[ShippedSkill] = &[
         name: "assembly",
         source: include_str!("../../../shipped/skills/assembly/SKILL.md"),
         files: ASSEMBLY_FILES,
+        on_by_default: false,
     },
     ShippedSkill {
         name: "commission",
         source: include_str!("../../../shipped/skills/commission/SKILL.md"),
         files: COMMISSION_FILES,
+        on_by_default: false,
     },
     ShippedSkill {
         name: "maestro",
         source: include_str!("../../../shipped/skills/maestro/SKILL.md"),
         files: MAESTRO_FILES,
+        on_by_default: false,
     },
     ShippedSkill {
         name: "project-docs",
         source: include_str!("../../../shipped/skills/project-docs/SKILL.md"),
         files: PROJECT_DOCS_FILES,
+        on_by_default: true,
     },
     ShippedSkill {
         name: "research",
         source: include_str!("../../../shipped/skills/research/SKILL.md"),
         files: RESEARCH_FILES,
+        on_by_default: true,
     },
     ShippedSkill {
         name: "shakedown",
         source: include_str!("../../../shipped/skills/shakedown/SKILL.md"),
         files: SHAKEDOWN_FILES,
+        on_by_default: false,
     },
     ShippedSkill {
         name: "workflow-authoring",
         source: include_str!("../../../shipped/skills/workflow-authoring/SKILL.md"),
         files: WORKFLOW_AUTHORING_FILES,
+        on_by_default: true,
     },
 ];
 
