@@ -25,9 +25,12 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         An allowing answer carries one of the scopes the question lists under `offered`. \
         `once` allows this one question. `session` is remembered by the conversation that \
         asked, which stops asking about the same thing. `topic` is remembered for every \
-        conversation in that topic, and `everywhere` for every conversation. Give `once` \
-        unless the person asked for the answer to be remembered. A refusal takes no scope; \
-        `reason` is kept with either answer.\n\n\
+        conversation in that topic, and `everywhere` for every conversation. Not every \
+        question offers every scope: a site's offers no `once`, running without the sandbox \
+        only `session`. `offered` lists them narrowest first, so give the first unless the \
+        person asked for the answer to be remembered, and always name it: an allowing answer \
+        without `scope` is taken as `once`, which a question that does not offer it refuses. \
+        A refusal takes no scope; `reason` is kept with either answer.\n\n\
         A question raised by your own work cannot be answered from here: one from this \
         conversation, from a conversation that started it, or from one it started. Nor can \
         an answer be remembered so widely that it would cover your own conversation, as \

@@ -127,7 +127,15 @@ pub async fn submit_turn(
         "attachments": req.attachments.len(),
     });
     let (response, thread_id) =
-        tokio::spawn(accept_submission(state.clone(), req, Uuid::new_v4(), false))
+        // A message an agent sends stands in for one the person sends from
+        // the composer, which activates the skills it names; a program on
+        // the API sends text it means as data, and activates none.
+        tokio::spawn(accept_submission(
+            state.clone(),
+            req,
+            Uuid::new_v4(),
+            caller.agent().is_some(),
+        ))
             .await
             .map_err(|error| ApiError::internal(error.to_string()))??;
     crate::stand_in::record(

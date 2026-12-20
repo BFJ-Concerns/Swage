@@ -208,3 +208,39 @@ async fn an_agent_cannot_send_or_run_a_control_in_its_own_work() {
         }
     }
 }
+
+/// A message naming a skill, as the person's composer sends one: the turn
+/// that carries it activates the skill in that conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_an_agents_message_names_is_activated_in_that_conversation() {
+    let (state, session_id) = sqlite_state_replying(reply("Starting.")).await;
+    let other = another_conversation(&state, session_id).await;
+    let tool = resource_tool("conversation_turn");
+    let context = context(&state, session_id);
+
+    let sent = tool
+        .execute(
+            json!({"operation": "submit_turn", "body": {
+                "conversation_id": other,
+                "message": "/research the meeting's venue",
+            }}),
+            &context,
+        )
+        .await
+        .expect("the message is sent");
+    ended(&tool, &context, &sent["turn_id"]).await;
+    let active = state.storage.list_active_skills(other).await.unwrap();
+    assert!(
+        active.iter().any(|skill| skill.skill_name == "research"),
+        "{active:?}"
+    );
+    assert!(
+        state
+            .storage
+            .list_active_skills(session_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the sending conversation activates nothing"
+    );
+}
