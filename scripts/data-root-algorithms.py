@@ -111,7 +111,11 @@ def by_form(digest):
 
 def open_store(root):
     path = root / STORE_FILE
-    if not path.is_file():
+    try:
+        os.stat(path)
+    except OSError as error:
+        if not absent(error):
+            raise
         raise SystemExit(f"{path}: no store; is {root} a Swage data root?")
     uri = f"file:{path}?mode=ro"
     return sqlite3.connect(uri, uri=True)
@@ -126,24 +130,37 @@ def table_exists(conn, name):
     )
 
 
+def absent(error):
+    """Whether `error` says nothing is at a path."""
+    return isinstance(error, (FileNotFoundError, NotADirectoryError))
+
+
 def managed_key(root):
-    """The managed secret key's bytes and where they were read, or None."""
+    """The managed secret key's bytes, where they were read, and why they
+    could not be: (None, None, None) where the data root holds no key."""
     encoded = os.environ.get(MANAGED_KEY_ENV)
     where = f"${MANAGED_KEY_ENV}"
     if encoded is None:
         path = root / MANAGED_KEY_FILE
-        if not path.is_file():
-            return None, None
-        encoded = path.read_text()
         where = str(path)
+        try:
+            encoded = path.read_bytes().decode()
+        except OSError as error:
+            if absent(error):
+                return None, None, None
+            return None, where, error.strerror
+        except UnicodeDecodeError:
+            return None, where, "not base64 text"
     try:
-        return base64.b64decode(encoded.strip(), validate=True), where
+        return base64.b64decode(encoded.strip(), validate=True), where, None
     except ValueError:
-        return None, where
+        return None, where, "not base64 text"
 
 
 def check_managed_secrets(conn, root, report):
-    key, where = managed_key(root)
+    key, where, unread = managed_key(root)
+    if unread is not None:
+        report.line("unread", f"managed secret key at {where}", "unknown", unread)
     if key is not None:
         # The key is symmetric; the lines on public-key algorithms do not
         # reach it, and it is named so that a reader sees what it is.
@@ -346,7 +363,15 @@ def check_skill_digests(conn, report):
         directory = Path(subject.get("directory", ""))
         algorithm = None
         try:
-            if (directory / "SKILL.md").is_file():
+            # Path.is_file would take a file it may not look at for one
+            # that is not there.
+            try:
+                present = stat.S_ISREG(os.stat(directory / "SKILL.md").st_mode)
+            except OSError as error:
+                if not absent(error):
+                    raise
+                present = False
+            if present:
                 for candidate in CANDIDATES:
                     if bundle_digest(directory, candidate) == digest:
                         algorithm = candidate
@@ -371,7 +396,20 @@ def check_skill_digests(conn, report):
 PEM_BLOCK = re.compile(
     rb"-----BEGIN ([A-Z0-9 ]+)-----\r?\n.*?-----END \1-----", re.DOTALL
 )
-SSH_PUBLIC_KEY = re.compile(rb"^(ssh-|ecdsa-|sk-)", re.MULTILINE)
+PEM_BEGIN = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
+# An SSH public key as an `authorized_keys`, `known_hosts` or `.pub` line
+# holds it, after any options or host names: its type and its base64 blob.
+SSH_PUBLIC_KEY = re.compile(rb"(?:^|\s)((?:ssh-|ecdsa-|sk-)[\w@.-]+)\s+([A-Za-z0-9+/]+={0,2})(?=\s|$)")
+# What DER key material `openssl` is asked to read a file as, in turn.
+DER_FORMS = (
+    ("certificate", ["openssl", "x509", "-inform", "DER", "-noout", "-text"]),
+    ("certificate request", ["openssl", "req", "-inform", "DER", "-noout", "-text"]),
+    ("public key", ["openssl", "pkey", "-pubin", "-inform", "DER", "-noout", "-text_pub"]),
+    (
+        "private key",
+        ["openssl", "pkey", "-inform", "DER", "-noout", "-text_pub", "-passin", "pass:"],
+    ),
+)
 
 
 def run_shown(command, block=None):
@@ -401,7 +439,11 @@ def pem_algorithm(label, block):
     else:
         # Only the public half is shown, so no private material is read out.
         command = ["openssl", "pkey", "-noout", "-text_pub", "-passin", "pass:"]
-    shown = run_shown(command, block)
+    return openssl_named(run_shown(command, block))
+
+
+def openssl_named(shown):
+    """The algorithm `openssl`'s text output names, or None."""
     if shown is None:
         return None
     lines = shown.splitlines()
@@ -466,17 +508,32 @@ def ssh_algorithm(key):
 
 
 def key_material(contents):
-    """Each key or certificate in a file's `contents`: its label and bytes."""
+    """Each key or certificate in a file's `contents`, as (label, bytes),
+    and the label of each PEM block begun and never ended."""
     blocks = [
         (match.group(1).decode(), match.group(0) + b"\n")
         for match in PEM_BLOCK.finditer(contents)
     ]
+    ended = len(blocks)
+    begun = [match.group(1).decode() for match in PEM_BEGIN.finditer(contents)]
     blocks += [
-        ("SSH PUBLIC KEY", line + b"\n")
+        ("SSH PUBLIC KEY", match.group(1) + b" " + match.group(2) + b"\n")
         for line in contents.splitlines()
-        if SSH_PUBLIC_KEY.match(line)
+        for match in [SSH_PUBLIC_KEY.search(line)]
+        if match
     ]
-    return blocks
+    unended = begun[ended:] if len(begun) > ended else []
+    return blocks, unended
+
+
+def der_material(contents):
+    """What `openssl` reads `contents` as when it is DER: (kind, algorithm),
+    or None."""
+    for kind, command in DER_FORMS:
+        named = openssl_named(run_shown(command, contents))
+        if named is not None:
+            return kind, named
+    return None
 
 
 def check_operator_key_material(root, report):
@@ -485,7 +542,12 @@ def check_operator_key_material(root, report):
     algorithm the operator chose, so each is named and none fails the check.
     Anything that cannot be read is said to be unread."""
     secrets = root / "secrets"
-    if not secrets.is_dir():
+    try:
+        if not stat.S_ISDIR(os.stat(secrets).st_mode):
+            return
+    except OSError as error:
+        if not absent(error):
+            report.line("unread", f"directory {secrets}", "unknown", error.strerror)
         return
 
     def unreadable_directory(error):
@@ -502,7 +564,32 @@ def check_operator_key_material(root, report):
             except OSError as error:
                 report.line("unread", f"file {path}", "unknown", error.strerror)
                 continue
-            blocks = key_material(contents)
+            blocks, unended = key_material(contents)
+            for label in unended:
+                report.line(
+                    "unread",
+                    f"{label.lower()} in {path}",
+                    "unknown",
+                    "it begins and never ends",
+                )
+            if not blocks and not unended:
+                der = der_material(contents)
+                if der is None:
+                    report.line(
+                        "unread",
+                        f"file {path}",
+                        "unknown",
+                        "no key or certificate openssl or ssh-keygen can read",
+                    )
+                else:
+                    kind, algorithm = der
+                    report.line(
+                        "operator",
+                        f"{kind} in {path}",
+                        algorithm,
+                        "the operator's own, kept as the operator chose it",
+                    )
+                continue
             for index, (label, block) in enumerate(blocks, start=1):
                 what = f"{label.lower()} in {path}"
                 if len(blocks) > 1:
