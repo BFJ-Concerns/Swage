@@ -179,6 +179,19 @@ pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview
     }
 }
 
+/// The Settings document as an agent reads it: each provider's Base URL by
+/// its origin alone and its key by `has_credential` alone, as records and
+/// tool listings tell them, so no key reaches a model's context from a
+/// URL's path, user, password or query, or by where the key is kept.
+pub(crate) fn as_told_to_an_agent(mut settings: SettingsResponse) -> SettingsResponse {
+    for provider in settings.providers.values_mut() {
+        provider.base_url = provider.base_url.as_deref().and_then(told_base_url);
+        provider.api_key_env = None;
+        provider.api_key_secret_ref = None;
+    }
+    settings
+}
+
 /// A Base URL as records and listings tell it: its origin alone, since some
 /// providers take a key in the URL's path, user, password or query.
 fn told_base_url(url: &str) -> Option<String> {

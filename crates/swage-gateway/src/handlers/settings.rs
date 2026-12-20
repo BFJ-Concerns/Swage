@@ -14,8 +14,20 @@ use crate::{
 
 pub async fn get_settings(
     State(state): State<AppState>,
+    caller: RouteCaller,
 ) -> Result<Json<SettingsResponse>, ApiError> {
-    Ok(Json(crate::settings::load_settings(&state).await?))
+    let settings = crate::settings::load_settings(&state).await?;
+    Ok(Json(told_to(caller, settings)))
+}
+
+/// The Settings document as `caller` is told it: an agent reads providers
+/// as [`crate::settings::as_told_to_an_agent`] tells them.
+fn told_to(caller: RouteCaller, settings: SettingsResponse) -> SettingsResponse {
+    if caller.agent().is_some() {
+        crate::settings::as_told_to_an_agent(settings)
+    } else {
+        settings
+    }
 }
 
 pub async fn save_settings(
@@ -31,19 +43,18 @@ pub async fn change_settings(
     caller: RouteCaller,
     Json(request): Json<swage_protocol::client::settings::SettingsChangeRequest>,
 ) -> Result<Json<SettingsResponse>, ApiError> {
-    Ok(Json(
-        crate::settings::apply_settings_change(
-            &state,
-            caller.config_change(),
-            if caller.agent().is_some() {
-                crate::settings::ChangeMadeBy::Agent
-            } else {
-                crate::settings::ChangeMadeBy::Person
-            },
-            request.change,
-        )
-        .await?,
-    ))
+    let settings = crate::settings::apply_settings_change(
+        &state,
+        caller.config_change(),
+        if caller.agent().is_some() {
+            crate::settings::ChangeMadeBy::Agent
+        } else {
+            crate::settings::ChangeMadeBy::Person
+        },
+        request.change,
+    )
+    .await?;
+    Ok(Json(told_to(caller, settings)))
 }
 
 pub async fn get_install_security_settings(

@@ -340,6 +340,61 @@ async fn an_agent_cannot_send_a_key_it_was_never_given_to_an_endpoint_it_chooses
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_agent_reads_a_provider_by_its_origin_and_whether_it_holds_a_key() {
+    let (state, session_id, _home) = configured_state().await;
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"providers": {"keyed": {
+            "protocol": "openai",
+            "base_url": "https://fixture-user:fixture-password@provider.example/v1?token=fixture-token",
+            "api_key_env": "SWAGE_TEST_PROVIDER_KEY",
+        }}})
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .await
+    .expect("the person's provider");
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+
+    let read = tool
+        .execute(json!({"operation": "get_settings"}), &context)
+        .await
+        .expect("a reading");
+    let changed = tool
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {"sessions": {"archive_after_days": 30}}}}),
+            &context,
+        )
+        .await
+        .expect("a change");
+    for told in [&read, &changed] {
+        let keyed = &told["providers"]["keyed"];
+        assert_eq!(keyed["base_url"], "https://provider.example", "{keyed}");
+        assert_eq!(keyed["has_credential"], true, "{keyed}");
+        let told = told.to_string();
+        for held in [
+            "fixture-password",
+            "fixture-token",
+            "/v1",
+            "SWAGE_TEST_PROVIDER_KEY",
+        ] {
+            assert!(!told.contains(held), "{held} reached the agent");
+        }
+    }
+    // The address itself is kept whole.
+    assert_eq!(
+        state.active_config().providers.entries["keyed"]
+            .base_url
+            .as_deref(),
+        Some("https://fixture-user:fixture-password@provider.example/v1?token=fixture-token")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothing() {
     let (state, session_id, _home) = configured_state().await;
     let tool = resource_tool("settings");

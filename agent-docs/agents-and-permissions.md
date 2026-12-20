@@ -165,7 +165,11 @@ provider entry naming `api_key_env`, `api_key_secret_ref`, `command` or
 `state_dir`, and a change to `base_url`, `protocol` or `adapter` on a
 provider that holds any of those or a key; draft-provider model discovery is
 not one of its operations. A key reaches an endpoint the agent chooses only
-when the agent gave it as `api_key`. `skill` switches a skill for the
+when the agent gave it as `api_key`. What `get_settings` and
+`change_settings` return to an agent passes through
+`settings::as_told_to_an_agent`: each provider's `base_url` cut to its
+origin, `api_key_env` and `api_key_secret_ref` left out, `has_credential`
+kept. `skill` switches a skill for the
 install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
 `EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`
 and `channel`.
