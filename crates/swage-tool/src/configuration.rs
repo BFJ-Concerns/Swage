@@ -9,10 +9,13 @@
 //! tool an agent holds to the record of what that tool changed.
 //!
 //! A new configurable domain is added here first. Registering the kind
-//! reserves its name for the built-in tool ([`crate::registry`]); the tool
-//! is then built like any other, and its mutations go through a service
-//! shared with the settings surface, which records the change under the
-//! kind.
+//! reserves its name for the built-in tool ([`crate::registry`]). The
+//! gateway then makes the tool from the routes the domain's screen calls
+//! (`swage_gateway::tool::resource`), so the agent's change is the screen's
+//! own, made by the handler the screen reaches and recorded under the kind
+//! as the person's is. A domain whose tool was written by hand makes its
+//! mutations through a service shared with the settings surface, which
+//! records the change under the kind.
 
 /// One configurable domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +53,8 @@ pub const SESSION_VALUES: ConfigurationResource = resource("session_values");
 pub const TASK_DEFINITION: ConfigurationResource = resource("task_definition");
 /// Topics and each topic's own settings.
 pub const TOPIC: ConfigurationResource = resource("topic");
+/// The turn graph: which implementation serves each step of a turn.
+pub const TURN_GRAPH: ConfigurationResource = resource("turn_graph");
 
 /// Every registered configuration resource.
 pub const RESOURCES: &[ConfigurationResource] = &[
@@ -62,6 +67,7 @@ pub const RESOURCES: &[ConfigurationResource] = &[
     SESSION_VALUES,
     TASK_DEFINITION,
     TOPIC,
+    TURN_GRAPH,
 ];
 
 #[cfg(test)]
