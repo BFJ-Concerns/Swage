@@ -70,7 +70,7 @@ async fn workflow_metadata_and_explicit_updates_persist_through_live_gateway_req
     );
     assert_eq!(updated["description"], "updated header description");
     assert_eq!(updated["head_version"], 2);
-    let reloaded: Value = client
+    let mut reloaded: Value = client
         .get(format!(
             "{base}/api/workflow-scripts/{}",
             created["id"].as_str().unwrap()
@@ -83,6 +83,17 @@ async fn workflow_metadata_and_explicit_updates_persist_through_live_gateway_req
         .json()
         .await
         .unwrap();
+    // The read carries the saved script's source beside its fields.
+    let source = reloaded
+        .as_object_mut()
+        .and_then(|fields| fields.remove("source"))
+        .expect("the read carries the script's source");
+    assert!(
+        source
+            .as_str()
+            .is_some_and(|source| source.contains("return \"updated\"")),
+        "{source}"
+    );
     assert_eq!(
         reloaded, updated,
         "saved workflow fields survive a fresh gateway read"
