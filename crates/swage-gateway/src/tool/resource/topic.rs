@@ -58,6 +58,8 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         "list_topic_default_surfaces",
         "add_topic_default_surface",
         "remove_topic_default_surface",
+        "list_general_agent_definitions",
+        "list_topic_agent_definitions",
         "set_default_agent",
     ],
     admits: &[

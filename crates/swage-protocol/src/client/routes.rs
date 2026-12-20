@@ -19,8 +19,8 @@ use schemars::JsonSchema;
 
 use crate::hosting::{
     ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery, ApprovalListResponse,
-    CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
-    SecretResponse, SecretValidationResponse,
+    CreateSecretRequest, EffectiveAgentDefinitionListResponse, GenerateSecretRequest,
+    RotateSecretRequest, SecretListResponse, SecretResponse, SecretValidationResponse,
 };
 
 use super::{
@@ -455,6 +455,37 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 201,
                 body: schema::<TopicResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_general_agent_definitions",
+            method: Method::Get,
+            path: "/api/agent-definitions",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "List the agents a session outside any topic can start as, with the installation's starting agent.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<EffectiveAgentDefinitionListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_topic_agent_definitions",
+            method: Method::Get,
+            path: "/api/topics/{topic_id}/agent-definitions",
+            path_parameters: vec![Parameter {
+                name: "topic_id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the agents a session in a topic can start as, with the topic's own starting agent.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<EffectiveAgentDefinitionListResponse>(),
             },
         },
         Route {

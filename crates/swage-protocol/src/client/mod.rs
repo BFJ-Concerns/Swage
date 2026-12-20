@@ -55,6 +55,7 @@ pub struct ClientSurface {
     rotate_secret_request: crate::hosting::RotateSecretRequest,
     generate_secret_request: crate::hosting::GenerateSecretRequest,
     secret_validation: crate::hosting::SecretValidationResponse,
+    effective_agent_definition_list: crate::hosting::EffectiveAgentDefinitionListResponse,
     api_error: error::ApiErrorBody,
     client_event: websocket::ClientEvent,
     server_event: websocket::ServerEvent,

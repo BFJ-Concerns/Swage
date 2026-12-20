@@ -32,6 +32,7 @@ import type { DeleteSurfaceModuleResponse } from "./DeleteSurfaceModuleResponse"
 import type { DirectoryListing } from "./DirectoryListing";
 import type { DocumentListResponse } from "./DocumentListResponse";
 import type { DocumentResponse } from "./DocumentResponse";
+import type { EffectiveAgentDefinitionListResponse } from "./EffectiveAgentDefinitionListResponse";
 import type { GenerateSecretRequest } from "./GenerateSecretRequest";
 import type { HostSandboxResponse } from "./HostSandboxResponse";
 import type { InstallPluginRequest } from "./InstallPluginRequest";
@@ -197,6 +198,16 @@ export async function listTopics(): Promise<TopicListResponse> {
 /** Create a topic. */
 export async function createTopic(body: CreateTopicRequest): Promise<TopicResponse> {
   return request<TopicResponse>("POST", `/api/topics`, body);
+}
+
+/** List the agents a session outside any topic can start as, with the installation's starting agent. */
+export async function listGeneralAgentDefinitions(): Promise<EffectiveAgentDefinitionListResponse> {
+  return request<EffectiveAgentDefinitionListResponse>("GET", `/api/agent-definitions`);
+}
+
+/** List the agents a session in a topic can start as, with the topic's own starting agent. */
+export async function listTopicAgentDefinitions(topicId: string): Promise<EffectiveAgentDefinitionListResponse> {
+  return request<EffectiveAgentDefinitionListResponse>("GET", `/api/topics/${encodeURIComponent(topicId)}/agent-definitions`);
 }
 
 /** Choose the starting agent for the installation or a topic. */
