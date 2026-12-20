@@ -10,7 +10,7 @@ use super::{start_inline_run, start_saved_run};
 
 use crate::error::{Json, Path};
 use crate::state::AppState;
-use crate::workflow::test_support::workflow_test_state;
+use crate::workflow::test_support::{SharedKeyCatalogues, workflow_test_state};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn saved_run_rejects_invalid_arguments_before_creating_a_run() {
@@ -1397,12 +1397,12 @@ async fn a_step_run_for_a_handed_model_works_from_the_catalogue_it_came_from() {
         scope.and_then(|scope| scope.agent_id.clone())
     };
     assert_eq!(
-        scope_agent(run.models.catalogue_scope.as_ref()).as_deref(),
-        Some("root")
+        scope_agent(run.models.catalogue_scope.as_ref()),
+        Some(child.agent_id.clone())
     );
     assert_eq!(
-        scope_agent(run.models.light_scope.as_ref()),
-        Some(child.agent_id.clone())
+        scope_agent(run.models.inherited_scope.as_ref()).as_deref(),
+        Some("root")
     );
     assert_eq!(run.models.inherited.as_deref(), Some("own-model"));
     let bodies = bodies.lock().expect("bodies");
@@ -1412,4 +1412,102 @@ async fn a_step_run_for_a_handed_model_works_from_the_catalogue_it_came_from() {
         "the handed model's endpoint serves the worker"
     );
     assert_eq!(bodies[0]["model"], "own-wire");
+}
+
+/// Save `source` as a general workflow named `name` and run it for a step
+/// of `session`'s turn on `turn_model`.
+async fn step_run(
+    catalogues: &SharedKeyCatalogues,
+    name: &str,
+    source: &str,
+    session: uuid::Uuid,
+    turn_model: &str,
+) -> Result<serde_json::Value, String> {
+    catalogues
+        .storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: catalogues.topic_id,
+            name: name.into(),
+            description: String::new(),
+            source: source.into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+        })
+        .await
+        .expect("workflow");
+    super::run_saved_workflow_for_slot(
+        catalogues.state.clone(),
+        name,
+        serde_json::Value::Null,
+        std::time::Duration::from_secs(60),
+        Some(session),
+        Some(catalogues.topic_id),
+        Some(turn_model.into()),
+        None,
+        None,
+    )
+    .await
+    .map_err(|failure| failure.to_string())
+}
+
+/// A step's run reads every model it names in the catalogue of the
+/// conversation whose turn it serves, never in the one that conversation's
+/// model came from: on a call, and through a model role.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_runs_names_are_read_in_its_conversations_own_catalogue() {
+    let cases = [
+        (
+            "a call naming a model",
+            "return await agent('x', {model: 'shared'});",
+        ),
+        (
+            "a call on a model role",
+            "export const meta = {\"modelRoles\": {\"r\": {\"defaultModel\": \"shared\"}}};\n\
+             return await agent('x', {model: workerModel('r')});",
+        ),
+    ];
+    for (case, source) in cases {
+        let catalogues = SharedKeyCatalogues::new().await;
+        let child = catalogues.child.id;
+        let _ = step_run(&catalogues, "step-names", source, child, "handed").await;
+        catalogues.assert_only_the_childs_catalogue_served(case);
+    }
+}
+
+/// A step's run for a conversation whose model is no longer offered where
+/// it came from is refused by that model's name, and nothing it would do
+/// reaches a model, the Default included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_run_for_a_withdrawn_conversation_model_is_refused_by_name() {
+    for (conversation, handed) in [
+        ("a delegated child", true),
+        ("a conversation on its own model", false),
+    ] {
+        let catalogues = SharedKeyCatalogues::new().await;
+        let (session, key) = if handed {
+            catalogues.switch_off_handed_model();
+            (catalogues.child.id, "handed")
+        } else {
+            let session = catalogues.conversation_on_its_own_shared_model().await;
+            catalogues.switch_off_the_childs_shared_model();
+            (session, "shared")
+        };
+
+        let refused = step_run(
+            &catalogues,
+            "step-unnamed",
+            "return await agent('x');",
+            session,
+            key,
+        )
+        .await
+        .expect_err("the step is refused");
+
+        assert!(
+            refused.contains(&format!("'{key}'")) && refused.contains("switched off"),
+            "{conversation}: {refused}"
+        );
+        catalogues.assert_nothing_served(conversation);
+    }
 }

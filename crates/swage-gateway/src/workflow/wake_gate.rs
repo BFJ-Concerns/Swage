@@ -37,12 +37,14 @@ pub(super) async fn complete_gate_entry(
 const RUN_GATE_MAX_TOKENS: u32 = 500;
 
 /// Evaluate the wake gate: read the run's pending events and ask the model
-/// the gate names whether they are worth waking the lead for. A gate that
-/// names none is light work: it runs on the Light work model of the
-/// conversation that started the run, read from that conversation's own
-/// configuration (or, for a run no conversation started, the run's own),
-/// else on the model the run inherited from that conversation, else on the
-/// run catalogue's default.
+/// the gate names whether they are worth waking the lead for. A model the
+/// gate names is read in the run's own catalogue, which for a run a
+/// conversation started is that conversation's. A gate that names none is
+/// light work: it runs on the Light work model of that same catalogue,
+/// else on the model the run inherited from the conversation that started
+/// it, read in the catalogue that model came from and refused by its name
+/// once that catalogue no longer offers it, else (for a run no
+/// conversation started) on the run catalogue's default.
 /// Zero pending events short-circuits deterministically to "don't wake"
 /// without a model call.
 /// Gate spend is bounded per evaluation by `RUN_GATE_MAX_TOKENS` and sits
@@ -84,58 +86,43 @@ async fn evaluate_run_gate(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("RunEventError: run {run_id} no longer exists"))?;
-    let mut config = super::staffing::run_catalogue_config(state, &run)
+    let gate_error = |message: String| format!("RunEventError: {message}");
+    let config = super::staffing::run_catalogue_config(state, &run)
         .await
-        .map_err(|error| format!("RunEventError: {}", error.message()))?;
-    // Light work runs on the Light work model of the conversation that
-    // started the run, read from its own configuration, which differs from
-    // the run's catalogue where that conversation was handed its model.
-    let mut light_chosen = false;
-    if request.model.is_none() {
-        match run.models.light_scope.as_ref() {
-            Some(scope) => {
-                let own = super::staffing::scoped_catalogue_config(state, scope)
-                    .await
-                    .map_err(|error| format!("RunEventError: {}", error.message()))?;
-                if !own.models.light_work_key("").is_empty() {
-                    config = own;
-                    light_chosen = true;
-                }
-            }
-            None => light_chosen = !config.models.light_work_key("").is_empty(),
+        .map_err(|error| gate_error(error.message().to_owned()))?;
+    let light = config.models.light_work_key("").to_owned();
+    let (config, entry_key) = match (&request.model, run.models.inherited.as_deref()) {
+        (Some(model), _) => {
+            let key = crate::turn::resolve_model_catalogue_entry(&config.models, model)
+                .map(|(key, _)| key.to_owned())
+                .ok_or_else(|| {
+                    gate_error(format!(
+                        "gate model '{model}' is not in the configured model catalogue"
+                    ))
+                })?;
+            (config, key)
         }
-    }
-    let (entry_key, model_id) = match &request.model {
-        Some(model) => crate::turn::resolve_model_catalogue_entry(&config.models, model)
-            .map(|(entry_key, model)| (entry_key.to_owned(), model.model_id.clone()))
-            .ok_or_else(|| {
-                format!(
-                    "RunEventError: gate model '{model}' is not in the configured model catalogue"
-                )
-            })?,
-        None => {
-            let otherwise = run
-                .models
-                .inherited
-                .as_deref()
-                .filter(|key| config.models.entries.contains_key(*key))
-                .unwrap_or(&config.models.default);
-            let key = if light_chosen {
-                config.models.light_work_key(otherwise)
-            } else {
-                otherwise
-            };
-            (
-                key.to_owned(),
-                config
-                    .models
-                    .entries
-                    .get(key)
-                    .map(|model| model.model_id.clone())
-                    .unwrap_or_default(),
-            )
+        (None, _) if !light.is_empty() => (config, light),
+        (None, Some(inherited)) => {
+            let origin =
+                super::staffing::inherited_catalogue_config(state, run.topic_id, &run.models)
+                    .await
+                    .map_err(|error| gate_error(error.message().to_owned()))?;
+            super::staffing::ensure_conversation_model_offered(&origin, inherited)
+                .map_err(|error| gate_error(format!("the wake check cannot run: {error}")))?;
+            (origin, inherited.to_owned())
+        }
+        (None, None) => {
+            let key = config.models.default.clone();
+            (config, key)
         }
     };
+    let model_id = config
+        .models
+        .entries
+        .get(&entry_key)
+        .map(|model| model.model_id.clone())
+        .unwrap_or_default();
     let prompt = build_run_gate_prompt(&request.criteria, &events);
     let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
     let completion = provider.complete(CompletionRequest {

@@ -23,7 +23,7 @@ and optional output schema. Each definition carries a stable `id` that sessions 
 | `skills` | Skill ids this definition activates |
 | `output_schema` | Optional JSON Schema enforced on every final response |
 | `output_max_retries` | Override for schema-validation retry limit |
-| `light_work` | Marks the agent's delegated work light (default `false`): with no `model_id`, a child turn on the agent, or a workflow worker on it that names no model, runs on the Light work model where one is chosen (`settle_child_model`, `turn/delegated_model.rs`; `unnamed_call_model`, `workflow/agent_call.rs`). A session a person opens on the agent is unaffected. |
+| `light_work` | Marks the agent's delegated work light (default `false`): with no `model_id`, a child turn on the agent, or a workflow worker on it that names no model, runs on the Light work model where one is chosen (`settle_child_model`, `turn/delegated_model.rs`; `choose_worker_model`, `workflow/agent_call.rs`). A session a person opens on the agent is unaffected. |
 
 New chats start with **Assistant**. Under **Settings → Agents**, choose the starting agent for the installation. A topic’s **Agents** tab can override that choice or inherit it again. The new-chat picker lets you choose any selectable agent for one conversation. If the configured agent becomes unavailable, Swage starts new chats with Assistant and shows the unavailable choice in Settings.
 
@@ -5085,28 +5085,41 @@ present (it must be a non-blank string, or the start is refused) and
 role that does not resolve refuses the start with
 "model role '<name>': <reason>". Resolved keys are stored in the run's
 `models.roles`, apart from the arguments, and reused on resume; each child
-run captures its own roles. A run a conversation starts (`workflow_run`,
-through `conversation_run_models` in `workflow/launcher.rs`) and a saved
-graph workflow resolve against the catalogue the calling conversation's
-model comes from (`models.catalogue_scope`: the conversation's own, or for
-a delegated child on a handed model, the topic and agent that model came
-from) and record that model as `models.inherited`; a start whose inherited
-key is no longer configured is refused. A conversation whose model its
-origin no longer offers records none. Both kinds of run also record the
-conversation's own scope as `models.light_scope`, whose Light work model the
-run's light work runs on. A step run whose turn model is not the
-conversation's own resolves against the conversation's own catalogue, as
-before.
-A new call, or held worker opening, that names no model is pinned by
-`unnamed_call_model` (`workflow/agent_call.rs`) as a delegated child is: a
-model its task or its agent names stays with the call's own configuration
-(an agent that names one keeps its own catalogue too); an agent whose
-definition sets `light_work` takes the Light work model of its own
-configuration where one is offered, and keeps its own catalogue; anything
-else takes `models.inherited`, else the configured default. A worker created
-on the run's catalogue records that scope in its session metadata
-(`model_catalogue_scope`), so its own delegations and workflows read its
-model, and that model's endpoint, from there.
+run captures its own roles.
+
+A run a conversation starts (`workflow_run`, through `conversation_run_models`
+in `workflow/launcher.rs`) and a saved graph workflow run for a
+conversation's turn take their models by two rules:
+
+- **A model that is named is read in its namer's catalogue.** Every model
+  the run names (a role, a gate's `model`, a call's `model`, a held
+  worker's `model` or `workerModel(role)`) is read in the catalogue of the
+  conversation that started the run, recorded as `models.catalogue_scope`.
+  For a delegated child that is the child's own, never the catalogue its
+  handed model came from, so a key both hold reaches the child's endpoint.
+  A model a call names wins over the called agent's own model and its
+  `light_work` mark, for a held worker as for `agent()`. A model an agent's
+  definition, its agent configuration or a task names is read in that
+  agent's own catalogue.
+- **Work a conversation owns never falls to the Default.** Work that names
+  no model runs on the conversation's model, recorded as `models.inherited`
+  with the scope it came from as `models.inherited_scope`, and is sent to
+  that scope's endpoint. Where that scope no longer offers it, the start,
+  the worker or the gate is refused by the model's name (in the run's
+  failure, for a worker), including when the model is withdrawn while the
+  run waits. A step run whose turn model is not the conversation's model
+  takes the turn's model from the conversation's own catalogue.
+
+A run no conversation started keeps its topic's catalogue and the Default.
+A new call, or held worker opening, settles its model in
+`choose_worker_model` (`workflow/agent_call.rs`), which records who chose it
+(`WorkerModelChoice`) where the choice is made; the choice names the
+catalogue the model is read in and the source the worker's turn records
+(`request`, `light_work`, `conversation`, `configured_default`). A held
+worker keeps its opening's choice for every turn. A worker created on a
+catalogue other than its own records that scope in its session metadata
+(`model_catalogue_scope`), so its continued turns, delegations and
+workflows read its model, and that model's endpoint, from there.
 
 `workerModel(role)` returns a captured key and is defined before the
 defaults header is evaluated, so the header may call it. A name that is not
@@ -5839,11 +5852,11 @@ script's criteria:
 1. Loads pending (undelivered) events from storage.
 2. If no events: returns `{wake: false, reasoning: "no pending events"}`.
 3. Builds a prompt with the criteria and a JSON array of pending events.
-4. Calls a model (the gate model override; else the Light work model of
-   `models.light_scope`'s configuration, or of the run's own catalogue for a
-   run no conversation started; else `models.inherited`; else the run
-   catalogue's default) with
-   `max_tokens: 500`.
+4. Calls a model: the gate's `model`, read in the run's own catalogue;
+   else that catalogue's Light work model; else `models.inherited`, read in
+   `models.inherited_scope` and refused by its name where that scope no
+   longer offers it; else, for a run no conversation started, the run
+   catalogue's default. The call is bounded by `max_tokens: 500`.
 5. Parses a `{wake: bool, reasoning: string}` JSON from the response.
 6. On parse failure, fails open: `wake: true`.
 7. Returns `{wake, reasoning, events, read_up_to_seq}`.

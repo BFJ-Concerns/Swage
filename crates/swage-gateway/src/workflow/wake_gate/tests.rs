@@ -19,7 +19,8 @@ use crate::workflow::run_event::complete_event_post;
 use crate::workflow::run_projection::get_run;
 use crate::workflow::start::source_hash;
 use crate::workflow::test_support::{
-    ScriptedGateProvider, event_gate_fixture, send_post_event, spawn_event_loop,
+    ScriptedGateProvider, SharedKeyCatalogues, event_gate_fixture, send_post_event, served_models,
+    spawn_event_loop,
 };
 
 struct RecordingGateProvider {
@@ -574,8 +575,8 @@ async fn gate_without_a_model_runs_on_the_starting_conversations_own_light_work_
         &state,
         topic.id,
         swage_storage::WorkflowRunModels {
-            catalogue_scope: scope(topic.id, "root"),
-            light_scope: scope(topic.id, "child"),
+            catalogue_scope: scope(topic.id, "child"),
+            inherited_scope: scope(topic.id, "root"),
             ..Default::default()
         },
     )
@@ -599,8 +600,8 @@ async fn gate_without_a_model_ignores_the_handing_agents_light_work_model() {
         &state,
         topic.id,
         swage_storage::WorkflowRunModels {
-            catalogue_scope: scope(topic.id, "root"),
-            light_scope: scope(topic.id, "child"),
+            catalogue_scope: scope(topic.id, "child"),
+            inherited_scope: scope(topic.id, "root"),
             ..Default::default()
         },
     )
@@ -610,4 +611,133 @@ async fn gate_without_a_model_ignores_the_handing_agents_light_work_model() {
 
     assert_eq!(default.calls.load(Ordering::SeqCst), 1);
     assert_eq!(selected.calls.load(Ordering::SeqCst), 0);
+}
+
+/// A run of `catalogues`' child conversation (or `conversation`), with its
+/// models as the launcher captures them, and an event pending.
+async fn conversation_run_with_a_pending_event(
+    catalogues: &SharedKeyCatalogues,
+    conversation: Option<uuid::Uuid>,
+) -> swage_storage::WorkflowRunRecord {
+    use swage_storage::SessionStore;
+    let session = match conversation {
+        Some(id) => catalogues
+            .storage
+            .get_session(id)
+            .await
+            .expect("session")
+            .expect("present"),
+        None => catalogues.child.clone(),
+    };
+    let models =
+        crate::workflow::launcher::conversation_run_models(&catalogues.state, &session, None)
+            .await
+            .expect("run models");
+    run_with_a_pending_event(&catalogues.state, catalogues.topic_id, models).await
+}
+
+async fn gate_naming(
+    state: &AppState,
+    run_id: uuid::Uuid,
+    model: Option<&str>,
+) -> Result<Value, String> {
+    evaluate_run_gate(
+        state,
+        run_id,
+        &GateRequest {
+            criteria: "wake on completion".into(),
+            model: model.map(str::to_owned),
+        },
+        CancellationToken::new(),
+    )
+    .await
+}
+
+/// A model a gate names is read in the catalogue of the conversation that
+/// started its run, never in the one that conversation's model came from:
+/// a key both hold reaches the conversation's own endpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_naming_a_model_reads_it_in_the_starting_conversations_catalogue() {
+    let catalogues = SharedKeyCatalogues::new().await;
+    let run = conversation_run_with_a_pending_event(&catalogues, None).await;
+
+    let _ = gate_naming(&catalogues.state, run.id, Some("shared")).await;
+
+    catalogues.assert_only_the_childs_catalogue_served("a gate naming a model");
+}
+
+/// A gate naming no model is light work: it runs on the starting
+/// conversation's own Light work model, read in its own catalogue; with
+/// none, on the conversation's model, sent to the endpoint of the
+/// catalogue that model came from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_naming_no_model_runs_on_the_conversations_light_work_or_its_model() {
+    let catalogues = SharedKeyCatalogues::new().await;
+    let run = conversation_run_with_a_pending_event(&catalogues, None).await;
+
+    let _ = gate_naming(&catalogues.state, run.id, None).await;
+
+    assert_eq!(
+        served_models(&catalogues.root_endpoint),
+        vec!["handed-wire".to_owned()]
+    );
+    assert!(served_models(&catalogues.child_endpoint).is_empty());
+    assert!(served_models(&catalogues.default_endpoint).is_empty());
+
+    catalogues.clear_endpoints();
+    // The root agent's Light work model is not the conversation's.
+    let mut root = std::fs::read_to_string(
+        swage_core::ScopeLocation::General
+            .agent_dir(&catalogues.state.config_root, "root")
+            .join("config.toml"),
+    )
+    .expect("root configuration");
+    root.insert_str(0, "[models]\nlight = \"shared\"\n\n");
+    catalogues.agent_layer("root", &root);
+    let mut own = std::fs::read_to_string(
+        swage_core::ScopeLocation::General
+            .agent_dir(&catalogues.state.config_root, &catalogues.child.agent_id)
+            .join("config.toml"),
+    )
+    .expect("the child's configuration");
+    own.insert_str(0, "[models]\nlight = \"shared\"\n\n");
+    catalogues.agent_layer(&catalogues.child.agent_id, &own);
+
+    let _ = gate_naming(&catalogues.state, run.id, None).await;
+
+    catalogues.assert_only_the_childs_catalogue_served("a light gate");
+}
+
+/// A gate naming no model, in a run whose conversation's model has since
+/// been switched off where it came from, is refused by that model's name
+/// and reaches no model at all, the Default included: for a delegated
+/// child's handed model and a conversation's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_naming_no_model_is_refused_once_the_conversations_model_is_withdrawn() {
+    for (conversation, handed) in [
+        ("a delegated child", true),
+        ("a conversation on its own model", false),
+    ] {
+        let catalogues = SharedKeyCatalogues::new().await;
+        let (run, key) = if handed {
+            let run = conversation_run_with_a_pending_event(&catalogues, None).await;
+            catalogues.switch_off_handed_model();
+            (run, "handed")
+        } else {
+            let session = catalogues.conversation_on_its_own_shared_model().await;
+            let run = conversation_run_with_a_pending_event(&catalogues, Some(session)).await;
+            catalogues.switch_off_the_childs_shared_model();
+            (run, "shared")
+        };
+
+        let refused = gate_naming(&catalogues.state, run.id, None)
+            .await
+            .expect_err("the gate is refused");
+
+        assert!(
+            refused.contains(&format!("'{key}'")) && refused.contains("switched off"),
+            "{conversation}: {refused}"
+        );
+        catalogues.assert_nothing_served(conversation);
+    }
 }

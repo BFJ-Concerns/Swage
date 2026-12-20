@@ -619,48 +619,50 @@ async fn run_host_commands_inner(
                 // has since moved it to.
                 let recorded_wind_down =
                     existing_call.is_some_and(|entry| entry.kind == "wind_down");
+                let run_models = match state.storage.get_workflow_run(run_id).await {
+                    Ok(run) => run.map(|run| run.models).unwrap_or_default(),
+                    Err(error) => {
+                        let _ = reply.send(Err(WorkflowHostError::Message(error.to_string())));
+                        continue;
+                    }
+                };
+                // A new worker's model is chosen here, or was when its held
+                // worker opened; a recorded call keeps the key it recorded.
+                let worker_model = match (request.session.as_ref(), request.worker) {
+                    (Some(_), _) => None,
+                    (None, Some(worker_id)) => held_workers
+                        .get(&worker_id)
+                        .map(|worker| worker.model.clone()),
+                    (None, None) => Some(
+                        super::agent_call::choose_worker_model(
+                            &state,
+                            topic_id,
+                            &run_models,
+                            request.agent.as_deref(),
+                            request.task.as_deref(),
+                            request.model.as_deref(),
+                        )
+                        .await,
+                    ),
+                }
+                .map(|mut chosen| {
+                    if let Some(recorded) = recorded_model.clone() {
+                        chosen.key = Some(recorded);
+                    }
+                    chosen
+                });
                 let (budget_route, captured_model, call_admission) = if settled_call
                     || recorded_wind_down
                     || (recorded_route.is_some() && !recheck_admission)
                 {
                     (recorded_route.clone(), recorded_model, None)
                 } else {
-                    let run_models = match state.storage.get_workflow_run(run_id).await {
-                        Ok(run) => run.map(|run| run.models).unwrap_or_default(),
-                        Err(error) => {
-                            let _ = reply.send(Err(WorkflowHostError::Message(error.to_string())));
-                            continue;
-                        }
-                    };
-                    let pinned = match (
-                        recorded_model,
-                        request.session.as_ref(),
-                        request.model.as_ref(),
-                    ) {
-                        (Some(recorded), _, _) => Some(recorded),
-                        (None, Some(_), _) => None,
-                        (None, None, Some(key)) => {
-                            (run_models.roles.values().any(|bound| bound == key)
-                                || run_models.inherited.as_ref() == Some(key))
-                            .then(|| key.clone())
-                        }
-                        (None, None, None) => {
-                            super::agent_call::unnamed_call_model(
-                                &state,
-                                topic_id,
-                                request.agent.as_deref(),
-                                request.task.as_deref(),
-                                run_models.inherited.clone(),
-                            )
-                            .await
-                        }
-                    };
                     match resolve_agent_admission(
                         &state,
                         topic_id,
-                        run_models.catalogue_scope.as_ref(),
+                        &run_models,
                         &request,
-                        pinned.as_deref(),
+                        worker_model.as_ref(),
                     )
                     .await
                     {
@@ -1215,7 +1217,7 @@ async fn run_host_commands_inner(
                                     cancellation,
                                     worker_budget,
                                     call_admission,
-                                    captured_model.as_deref(),
+                                    worker_model,
                                 ))
                                 .await,
                             )
@@ -1250,7 +1252,7 @@ async fn run_host_commands_inner(
                                         cancellation,
                                         worker_budget,
                                         call_admission,
-                                        captured_model.as_deref(),
+                                        worker_model,
                                     ))
                                     .await,
                                 )
@@ -2092,6 +2094,24 @@ async fn run_host_commands_inner(
             HostCommand::OpenHeldWorker { open, reply } => {
                 let requested_agent = open.agent.clone();
                 let current_seq = seq.load(Ordering::SeqCst);
+                let run_models = match state.storage.get_workflow_run(run_id).await {
+                    Ok(run) => run.map(|run| run.models).unwrap_or_default(),
+                    Err(error) => {
+                        let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
+                        continue;
+                    }
+                };
+                // The worker's model is chosen from what the script asked
+                // for, on a replayed opening as on a new one.
+                let chosen = super::agent_call::choose_worker_model(
+                    &state,
+                    topic_id,
+                    &run_models,
+                    open.agent.as_deref(),
+                    open.task.as_deref(),
+                    open.model.as_deref(),
+                )
+                .await;
                 // A refused open leaves no row. The next recorded open may
                 // belong to a later request naming a different agent.
                 let open = match journal_entry_at(&replay, current_seq) {
@@ -2136,24 +2156,17 @@ async fn run_host_commands_inner(
                             }
                         }
                     }
-                    _ => match async {
-                        let run_models = state
-                            .storage
-                            .get_workflow_run(run_id)
+                    _ => {
+                        match resolve_held_worker_open(&state, topic_id, &run_models, &chosen, open)
                             .await
-                            .map_err(|error| error.to_string())?
-                            .map(|run| run.models)
-                            .unwrap_or_default();
-                        resolve_held_worker_open(&state, topic_id, &run_models, open).await
-                    }
-                    .await
-                    {
-                        Ok(open) => open,
-                        Err(error) => {
-                            let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
-                            continue;
+                        {
+                            Ok(open) => open,
+                            Err(error) => {
+                                let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
+                                continue;
+                            }
                         }
-                    },
+                    }
                 };
                 let mut request = serde_json::json!({
                     "action": "open",
@@ -2210,6 +2223,10 @@ async fn run_host_commands_inner(
                     held_workers.insert(
                         worker_id,
                         HeldWorker {
+                            model: super::agent_call::WorkerModel {
+                                choice: chosen.choice,
+                                key: open.model.clone(),
+                            },
                             selected_model: Arc::new(std::sync::Mutex::new(open.model.clone())),
                             open,
                             session: Arc::new(std::sync::Mutex::new(None)),

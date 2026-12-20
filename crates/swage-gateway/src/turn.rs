@@ -78,9 +78,11 @@ pub(crate) use workspace::expand_require_approval_entries;
 pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
+#[cfg(test)]
+pub(crate) use delegated_model::ModelStanding;
 pub(crate) use delegated_model::{
-    ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, ModelStanding, agent_model_choice,
-    conversation_model, delegated_selection, own_provider_scope, restore_conversation_model,
+    ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, agent_model_choice, conversation_model,
+    delegated_selection, own_provider_scope, recorded_catalogue_scope, restore_conversation_model,
     settle_child_model,
 };
 pub(crate) use delegation::*;

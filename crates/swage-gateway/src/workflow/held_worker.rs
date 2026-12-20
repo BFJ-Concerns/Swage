@@ -20,6 +20,9 @@ use crate::state::AppState;
 /// envelope that every turn must retain.
 pub(super) struct HeldWorker {
     pub(super) open: HeldWorkerOpen,
+    /// Who chose the worker's model when it opened, with the key it opened
+    /// on, so every turn reads that model in the same catalogue.
+    pub(super) model: super::agent_call::WorkerModel,
     pub(super) session: Arc<std::sync::Mutex<Option<swage_workflow::AgentSessionRef>>>,
     pub(super) selected_model: Arc<std::sync::Mutex<Option<String>>>,
     pub(super) last_completed_at: Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>,
@@ -117,10 +120,13 @@ pub(super) fn check_held_worker_turn(
     Ok(())
 }
 
+/// Settle a held worker's opening: its agent, and its model as `chosen`
+/// chose it, read in the catalogue that choice names.
 pub(super) async fn resolve_held_worker_open(
     state: &AppState,
     topic_id: Uuid,
     run_models: &swage_storage::WorkflowRunModels,
+    chosen: &super::agent_call::WorkerModel,
     mut open: HeldWorkerOpen,
 ) -> Result<HeldWorkerOpen, String> {
     let agent_id = super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref())
@@ -136,33 +142,18 @@ pub(super) async fn resolve_held_worker_open(
         crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id, None)
             .await
             .map_err(|error| error.to_string())?;
-    // A run that serves a conversation resolves its workers' models against
-    // that conversation's catalogue, as its calls do, unless the worker's
-    // agent names a model of its own.
-    if let Some(scope) = run_models.catalogue_scope.as_ref()
-        && !super::agent_call::own_model_choice(state, &topic.location(), &agent_id, topic_id)
-            .await
-            .map_err(|error| error.to_string())?
-            .keeps_own_catalogue()
-    {
+    if let Some(scope) = chosen.choice.catalogue(run_models) {
         let scoped = super::staffing::scoped_catalogue_config(state, scope)
             .await
             .map_err(|error| error.message().to_owned())?;
         crate::turn::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
     }
-    let pinned = match open.model {
-        Some(_) => None,
-        None => {
-            super::agent_call::unnamed_call_model(
-                state,
-                topic_id,
-                open.agent.as_deref(),
-                open.task.as_deref(),
-                run_models.inherited.clone(),
-            )
-            .await
-        }
-    };
+    if chosen.choice == super::agent_call::WorkerModelChoice::Conversation
+        && let Some(key) = chosen.key.as_deref()
+    {
+        super::staffing::ensure_conversation_model_offered(&config, key)?;
+    }
+    let pinned = chosen.key.clone();
     if let Some(task) = open.task.as_deref() {
         let definition = crate::service::resolve_task_definition(state.storage.as_ref(), task)
             .await

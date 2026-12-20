@@ -311,22 +311,23 @@ fn catalogue_with(keys: &[&str], default: &str, light: &str) -> swage_config::Re
 fn conversation_on(key: &str) -> crate::turn::delegated_model::ConversationModel {
     crate::turn::delegated_model::ConversationModel {
         key: key.into(),
-        entry: swage_config::ModelEndpointConfig {
-            provider_id: "local".into(),
-            model_id: format!("{key}-wire"),
-            ..Default::default()
+        standing: crate::turn::delegated_model::ModelStanding::Offered {
+            entry: swage_config::ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: format!("{key}-wire"),
+                ..Default::default()
+            },
+            provider: Some(swage_config::ProviderEndpointConfig {
+                protocol: swage_config::Protocol::OpenAi,
+                base_url: Some("http://127.0.0.1:7/conversation/v1".into()),
+                ..Default::default()
+            }),
         },
-        provider: Some(swage_config::ProviderEndpointConfig {
-            protocol: swage_config::Protocol::OpenAi,
-            base_url: Some("http://127.0.0.1:7/conversation/v1".into()),
-            ..Default::default()
-        }),
         provider_scope: swage_storage::ModelProviderScope {
             topic_id: uuid::Uuid::nil(),
             agent_id: "root".into(),
         },
         effort: Some(swage_core::Effort::Medium),
-        standing: crate::turn::ModelStanding::Offered,
     }
 }
 
@@ -479,9 +480,11 @@ async fn a_child_on_its_conversations_own_model_is_served_by_the_conversations_e
         .await
         .unwrap()
         .expect("the child's model");
-    assert_eq!(
-        handed_on.standing,
-        crate::turn::ModelStanding::SwitchedOff,
+    assert!(
+        matches!(
+            handed_on.standing,
+            crate::turn::delegated_model::ModelStanding::SwitchedOff(_)
+        ),
         "the child's own delegations are refused it too"
     );
     layer(
@@ -497,7 +500,7 @@ async fn a_child_on_its_conversations_own_model_is_served_by_the_conversations_e
         .expect("the child's model");
     assert_eq!(handed_on.key, "own-model");
     assert_eq!(
-        handed_on.provider.and_then(|provider| provider.base_url),
+        offered_base_url(handed_on.standing),
         Some(url),
         "the child's own delegations reach the conversation's endpoint"
     );
@@ -549,4 +552,72 @@ async fn continue_named_child(
             false,
         )
         .await
+}
+
+/// A conversation whose own model is switched off delegates nothing: the
+/// child is refused by that model's name, never moved to the Default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_whose_model_is_switched_off_has_its_delegation_refused_by_name() {
+    let config = two_model_config();
+    let fixture = delegation_bounds_state(vec![delegation_answer()], config.clone()).await;
+    write_installation_config(&fixture, config);
+    let parent = parent_session(&fixture).await;
+    fixture
+        .storage
+        .set_session_selected_model(parent, Some("conversation".into()))
+        .await
+        .unwrap();
+    let dir = swage_core::ScopeLocation::General.agent_dir(&fixture.state.config_root, "root");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[models.entries.conversation]\nprovider_id = \"local\"\nmodel_id = \"gpt-5.6-terra\"\n\
+         offered = false\n",
+    )
+    .unwrap();
+
+    let refused = GatewayDelegationHandler::new(fixture.state.clone())
+        .handle_delegation(
+            "a",
+            "first",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "first",
+            "root",
+            fixture.parent_turn,
+            fixture.topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+            false,
+        )
+        .await;
+
+    let Err(refused) = refused else {
+        panic!("the delegation is refused");
+    };
+    assert!(
+        refused.to_string().contains("'conversation'"),
+        "the refusal names the conversation's model: {refused}"
+    );
+    assert!(
+        fixture.captured.lock().unwrap().is_empty(),
+        "no model, the Default included, is asked"
+    );
+}
+
+/// The base URL of the provider endpoint serving an offered model.
+pub(crate) fn offered_base_url(
+    standing: crate::turn::delegated_model::ModelStanding,
+) -> Option<String> {
+    match standing {
+        crate::turn::delegated_model::ModelStanding::Offered { provider, .. } => {
+            provider.and_then(|provider| provider.base_url)
+        }
+        _ => None,
+    }
 }

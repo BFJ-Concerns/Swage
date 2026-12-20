@@ -3,8 +3,8 @@ use std::sync::Arc;
 use axum::extract::State;
 use serde_json::Value;
 use swage_storage::{
-    NewSession, NewWorkflowScript, SessionStore, SqliteStorage, Storage, TaskDefinitionStore,
-    TopicStore, WorkflowStore,
+    AgentDefinitionStore, ContextSnapshotStore, NewSession, NewWorkflowScript, SessionStore,
+    SqliteStorage, Storage, TaskDefinitionStore, TopicStore, WorkflowStore,
 };
 use uuid::Uuid;
 
@@ -15,8 +15,9 @@ use crate::state::AppState;
 use crate::test_support::NamedTool;
 use crate::workflow::cancellation::cancel_run;
 use crate::workflow::test_support::{
-    ScriptedRecordingProvider, research_sweep_id, research_sweep_source, scripted_state,
-    scripted_text_output, wait_for_terminal, workflow_test_state,
+    ScriptedRecordingProvider, SharedKeyCatalogues, answer_open_hold, research_sweep_id,
+    research_sweep_source, scripted_state, scripted_text_output, wait_for_open_hold,
+    wait_for_run_state, wait_for_terminal, workflow_test_state,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -442,6 +443,9 @@ async fn a_conversations_workflow_workers_run_on_the_conversations_model() {
         );
     }
     config.models.default = "install-default".into();
+    // The conversation happens to be on the Light work model, which says
+    // nothing of where an ordinary worker's model came from.
+    config.models.light = "conversation".into();
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -495,11 +499,26 @@ async fn a_conversations_workflow_workers_run_on_the_conversations_model() {
             .as_deref(),
         Some("conversation-wire")
     );
+    let turn_id = serde_json::from_value(call.result.as_ref().expect("result")["turn_id"].clone())
+        .expect("the worker's turn");
+    let snapshot: Value = serde_json::from_str(
+        &storage
+            .get_snapshot(turn_id)
+            .await
+            .expect("snapshot")
+            .expect("the turn's snapshot"),
+    )
+    .expect("snapshot JSON");
+    assert_eq!(
+        snapshot["provider_visible"]["effective_model"]["source"], "conversation",
+        "the worker's model is recorded as the conversation's"
+    );
 }
 
 /// A delegated child on a model it was handed from another agent's own
-/// catalogue starts a workflow: the run works from that catalogue, its
-/// unnamed worker reaches that model's endpoint, and the worker's own
+/// catalogue starts a workflow: the run reads the names it is given in the
+/// child's own catalogue and its inherited model in the one it came from,
+/// its unnamed worker reaches that model's endpoint, and the worker's own
 /// delegations would run on the same model and endpoint.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delegated_childs_workflow_runs_on_the_model_it_was_handed() {
@@ -582,10 +601,17 @@ async fn a_delegated_childs_workflow_runs_on_the_model_it_was_handed() {
     assert_eq!(run.models.inherited.as_deref(), Some("own-model"));
     assert_eq!(
         run.models
-            .catalogue_scope
+            .inherited_scope
             .as_ref()
             .and_then(|scope| scope.agent_id.as_deref()),
         Some("root")
+    );
+    assert_eq!(
+        run.models
+            .catalogue_scope
+            .as_ref()
+            .and_then(|scope| scope.agent_id.clone()),
+        Some(child.agent_id.clone())
     );
     {
         let bodies = bodies.lock().expect("bodies");
@@ -608,7 +634,12 @@ async fn a_delegated_childs_workflow_runs_on_the_model_it_was_handed() {
         .expect("a model");
     assert_eq!(handed_on.key, "own-model");
     assert_eq!(
-        handed_on.provider.and_then(|provider| provider.base_url),
+        match handed_on.standing {
+            crate::turn::ModelStanding::Offered { provider, .. } => {
+                provider.and_then(|provider| provider.base_url)
+            }
+            _ => None,
+        },
         Some(url),
         "the worker's own delegations reach the same endpoint"
     );
@@ -706,4 +737,222 @@ async fn a_light_marked_workers_own_light_work_model_serves_it() {
             .as_deref(),
         Some("agent-light-wire")
     );
+}
+
+/// A script's model roles, with `r` on the model the catalogues share.
+const SHARED_ROLE: &str =
+    "export const meta = {\"modelRoles\": {\"r\": {\"defaultModel\": \"shared\"}}};\n";
+
+/// Every model a run names is read in the catalogue of the conversation that
+/// started it, never in the one its inherited model came from, so a key two
+/// catalogues share reaches the namer's own endpoint: on a call, through a
+/// model role, and on a held worker's opening, by name and by
+/// `workerModel(role)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_model_a_childs_run_names_is_read_in_the_childs_own_catalogue() {
+    let cases = [
+        (
+            "a call naming a model",
+            "return await agent('x', {model: 'shared'});".to_owned(),
+        ),
+        (
+            "a call on a model role",
+            format!("{SHARED_ROLE}return await agent('x', {{model: workerModel('r')}});"),
+        ),
+        (
+            "a held worker naming a model",
+            "const w = await session({model: 'shared'}); return await send(w, 'x');".to_owned(),
+        ),
+        (
+            "a held worker on a model role",
+            format!(
+                "{SHARED_ROLE}const w = await session({{model: workerModel('r')}}); \
+                 return await send(w, 'x');"
+            ),
+        ),
+    ];
+    for (case, source) in cases {
+        let catalogues = SharedKeyCatalogues::new().await;
+        let _ = catalogues.run_for_child(&source).await;
+        catalogues.assert_only_the_childs_catalogue_served(case);
+    }
+}
+
+/// A model a call names wins over what the called agent says of its own
+/// model, whether its definition marks its work light (with a Light work
+/// model of its own) or names a model, for a held worker as for `agent()`:
+/// the name is read in the calling conversation's catalogue, never the
+/// agent's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_a_call_names_wins_over_the_called_agents_own_choice() {
+    let definitions = [
+        ("marks its work light", None, true),
+        ("names its own model", Some("shared"), false),
+    ];
+    let sources = [
+        (
+            "agent()",
+            "return await agent('x', {agent: 'reviewer', model: 'shared'});",
+        ),
+        (
+            "a held worker",
+            "const w = await session({agent: 'reviewer', model: 'shared'}); return await send(w, 'x');",
+        ),
+    ];
+    for (definition, model_id, light_work) in definitions {
+        for (call, source) in sources {
+            let catalogues = SharedKeyCatalogues::new().await;
+            catalogues
+                .storage
+                .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    light_work,
+                    id: "reviewer".into(),
+                    topic_id: Some(catalogues.topic_id),
+                    display_name: "Reviewer".into(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    model_id: model_id.map(str::to_owned),
+                    tool_permissions: None,
+                    skills: Vec::new(),
+                    output_schema: None,
+                    output_max_retries: None,
+                })
+                .await
+                .expect("reviewer definition");
+            // The reviewer's own catalogue holds `shared` too, on the other
+            // catalogue's endpoint, and makes it its Light work model.
+            let url = catalogues.root_url();
+            catalogues.agent_layer(
+                "reviewer",
+                &format!(
+                    "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+                     [models]\nlight = \"shared\"\n\n\
+                     [models.entries.shared]\nprovider_id = \"own\"\nmodel_id = \"reviewer-shared-wire\"\n"
+                ),
+            );
+            let _ = catalogues.run_for_child(source).await;
+            catalogues.assert_only_the_childs_catalogue_served(&format!(
+                "{call} on an agent that {definition}"
+            ));
+        }
+    }
+}
+
+/// Work a run's script names no model for runs on the model of the
+/// conversation that started it, sent to the endpoint of the catalogue that
+/// model came from: for a held worker as for `agent()`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_worker_naming_no_model_runs_on_the_childs_handed_model() {
+    let catalogues = SharedKeyCatalogues::new().await;
+
+    let _ = catalogues
+        .run_for_child("const w = await session({label: 'w'}); return await send(w, 'x');")
+        .await;
+
+    assert_eq!(
+        crate::workflow::test_support::served_models(&catalogues.root_endpoint),
+        vec!["handed-wire".to_owned()]
+    );
+    assert!(crate::workflow::test_support::served_models(&catalogues.child_endpoint).is_empty());
+    assert!(crate::workflow::test_support::served_models(&catalogues.default_endpoint).is_empty());
+}
+
+/// A conversation's work never falls to the Default. A conversation whose
+/// model is switched off while its run waits has that run's next worker
+/// refused by the model's name, in the run's failure, on a call and on a
+/// held worker's opening that name no model; whether the conversation chose
+/// that model from its own catalogue or was handed it from another agent's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_withdrawn_while_a_run_waits_refuses_its_next_worker_by_name() {
+    let hold = "await hold({content: 'Carry on?', verdicts: ['ship', 'stop']});\n";
+    let workers = [
+        ("a call naming no model", "return await agent('x');"),
+        (
+            "a held worker naming no model",
+            "const w = await session({label: 'w'}); return await send(w, 'x');",
+        ),
+    ];
+    for (conversation, handed) in [
+        ("a delegated child", true),
+        ("a conversation on its own model", false),
+    ] {
+        for (worker, script) in workers {
+            let case = format!("{conversation}, {worker}");
+            let catalogues = SharedKeyCatalogues::new().await;
+            let (session, key) = if handed {
+                (catalogues.child.id, "handed")
+            } else {
+                (
+                    catalogues.conversation_on_its_own_shared_model().await,
+                    "shared",
+                )
+            };
+            GatewayWorkflowLauncher::new(catalogues.state.clone())
+                .start_inline(
+                    session,
+                    &format!("{hold}{script}"),
+                    Value::Null,
+                    None,
+                    false,
+                )
+                .await
+                .expect("start");
+            let run = catalogues.latest_run().await;
+            let hold_id = wait_for_open_hold(&catalogues.storage, run.id).await;
+            if handed {
+                catalogues.switch_off_handed_model();
+            } else {
+                catalogues.switch_off_the_childs_shared_model();
+            }
+            answer_open_hold(&catalogues.state, hold_id).await;
+            wait_for_run_state(&catalogues.storage, run.id, "failed").await;
+
+            let run = catalogues
+                .storage
+                .get_workflow_run(run.id)
+                .await
+                .expect("run")
+                .expect("present");
+            assert!(
+                run.error_message.as_deref().is_some_and(|message| {
+                    message.contains(&format!("'{key}'")) && message.contains("switched off")
+                }),
+                "{case}: the run says which model was withdrawn: {:?}",
+                run.error_message
+            );
+            catalogues.assert_nothing_served(&case);
+        }
+    }
+}
+
+/// A conversation whose model is no longer offered starts no workflow: the
+/// start is refused by the model's name, for a delegated child whose handed
+/// model was withdrawn and for a conversation on its own model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_whose_model_is_withdrawn_starts_no_workflow() {
+    for (conversation, handed) in [
+        ("a delegated child", true),
+        ("a conversation on its own model", false),
+    ] {
+        let catalogues = SharedKeyCatalogues::new().await;
+        let (session, key) = if handed {
+            catalogues.switch_off_handed_model();
+            (catalogues.child.id, "handed")
+        } else {
+            let session = catalogues.conversation_on_its_own_shared_model().await;
+            catalogues.switch_off_the_childs_shared_model();
+            (session, "shared")
+        };
+
+        let refused = GatewayWorkflowLauncher::new(catalogues.state.clone())
+            .start_inline(session, "return await agent('x');", Value::Null, None, true)
+            .await
+            .expect_err("the start is refused");
+
+        assert!(
+            refused.contains(&format!("'{key}'")) && refused.contains("switched off"),
+            "{conversation}: {refused}"
+        );
+        catalogues.assert_nothing_served(conversation);
+    }
 }

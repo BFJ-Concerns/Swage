@@ -1168,3 +1168,258 @@ impl swage_provider::LlmProvider for GatedRoundProvider {
         }))
     }
 }
+
+/// Requests a capture endpoint received, as the JSON bodies sent to it.
+pub(super) type CapturedBodies = Arc<std::sync::Mutex<Vec<Value>>>;
+
+/// The provider-facing model ids of the requests an endpoint received.
+pub(super) fn served_models(bodies: &CapturedBodies) -> Vec<String> {
+    bodies
+        .lock()
+        .expect("captured bodies")
+        .iter()
+        .filter_map(|body| body["model"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A conversation that is a delegated child on a model another agent's
+/// catalogue handed it, where that agent's catalogue and the child's own
+/// both hold a model under the same key, `shared`, each served by a
+/// provider of the same id at an endpoint of its own; and an installation
+/// Default served at a third. Each endpoint records what reaches it and
+/// refuses it, so a test reads which catalogue served a choice.
+///
+/// - `root`'s catalogue: `shared` (sent as `root-shared-wire`) and the
+///   handed model `handed` (sent as `handed-wire`).
+/// - the child's own catalogue: `shared` (sent as `child-shared-wire`).
+/// - the installation: the Default `install-default` (sent as
+///   `default-wire`).
+pub(super) struct SharedKeyCatalogues {
+    pub(super) state: AppState,
+    pub(super) storage: Arc<SqliteStorage>,
+    pub(super) topic_id: Uuid,
+    pub(super) child: swage_storage::Session,
+    pub(super) root_endpoint: CapturedBodies,
+    pub(super) child_endpoint: CapturedBodies,
+    pub(super) default_endpoint: CapturedBodies,
+    root_url: String,
+    child_url: String,
+}
+
+impl SharedKeyCatalogues {
+    pub(super) async fn new() -> Self {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let topic = storage.general_scope().await.expect("topic");
+        let route = "/v1/chat/completions";
+        let (root_url, root_endpoint) =
+            crate::test_support::spawn_rejecting_capture_endpoint(route).await;
+        let (child_url, child_endpoint) =
+            crate::test_support::spawn_rejecting_capture_endpoint(route).await;
+        let (default_url, default_endpoint) =
+            crate::test_support::spawn_rejecting_capture_endpoint(route).await;
+        let mut config = workflow_test_config();
+        config.providers.entries.insert(
+            "install".into(),
+            swage_config::ProviderEndpointConfig {
+                protocol: swage_config::Protocol::OpenAi,
+                base_url: Some(default_url),
+                ..Default::default()
+            },
+        );
+        config.models.entries.insert(
+            "install-default".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "install".into(),
+                model_id: "default-wire".into(),
+                ..Default::default()
+            },
+        );
+        config.models.default = "install-default".into();
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            crate::test_support::with_mock_provider_entries(config),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let child = storage
+            .create_session_with_runtime(
+                swage_storage::fixtures::new_session(topic.id),
+                swage_storage::SessionRuntime {
+                    delegated_selection: Some(swage_storage::DelegatedSelection {
+                        model_key: "handed".into(),
+                        model_id: "handed-wire".into(),
+                        model: Some(Box::new(swage_config::ModelEndpointConfig {
+                            provider_id: "own".into(),
+                            model_id: "handed-wire".into(),
+                            ..Default::default()
+                        })),
+                        preset: None,
+                        effort: None,
+                        prompt: None,
+                        model_source: Some(swage_storage::DelegatedModelSource::Conversation),
+                        provider_scope: Some(swage_storage::ModelProviderScope {
+                            topic_id: topic.id,
+                            agent_id: "root".into(),
+                        }),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("child session");
+        let catalogues = Self {
+            state,
+            storage,
+            topic_id: topic.id,
+            child,
+            root_endpoint,
+            child_endpoint,
+            default_endpoint,
+            root_url,
+            child_url,
+        };
+        catalogues.root_layer(true);
+        catalogues.child_layer(true);
+        catalogues
+    }
+
+    /// The endpoint behind `root`'s catalogue.
+    pub(super) fn root_url(&self) -> &str {
+        &self.root_url
+    }
+
+    /// Write the child agent's own catalogue, with `shared` offered or
+    /// switched off.
+    fn child_layer(&self, shared_offered: bool) {
+        let url = &self.child_url;
+        let offered = if shared_offered {
+            ""
+        } else {
+            "offered = false\n"
+        };
+        self.agent_layer(
+            &self.child.agent_id,
+            &format!(
+                "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+                 [models.entries.shared]\nprovider_id = \"own\"\nmodel_id = \"child-shared-wire\"\n{offered}"
+            ),
+        );
+    }
+
+    /// The person switches the child agent's own `shared` off.
+    pub(super) fn switch_off_the_childs_shared_model(&self) {
+        self.child_layer(false);
+    }
+
+    /// A conversation of the child's agent, delegated nothing, that chose
+    /// `shared` from its own catalogue.
+    pub(super) async fn conversation_on_its_own_shared_model(&self) -> Uuid {
+        let session = self
+            .storage
+            .create_session(swage_storage::fixtures::new_session(self.topic_id))
+            .await
+            .expect("conversation");
+        self.storage
+            .set_session_selected_model(session.id, Some("shared".into()))
+            .await
+            .expect("choose the conversation's model");
+        session.id
+    }
+
+    /// Write `agent`'s own configuration layer.
+    pub(super) fn agent_layer(&self, agent: &str, text: &str) {
+        let dir = swage_core::ScopeLocation::General.agent_dir(&self.state.config_root, agent);
+        std::fs::create_dir_all(&dir).expect("agent directory");
+        std::fs::write(dir.join("config.toml"), text).expect("agent configuration");
+    }
+
+    /// Write `root`'s catalogue, with the handed model offered or switched
+    /// off.
+    fn root_layer(&self, handed_offered: bool) {
+        let url = &self.root_url;
+        let offered = if handed_offered {
+            ""
+        } else {
+            "offered = false\n"
+        };
+        self.agent_layer(
+            "root",
+            &format!(
+                "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+                 [models.entries.shared]\nprovider_id = \"own\"\nmodel_id = \"root-shared-wire\"\n\n\
+                 [models.entries.handed]\nprovider_id = \"own\"\nmodel_id = \"handed-wire\"\n{offered}"
+            ),
+        );
+    }
+
+    /// The person switches the handed model off where it came from.
+    pub(super) fn switch_off_handed_model(&self) {
+        self.root_layer(false);
+    }
+
+    /// Start `source` as a workflow of the child conversation and wait for
+    /// it to settle.
+    pub(super) async fn run_for_child(&self, source: &str) -> Result<Value, String> {
+        use super::launcher::{GatewayWorkflowLauncher, WorkflowLauncher};
+        GatewayWorkflowLauncher::new(self.state.clone())
+            .start_inline(self.child.id, source, Value::Null, None, true)
+            .await
+    }
+
+    /// The child conversation's latest run.
+    pub(super) async fn latest_run(&self) -> WorkflowRunRecord {
+        self.storage
+            .list_workflow_runs(self.topic_id)
+            .await
+            .expect("runs")
+            .pop()
+            .expect("a run")
+    }
+
+    /// Assert that only the child's own catalogue served what the run sent.
+    pub(super) fn assert_only_the_childs_catalogue_served(&self, case: &str) {
+        let served = served_models(&self.child_endpoint);
+        assert!(
+            !served.is_empty() && served.iter().all(|model| model == "child-shared-wire"),
+            "{case}: the child's own `shared` serves it; got {served:?}"
+        );
+        assert_eq!(
+            served_models(&self.root_endpoint),
+            Vec::<String>::new(),
+            "{case}: nothing reaches the other catalogue's `shared`"
+        );
+        assert_eq!(
+            served_models(&self.default_endpoint),
+            Vec::<String>::new(),
+            "{case}: nothing reaches the Default"
+        );
+    }
+
+    /// Assert that no endpoint received anything.
+    pub(super) fn assert_nothing_served(&self, case: &str) {
+        for (name, bodies) in [
+            ("root", &self.root_endpoint),
+            ("child", &self.child_endpoint),
+            ("default", &self.default_endpoint),
+        ] {
+            assert_eq!(
+                served_models(bodies),
+                Vec::<String>::new(),
+                "{case}: nothing reaches the {name} endpoint"
+            );
+        }
+    }
+
+    /// Forget what the endpoints have received.
+    pub(super) fn clear_endpoints(&self) {
+        for bodies in [
+            &self.root_endpoint,
+            &self.child_endpoint,
+            &self.default_endpoint,
+        ] {
+            bodies.lock().expect("captured bodies").clear();
+        }
+    }
+}

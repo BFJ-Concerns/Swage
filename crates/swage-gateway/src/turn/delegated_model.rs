@@ -15,28 +15,28 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-/// The model a conversation is on: its catalogue key, the entry that
-/// serves it, the provider endpoint the entry names, the configuration that
-/// endpoint was read from, and the effort the conversation chose for it, if
-/// any.
+/// The model a conversation is on: its catalogue key, the configuration
+/// that key was read from, what that configuration says of it now, and the
+/// effort the conversation chose for it, if any.
 #[derive(Debug, Clone)]
 pub(crate) struct ConversationModel {
     pub(crate) key: String,
-    pub(crate) entry: ModelEndpointConfig,
-    /// `None` where the configuration no longer names the entry's provider.
-    pub(crate) provider: Option<ProviderEndpointConfig>,
     pub(crate) provider_scope: ModelProviderScope,
     pub(crate) effort: Option<Effort>,
-    /// Whether the configuration the model came from still offers it.
     pub(crate) standing: ModelStanding,
 }
 
-/// Whether the configuration a model came from still offers it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the configuration a model came from says of its key now.
+#[derive(Debug, Clone)]
 pub(crate) enum ModelStanding {
-    Offered,
+    /// Offered, served by `entry` on `provider`; `provider` is `None` where
+    /// the configuration no longer names the entry's provider.
+    Offered {
+        entry: ModelEndpointConfig,
+        provider: Option<ProviderEndpointConfig>,
+    },
     /// Switched off, or now naming a different model under the same key.
-    SwitchedOff,
+    SwitchedOff(ModelEndpointConfig),
     /// No longer in the configuration at all.
     Gone,
 }
@@ -48,7 +48,7 @@ pub(crate) const MODEL_CATALOGUE_SCOPE_METADATA_KEY: &str = "model_catalogue_sco
 
 /// The configuration whose catalogue `session`'s model came from, where a
 /// workflow worker recorded one.
-fn recorded_catalogue_scope(session: &Session) -> Option<ModelProviderScope> {
+pub(crate) fn recorded_catalogue_scope(session: &Session) -> Option<ModelProviderScope> {
     session
         .metadata
         .as_ref()?
@@ -84,28 +84,28 @@ async fn scope_config(state: &AppState, scope: &ModelProviderScope) -> Option<Re
 }
 
 /// What `scope`'s configuration, read now, says of catalogue key `key`.
-enum OriginModel {
-    Offered {
-        entry: ModelEndpointConfig,
-        provider: Option<ProviderEndpointConfig>,
-    },
-    SwitchedOff(ModelEndpointConfig),
-    Gone,
+pub(crate) async fn origin_model(
+    state: &AppState,
+    scope: &ModelProviderScope,
+    key: &str,
+) -> ModelStanding {
+    let Some(config) = scope_config(state, scope).await else {
+        return ModelStanding::Gone;
+    };
+    catalogue_standing(&config, key)
 }
 
-async fn origin_model(state: &AppState, scope: &ModelProviderScope, key: &str) -> OriginModel {
-    let Some(config) = scope_config(state, scope).await else {
-        return OriginModel::Gone;
-    };
+/// What `config`'s catalogue says of key `key`.
+fn catalogue_standing(config: &ResolvedConfig, key: &str) -> ModelStanding {
     if let Some(entry) = config.models.entries.get(key) {
-        return OriginModel::Offered {
+        return ModelStanding::Offered {
             provider: config.providers.entries.get(&entry.provider_id).cloned(),
             entry: entry.clone(),
         };
     }
     match config.models.withheld.get(key) {
-        Some(entry) => OriginModel::SwitchedOff(entry.clone()),
-        None => OriginModel::Gone,
+        Some(entry) => ModelStanding::SwitchedOff(entry.clone()),
+        None => ModelStanding::Gone,
     }
 }
 
@@ -124,8 +124,11 @@ pub(crate) struct ChildModelRequest {
 
 /// The model `session` is on, as its next turn would run: a delegated
 /// child's own creation selection, else the session's chosen model, else
-/// its agent's configured one. `None` where the session's configuration
-/// offers it no model.
+/// its agent's configured one, with what the configuration it came from
+/// says of it now. A model that configuration has since switched off or
+/// lost is still the conversation's, so work the conversation sets going
+/// is refused by its name rather than moved to another model. `None` where
+/// the session's configuration names no model at all.
 pub(crate) async fn conversation_model(
     state: &AppState,
     session: &Session,
@@ -143,23 +146,16 @@ pub(crate) async fn conversation_model(
             .unwrap_or_else(|| own_provider_scope(session));
         // The model a child was handed stands only while the configuration
         // it came from still offers it, as the same model.
-        let (provider, standing) =
-            match origin_model(state, &provider_scope, &selection.model_key).await {
-                OriginModel::Offered {
-                    entry: current,
-                    provider,
-                } if same_model(&current, entry) => (provider, ModelStanding::Offered),
-                OriginModel::Offered { .. } | OriginModel::SwitchedOff(_) => {
-                    (None, ModelStanding::SwitchedOff)
-                }
-                OriginModel::Gone => (None, ModelStanding::Gone),
-            };
+        let standing = match origin_model(state, &provider_scope, &selection.model_key).await {
+            ModelStanding::Offered { entry: current, .. } if !same_model(&current, entry) => {
+                ModelStanding::SwitchedOff(current)
+            }
+            standing => standing,
+        };
         return Ok(Some(ConversationModel {
             key: selection.model_key.clone(),
-            provider,
             provider_scope,
             standing,
-            entry: entry.clone(),
             effort: chosen_effort
                 .or_else(|| selection.effort.as_ref().map(|effort| effort.requested)),
         }));
@@ -189,19 +185,15 @@ pub(crate) async fn conversation_model(
             .filter(|key| session.unmatched_model_choice.is_none() && !key.is_empty()),
     );
     let key = config.models.default.clone();
-    Ok(config
-        .models
-        .entries
-        .get(&key)
-        .cloned()
-        .map(|entry| ConversationModel {
-            key,
-            provider: config.providers.entries.get(&entry.provider_id).cloned(),
-            provider_scope: catalogue_scope.unwrap_or_else(|| own_provider_scope(session)),
-            standing: ModelStanding::Offered,
-            entry,
-            effort: chosen_effort,
-        }))
+    if key.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ConversationModel {
+        standing: catalogue_standing(&config, &key),
+        key,
+        provider_scope: catalogue_scope.unwrap_or_else(|| own_provider_scope(session)),
+        effort: chosen_effort,
+    }))
 }
 
 /// What an agent's own settings say of the model its delegated work runs
@@ -296,13 +288,7 @@ pub(crate) fn settle_child_model(
     let Some(conversation) = conversation else {
         return own(DelegatedModelSource::Default);
     };
-    put_model_in_place(
-        config,
-        &conversation.key,
-        conversation.entry,
-        conversation.provider,
-        conversation.standing,
-    );
+    put_model_in_place(config, &conversation.key, conversation.standing);
     SettledChildModel {
         source: DelegatedModelSource::Conversation,
         effort: conversation.effort,
@@ -310,18 +296,13 @@ pub(crate) fn settle_child_model(
     }
 }
 
-/// Make `key` the default of `config`, served by `entry` on `provider`. A
-/// model its configuration no longer offers is put in place as such, so the
-/// check every child's model passes refuses it, saying why.
-fn put_model_in_place(
-    config: &mut ResolvedConfig,
-    key: &str,
-    entry: ModelEndpointConfig,
-    provider: Option<ProviderEndpointConfig>,
-    standing: ModelStanding,
-) {
+/// Make `key` the default of `config`, as `standing` says its
+/// configuration holds it: an offered model with the entry and provider
+/// endpoint that serve it there, and a model no longer offered as such, so
+/// the check every child's model passes refuses it, saying why.
+fn put_model_in_place(config: &mut ResolvedConfig, key: &str, standing: ModelStanding) {
     match standing {
-        ModelStanding::Offered => {
+        ModelStanding::Offered { entry, provider } => {
             if let Some(provider) = provider {
                 config
                     .providers
@@ -331,7 +312,7 @@ fn put_model_in_place(
             config.models.entries.insert(key.to_owned(), entry);
             config.models.withheld.remove(key);
         }
-        ModelStanding::SwitchedOff => {
+        ModelStanding::SwitchedOff(entry) => {
             config.models.entries.remove(key);
             config.models.withheld.insert(key.to_owned(), entry);
         }
@@ -355,39 +336,13 @@ pub(crate) async fn restore_conversation_model(
     config: &mut ResolvedConfig,
     selection: &DelegatedSelection,
 ) {
-    let (Some(DelegatedModelSource::Conversation), Some(entry), Some(scope)) = (
-        selection.model_source,
-        selection.model.as_deref(),
-        selection.provider_scope.as_ref(),
-    ) else {
+    let (Some(DelegatedModelSource::Conversation), Some(scope)) =
+        (selection.model_source, selection.provider_scope.as_ref())
+    else {
         return;
     };
-    match origin_model(state, scope, &selection.model_key).await {
-        OriginModel::Offered {
-            entry: current,
-            provider,
-        } => put_model_in_place(
-            config,
-            &selection.model_key,
-            current,
-            provider,
-            ModelStanding::Offered,
-        ),
-        OriginModel::SwitchedOff(current) => put_model_in_place(
-            config,
-            &selection.model_key,
-            current,
-            None,
-            ModelStanding::SwitchedOff,
-        ),
-        OriginModel::Gone => put_model_in_place(
-            config,
-            &selection.model_key,
-            entry.clone(),
-            None,
-            ModelStanding::Gone,
-        ),
-    }
+    let standing = origin_model(state, scope, &selection.model_key).await;
+    put_model_in_place(config, &selection.model_key, standing);
 }
 
 /// The selection record of a delegated child settled on `config`'s default.
