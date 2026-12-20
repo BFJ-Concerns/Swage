@@ -1940,6 +1940,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anthropic_token_counts_identify_their_purpose_to_wrappers() {
+        use crate::{LlmProvider, ProviderConfig, anthropic::AnthropicProvider};
+
+        #[derive(Debug)]
+        struct Counting(std::sync::Mutex<Vec<ProviderCallPurpose>>);
+        #[async_trait]
+        impl CallWrapper for Counting {
+            async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+                self.0.lock().unwrap().push(call.purpose);
+                Ok(Admitted::default())
+            }
+        }
+
+        let (base_url, received) = serve_once(r#"{"input_tokens":42}"#);
+        let wrapper = Arc::new(Counting(std::sync::Mutex::default()));
+        let config = ProviderConfig::new("fixture-key", "model", base_url)
+            .with_call_wrapper(Some(wrapper.clone()));
+        let provider = AnthropicProvider::from_config(config);
+        let count = provider
+            .count_tokens(&crate::test_support::empty_completion_request())
+            .await
+            .unwrap();
+        assert_eq!(count, Some(42));
+        assert!(
+            received
+                .recv()
+                .unwrap()
+                .starts_with("POST /v1/messages/count_tokens ")
+        );
+        assert_eq!(
+            serde_json::to_value(&*wrapper.0.lock().unwrap()).unwrap(),
+            serde_json::json!(["count_tokens"])
+        );
+    }
+
+    #[tokio::test]
     async fn provider_headers_are_visible_before_the_request_leaves() {
         #[derive(Debug)]
         struct CheckHeaders;
@@ -1974,7 +2010,12 @@ mod tests {
         )
         .expect("client");
         let _: serde_json::Value = client
-            .post_json("/", &serde_json::json!({}), |_| {})
+            .post_json(
+                ProviderCallPurpose::Round,
+                "/",
+                &serde_json::json!({}),
+                |_| {},
+            )
             .await
             .expect("sent");
         let received = received.recv().expect("request");

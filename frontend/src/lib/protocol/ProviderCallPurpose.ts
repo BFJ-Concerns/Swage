@@ -3,4 +3,4 @@
 /**
  * What the gateway is asking the provider to do.
  */
-export type ProviderCallPurpose = "listing" | "round" | "speech";
+export type ProviderCallPurpose = "listing" | "count_tokens" | "round" | "speech";

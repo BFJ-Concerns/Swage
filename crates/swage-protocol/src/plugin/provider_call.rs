@@ -57,6 +57,8 @@ pub enum CallBytes {
 pub enum ProviderCallPurpose {
     /// Read a page of the provider's model listing.
     Listing,
+    /// Count the input tokens in a prompt without generating a response.
+    CountTokens,
     /// Generate a model response, streamed or whole.
     Round,
     /// Transcribe audio or synthesise speech.
