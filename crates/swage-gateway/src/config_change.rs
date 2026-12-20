@@ -3,7 +3,9 @@
 //! There is no separate authoring flow: a mutation surface (an HTTP
 //! handler, a gateway tool, an import) validates its input, applies it
 //! through the resource's own store, and records one `configuration_change`
-//! audit event naming what changed and what it replaced. Recovery is making
+//! audit event naming what changed and what it replaced. A handler learns
+//! whose change it is serving from [`RouteCaller`], since an agent's granted
+//! tool reaches the handler the person's screen does. Recovery is making
 //! another change, informed by that record — the audit trail is the
 //! history; there is no version store and no undo machinery.
 //!
@@ -72,21 +74,103 @@ impl<'a> ConfigChangeCaller<'a> {
 
     /// Use the dispatched tool's name and the session from its execution context.
     pub fn from_tool(name: &'a str, context: &dyn ToolContext) -> Result<Self, ToolError> {
-        let session_id = context.session_id().parse().map_err(|_| {
-            ToolError::ExecutionFailed {
-                name: name.to_owned(),
-                message: "The calling session has no valid ID.".into(),
-            }
-            .before_execution()
-        })?;
         Ok(Self {
             source: name,
-            session_id: Some(session_id),
+            session_id: Some(calling_session(name, context)?),
         })
     }
 
     pub(crate) fn audit_fields(&self) -> (&'a str, Option<Uuid>) {
         (self.source, self.session_id)
+    }
+}
+
+/// The session a dispatched tool's call was made in.
+fn calling_session(name: &str, context: &dyn ToolContext) -> Result<Uuid, ToolError> {
+    context.session_id().parse().map_err(|_| {
+        ToolError::ExecutionFailed {
+            name: name.to_owned(),
+            message: "The calling session has no valid ID.".into(),
+        }
+        .before_execution()
+    })
+}
+
+/// The agent whose granted tool made the request a route is serving
+/// ([`crate::tool::resource`]). The tool puts it on the request it makes
+/// inside the process; nothing arriving from the network can carry one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentCaller {
+    /// The tool the agent called, which is its resource's kind.
+    pub tool: &'static str,
+    /// The session the call was made in.
+    pub session_id: Uuid,
+}
+
+impl AgentCaller {
+    /// The agent calling `tool`, from the call's execution context.
+    pub fn from_tool(tool: &'static str, context: &dyn ToolContext) -> Result<Self, ToolError> {
+        Ok(Self {
+            tool,
+            session_id: calling_session(tool, context)?,
+        })
+    }
+}
+
+/// Who a route is serving: the person at a client, or an agent through a
+/// granted tool. A handler whose change is recorded takes this beside its
+/// other extractors and hands the record what it says, so the one handler
+/// records a person's change and an agent's alike, each as its own:
+///
+/// ```rust,ignore
+/// pub async fn update_topic(
+///     State(state): State<AppState>,
+///     caller: RouteCaller,
+///     Path(id): Path<Uuid>,
+///     Json(request): Json<UpdateTopicRequest>,
+/// ) -> Result<Json<TopicResponse>, ApiError> {
+///     let topic = service::topic::update_topic(&state, id, request, caller.config_change()).await?;
+///     Ok(Json(topic))
+/// }
+/// ```
+///
+/// A route that must answer an agent differently from a person, as a
+/// session switching its own preset must, decides that from the caller
+/// here, in the handler both reach, and never in the tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteCaller(Option<AgentCaller>);
+
+impl RouteCaller {
+    /// The attribution a configuration service records the change under.
+    pub fn config_change(&self) -> ConfigChangeCaller<'static> {
+        match self.0 {
+            Some(agent) => ConfigChangeCaller {
+                source: agent.tool,
+                session_id: Some(agent.session_id),
+            },
+            None => ConfigChangeCaller::OPERATOR_HTTP,
+        }
+    }
+
+    /// The session that made the change, where an agent did.
+    pub fn session_id(&self) -> Option<Uuid> {
+        self.0.map(|agent| agent.session_id)
+    }
+
+    /// The agent the route is serving; `None` for the person at a client.
+    pub fn agent(&self) -> Option<AgentCaller> {
+        self.0
+    }
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for RouteCaller {
+    type Rejection = std::convert::Infallible;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Ok(Self(parts.extensions.get::<AgentCaller>().copied())))
     }
 }
 

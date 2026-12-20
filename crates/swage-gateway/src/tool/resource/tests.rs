@@ -1,0 +1,144 @@
+//! The worked resource, called as an agent calls it.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use swage_core::ToolError;
+use swage_protocol::client::turn_graph::{StepFiller, TurnGraph};
+use swage_storage::store::Storage;
+use swage_tool::{context::MockToolContext, session_policy::CallEffect, tool::Tool};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use super::resource_tools;
+use crate::state::AppState;
+use crate::test_support::make_state_with_session;
+use crate::tool_executor::GatewayToolContext;
+
+fn turn_graph_tool() -> Arc<dyn Tool> {
+    resource_tools()
+        .into_iter()
+        .find(|tool| tool.name() == "turn_graph")
+        .expect("the turn graph has a tool")
+}
+
+fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext {
+    let base = MockToolContext::new("gateway", session_id.to_string());
+    let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+    GatewayToolContext::new(&base, ws_tx, Arc::clone(&state.storage) as Arc<dyn Storage>)
+        .with_app_state(Some(state.clone()))
+}
+
+/// A graph that is valid with no plugin installed.
+fn builtin_graph() -> Value {
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    json!(graph)
+}
+
+#[test]
+fn a_reading_and_an_explanation_observe_and_a_change_acts() {
+    let tool = turn_graph_tool();
+    let cases = [
+        (json!({"operation": "get_turn_graph"}), CallEffect::Observe),
+        (
+            json!({"operation": "propose_turn_graph", "explain": true}),
+            CallEffect::Observe,
+        ),
+        (
+            json!({"operation": "propose_turn_graph", "body": {}}),
+            CallEffect::Act,
+        ),
+        (
+            json!({"operation": "activate_turn_graph_revision", "path": {"revision": 0}}),
+            CallEffect::Act,
+        ),
+    ];
+    for (call, effect) in cases {
+        assert_eq!(tool.effect(&call), effect, "{call}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explanation_gives_the_body_its_route_takes_and_runs_nothing() {
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let explained = turn_graph_tool()
+        .execute(
+            json!({"operation": "propose_turn_graph", "explain": true}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("an explanation");
+
+    assert_eq!(explained["reading"], false);
+    assert_eq!(explained["body_required"], true);
+    assert_eq!(explained["body"]["$ref"], "#/$defs/ProposeTurnGraphRequest");
+    assert!(explained["body"]["$defs"]["TurnGraph"].is_object());
+    let events = state.storage.list_audit_events().await.unwrap();
+    assert!(events.iter().all(|event| event.entity_kind != "turn_graph"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_change_is_the_screens_and_is_recorded_against_its_session() {
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let tool = turn_graph_tool();
+    let context = context(&state, session_id);
+
+    let proposed = tool
+        .execute(
+            json!({"operation": "propose_turn_graph", "body": {"graph": builtin_graph()}}),
+            &context,
+        )
+        .await
+        .expect("the handler takes the proposal");
+    assert_eq!(proposed["activation"], "active", "{proposed}");
+
+    // What the screen reads is what the agent reads, and it shows the change.
+    let read = tool
+        .execute(json!({"operation": "get_turn_graph"}), &context)
+        .await
+        .expect("a reading");
+    assert_eq!(read["active"], proposed["revision"]);
+    assert_eq!(
+        json!(state.turn_graph.list().await.unwrap()),
+        read,
+        "the tool returns the handler's answer whole"
+    );
+
+    let events = state.storage.list_audit_events().await.unwrap();
+    let recorded: Vec<_> = events
+        .iter()
+        .filter(|event| event.entity_kind == "turn_graph")
+        .collect();
+    assert!(!recorded.is_empty());
+    assert!(
+        recorded
+            .iter()
+            .all(|event| event.session_id == Some(session_id)),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_from_the_route_is_a_refused_call() {
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let error = turn_graph_tool()
+        .execute(
+            json!({"operation": "activate_turn_graph_revision", "path": {"revision": 4096}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect_err("no such revision");
+
+    // The handler's own words, told as a call that changed nothing.
+    let ToolError::BeforeExecution { source } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        matches!(**source, ToolError::InvalidParameters { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("4096"), "{error}");
+}
