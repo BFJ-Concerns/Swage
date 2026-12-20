@@ -27,6 +27,9 @@ pub(super) struct Capture {
     tail: VecDeque<u8>,
     total_bytes: usize,
     sample: OutputSample,
+    /// Whether the stream is to be saved. From then on `unwritten` holds
+    /// every byte read that the file does not hold yet.
+    saving: bool,
     artifact: Option<(tokio::fs::File, String, PendingToolOutput)>,
     unwritten: bytes::BytesMut,
     artifact_error: Option<io::Error>,
@@ -55,6 +58,7 @@ impl Capture {
             tail: VecDeque::new(),
             total_bytes: 0,
             sample: OutputSample::default(),
+            saving: false,
             artifact: None,
             unwritten: bytes::BytesMut::new(),
             artifact_error: None,
@@ -109,39 +113,34 @@ impl Capture {
 
             let too_long = previous <= self.spill_after && self.total_bytes > self.spill_after;
             if too_long || (was_utf8 && self.not_utf8) {
-                self.save(ctx, previous).await;
+                self.save(previous);
             }
-            if self.artifact.is_some() {
+            if self.saving && self.artifact_error.is_none() {
                 self.unwritten.extend_from_slice(&tmp[..n]);
-                self.write_pending().await;
+                self.write_pending(ctx).await;
             }
         }
         Ok(())
     }
 
-    /// Start the saved file with the `previous` bytes read so far, all of
-    /// them still held: a stream is saved no later than when it passes
-    /// `spill_after`, which is within what the head holds.
-    async fn save(&mut self, ctx: &dyn ToolContext, previous: usize) {
-        if self.artifact.is_some() || self.artifact_error.is_some() {
-            return;
-        }
-        let path = tool_output_artifact_path(ctx, self.filename);
-        match create_pending_tool_output_artifact(ctx, &path.absolute).await {
-            Ok((file, pending)) => {
-                self.artifact = Some((file, path.reported, pending));
-                self.unwritten.extend_from_slice(&self.head[..previous]);
-            }
-            Err(error) => self.artifact_error = Some(error),
+    /// Mark the stream to be saved, starting with the `previous` bytes read
+    /// so far, all of them still held: a stream is saved no later than when
+    /// it passes `spill_after`, which is within what the head holds. Nothing
+    /// here waits, so a read dropped at any later point leaves every byte it
+    /// counted either in the file or in `unwritten`.
+    fn save(&mut self, previous: usize) {
+        if !self.saving && self.artifact_error.is_none() {
+            self.saving = true;
+            self.unwritten.extend_from_slice(&self.head[..previous]);
         }
     }
 
     /// Collection is over, at the stream's end or cut short: a character
     /// the stream never finished is not UTF-8, and its bytes are saved.
-    async fn settle(&mut self, ctx: &dyn ToolContext) {
+    fn settle(&mut self) {
         if !self.not_utf8 && !self.utf8_carry.is_empty() {
             self.not_utf8 = true;
-            self.save(ctx, self.total_bytes).await;
+            self.save(self.total_bytes);
         }
     }
 
@@ -161,13 +160,12 @@ impl Capture {
 
     /// Finish and keep the saved file, answering its reported path, or
     /// `None` where it could not be saved.
-    async fn commit_artifact(&mut self) -> Option<String> {
-        self.write_pending().await;
+    async fn commit_artifact(&mut self, ctx: &dyn ToolContext) -> Option<String> {
+        self.write_pending(ctx).await;
         if let Some((file, _, _)) = &mut self.artifact
             && let Err(error) = file.flush().await
         {
-            self.artifact_error = Some(error);
-            self.artifact = None;
+            self.fail(error);
         }
         let (_, path, pending) = self.artifact.take()?;
         pending.commit();
@@ -176,12 +174,17 @@ impl Capture {
 
     /// For a stream returned whole whose bytes are not all UTF-8: where the
     /// exact bytes were saved, and that they are not UTF-8.
-    async fn report_exact_bytes(&mut self, stream: &str, result: &mut Value) {
+    async fn report_exact_bytes(
+        &mut self,
+        ctx: &dyn ToolContext,
+        stream: &str,
+        result: &mut Value,
+    ) {
         if !self.not_utf8 {
             return;
         }
         result[format!("{stream}_not_utf8")] = json!(true);
-        match self.commit_artifact().await {
+        match self.commit_artifact(ctx).await {
             Some(path) => result[format!("{stream}_artifact_path")] = json!(path),
             None => {
                 result["partial"] = json!(true);
@@ -196,15 +199,29 @@ impl Capture {
         }
     }
 
-    // The drain deadline may interrupt a write. write_all_buf advances the
-    // buffer by exactly what the file accepted, so report can finish it.
-    async fn write_pending(&mut self) {
+    // The drain deadline may interrupt the file's creation or a write. The
+    // bytes stay in `unwritten` until the file accepts them (write_all_buf
+    // advances the buffer by exactly that), so report can finish either.
+    async fn write_pending(&mut self, ctx: &dyn ToolContext) {
+        if self.saving && self.artifact.is_none() && self.artifact_error.is_none() {
+            let path = tool_output_artifact_path(ctx, self.filename);
+            match create_pending_tool_output_artifact(ctx, &path.absolute).await {
+                Ok((file, pending)) => self.artifact = Some((file, path.reported, pending)),
+                Err(error) => self.fail(error),
+            }
+        }
         if let Some((file, _, _)) = &mut self.artifact
             && let Err(error) = file.write_all_buf(&mut self.unwritten).await
         {
-            self.artifact_error = Some(error);
-            self.artifact = None;
+            self.fail(error);
         }
+    }
+
+    /// The file cannot be saved: drop it and what was waiting for it.
+    fn fail(&mut self, error: io::Error) {
+        self.artifact_error = Some(error);
+        self.artifact = None;
+        self.unwritten.clear();
     }
 
     async fn report(
@@ -214,9 +231,9 @@ impl Capture {
         kept: usize,
         result: &mut Value,
     ) -> String {
-        self.settle(ctx).await;
+        self.settle();
         if self.total_bytes <= kept {
-            self.report_exact_bytes(stream, result).await;
+            self.report_exact_bytes(ctx, stream, result).await;
             self.head.extend(self.tail);
             return String::from_utf8_lossy(&self.head).into_owned();
         }
@@ -226,7 +243,7 @@ impl Capture {
         if self.not_utf8 {
             result[format!("{stream}_not_utf8")] = json!(true);
         }
-        if let Some(path) = self.commit_artifact().await {
+        if let Some(path) = self.commit_artifact(ctx).await {
             result[format!("{stream}_artifact_path")] = json!(path);
             if self.sample.is_text() {
                 result[format!("{stream}_follow_up")] = json!({
@@ -269,10 +286,10 @@ impl Capture {
         limit: usize,
         result: &mut Value,
     ) {
-        self.settle(ctx).await;
+        self.settle();
         if self.total_bytes <= limit {
             result["output"] = json!(String::from_utf8_lossy(&self.head));
-            self.report_exact_bytes("stdout", result).await;
+            self.report_exact_bytes(ctx, "stdout", result).await;
             return;
         }
         let end = leading_cut(&self.head, limit);
@@ -280,13 +297,13 @@ impl Capture {
         result["truncated"] = json!(end < self.total_bytes);
         result["total_bytes"] = json!(self.total_bytes);
         if end == self.total_bytes {
-            self.report_exact_bytes("stdout", result).await;
+            self.report_exact_bytes(ctx, "stdout", result).await;
             return;
         }
         if self.not_utf8 {
             result["stdout_not_utf8"] = json!(true);
         }
-        match self.commit_artifact().await {
+        match self.commit_artifact(ctx).await {
             Some(path) => {
                 result["stdout_artifact_path"] = json!(path);
                 if self.sample.is_text() {
@@ -418,6 +435,45 @@ mod tests {
             b"unfinished output"
         );
         drop(writer);
+    }
+
+    /// A read dropped while its file is still being opened, after a chunk
+    /// longer than the capture holds, leaves every byte it read to be saved
+    /// by the report, whether or not the chunk ends part-way through a
+    /// character.
+    #[tokio::test]
+    async fn a_read_dropped_while_its_file_opens_keeps_the_whole_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        let inputs: [&[u8]; 2] = [b"twenty bytes of text", b"twenty bytes of text\xc3"];
+        for (input, leading) in inputs
+            .into_iter()
+            .flat_map(|input| [(input, false), (input, true)])
+        {
+            let mut stream = if leading {
+                Capture::leading(4, "stdout.txt")
+            } else {
+                Capture::sharing(8, "stdout.txt")
+            };
+            {
+                let mut read = Box::pin(stream.read(&ctx, input));
+                assert!(
+                    futures::poll!(read.as_mut()).is_pending(),
+                    "the file was opened within one poll"
+                );
+            }
+            assert_eq!(stream.total_bytes, input.len());
+            let mut result = json!({});
+            if leading {
+                stream.report_leading(&ctx, 4, &mut result).await;
+            } else {
+                stream.report(&ctx, "stdout", 8, &mut result).await;
+            }
+            assert_eq!(result.get("partial"), None, "{result}");
+            let path = result["stdout_artifact_path"].as_str().unwrap();
+            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), input);
+        }
     }
 
     /// A read cut short part-way through a character, for either kind of
