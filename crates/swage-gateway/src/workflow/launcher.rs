@@ -178,7 +178,7 @@ impl GatewayWorkflowLauncher {
         wait: bool,
     ) -> Result<Value, String> {
         let bounds = SessionRunBounds::of(&self.state, &session).await?;
-        let models = conversation_run_models(&self.state, &session).await?;
+        let models = conversation_run_models(&self.state, &session, None).await?;
         let run = start_run(
             self.state.clone(),
             session.topic_id,
@@ -268,27 +268,42 @@ mod tests;
 /// conversation's model comes from (its own, or for a delegated child on
 /// the model it was handed, the configuration that model came from), and
 /// that model, which workers that name none run on as the conversation's
-/// delegated agents do. A conversation whose model is no longer offered
-/// passes on that catalogue alone.
-async fn conversation_run_models(
+/// delegated agents do; and the conversation's own scope, whose Light work
+/// model the run's light work runs on. A conversation whose model is no
+/// longer offered passes on that catalogue alone.
+///
+/// `turn_model` is the catalogue key the calling turn runs on, where a step
+/// of that turn starts the run; a key other than the conversation's model
+/// is the turn's own choice from the conversation's own catalogue.
+pub(super) async fn conversation_run_models(
     state: &AppState,
     session: &swage_storage::Session,
+    turn_model: Option<String>,
 ) -> Result<swage_storage::WorkflowRunModels, String> {
+    let own = crate::turn::own_provider_scope(session);
     let conversation = crate::turn::conversation_model(state, session)
         .await
         .map_err(|error| error.to_string())?;
-    let scope = conversation.as_ref().map_or_else(
-        || crate::turn::own_provider_scope(session),
-        |conversation| conversation.provider_scope.clone(),
-    );
-    let inherited = conversation
-        .filter(|conversation| conversation.standing == crate::turn::ModelStanding::Offered)
-        .map(|conversation| conversation.key);
-    Ok(swage_storage::WorkflowRunModels {
-        catalogue_scope: Some(swage_storage::WorkflowCatalogueScope {
+    let (scope, inherited) = match (conversation, turn_model) {
+        (Some(conversation), turn_model)
+            if turn_model
+                .as_ref()
+                .is_none_or(|key| *key == conversation.key) =>
+        {
+            let inherited = (conversation.standing == crate::turn::ModelStanding::Offered)
+                .then(|| conversation.key.clone());
+            (conversation.provider_scope, inherited)
+        }
+        (_, turn_model) => (own.clone(), turn_model),
+    };
+    let as_run_scope =
+        |scope: swage_storage::ModelProviderScope| swage_storage::WorkflowCatalogueScope {
             topic_id: scope.topic_id,
             agent_id: Some(scope.agent_id),
-        }),
+        };
+    Ok(swage_storage::WorkflowRunModels {
+        catalogue_scope: Some(as_run_scope(scope)),
+        light_scope: Some(as_run_scope(own)),
         inherited,
         ..Default::default()
     })

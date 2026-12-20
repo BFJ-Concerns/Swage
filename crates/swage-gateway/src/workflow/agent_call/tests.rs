@@ -4183,3 +4183,110 @@ async fn a_failed_completion_write_keeps_the_charge_in_live_and_replayed_budgets
     assert_eq!(recovered.ledgers["primary-route"].spent, 4);
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
 }
+
+/// Reads the calling worker's recorded model when the worker calls it.
+struct RecordedModelProbe {
+    storage: Arc<SqliteStorage>,
+    seen: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::tool::Tool for RecordedModelProbe {
+    fn name(&self) -> &str {
+        "probe"
+    }
+
+    fn description(&self) -> &str {
+        "Test tool"
+    }
+
+    fn parameters(&self) -> Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    async fn execute(
+        &self,
+        _arguments: Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<Value, swage_core::ToolError> {
+        use swage_storage::SessionStore;
+        let id: Uuid = ctx.session_id().parse().expect("session id");
+        let session = self
+            .storage
+            .get_session(id)
+            .await
+            .expect("session")
+            .expect("present");
+        self.seen
+            .lock()
+            .expect("seen")
+            .push(session.selected_model_id);
+        Ok(serde_json::json!({ "ok": true }))
+    }
+}
+
+/// While a worker runs on its fallback model, its session records that
+/// model, so work its turn sets going (a delegation, a workflow) runs on it
+/// rather than on the primary that failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_on_its_fallback_model_records_that_model_during_its_turn() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic_id = storage.general_scope().await.expect("topic").id;
+    let probe = Arc::new(RecordedModelProbe {
+        storage: Arc::clone(&storage),
+        seen: Arc::clone(&seen),
+    }) as Arc<dyn crate::tool::Tool>;
+    let mut config = crate::workflow::test_support::fallback_test_config();
+    config.runtime.tools.permissions.allow = vec!["probe".into()];
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(
+            vec![
+                vec![swage_core::StreamChunk::Error {
+                    message: "pinned refused".into(),
+                }],
+                vec![
+                    swage_core::StreamChunk::ToolUse {
+                        call_id: "probe-call".into(),
+                        name: "probe".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    swage_core::StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ],
+                scripted_text_output("fallback answer"),
+            ]
+            .into(),
+        ),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        provider as Arc<dyn swage_provider::LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![probe]),
+        None,
+    );
+    let source = r#"return await agent("answer", {
+        agent: "gateway", model: "pinned", fallbackModel: "fallback", tools: ["probe"]
+    });"#;
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: source.into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![Some("fallback".to_owned())]
+    );
+}

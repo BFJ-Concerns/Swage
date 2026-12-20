@@ -919,6 +919,24 @@ async fn run_ephemeral_agent_call_with_admission(
             } else {
                 RecordedCallSpend::default()
             };
+            // The worker is on its fallback model from here, so work its turn
+            // sets going (a delegation, a workflow) runs on that model too.
+            let selected_before = if request.session.is_none() {
+                let before = state
+                    .storage
+                    .get_session(session_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .and_then(|session| session.selected_model_id);
+                state
+                    .storage
+                    .set_session_selected_model(session_id, Some(fallback_key.clone()))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Some(before)
+            } else {
+                None
+            };
             let fallback = execute_workflow_agent_turn(
                 state,
                 run_id,
@@ -946,18 +964,20 @@ async fn run_ephemeral_agent_call_with_admission(
                 fallback_admission.as_ref(),
             )
             .await?;
+            if let (Err(_), Some(before)) = (fallback.outcome.as_ref(), selected_before) {
+                // Neither model answered: the worker keeps the selection it
+                // was created with.
+                state
+                    .storage
+                    .set_session_selected_model(session_id, before)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             fallback.outcome.as_ref().map_err(|fallback_error| {
                 format!(
                     "AgentCallError: selected model failed before output ({error}); fallback model {fallback_model:?} failed: {fallback_error}"
                 )
             })?;
-            if request.session.is_none() {
-                state
-                    .storage
-                    .set_session_selected_model(session_id, Some(fallback_key))
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
             (fallback, primary_spend)
         }
     };

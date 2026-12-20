@@ -5092,7 +5092,11 @@ model comes from (`models.catalogue_scope`: the conversation's own, or for
 a delegated child on a handed model, the topic and agent that model came
 from) and record that model as `models.inherited`; a start whose inherited
 key is no longer configured is refused. A conversation whose model its
-origin no longer offers records none.
+origin no longer offers records none. Both kinds of run also record the
+conversation's own scope as `models.light_scope`, whose Light work model the
+run's light work runs on. A step run whose turn model is not the
+conversation's own resolves against the conversation's own catalogue, as
+before.
 A new call, or held worker opening, that names no model is pinned by
 `unnamed_call_model` (`workflow/agent_call.rs`) as a delegated child is: a
 model its task or its agent names stays with the call's own configuration
@@ -5835,9 +5839,10 @@ script's criteria:
 1. Loads pending (undelivered) events from storage.
 2. If no events: returns `{wake: false, reasoning: "no pending events"}`.
 3. Builds a prompt with the criteria and a JSON array of pending events.
-4. Calls a model (the gate model override; else the Light work model of the
-   run's catalogue, its `catalogue_scope` or else its topic's; else
-   `models.inherited`; else that catalogue's default) with
+4. Calls a model (the gate model override; else the Light work model of
+   `models.light_scope`'s configuration, or of the run's own catalogue for a
+   run no conversation started; else `models.inherited`; else the run
+   catalogue's default) with
    `max_tokens: 500`.
 5. Parses a `{wake: bool, reasoning: string}` JSON from the response.
 6. On parse failure, fails open: `wake: true`.

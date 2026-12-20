@@ -548,3 +548,66 @@ async fn replayed_posts_and_gates_return_recorded_results_without_reexecution() 
         "the replayed gate never re-consulted the model"
     );
 }
+
+fn agent_layer(state: &AppState, agent: &str, text: &str) {
+    let dir = swage_core::ScopeLocation::General.agent_dir(&state.config_root, agent);
+    std::fs::create_dir_all(&dir).expect("agent directory");
+    std::fs::write(dir.join("config.toml"), text).expect("agent configuration");
+}
+
+fn scope(topic_id: uuid::Uuid, agent: &str) -> Option<swage_storage::WorkflowCatalogueScope> {
+    Some(swage_storage::WorkflowCatalogueScope {
+        topic_id,
+        agent_id: Some(agent.into()),
+    })
+}
+
+/// A run's light work runs on the Light work model of the conversation
+/// that started it, from that conversation's own configuration, even where
+/// the run works from the catalogue another agent handed it its model from.
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_without_a_model_runs_on_the_starting_conversations_own_light_work_model() {
+    let (storage, state, _run, default, selected) = configured_event_gate_fixture().await;
+    let topic = storage.general_scope().await.expect("topic");
+    agent_layer(&state, "child", "[models]\nlight = \"gate-alias\"\n");
+    let run = run_with_a_pending_event(
+        &state,
+        topic.id,
+        swage_storage::WorkflowRunModels {
+            catalogue_scope: scope(topic.id, "root"),
+            light_scope: scope(topic.id, "child"),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    gate_without_a_model(&state, run.id).await;
+
+    assert_eq!(default.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(selected.calls.load(Ordering::SeqCst), 1);
+}
+
+/// The Light work model of the agent that handed the conversation its
+/// model is not the conversation's: with none of its own, the gate runs on
+/// the run catalogue's default.
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_without_a_model_ignores_the_handing_agents_light_work_model() {
+    let (storage, state, _run, default, selected) = configured_event_gate_fixture().await;
+    let topic = storage.general_scope().await.expect("topic");
+    agent_layer(&state, "root", "[models]\nlight = \"gate-alias\"\n");
+    let run = run_with_a_pending_event(
+        &state,
+        topic.id,
+        swage_storage::WorkflowRunModels {
+            catalogue_scope: scope(topic.id, "root"),
+            light_scope: scope(topic.id, "child"),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    gate_without_a_model(&state, run.id).await;
+
+    assert_eq!(default.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(selected.calls.load(Ordering::SeqCst), 0);
+}

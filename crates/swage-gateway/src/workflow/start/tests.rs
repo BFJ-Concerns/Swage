@@ -1294,3 +1294,122 @@ async fn a_workflow_step_that_throws_is_told_in_its_own_words() {
         "the record keeps the step and the workflow: {recorded}"
     );
 }
+
+/// A workflow filling a step of a delegated child's turn, where the child
+/// runs on a model another agent's own catalogue handed it, works from that
+/// catalogue: its unnamed worker reaches the handed model's endpoint, and
+/// the run's light work reads the child's own configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_run_for_a_handed_model_works_from_the_catalogue_it_came_from() {
+    use swage_storage::SessionStore;
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let mut config = crate::workflow::test_support::workflow_test_config();
+    config.models.entries.insert(
+        "install-default".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: config.providers.default.clone(),
+            model_id: "install-default-wire".into(),
+            ..Default::default()
+        },
+    );
+    config.models.default = "install-default".into();
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let (url, bodies) =
+        crate::test_support::spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let root_dir = swage_core::ScopeLocation::General.agent_dir(&state.config_root, "root");
+    std::fs::create_dir_all(&root_dir).expect("root agent directory");
+    std::fs::write(
+        root_dir.join("config.toml"),
+        format!(
+            "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n"
+        ),
+    )
+    .expect("root agent configuration");
+    let child = storage
+        .create_session_with_runtime(
+            swage_storage::fixtures::new_session(topic.id),
+            swage_storage::SessionRuntime {
+                delegated_selection: Some(swage_storage::DelegatedSelection {
+                    model_key: "own-model".into(),
+                    model_id: "own-wire".into(),
+                    model: Some(Box::new(swage_config::ModelEndpointConfig {
+                        provider_id: "own".into(),
+                        model_id: "own-wire".into(),
+                        ..Default::default()
+                    })),
+                    preset: None,
+                    effort: None,
+                    prompt: None,
+                    model_source: Some(swage_storage::DelegatedModelSource::Conversation),
+                    provider_scope: Some(swage_storage::ModelProviderScope {
+                        topic_id: topic.id,
+                        agent_id: "root".into(),
+                    }),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("child session");
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "step-summary".into(),
+            description: String::new(),
+            source: "return await agent('Summarise this');".into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+        })
+        .await
+        .expect("workflow");
+
+    let _ = super::run_saved_workflow_for_slot(
+        state.clone(),
+        "step-summary",
+        serde_json::Value::Null,
+        std::time::Duration::from_secs(60),
+        Some(child.id),
+        Some(topic.id),
+        Some("own-model".into()),
+        None,
+        None,
+    )
+    .await;
+
+    let run = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .expect("runs")
+        .pop()
+        .expect("the run");
+    let scope_agent = |scope: Option<&swage_storage::WorkflowCatalogueScope>| {
+        scope.and_then(|scope| scope.agent_id.clone())
+    };
+    assert_eq!(
+        scope_agent(run.models.catalogue_scope.as_ref()).as_deref(),
+        Some("root")
+    );
+    assert_eq!(
+        scope_agent(run.models.light_scope.as_ref()),
+        Some(child.agent_id.clone())
+    );
+    assert_eq!(run.models.inherited.as_deref(), Some("own-model"));
+    let bodies = bodies.lock().expect("bodies");
+    assert_eq!(
+        bodies.len(),
+        1,
+        "the handed model's endpoint serves the worker"
+    );
+    assert_eq!(bodies[0]["model"], "own-wire");
+}

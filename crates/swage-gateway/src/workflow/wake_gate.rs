@@ -38,9 +38,11 @@ const RUN_GATE_MAX_TOKENS: u32 = 500;
 
 /// Evaluate the wake gate: read the run's pending events and ask the model
 /// the gate names whether they are worth waking the lead for. A gate that
-/// names none is light work: it runs on the Light work model of the run's
-/// own configuration, else on the model the run inherited from the
-/// conversation that started it, else on that configuration's default.
+/// names none is light work: it runs on the Light work model of the
+/// conversation that started the run, read from that conversation's own
+/// configuration (or, for a run no conversation started, the run's own),
+/// else on the model the run inherited from that conversation, else on the
+/// run catalogue's default.
 /// Zero pending events short-circuits deterministically to "don't wake"
 /// without a model call.
 /// Gate spend is bounded per evaluation by `RUN_GATE_MAX_TOKENS` and sits
@@ -82,9 +84,27 @@ async fn evaluate_run_gate(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("RunEventError: run {run_id} no longer exists"))?;
-    let config = super::staffing::run_catalogue_config(state, &run)
+    let mut config = super::staffing::run_catalogue_config(state, &run)
         .await
         .map_err(|error| format!("RunEventError: {}", error.message()))?;
+    // Light work runs on the Light work model of the conversation that
+    // started the run, read from its own configuration, which differs from
+    // the run's catalogue where that conversation was handed its model.
+    let mut light_chosen = false;
+    if request.model.is_none() {
+        match run.models.light_scope.as_ref() {
+            Some(scope) => {
+                let own = super::staffing::scoped_catalogue_config(state, scope)
+                    .await
+                    .map_err(|error| format!("RunEventError: {}", error.message()))?;
+                if !own.models.light_work_key("").is_empty() {
+                    config = own;
+                    light_chosen = true;
+                }
+            }
+            None => light_chosen = !config.models.light_work_key("").is_empty(),
+        }
+    }
     let (entry_key, model_id) = match &request.model {
         Some(model) => crate::turn::resolve_model_catalogue_entry(&config.models, model)
             .map(|(entry_key, model)| (entry_key.to_owned(), model.model_id.clone()))
@@ -100,7 +120,11 @@ async fn evaluate_run_gate(
                 .as_deref()
                 .filter(|key| config.models.entries.contains_key(*key))
                 .unwrap_or(&config.models.default);
-            let key = config.models.light_work_key(otherwise);
+            let key = if light_chosen {
+                config.models.light_work_key(otherwise)
+            } else {
+                otherwise
+            };
             (
                 key.to_owned(),
                 config

@@ -2993,10 +2993,18 @@ pub struct WorkflowRunWorkerPlacement {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkflowRunModels {
     pub roles: std::collections::BTreeMap<String, String>,
-    /// The scope supplying the catalogue when the run serves a graph step.
+    /// The scope supplying the catalogue of a run a conversation started:
+    /// the one the conversation's model comes from.
     pub catalogue_scope: Option<WorkflowCatalogueScope>,
-    /// The calling turn's catalogue key when the run serves a graph step.
+    /// The model of the conversation that started the run, a key in the
+    /// catalogue of `catalogue_scope`.
     pub inherited: Option<String>,
+    /// The conversation's own scope, whose Light work model the run's light
+    /// work (a wake check naming no model) runs on. It differs from
+    /// `catalogue_scope` where the conversation is a delegated child on a
+    /// model it was handed from elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_scope: Option<WorkflowCatalogueScope>,
     /// The id of the graph step the run serves. Its workers' turns, and
     /// those of the runs it composes, run without that step, so a step never
     /// starts itself again.
