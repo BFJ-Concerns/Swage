@@ -79,6 +79,49 @@ async fn an_agent_creates_renames_gives_a_folder_to_and_deletes_a_topic() {
         .await
         .expect("the topic's folders");
     assert_eq!(listed["workspaces"][0]["id"], attached["id"]);
+    let workspace_id = attached["id"].as_str().expect("an id").to_owned();
+    let moved = tempfile::TempDir::new().unwrap();
+    call(json!({
+        "operation": "update_topic_workspace_trust",
+        "path": {"topic_id": topic_id, "workspace_id": workspace_id},
+        "body": {"is_trusted": false},
+    }))
+    .await
+    .expect("the folder is no longer trusted");
+    call(json!({
+        "operation": "relink_topic_workspace",
+        "path": {"topic_id": topic_id, "workspace_id": workspace_id},
+        "body": {"path": moved.path()},
+    }))
+    .await
+    .expect("the folder is relinked");
+    call(json!({
+        "operation": "detach_topic_workspace",
+        "path": {"topic_id": topic_id, "workspace_id": workspace_id},
+    }))
+    .await
+    .expect("the folder is detached");
+    let events = state.storage.list_audit_events().await.unwrap();
+    let mut folder_changes: Vec<_> = events
+        .iter()
+        .filter(|event| event.entity_kind == "workspace_attachment")
+        .map(|event| {
+            assert_eq!(event.session_id, Some(session_id), "{event:?}");
+            assert_eq!(event.metadata["source"], "topic", "{event:?}");
+            event.metadata["action"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    folder_changes.sort();
+    assert_eq!(
+        folder_changes,
+        [
+            "attach_workspace",
+            "detach_workspace",
+            "relink_workspace",
+            "set_workspace_trust"
+        ],
+        "each change to the folder is recorded as the agent's"
+    );
 
     // What the sidebar lists shows the new name, and no topic's security
     // checks, which an agent reads with `security_settings` alone.

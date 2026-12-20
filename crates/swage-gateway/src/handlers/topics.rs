@@ -116,10 +116,11 @@ pub async fn list_topic_workspaces(
 /// `POST /api/topics/:id/workspaces` — attach an external workspace.
 pub async fn attach_topic_workspace(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(topic_id): Path<Uuid>,
     Json(req): Json<CreateWorkspaceAttachmentRequest>,
 ) -> Result<(StatusCode, Json<WorkspaceAttachmentResponse>), ApiError> {
-    let svc = WorkspaceAttachmentService::from_state(state);
+    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
     Ok((
         StatusCode::CREATED,
         Json(svc.attach_workspace(topic_id, req).await?),
@@ -129,20 +130,22 @@ pub async fn attach_topic_workspace(
 /// `PUT /api/topics/:topic_id/workspaces/:workspace_id/trust` — set workspace trust.
 pub async fn update_topic_workspace_trust(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateWorkspaceTrustRequest>,
 ) -> Result<Json<WorkspaceAttachmentResponse>, ApiError> {
-    let svc = WorkspaceAttachmentService::from_state(state);
+    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
     Ok(Json(svc.set_trust(topic_id, workspace_id, req).await?))
 }
 
 /// `PUT /api/topics/:topic_id/workspaces/:workspace_id/relink` — change an attachment's path.
 pub async fn relink_topic_workspace(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RelinkWorkspaceAttachmentRequest>,
 ) -> Result<Json<WorkspaceAttachmentResponse>, ApiError> {
-    let svc = WorkspaceAttachmentService::from_state(state);
+    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
     Ok(Json(
         svc.relink_workspace(topic_id, workspace_id, req).await?,
     ))
@@ -151,9 +154,10 @@ pub async fn relink_topic_workspace(
 /// `DELETE /api/topics/:topic_id/workspaces/:workspace_id` — detach a workspace.
 pub async fn detach_topic_workspace(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((topic_id, workspace_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    let svc = WorkspaceAttachmentService::from_state(state);
+    let svc = WorkspaceAttachmentService::for_caller(state, caller.config_change());
     svc.detach_workspace(topic_id, workspace_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -48,6 +48,7 @@ use swage_tool::context::ToolContext;
 use crate::state::AppState;
 
 /// Audit attribution supplied by the surface calling a configuration service.
+#[derive(Clone, Copy)]
 pub struct ConfigChangeCaller<'a> {
     source: &'a str,
     session_id: Option<Uuid>,
