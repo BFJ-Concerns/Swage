@@ -7492,7 +7492,7 @@
             "type": "string"
           },
           "leaves_out": {
-            "description": "The sessions among those it does not apply to: the lineage of the\nagent that gave the answer in the person's place, that agent's own\nsession first. Work that shares any of them is still asked. Empty\nfor an answer the person gave.",
+            "description": "The work among those sessions it does not apply to: the lineage of\nthe agent that gave the answer in the person's place, that agent's\nown session first. A question asked in a session that shares any of\nthem is still put to the person. Absent where the answer leaves\nnothing out, as one the person gave does.",
             "items": {
               "format": "uuid",
               "type": "string"
@@ -11214,7 +11214,7 @@
           },
           "output_schema": true,
           "retry_of": {
-            "description": "The failed turn whose request this sends again, as Retry does. A\nmatching unanswered attempt then stays in the transcript only.",
+            "description": "The failed turn whose request this sends again, as Retry does. A\nmatching unanswered attempt then stays in the transcript only. It\ncounts only where `message` and `attachments` are that request's as\nit was submitted; otherwise the submission is a new request.",
             "format": "uuid",
             "type": [
               "string",
@@ -20373,7 +20373,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Send a message to a conversation, on its branch `thread_id` or its current one, starting a reply or waiting behind the one running. `retry_of` names a failed turn whose request this sends again."
+        "summary": "Send a message to a conversation, on its branch `thread_id` or, without one, the first branch it began on, starting a reply or waiting behind the one running. `retry_of` names a failed turn whose request this sends again, and counts only with that request's exact text and attachments; otherwise the message is a new request."
       }
     },
     "/api/turns/{id}": {

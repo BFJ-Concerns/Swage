@@ -1078,9 +1078,11 @@ pub fn routes() -> Vec<Route> {
             path: "/api/turns",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Send a message to a conversation, on its branch `thread_id` or its current \
-                      one, starting a reply or waiting behind the one running. `retry_of` names \
-                      a failed turn whose request this sends again.",
+            summary: "Send a message to a conversation, on its branch `thread_id` or, without one, \
+                      the first branch it began on, starting a reply or waiting behind the one \
+                      running. `retry_of` names a failed turn whose request this sends again, \
+                      and counts only with that request's exact text and attachments; otherwise \
+                      the message is a new request.",
             request_optional: false,
             request: schema::<SubmitTurnRequest>(),
             response: Response {

@@ -39,7 +39,9 @@ pub struct SubmitTurnRequest {
     #[ts(optional, as = "Option<_>")]
     pub model: Option<String>,
     /// The failed turn whose request this sends again, as Retry does. A
-    /// matching unanswered attempt then stays in the transcript only.
+    /// matching unanswered attempt then stays in the transcript only. It
+    /// counts only where `message` and `attachments` are that request's as
+    /// it was submitted; otherwise the submission is a new request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub retry_of: Option<Uuid>,

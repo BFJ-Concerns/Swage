@@ -16,10 +16,11 @@ subject: QuestionSubject,
  */
 remembered_for: RememberedFor,
 /**
- * The sessions among those it does not apply to: the lineage of the
- * agent that gave the answer in the person's place, that agent's own
- * session first. Work that shares any of them is still asked. Empty
- * for an answer the person gave.
+ * The work among those sessions it does not apply to: the lineage of
+ * the agent that gave the answer in the person's place, that agent's
+ * own session first. A question asked in a session that shares any of
+ * them is still put to the person. Absent where the answer leaves
+ * nothing out, as one the person gave does.
  */
 leaves_out?: Array<string>,
 /**

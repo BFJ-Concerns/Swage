@@ -244,3 +244,185 @@ async fn a_skill_an_agents_message_names_is_activated_in_that_conversation() {
         "the sending conversation activates nothing"
     );
 }
+
+/// A message sent with no `thread_id` goes on the branch the conversation
+/// began on, even where a later branch exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_without_a_branch_goes_on_the_first() {
+    let (state, session_id) = sqlite_state_replying(reply("Noted.")).await;
+    let other = another_conversation(&state, session_id).await;
+    let turns = resource_tool("conversation_turn");
+    let conversations = resource_tool("conversation");
+    let context = context(&state, session_id);
+
+    let first = turns
+        .execute(
+            json!({"operation": "submit_turn", "body": {"conversation_id": other, "message": "First."}}),
+            &context,
+        )
+        .await
+        .expect("the first message is sent");
+    ended(&turns, &context, &first["turn_id"]).await;
+    let root = state.storage.list_by_session(other).await.unwrap()[0].id;
+    let thread = conversations
+        .execute(
+            json!({"operation": "get_thread", "path": {"id": root}}),
+            &context,
+        )
+        .await
+        .expect("the thread reads");
+    let reply_id = thread["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .expect("the reply")["id"]
+        .clone();
+    let branch = conversations
+        .execute(
+            json!({"operation": "create_conversation_branch", "path": {"id": other},
+                   "body": {"thread_id": root, "from_message_id": reply_id}}),
+            &context,
+        )
+        .await
+        .expect("a later branch");
+    assert_ne!(branch["child_thread_id"], json!(root));
+
+    let sent = turns
+        .execute(
+            json!({"operation": "submit_turn", "body": {"conversation_id": other, "message": "Second."}}),
+            &context,
+        )
+        .await
+        .expect("the message is sent");
+    let turn_id: uuid::Uuid = sent["turn_id"].as_str().unwrap().parse().unwrap();
+    ended(&turns, &context, &sent["turn_id"]).await;
+    let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(turn.thread_id, root, "the first branch, not the latest");
+}
+
+/// Retry as the description tells it: the failed turn's request rebuilt
+/// from the thread, its attachment and the text as it was sent included,
+/// and sent with `retry_of`. Other text is a new request.
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_built_from_the_thread_is_recorded_as_a_retry_of_the_failed_request() {
+    use swage_storage::model::AppendMessage;
+    use swage_storage::{InboundAudit, NewTurn, TurnState};
+
+    let (state, session_id) = sqlite_state_replying(reply("Here it is.")).await;
+    let other = another_conversation(&state, session_id).await;
+    let root = state.storage.list_by_session(other).await.unwrap()[0].id;
+    let failed = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: root,
+            agent_id: "gateway".into(),
+            state: TurnState::Failed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let image = swage_protocol::client::turn::MessageAttachment::ImageUrl {
+        url: "data:image/png;base64,iVBORw0KGgo=".into(),
+    };
+    state
+        .storage
+        .append_message(AppendMessage {
+            turn_id: Some(failed.id),
+            attachments: crate::turn::attachment_records(std::slice::from_ref(&image)),
+            ..swage_storage::fixtures::append_message(root, swage_core::Role::User, "rewritten")
+        })
+        .await
+        .unwrap();
+    state
+        .storage
+        .append_message(AppendMessage {
+            turn_id: Some(failed.id),
+            ..swage_storage::fixtures::append_message(root, swage_core::Role::User, "and this")
+        })
+        .await
+        .unwrap();
+    state
+        .storage
+        .update_inbound_audit(
+            failed.id,
+            &InboundAudit {
+                retry_of: None,
+                canonical_input: "rewritten\n\nand this".into(),
+                modified_by_hooks: vec!["rewrite".into()],
+                submitted_inputs: vec![Some("Describe the picture".into()), None],
+            },
+        )
+        .await
+        .unwrap();
+
+    let turns = resource_tool("conversation_turn");
+    let context = context(&state, session_id);
+    let thread = resource_tool("conversation")
+        .execute(
+            json!({"operation": "get_thread", "path": {"id": root}}),
+            &context,
+        )
+        .await
+        .expect("the thread reads");
+    let request: Vec<&Value> = thread["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["origin"] == "user" && message["turn_id"] == json!(failed.id))
+        .collect();
+    let text = request
+        .iter()
+        .map(|message| {
+            message["submitted_content"]
+                .as_str()
+                .or(message["content"].as_str())
+                .unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let attachments: Vec<Value> = request
+        .iter()
+        .flat_map(|message| {
+            message["attachments"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(text, "Describe the picture\n\nand this", "{thread}");
+    assert_eq!(attachments.len(), 1, "{thread}");
+
+    let send = async |message: &str| {
+        let sent = turns
+            .execute(
+                json!({"operation": "submit_turn", "body": {
+                    "conversation_id": other,
+                    "thread_id": root,
+                    "message": message,
+                    "attachments": attachments,
+                    "retry_of": failed.id,
+                }}),
+                &context,
+            )
+            .await
+            .expect("the request is sent again");
+        ended(&turns, &context, &sent["turn_id"]).await;
+        let turn_id: uuid::Uuid = sent["turn_id"].as_str().unwrap().parse().unwrap();
+        state
+            .storage
+            .get_turn(turn_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .inbound_audit
+            .and_then(|audit| audit.retry_of)
+    };
+    assert_eq!(
+        send("Describe it").await,
+        None,
+        "other text is a new request"
+    );
+    assert_eq!(send(&text).await, Some(failed.id), "recorded as a retry");
+}

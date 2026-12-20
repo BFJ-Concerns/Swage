@@ -9,6 +9,8 @@ export type SubmitTurnRequest = { conversation_id: string, thread_id?: string | 
 attachments?: Array<MessageAttachment>, output_schema?: unknown, compaction_focus?: string | null, model?: string | null,
 /**
  * The failed turn whose request this sends again, as Retry does. A
- * matching unanswered attempt then stays in the transcript only.
+ * matching unanswered attempt then stays in the transcript only. It
+ * counts only where `message` and `attachments` are that request's as
+ * it was submitted; otherwise the submission is a new request.
  */
 retry_of?: string | null, };
