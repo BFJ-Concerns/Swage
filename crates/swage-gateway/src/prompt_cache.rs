@@ -84,10 +84,6 @@ const NOT_READ: [&str; 15] = [
     "stop_sequences",
 ];
 
-/// The fewest input tokens a provider that caches by itself, and reports
-/// no writes, caches: OpenAI's minimum, and the lowest of Gemini's.
-const SELF_CACHING_MINIMUM: u32 = 1024;
-
 /// The fewest tokens a cache may leave unread of the request a call
 /// extends and still be said to have served it, beside a tenth of that
 /// request: OpenAI caches in blocks of 128.
@@ -283,12 +279,12 @@ impl Judgement {
 /// answered, as its report shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cached {
-    /// It read or wrote some of the prompt, or caches by itself and the
-    /// prompt was long enough.
+    /// It read or wrote some of the prompt.
     Yes,
-    /// It reported its cache and neither read nor wrote any of the prompt.
+    /// It reports its writes, and neither read nor wrote any of the prompt.
     No,
-    /// It said nothing of its cache.
+    /// It said nothing of its cache, or reports only reads and read none,
+    /// which leaves open whether the prompt reached its caching minimum.
     Unknown,
 }
 
@@ -298,6 +294,11 @@ struct Earlier {
     opening: RequestOpening,
     input_tokens: Option<u32>,
     cached: Cached,
+    /// How much of its prompt it is known to have left fresh in the cache:
+    /// what it read and wrote, where the provider reports its writes, or
+    /// its whole input, where the provider reports only reads and read
+    /// some, and so caches what it is sent by itself.
+    kept_fresh: Option<u32>,
     /// The lifetime the cache it touched has from its time, where the
     /// provider said: what it wrote got, or what the cache it read had.
     stated_lifetime_seconds: Option<u64>,
@@ -323,7 +324,8 @@ impl PromptCacheLedger {
             sent_at: call.sent_at,
             opening,
             input_tokens: call.input_tokens,
-            cached: cached(&call.usage, call.input_tokens),
+            cached: cached(&call.usage),
+            kept_fresh: kept_fresh(&call.usage, call.input_tokens),
             stated_lifetime_seconds: judgement.stated_lifetime_seconds,
         };
         if !scopes.contains_key(&scope) && scopes.len() >= CONVERSATIONS_FOLLOWED {
@@ -344,47 +346,39 @@ impl PromptCacheLedger {
     }
 }
 
-fn cached(usage: &TokenUsage, input_tokens: Option<u32>) -> Cached {
-    let (read, written) = (
+fn cached(usage: &TokenUsage) -> Cached {
+    match (
         usage.cache_read_input_tokens,
         usage.cache_write_input_tokens,
-    );
-    if read.is_none() && written.is_none() {
-        return Cached::Unknown;
-    }
-    let touched = [read, written]
-        .into_iter()
-        .any(|count| count.is_some_and(|count| count > 0));
-    // A provider that caches by itself reports reads alone.
-    let caches_itself = written.is_none()
-        && read.is_some()
-        && input_tokens.is_some_and(|input| input >= SELF_CACHING_MINIMUM);
-    if touched || caches_itself {
-        Cached::Yes
-    } else {
-        Cached::No
+    ) {
+        (Some(read), _) if read > 0 => Cached::Yes,
+        (_, Some(written)) if written > 0 => Cached::Yes,
+        (_, Some(_)) => Cached::No,
+        _ => Cached::Unknown,
     }
 }
 
-/// The lifetime a call's writes got, where the provider said: an hour where
-/// it kept writes for an hour, else its five minutes.
+fn kept_fresh(usage: &TokenUsage, input_tokens: Option<u32>) -> Option<u32> {
+    let read = usage.cache_read_input_tokens;
+    match usage.cache_write_input_tokens {
+        Some(written) => Some(read.unwrap_or(0).saturating_add(written)),
+        None => input_tokens.filter(|_| read.is_some_and(|read| read > 0)),
+    }
+}
+
+/// The lifetime a call's writes got, where the provider said.
 fn stated_lifetime(usage: &TokenUsage) -> Option<u64> {
     usage
         .cache_write_input_tokens
         .filter(|written| *written > 0)?;
-    match usage.cache_write_long_input_tokens? {
-        0 => Some(300),
-        _ => Some(3600),
-    }
+    usage.cache_write_lifetime_seconds.map(u64::from)
 }
 
 /// Whether `read` tokens served all but a little of the `expected` input
 /// of the request a call extended: a provider caches in blocks, and may
 /// leave the end of a prompt short of a block unread.
-fn served_whole(read: u32, expected: Option<u32>) -> bool {
-    expected.is_none_or(|expected| {
-        read.saturating_add((expected / 10).max(SERVED_SHORTFALL)) >= expected
-    })
+fn served_whole(read: u32, expected: u32) -> bool {
+    read.saturating_add((expected / 10).max(SERVED_SHORTFALL)) >= expected
 }
 
 /// `earlier` holds the conversation's earlier requests, latest first.
@@ -400,7 +394,9 @@ fn judged_against(
     let extends =
         |earlier: &Earlier| opening.shared_with(&earlier.opening) == earlier.opening.parts.len();
     // The earlier request the provider may hold that this one shares most
-    // with; of those sharing as much, one it extends whole, then the latest.
+    // with; of those sharing as much, the longest, so that a request this
+    // one parts from right where a shorter one ends is not hidden behind
+    // the shorter, then the latest.
     let closest = earlier
         .iter()
         .enumerate()
@@ -408,7 +404,7 @@ fn judged_against(
         .max_by_key(|(position, earlier)| {
             (
                 opening.shared_with(&earlier.opening),
-                extends(earlier),
+                earlier.opening.parts.len(),
                 std::cmp::Reverse(*position),
             )
         })
@@ -434,46 +430,76 @@ fn judged_against(
             };
         }
     }
-    // The request extended: the longest the provider may hold, else the
-    // latest this one extends, whose input the cache could serve if the
-    // provider cached it some other way.
-    let held = earlier
+    let whole: Vec<&Earlier> = earlier.iter().copied().filter(|e| extends(e)).collect();
+    if whole.is_empty() {
+        return Judgement::alone(usage);
+    }
+    // The cache this one could read: the most that a request it extends
+    // whole is known to have left fresh, the latest of those leaving as
+    // much.
+    let holder = whole
         .iter()
         .enumerate()
-        .filter(|(_, earlier)| earlier.cached != Cached::No && extends(earlier))
-        .max_by_key(|(position, earlier)| {
-            (earlier.opening.parts.len(), std::cmp::Reverse(*position))
+        .filter(|(_, earlier)| earlier.cached == Cached::Yes)
+        .filter_map(|(position, earlier)| {
+            Some((earlier.kept_fresh?, std::cmp::Reverse(position), *earlier))
         })
-        .map(|(_, earlier)| *earlier);
-    let Some(extended) = held.or_else(|| earlier.iter().copied().find(|e| extends(e))) else {
-        return Judgement::alone(usage);
+        .max_by_key(|(fresh, position, _)| (*fresh, *position))
+        .map(|(_, _, earlier)| earlier);
+    // Where nothing is known to be held, the input of the longest request
+    // it extends is what a cache the provider kept by other means could
+    // serve.
+    let expected = holder.and_then(|holder| holder.kept_fresh).or_else(|| {
+        whole
+            .iter()
+            .filter_map(|earlier| earlier.input_tokens)
+            .max()
+    });
+    let served = |read: u32| match expected {
+        Some(expected) => served_whole(read, expected),
+        None => true,
     };
-    // The cache was last kept alive by the latest request that extended
-    // the same opening and touched the cache, which may be a fork beside
-    // the conversation rather than the request this one extends.
+    let Some(holder) = holder else {
+        return Judgement {
+            verdict: match read {
+                None => PromptCacheVerdict::Unreported,
+                Some(read) if read > 0 && served(read) => PromptCacheVerdict::Served,
+                Some(read) if read > 0 => PromptCacheVerdict::PartlyServed,
+                Some(_) => PromptCacheVerdict::NothingToRead,
+            },
+            changed_at: None,
+            wait_ms: Some(wait(whole[0].sent_at)),
+            expected_tokens: expected,
+            stated_lifetime_seconds: stated_lifetime(usage),
+        };
+    };
+    // The cache was last kept alive by the latest request, of the
+    // conversation or a fork beside it, that opened as the holder did and
+    // left at least as much of it fresh; one that read only part of it
+    // kept only that part alive.
     let refreshed = earlier
         .iter()
         .copied()
         .filter(|later| {
-            later.cached == Cached::Yes
-                && later.opening.shared_with(&extended.opening) == extended.opening.parts.len()
+            later.opening.shared_with(&holder.opening) == holder.opening.parts.len()
+                && later
+                    .kept_fresh
+                    .zip(holder.kept_fresh)
+                    .is_some_and(|(fresh, held)| served_whole(fresh, held))
         })
         .max_by_key(|later| later.sent_at)
-        .unwrap_or(extended);
+        .unwrap_or(holder);
     let waited = wait(refreshed.sent_at);
     let held_for = refreshed
         .stated_lifetime_seconds
-        .or(extended.stated_lifetime_seconds);
+        .or(holder.stated_lifetime_seconds);
     // A read restarts the life of what it read, so a call that only read
     // keeps the lifetime the cache it read was written for.
     let lifetime = stated_lifetime(usage).or(held_for);
     let verdict = match read {
         None => PromptCacheVerdict::Unreported,
-        Some(read) if read > 0 && served_whole(read, extended.input_tokens) => {
-            PromptCacheVerdict::Served
-        }
+        Some(read) if read > 0 && served(read) => PromptCacheVerdict::Served,
         Some(read) if read > 0 => PromptCacheVerdict::PartlyServed,
-        Some(_) if refreshed.cached != Cached::Yes => PromptCacheVerdict::NothingToRead,
         Some(_) if held_for.is_some_and(|lifetime| waited > lifetime * 1000) => {
             PromptCacheVerdict::Lapsed
         }
@@ -483,7 +509,7 @@ fn judged_against(
         verdict,
         changed_at: None,
         wait_ms: Some(waited),
-        expected_tokens: extended.input_tokens,
+        expected_tokens: expected,
         stated_lifetime_seconds: lifetime,
     }
 }

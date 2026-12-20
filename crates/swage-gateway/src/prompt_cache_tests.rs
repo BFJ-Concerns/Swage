@@ -32,8 +32,12 @@ fn call(session_id: Uuid, sent_at: DateTime<Utc>, body: &Value, usage: TokenUsag
     }
 }
 
+/// Anthropic's report of a call that read `read` and wrote `write` of its
+/// `input`, every write kept for an hour.
 fn written(input: u32, read: u32, write: u32) -> TokenUsage {
-    TokenUsage::new(input, 10).with_cache(Some(read), Some(write), Some(write))
+    TokenUsage::new(input, 10)
+        .with_cache(Some(read), Some(write), Some(write))
+        .with_lifetimes(300, 3600)
 }
 
 /// Moving a breakpoint, or sending a message's text as a string where an
@@ -173,11 +177,12 @@ fn a_fork_and_the_turn_after_it_both_read_the_conversation() {
     assert_eq!(turn.verdict, PromptCacheVerdict::Served);
 }
 
-/// A provider that caches by itself and reports only reads is expected to
-/// serve a long enough prompt's next turn, and a short prompt leaves its
-/// next turn nothing to expect.
+/// A provider that caches by itself and reports only reads, below a
+/// caching minimum Swage does not know, leaves its next turn nothing to
+/// expect until it has read; once it has, a read short of the earlier
+/// input still serves within its blocks, and none is a miss.
 #[test]
-fn a_self_caching_provider_is_expected_to_serve_a_long_prompt() {
+fn a_provider_reporting_only_reads_is_expected_to_serve_once_it_has_read() {
     let ledger = PromptCacheLedger::default();
     let session = Uuid::new_v4();
     let start = Utc::now();
@@ -198,6 +203,136 @@ fn a_self_caching_provider_is_expected_to_serve_a_long_prompt() {
     ));
     assert_eq!(long.verdict, PromptCacheVerdict::Served);
     assert_eq!(long.stated_lifetime_seconds, None);
+    let missed = ledger.judge(call(
+        session,
+        start + chrono::Duration::seconds(20),
+        &body("s", &["a", "b", "c", "d", "e", "f", "g"]),
+        reads(2200, 0),
+    ));
+    assert_eq!(missed.verdict, PromptCacheVerdict::Missed);
+    assert_eq!(missed.expected_tokens, Some(2100));
+}
+
+/// Prompts below the provider's caching minimum (Gemini 2.5 Pro's 4,096)
+/// that report no reads leave nothing to expect, however long they are by
+/// another provider's minimum.
+#[test]
+fn prompts_a_provider_never_read_are_not_missed() {
+    let ledger = PromptCacheLedger::default();
+    let session = Uuid::new_v4();
+    let start = Utc::now();
+    let reads = |input, read| TokenUsage::new(input, 5).with_cache(Some(read), None, None);
+    ledger.judge(call(session, start, &body("s", &["a"]), reads(2000, 0)));
+    let next = ledger.judge(call(
+        session,
+        start + chrono::Duration::seconds(5),
+        &body("s", &["a", "b", "c"]),
+        reads(2100, 0),
+    ));
+    assert_eq!(next.verdict, PromptCacheVerdict::NothingToRead);
+}
+
+/// A request that sends a tool call's arguments otherwise, right after
+/// the shorter request before the call, is changed at the call, though it
+/// still extends that shorter request whole.
+#[test]
+fn arguments_sent_otherwise_right_after_a_shorter_match_are_a_change() {
+    let ledger = PromptCacheLedger::default();
+    let session = Uuid::new_v4();
+    let start = Utc::now();
+    ledger.judge(call(
+        session,
+        start,
+        &body("s", &["ask"]),
+        written(3000, 0, 3000),
+    ));
+    ledger.judge(call(
+        session,
+        start + chrono::Duration::seconds(5),
+        &body("s", &["ask", "call with long arguments", "result"]),
+        written(9000, 3000, 6000),
+    ));
+    let next_turn = ledger.judge(call(
+        session,
+        start + chrono::Duration::minutes(2),
+        &body(
+            "s",
+            &[
+                "ask",
+                "call with arguments shortened",
+                "result",
+                "reply",
+                "next",
+            ],
+        ),
+        written(6200, 3000, 3200),
+    ));
+    assert_eq!(next_turn.verdict, PromptCacheVerdict::Changed);
+    assert_eq!(next_turn.changed_at.as_deref(), Some("message 1"));
+}
+
+/// A request whose provider reported no usage between a cached request
+/// and the next leaves the next held to what the cached one left fresh.
+#[test]
+fn a_call_without_usage_does_not_hide_what_was_cached_before_it() {
+    let ledger = PromptCacheLedger::default();
+    let session = Uuid::new_v4();
+    let start = Utc::now();
+    ledger.judge(call(
+        session,
+        start,
+        &body("s", &["a"]),
+        written(30_000, 0, 30_000),
+    ));
+    let silent = ledger.judge(CallToJudge {
+        input_tokens: None,
+        ..call(
+            session,
+            start + chrono::Duration::minutes(1),
+            &body("s", &["a", "b", "c"]),
+            TokenUsage::default(),
+        )
+    });
+    assert_eq!(silent.verdict, PromptCacheVerdict::Unreported);
+    let short = ledger.judge(call(
+        session,
+        start + chrono::Duration::minutes(2),
+        &body("s", &["a", "b", "c", "d", "e"]),
+        written(32_100, 3000, 29_000),
+    ));
+    assert_eq!(short.verdict, PromptCacheVerdict::PartlyServed);
+    assert_eq!(short.expected_tokens, Some(30_000));
+}
+
+/// A fork that read only part of the conversation's cache kept only that
+/// part alive: the conversation's next turn, an hour after the cache was
+/// last written whole, finds it lapsed.
+#[test]
+fn a_fork_that_read_part_of_the_cache_keeps_only_that_part_alive() {
+    let ledger = PromptCacheLedger::default();
+    let session = Uuid::new_v4();
+    let start = Utc::now();
+    ledger.judge(call(
+        session,
+        start,
+        &body("s", &["hello", "hi", "again"]),
+        written(30_000, 0, 30_000),
+    ));
+    let fork = ledger.judge(call(
+        session,
+        start + chrono::Duration::minutes(40),
+        &body("s", &["hello", "hi", "again", "answer", "write memory"]),
+        written(30_100, 3000, 0),
+    ));
+    assert_eq!(fork.verdict, PromptCacheVerdict::PartlyServed);
+    let turn = ledger.judge(call(
+        session,
+        start + chrono::Duration::minutes(65),
+        &body("s", &["hello", "hi", "again", "answer", "and then"]),
+        written(30_100, 0, 30_100),
+    ));
+    assert_eq!(turn.verdict, PromptCacheVerdict::Lapsed);
+    assert_eq!(turn.wait_ms, Some(65 * 60 * 1000));
 }
 
 /// A provider that says nothing of its cache is recorded as saying nothing.
@@ -327,14 +462,14 @@ fn a_forks_read_keeps_the_conversations_cache_alive() {
         session,
         start + chrono::Duration::minutes(40),
         &body("s", &["hello", "hi", "again", "answer", "write memory"]),
-        TokenUsage::new(3100, 10).with_cache(Some(3000), Some(0), Some(0)),
+        written(3100, 3000, 0),
     ));
     assert_eq!(fork.verdict, PromptCacheVerdict::Served);
     let turn = ledger.judge(call(
         session,
         start + chrono::Duration::minutes(65),
         &body("s", &["hello", "hi", "again", "answer", "and then"]),
-        TokenUsage::new(3100, 10).with_cache(Some(3000), Some(100), Some(100)),
+        written(3100, 3000, 100),
     ));
     assert_eq!(turn.verdict, PromptCacheVerdict::Served);
     assert_eq!(turn.wait_ms, Some(25 * 60 * 1000));

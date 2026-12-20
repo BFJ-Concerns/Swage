@@ -250,6 +250,10 @@ impl CompletionAccount {
                 usage.cache_write_long_input_tokens,
                 witnessed.cache_write_long_input_tokens,
             );
+            usage.cache_write_lifetime_seconds = larger(
+                usage.cache_write_lifetime_seconds,
+                witnessed.cache_write_lifetime_seconds,
+            );
         }
         usage.input_tokens = input_tokens.unwrap_or(0);
         let provider_id = self.provider_id.clone().unwrap_or_default();
@@ -1306,16 +1310,16 @@ mod tests {
             Arc::new(CachingProvider {
                 usages: std::sync::Mutex::new(
                     [
-                        Some(swage_core::TokenUsage::new(3000, 5).with_cache(
-                            Some(0),
-                            Some(3000),
-                            Some(3000),
-                        )),
-                        Some(swage_core::TokenUsage::new(3100, 5).with_cache(
-                            Some(3000),
-                            Some(100),
-                            Some(100),
-                        )),
+                        Some(
+                            swage_core::TokenUsage::new(3000, 5)
+                                .with_cache(Some(0), Some(3000), Some(3000))
+                                .with_lifetimes(300, 3600),
+                        ),
+                        Some(
+                            swage_core::TokenUsage::new(3100, 5)
+                                .with_cache(Some(3000), Some(100), Some(100))
+                                .with_lifetimes(300, 3600),
+                        ),
                         None,
                     ]
                     .into(),
