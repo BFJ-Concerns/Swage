@@ -41,7 +41,7 @@ pub struct NestedToolRuntime {
     position_counter: AtomicI32,
     /// The stop of each nested call in flight, raised when the program is
     /// stopped while it waits on them (`NestedToolHost::stop_dispatch`).
-    in_flight: std::sync::Mutex<Vec<swage_tool::call_stop::CallStop>>,
+    stops: NestedStops,
 }
 
 impl NestedToolRuntime {
@@ -64,7 +64,7 @@ impl NestedToolRuntime {
             questions: None,
             progress: None,
             position_counter: AtomicI32::new(0),
-            in_flight: std::sync::Mutex::default(),
+            stops: NestedStops::default(),
         }
     }
 
@@ -90,14 +90,7 @@ impl NestedToolRuntime {
 #[async_trait]
 impl swage_python::NestedToolHost for NestedToolRuntime {
     fn stop_dispatch(&self, answer_by: tokio::time::Instant) {
-        for stop in self
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-        {
-            stop.raise_by(answer_by);
-        }
+        self.stops.stop_all(answer_by);
     }
 
     async fn dispatch_tool(
@@ -223,20 +216,35 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             &arguments,
         );
         // The call's own stop, raised when the program is stopped while it
-        // waits on this call, so the call answers with what it had done.
-        let stop = InFlightStop::register(&self.in_flight);
-        let dispatched = self
-            .dispatch_reviewed(
-                &ctx,
-                tool_name,
-                arguments.clone(),
-                &agent_id,
-                &admission,
-                cut_short.progress(),
-                &stop.0,
-            )
-            .await;
-        drop(stop);
+        // waits on this call, so the call answers with what it had done. A
+        // program stopped before the call could start runs none of it.
+        let dispatched = match self.stops.register() {
+            Some(stop) => {
+                let dispatched = self
+                    .dispatch_reviewed(
+                        &ctx,
+                        tool_name,
+                        arguments.clone(),
+                        &agent_id,
+                        &admission,
+                        cut_short.progress(),
+                        stop.stop(),
+                    )
+                    .await;
+                drop(stop);
+                dispatched
+            }
+            None => Ok(swage_tool::output::ToolOutput {
+                execution: swage_protocol::client::conversation::ToolExecution::cancelled(false),
+                result: Value::String(
+                    "Not run: the program running this call was stopped before it started."
+                        .to_owned(),
+                ),
+                cost: None,
+                duration: std::time::Duration::ZERO,
+                raw: None,
+            }),
+        };
         let duration_ms = start.elapsed().as_millis() as u64;
         let admitted_as = |execution: &swage_protocol::client::conversation::ToolExecution| {
             admission
@@ -324,29 +332,66 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
     }
 }
 
-/// A nested call's stop, listed among the calls in flight while it lives.
-struct InFlightStop<'a>(
-    swage_tool::call_stop::CallStop,
-    &'a std::sync::Mutex<Vec<swage_tool::call_stop::CallStop>>,
-);
+/// The stops of the calls a running program has in flight, and whether the
+/// program has been stopped, under one lock: a call registered after the
+/// program was stopped is refused, so none starts after the stop.
+#[derive(Default)]
+pub(crate) struct NestedStops(std::sync::Mutex<NestedStopsState>);
 
-impl<'a> InFlightStop<'a> {
-    fn register(in_flight: &'a std::sync::Mutex<Vec<swage_tool::call_stop::CallStop>>) -> Self {
-        let stop = swage_tool::call_stop::CallStop::default();
-        in_flight
+#[derive(Default)]
+struct NestedStopsState {
+    stopped_by: Option<tokio::time::Instant>,
+    in_flight: Vec<swage_tool::call_stop::CallStop>,
+}
+
+impl NestedStops {
+    fn state(&self) -> std::sync::MutexGuard<'_, NestedStopsState> {
+        self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(stop.clone());
-        Self(stop, in_flight)
+    }
+
+    /// The program is stopped: stop every call in flight, to answer by
+    /// `answer_by`, and refuse any call it raises after.
+    pub(crate) fn stop_all(&self, answer_by: tokio::time::Instant) {
+        let mut state = self.state();
+        state.stopped_by.get_or_insert(answer_by);
+        for stop in &state.in_flight {
+            stop.raise_by(answer_by);
+        }
+    }
+
+    /// A stop for a call about to start, listed while it lives, or `None`
+    /// where the program has already been stopped.
+    pub(crate) fn register(&self) -> Option<InFlightStop<'_>> {
+        let mut state = self.state();
+        if state.stopped_by.is_some() {
+            return None;
+        }
+        let stop = swage_tool::call_stop::CallStop::default();
+        state.in_flight.push(stop.clone());
+        Some(InFlightStop { stop, stops: self })
+    }
+}
+
+/// A nested call's stop, listed among the calls in flight while it lives.
+pub(crate) struct InFlightStop<'a> {
+    stop: swage_tool::call_stop::CallStop,
+    stops: &'a NestedStops,
+}
+
+impl InFlightStop<'_> {
+    pub(crate) fn stop(&self) -> &swage_tool::call_stop::CallStop {
+        &self.stop
     }
 }
 
 impl Drop for InFlightStop<'_> {
     fn drop(&mut self) {
-        self.1
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|stop| !stop.same_as(&self.0));
+        self.stops
+            .state()
+            .in_flight
+            .retain(|stop| !stop.same_as(&self.stop));
     }
 }
 
@@ -1831,6 +1876,65 @@ mod tests {
             call.result
                 .as_deref()
                 .is_some_and(|result| result.contains("written so far"))
+        );
+    }
+
+    /// A call whose program was stopped before the call could start — as
+    /// when the stop arrives while its record is being created — runs none
+    /// of its work and is recorded as stopped before it ran.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_raised_after_its_program_was_stopped_runs_nothing() {
+        use swage_protocol::client::conversation::ToolExecution;
+
+        struct Marks(Arc<std::sync::atomic::AtomicBool>);
+
+        #[async_trait]
+        impl Tool for Marks {
+            fn name(&self) -> &str {
+                "shell"
+            }
+            fn description(&self) -> &str {
+                "marks that it ran (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!("ran"))
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(Marks(Arc::clone(&ran))) as Arc<dyn Tool>,
+            ])),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "python_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        );
+
+        runtime.stop_dispatch(tokio::time::Instant::now() + std::time::Duration::from_millis(100));
+        runtime
+            .dispatch_tool("shell", json!({ "command": "w" }))
+            .await
+            .expect_err("a call after the stop does not succeed");
+
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(call.execution, Some(ToolExecution::cancelled(false)));
+        assert_eq!(
+            call.status.as_deref(),
+            Some(swage_storage::store::CANCELLED_TOOL_STATUS)
         );
     }
 
