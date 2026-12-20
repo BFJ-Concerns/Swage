@@ -17,7 +17,84 @@
 //! at the moment it has to read again, so edits to them are drafting-tier
 //! work.
 
-use crate::memory::MemoryReference;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
+
+use crate::memory::{MemoryEntry, MemoryReference};
+
+/// One state of an entry, told from every other by what the entry holds —
+/// its summary and its body — so a change by any route, a tool's or a
+/// person's editor, counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Revision(u64);
+
+impl Revision {
+    pub(crate) fn of(entry: &MemoryEntry) -> Self {
+        let mut hasher = std::hash::DefaultHasher::new();
+        entry.summary.hash(&mut hasher);
+        entry.body.hash(&mut hasher);
+        Self(hasher.finish())
+    }
+}
+
+/// How many looks the gateway keeps. Past this the oldest is forgotten,
+/// which can only refuse a write the session must then look again for:
+/// a forgotten look counts as no look, never as a look at what stands.
+const LOOKS_KEPT: usize = 4096;
+
+/// Each session's last look at each reference, kept while the gateway runs:
+/// the revision it saw, or `None` where it found no entry. A session with
+/// no look recorded has not looked; a restart forgets every look, and a
+/// write then asks for a fresh read.
+#[derive(Default)]
+pub(crate) struct LastLooks {
+    looks: Mutex<KeptLooks>,
+}
+
+#[derive(Default)]
+struct KeptLooks {
+    seen: HashMap<(String, String), Option<Revision>>,
+    order: VecDeque<(String, String)>,
+}
+
+impl LastLooks {
+    /// Record that `session` looked at `reference` and saw `seen`.
+    pub(crate) fn record(
+        &self,
+        session: &str,
+        reference: &MemoryReference,
+        seen: Option<Revision>,
+    ) {
+        let key = (session.to_owned(), reference.to_string());
+        let mut looks = self
+            .looks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if looks.seen.insert(key.clone(), seen).is_none() {
+            looks.order.push_back(key);
+        }
+        while looks.order.len() > LOOKS_KEPT {
+            if let Some(oldest) = looks.order.pop_front() {
+                looks.seen.remove(&oldest);
+            }
+        }
+    }
+
+    /// What `session` last saw at `reference`; `None` where it found no
+    /// entry or has not looked, which a write treats alike.
+    pub(crate) fn last_seen(&self, session: &str, reference: &MemoryReference) -> Option<Revision> {
+        let looks = self
+            .looks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        looks
+            .seen
+            .get(&(session.to_owned(), reference.to_string()))
+            .copied()
+            .flatten()
+    }
+}
 
 /// What stands at a reference that the calling session has not seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

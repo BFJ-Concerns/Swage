@@ -241,6 +241,11 @@ one passage with `memory_edit`, and removes a page whole with
 same form the curator cites in. The curator still reads the conversation once
 it falls quiet; most of what you say needs nothing from the assistant.
 
+Changes made at the same moment each keep the others. The curator rewrites a
+page whole, so its write goes through only where the page is as the curator
+last read it. A page changed, opened or deleted since then is left as it
+stands, and the curator reads it again before writing.
+
 Each change, the curator's and the assistant's, is in the record as a
 `memory_entry` event: `memory_entry_written` for a page written, opened, added
 to or edited, and `memory_entry_deleted` for a page removed, which keeps the
