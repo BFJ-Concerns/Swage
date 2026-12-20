@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -482,16 +483,103 @@ impl ListedCapabilities {
     }
 }
 
-/// Where the value a model is served with comes from.
+/// Where the value a model is served with comes from. The first of these
+/// to give a value decides it: a person's own answer wins over anything
+/// Swage found, a listing's statement over a check, and a check over what
+/// is known of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilitySource {
-    /// The model's own settings.
+    /// The model's own settings: what a person, or an agent they allow,
+    /// set for it.
     Model,
     /// What the provider's model listing declares.
     Listing,
-    /// The default for the provider's protocol, where neither says.
+    /// What a check of the model on its provider found
+    /// ([`CheckedCapabilities`]).
+    Check,
+    /// What Swage knows of the provider's protocol, where none of the
+    /// others says.
     ProtocolDefault,
+    /// Not known: a check of the model ran and could not tell, and nothing
+    /// above it says. The value beside this source is the one Swage acts
+    /// on meanwhile, which is the protocol's; it is not a finding, and is
+    /// shown as not known.
+    NotKnown,
+}
+
+/// What a check of a model on its provider found for one answer, and when.
+///
+/// The schema names each kind of answer's own type (`Checked_boolean`), so
+/// that a second kind of answer takes a name of its own beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[schemars(rename = "Checked_{T}")]
+#[ts(optional_fields = nullable)]
+pub struct Checked<T> {
+    /// What the check found. Unset where the check ran and could not tell:
+    /// the answer is then held as not known, and no guess is kept in its
+    /// place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub answer: Option<T>,
+    pub checked_at: DateTime<Utc>,
+}
+
+/// What checks of one model on its provider found: requests Swage sent the
+/// model to see what it does, where neither a person nor the provider's
+/// listing says. Each answer is unset until a check has asked for it, and
+/// keeps what the last check to ask found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct CheckedCapabilities {
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message ([`ModelCapabilitiesConfig::drops_earlier_reasoning`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub drops_earlier_reasoning: Option<Checked<bool>>,
+}
+
+impl CheckedCapabilities {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Take every answer `newer` asked for, found or not, in place of the
+    /// one held; an answer it did not ask for stays as it was.
+    pub fn take_from(&mut self, newer: Self) {
+        let Self {
+            drops_earlier_reasoning,
+        } = newer;
+        self.drops_earlier_reasoning = drops_earlier_reasoning.or(self.drops_earlier_reasoning);
+    }
+}
+
+/// One answer about a model as things stand, with where it comes from and
+/// why it is so. Most answers are yes or no; one that is not, such as
+/// which levels of effort a model takes, carries its own type the same
+/// way, so every answer is read with its source in one shape.
+///
+/// The schema names each kind of answer's own type (`ModelAnswer_boolean`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[schemars(rename = "ModelAnswer_{T}")]
+pub struct ModelAnswer<T = bool> {
+    /// The answer Swage acts on. Where `source` is `not_known` it is what
+    /// Swage does until a check can tell, and not something it found.
+    pub answer: T,
+    pub source: CapabilitySource,
+    /// Why, in a sentence that may be shown to a person: which source
+    /// decided, and for the protocol's answer what that rests on.
+    pub why: String,
+}
+
+/// What a model on its provider does, each answer as every reader of it
+/// takes it: a turn, the provider's adapter, a plugin and the Settings
+/// page read these and never weigh the sources for themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ModelAnswers {
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message, so that the model no longer sees it.
+    pub drops_earlier_reasoning: ModelAnswer,
 }
 
 /// What a provider does with a request that would carry its credential over
@@ -727,6 +815,27 @@ pub struct ModelSettings {
     #[serde(default, skip_serializing_if = "ListedCapabilities::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub listed: ListedCapabilities,
+    /// What checks of the model on its provider found, with when each
+    /// answer was checked. The gateway reads it from its saved findings; a
+    /// save ignores it.
+    #[serde(default, skip_serializing_if = "CheckedCapabilities::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub checked: CheckedCapabilities,
+    /// What the model does as things stand, each answer with its source.
+    /// Unset where the model's provider is not configured, so that there
+    /// is no protocol to answer by. The gateway reports it; a save ignores
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub answers: Option<ModelAnswers>,
+    /// What stands for each answer with nothing of a person's own set on
+    /// the model: what Swage found, and what clearing a person's answer
+    /// returns the model to. It differs from `answers` only where
+    /// `capabilities` sets the answer. Unset where `answers` is. The
+    /// gateway reports it; a save ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub found: Option<ModelAnswers>,
     /// Whether the provider's listing, when last read, did not name the
     /// model. A model the owner set something on, or chose as the default,
     /// stays in the catalogue with what was last listed; one the listing

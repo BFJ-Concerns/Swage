@@ -23,6 +23,14 @@
 //! wrote stays in `config.toml` throughout. An owner row whose model the
 //! last listing read from its provider does not name is marked missing
 //! from it, whether or not an earlier listing named the model.
+//!
+//! The same file holds what Swage found by asking a model itself
+//! ([`ProviderChecks`]), so everything Swage found about a model on a
+//! provider, with where each answer came from, is in one place: a listing
+//! states an answer, a check finds one the listing does not state, and
+//! `serve` hands a row both. A check is kept for the endpoint it was made
+//! on, whether or not a listing names its model, and what it found is
+//! written only through [`ModelListings::record_check`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,12 +39,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigProblem, ConfigProblemKind};
 use crate::model::{
-    ListedCapabilities, ModelCatalogConfig, ModelEndpointConfig, Protocol, ProviderCatalogConfig,
-    ProviderEndpointConfig,
+    CheckedCapabilities, ListedCapabilities, ModelCatalogConfig, ModelEndpointConfig, Protocol,
+    ProviderCatalogConfig, ProviderEndpointConfig,
 };
 
 /// The file, beside the global `config.toml`, that holds every provider's
-/// last-read model listing.
+/// last-read model listing and what checks of its models found.
 pub const MODEL_LISTINGS_FILE: &str = "model-listings.json";
 
 /// The catalogue key a model offered by its provider's listing alone takes.
@@ -45,11 +53,15 @@ pub fn listing_key(provider_id: &str, model_id: &str) -> String {
 }
 
 /// What every provider's endpoint offered when its listing was last read,
-/// keyed by provider id, and the default model Swage chose from it.
+/// keyed by provider id, what checks of its models found, and the default
+/// model Swage chose from what was offered.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelListings {
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderListing>,
+    /// What checks of each provider's models found, keyed by provider id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, ProviderChecks>,
     /// The catalogue key of the default model Swage chose from what was
     /// offered, while the owner has chosen none. It is kept here and not in
     /// `config.toml`, which holds only the owner's choice, and is chosen
@@ -77,6 +89,33 @@ pub struct ListedModel {
     /// it last declared is kept for an owner row that still names it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing: bool,
+}
+
+/// What checks of one provider's models found, and the endpoint they were
+/// made on. A check describes the model as that endpoint serves it, and
+/// serves nothing once its provider reaches another.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderChecks {
+    pub endpoint: ListingEndpoint,
+    /// Every model checked on this endpoint, keyed by the provider's model
+    /// id, whether or not the provider's listing names it.
+    #[serde(default)]
+    pub models: BTreeMap<String, CheckedModel>,
+}
+
+/// What checks of one model found. A relay may hand the same model id to
+/// more than one upstream provider, and what is found of the model through
+/// one says nothing of it through another, so each upstream the relay
+/// named keeps its own findings.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CheckedModel {
+    /// What was found where the endpoint named no upstream provider.
+    #[serde(default, skip_serializing_if = "CheckedCapabilities::is_empty")]
+    pub found: CheckedCapabilities,
+    /// What was found where the endpoint relayed the model to an upstream
+    /// provider it named, keyed by that name as the endpoint gave it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstreams: BTreeMap<String, CheckedCapabilities>,
 }
 
 /// What makes two provider entries reach the same listing: the same
@@ -223,15 +262,81 @@ impl ModelListings {
         changes
     }
 
-    /// Keep only the listings still read from the endpoint their provider
-    /// reaches; a provider removed, or pointed elsewhere, has its listing
-    /// read afresh.
+    /// Keep only the listings still read from, and the checks still made
+    /// on, the endpoint their provider reaches; a provider removed, or
+    /// pointed elsewhere, has its listing read and its models checked
+    /// afresh.
     pub fn retain_current(&mut self, providers: &HashMap<String, ProviderEndpointConfig>) {
-        self.providers.retain(|provider_id, listing| {
+        let reaches = |provider_id: &String, endpoint: &ListingEndpoint| {
             providers
                 .get(provider_id)
-                .is_some_and(|provider| listing.endpoint == ListingEndpoint::of(provider))
-        });
+                .is_some_and(|provider| *endpoint == ListingEndpoint::of(provider))
+        };
+        self.providers
+            .retain(|provider_id, listing| reaches(provider_id, &listing.endpoint));
+        self.checks
+            .retain(|provider_id, checks| reaches(provider_id, &checks.endpoint));
+    }
+
+    /// What checks found of `model_id` while `provider_id` reaches
+    /// `provider`: through `upstream` where the endpoint relays the model
+    /// to an upstream provider it names, else as the endpoint itself
+    /// answered. `None` where no check of it was made on this endpoint.
+    pub fn checked(
+        &self,
+        provider_id: &str,
+        provider: &ProviderEndpointConfig,
+        model_id: &str,
+        upstream: Option<&str>,
+    ) -> Option<&CheckedCapabilities> {
+        let model = self
+            .checks
+            .get(provider_id)
+            .filter(|checks| checks.endpoint == ListingEndpoint::of(provider))?
+            .models
+            .get(model_id)?;
+        match upstream {
+            Some(upstream) => model.upstreams.get(upstream),
+            None => Some(&model.found),
+        }
+    }
+
+    /// Keep what a check of `model_id`, made just now on `provider`, found:
+    /// each answer the check asked for replaces the one held, found or not,
+    /// and an answer it did not ask for stays ([`CheckedCapabilities::take_from`]).
+    /// `upstream` is the upstream provider the endpoint named for the
+    /// requests, if it named one. Checks earlier made on another endpoint
+    /// are dropped. Returns whether anything held changed.
+    pub fn record_check(
+        &mut self,
+        provider_id: &str,
+        provider: &ProviderEndpointConfig,
+        model_id: &str,
+        upstream: Option<&str>,
+        found: CheckedCapabilities,
+    ) -> bool {
+        let endpoint = ListingEndpoint::of(provider);
+        let before = self.checks.get(provider_id).cloned();
+        let checks = self
+            .checks
+            .entry(provider_id.to_owned())
+            .or_insert_with(|| ProviderChecks {
+                endpoint: endpoint.clone(),
+                models: BTreeMap::new(),
+            });
+        if checks.endpoint != endpoint {
+            *checks = ProviderChecks {
+                endpoint,
+                models: BTreeMap::new(),
+            };
+        }
+        let model = checks.models.entry(model_id.to_owned()).or_default();
+        match upstream {
+            Some(upstream) => model.upstreams.entry(upstream.to_owned()).or_default(),
+            None => &mut model.found,
+        }
+        .take_from(found);
+        before.as_ref() != self.checks.get(provider_id)
     }
 }
 
@@ -296,6 +401,17 @@ impl ModelCatalogConfig {
                 .get(provider_id)
                 .and_then(|provider| self.listings.for_provider(provider_id, provider))
         };
+        // What a check found of the model as its endpoint answers. A turn
+        // that knows which upstream provider a relay handed it to reads
+        // that upstream's findings from the listings itself.
+        let checked_of = |provider_id: &str, model_id: &str| {
+            providers
+                .entries
+                .get(provider_id)
+                .and_then(|provider| self.listings.checked(provider_id, provider, model_id, None))
+                .cloned()
+                .unwrap_or_default()
+        };
         let named: HashSet<(String, String)> = rows
             .iter()
             .map(|(_, row)| (row.provider_id.clone(), row.model_id.clone()))
@@ -308,6 +424,7 @@ impl ModelCatalogConfig {
             let listing = listing_of(&row.provider_id);
             let listed = listing.and_then(|listing| listing.models.get(&row.model_id));
             row.listed = listed.map(|model| model.listed.clone()).unwrap_or_default();
+            row.checked = checked_of(&row.provider_id, &row.model_id);
             row.missing_from_listing = listing.is_some()
                 && listed.is_none_or(|model| {
                     model.missing
@@ -349,6 +466,7 @@ impl ModelCatalogConfig {
                         provider_id: provider_id.clone(),
                         model_id: model_id.clone(),
                         listed: model.listed.clone(),
+                        checked: checked_of(provider_id, model_id),
                         missing_from_listing: model.missing
                             || model.listed.answers_chat == Some(false),
                         from_listing: true,
@@ -373,6 +491,7 @@ impl ModelCatalogConfig {
                 ModelEndpointConfig {
                     provider_id: (*provider_id).to_owned(),
                     model_id: (*model_id).to_owned(),
+                    checked: checked_of(provider_id, model_id),
                     missing_from_listing: true,
                     from_listing: true,
                     ..ModelEndpointConfig::default()
@@ -503,6 +622,85 @@ mod tests {
                 .map(|id| ((*id).to_owned(), named(&id.to_uppercase()))),
         );
         listings
+    }
+
+    fn dropped(answer: Option<bool>) -> CheckedCapabilities {
+        CheckedCapabilities {
+            drops_earlier_reasoning: Some(crate::Checked {
+                answer,
+                checked_at: chrono::DateTime::UNIX_EPOCH,
+            }),
+        }
+    }
+
+    /// A check is kept for the endpoint it was made on, for a model no
+    /// listing names as for one it does, and reaches the model's row with
+    /// the listing.
+    #[test]
+    fn a_check_s_findings_reach_the_row_while_its_provider_reaches_the_endpoint_checked() {
+        let mut listings = listed(&["alpha"]);
+        let endpoint = provider("http://a/v1");
+        assert!(listings.record_check("local", &endpoint, "alpha", None, dropped(Some(false))));
+        assert!(listings.record_check("local", &endpoint, "unlisted", None, dropped(None)));
+        assert!(
+            !listings.record_check("local", &endpoint, "alpha", None, dropped(Some(false))),
+            "the same finding again changes nothing"
+        );
+
+        let mut served = catalogue(&[("mine", row("unlisted"))], listings.clone());
+        served.serve(&providers("http://a/v1"));
+        assert_eq!(served.entries["local/alpha"].checked, dropped(Some(false)));
+        assert_eq!(served.entries["mine"].checked, dropped(None));
+        assert_eq!(
+            served.entries["local/alpha"].listed,
+            named("ALPHA"),
+            "a check leaves what the listing declares as it was"
+        );
+
+        let mut elsewhere = catalogue(&[("mine", row("unlisted"))], listings.clone());
+        elsewhere.serve(&providers("http://b/v1"));
+        assert!(
+            elsewhere.entries["mine"].checked.is_empty(),
+            "a check of one endpoint says nothing of another"
+        );
+
+        listings.retain_current(&providers("http://b/v1").entries);
+        assert!(listings.checks.is_empty());
+    }
+
+    /// What is found through one upstream provider is kept apart from what
+    /// is found through another, and from the endpoint's own answer.
+    #[test]
+    fn a_relay_s_upstreams_each_keep_what_was_found_through_them() {
+        let mut listings = ModelListings::default();
+        let endpoint = provider("http://a/v1");
+        listings.record_check(
+            "local",
+            &endpoint,
+            "alpha",
+            Some("one"),
+            dropped(Some(true)),
+        );
+        listings.record_check(
+            "local",
+            &endpoint,
+            "alpha",
+            Some("two"),
+            dropped(Some(false)),
+        );
+
+        let through = |upstream| listings.checked("local", &endpoint, "alpha", upstream);
+        assert_eq!(through(Some("one")), Some(&dropped(Some(true))));
+        assert_eq!(through(Some("two")), Some(&dropped(Some(false))));
+        assert_eq!(through(Some("three")), None);
+        assert_eq!(
+            through(None),
+            Some(&CheckedCapabilities::default()),
+            "nothing was found with no upstream named"
+        );
+
+        let saved: ModelListings = serde_json::from_str(&listings.to_json()).unwrap();
+        assert_eq!(saved, listings, "the findings are saved as they are held");
     }
 
     /// The owner's default stays offered when its listing re-types it as a

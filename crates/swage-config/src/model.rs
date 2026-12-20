@@ -164,6 +164,13 @@ pub struct ModelEndpointConfig {
     /// configuration.
     #[serde(skip)]
     pub listed: ListedCapabilities,
+    /// What checks of the model on its provider found, where its provider's
+    /// endpoint named no upstream; an answer neither the model's own
+    /// settings nor its listing gives is taken from here before the
+    /// protocol's. Taken from the saved findings when the catalogue is
+    /// served, never written to the configuration.
+    #[serde(skip)]
+    pub checked: CheckedCapabilities,
     /// Whether the provider's listing, when last read, did not name the
     /// model.
     #[serde(skip)]
@@ -196,6 +203,7 @@ impl Default for ModelEndpointConfig {
             capabilities: ModelCapabilitiesConfig::default(),
             offered: true,
             listed: ListedCapabilities::default(),
+            checked: CheckedCapabilities::default(),
             missing_from_listing: false,
             from_listing: false,
         }
@@ -203,8 +211,8 @@ impl Default for ModelEndpointConfig {
 }
 
 pub use swage_protocol::client::settings::{
-    CapabilitySource, EffortParameters, ListedCapabilities, ModelCapabilitiesConfig,
-    ReasoningReplay,
+    CapabilitySource, Checked, CheckedCapabilities, EffortParameters, ListedCapabilities,
+    ModelAnswers, ModelCapabilitiesConfig, ReasoningReplay,
 };
 
 impl ModelEndpointConfig {
@@ -402,6 +410,11 @@ impl From<swage_protocol::client::settings::ModelSettings> for ModelEndpointConf
             capabilities,
             offered,
             listed,
+            checked,
+            // The answers in force and found are worked out from the row,
+            // never read back from a save.
+            answers: _,
+            found: _,
             missing_from_listing,
             from_listing,
         } = model;
@@ -415,6 +428,7 @@ impl From<swage_protocol::client::settings::ModelSettings> for ModelEndpointConf
             capabilities,
             offered,
             listed,
+            checked,
             missing_from_listing,
             from_listing,
         }
@@ -433,6 +447,7 @@ impl From<ModelEndpointConfig> for swage_protocol::client::settings::ModelSettin
             capabilities,
             offered,
             listed,
+            checked,
             missing_from_listing,
             from_listing,
         } = model;
@@ -446,6 +461,12 @@ impl From<ModelEndpointConfig> for swage_protocol::client::settings::ModelSettin
             capabilities,
             offered,
             listed,
+            checked,
+            // A row alone does not say which protocol serves it:
+            // `ModelEndpointConfig::answers` and `::found_answers` give
+            // these to whoever knows.
+            answers: None,
+            found: None,
             missing_from_listing,
             from_listing,
         }
@@ -460,7 +481,42 @@ pub struct Sourced<T> {
 }
 
 impl<T> Sourced<T> {
-    /// The model's own setting where it has one, else the listing's.
+    /// The answer in force for something a check of the model can find,
+    /// which is where the sources of every such answer are weighed: a
+    /// person's `own` answer, else what the provider's listing states
+    /// (`listed`), else what a check found (`checked`), else `protocol`,
+    /// what Swage knows of the provider's protocol. A check that ran and
+    /// could not tell does not let the protocol's answer pass as one
+    /// Swage found: the value is still the protocol's, since a request has
+    /// to be built on something, and its source is
+    /// [`CapabilitySource::NotKnown`].
+    pub fn settle(
+        own: Option<T>,
+        listed: Option<T>,
+        checked: Option<Checked<T>>,
+        protocol: T,
+    ) -> Self {
+        if let Some(stated) = Self::first(own, listed) {
+            return stated;
+        }
+        match checked {
+            Some(Checked {
+                answer: Some(value),
+                ..
+            }) => Self {
+                value,
+                source: CapabilitySource::Check,
+            },
+            Some(Checked { answer: None, .. }) => Self {
+                value: protocol,
+                source: CapabilitySource::NotKnown,
+            },
+            None => Self::protocol(protocol),
+        }
+    }
+
+    /// The model's own setting where it has one, else the listing's: the
+    /// whole of what decides a value no check can find.
     pub fn first(own: Option<T>, listed: Option<T>) -> Option<Self> {
         match (own, listed) {
             (Some(value), _) => Some(Self {
@@ -735,19 +791,42 @@ impl ModelEndpointConfig {
         settled(
             self.capabilities.accepts_supplied_reasoning,
             self.listed.reasons.filter(|reasons| !reasons),
+            None,
             protocol.accepts_supplied_reasoning(),
         )
     }
 
     /// Whether this model's provider drops reasoning from replies before
     /// the latest user message when `protocol` serves it: the model's own
-    /// setting, or, where it sets none, the protocol's default.
+    /// setting, else what a check of the model found, else the protocol's
+    /// default. No listing states it.
     pub fn drops_earlier_reasoning(&self, protocol: &Protocol) -> SettledAnswer {
         settled(
             self.capabilities.drops_earlier_reasoning,
             None,
+            self.checked.drops_earlier_reasoning,
             protocol.drops_earlier_reasoning(),
         )
+    }
+
+    /// What the model does when `protocol` serves it, each answer as it
+    /// stands with its source: what the Settings page states on the
+    /// model's row.
+    pub fn answers(&self, protocol: &Protocol) -> ModelAnswers {
+        ModelAnswers {
+            drops_earlier_reasoning: self.drops_earlier_reasoning(protocol).into(),
+        }
+    }
+
+    /// [`Self::answers`] with nothing of a person's own set on the model:
+    /// what Swage found, which is what clearing a person's answer returns
+    /// the model to.
+    pub fn found_answers(&self, protocol: &Protocol) -> ModelAnswers {
+        Self {
+            capabilities: ModelCapabilitiesConfig::default(),
+            ..self.clone()
+        }
+        .answers(protocol)
     }
 
     /// Whether a change of this model's effort loses its provider's prompt
@@ -757,6 +836,7 @@ impl ModelEndpointConfig {
         settled(
             self.capabilities.effort_change_costs_cache,
             self.listed.effort_change_costs_cache,
+            None,
             protocol.effort_change_costs_cache(&self.model_id),
         )
     }
@@ -780,6 +860,7 @@ impl ModelEndpointConfig {
         settled(
             self.capabilities.reads_images,
             self.listed.reads_images,
+            None,
             default,
         )
         .into()
@@ -792,6 +873,7 @@ impl ModelEndpointConfig {
         settled(
             self.capabilities.supports_tools,
             self.listed.supports_tools,
+            None,
             protocol.supports_tools(),
         )
         .into()
@@ -803,6 +885,7 @@ impl ModelEndpointConfig {
     pub fn asks_for_short_replies(&self, provider: &ProviderEndpointConfig) -> SettledAnswer {
         settled(
             self.capabilities.short_replies,
+            None,
             None,
             short_replies_default(provider, &self.model_id),
         )
@@ -867,10 +950,14 @@ fn gpt_generation(model: &str) -> Option<u32> {
 }
 
 /// One of the answers a model gives about how it is served, and what
-/// decides it: the model's own setting, what its provider's listing
-/// declares, or the default where neither says.
+/// decides it ([`Sourced::settle`]): the model's own setting, what its
+/// provider's listing declares, what a check of the model found, or the
+/// default where none says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettledAnswer {
+    /// The answer Swage acts on. Where `source` is
+    /// [`CapabilitySource::NotKnown`] it is the protocol's default, held
+    /// as what Swage does meanwhile and not as something it found.
     pub answer: bool,
     pub source: CapabilitySource,
     /// What the default rests on, kept whichever decides.
@@ -878,14 +965,21 @@ pub struct SettledAnswer {
 }
 
 impl SettledAnswer {
-    /// Why the answer is what it is, in words a plugin's author reads.
+    /// Why the answer is what it is, in words a plugin's author or a
+    /// person reading the model's row reads.
     pub fn why(&self) -> String {
         match self.source {
             CapabilitySource::Model => "This model's settings say so.".to_owned(),
             CapabilitySource::Listing => "Its provider's model listing says so.".to_owned(),
+            CapabilitySource::Check => "A check of the model on its provider found so.".to_owned(),
             CapabilitySource::ProtocolDefault => {
                 format!("The default for its provider's protocol: {}.", self.grounds)
             }
+            CapabilitySource::NotKnown => format!(
+                "Not known: a check of the model on its provider could not tell. Until one \
+                 can, Swage goes by the default for its provider's protocol: {}.",
+                self.grounds
+            ),
         }
     }
 }
@@ -915,22 +1009,20 @@ fn names_a_claude_model(model: &str) -> bool {
     name.starts_with("claude-") || name == "claude"
 }
 
+/// A yes-or-no answer settled from its sources by [`Sourced::settle`], with
+/// what the protocol's default rests on. An answer no listing states, or no
+/// check can find, passes `None` for that source.
 fn settled(
     setting: Option<bool>,
     listed: Option<bool>,
+    checked: Option<Checked<bool>>,
     (default, grounds): (bool, &'static str),
 ) -> SettledAnswer {
-    match Sourced::first(setting, listed) {
-        Some(Sourced { value, source }) => SettledAnswer {
-            answer: value,
-            source,
-            grounds,
-        },
-        None => SettledAnswer {
-            answer: default,
-            source: CapabilitySource::ProtocolDefault,
-            grounds,
-        },
+    let Sourced { value, source } = Sourced::settle(setting, listed, checked, default);
+    SettledAnswer {
+        answer: value,
+        source,
+        grounds,
     }
 }
 
@@ -1462,6 +1554,7 @@ impl ResolvedConfig {
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
+                checked: CheckedCapabilities::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
@@ -1812,6 +1905,87 @@ mod tests {
     /// Unset, only a Chat Completions model takes supplied reasoning and
     /// only an Anthropic model keeps earlier reasoning; a model's own
     /// setting stands on any protocol, and each answer says which it is.
+    /// The pattern every answer a check can find follows: a person's own
+    /// answer, then what a check found, then the protocol's, with a check
+    /// that could not tell held as not known.
+    #[test]
+    fn a_check_decides_an_answer_no_setting_gives_and_one_that_could_not_tell_is_not_known() {
+        let checked_at = chrono::DateTime::UNIX_EPOCH;
+        let checked = |answer| ModelEndpointConfig {
+            checked: CheckedCapabilities {
+                drops_earlier_reasoning: Some(Checked { answer, checked_at }),
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let chat = Protocol::OpenAi;
+        let (protocol_says, _) = chat.drops_earlier_reasoning();
+        assert!(protocol_says, "the check below finds otherwise");
+
+        let unchecked = ModelEndpointConfig::default().drops_earlier_reasoning(&chat);
+        assert_eq!(unchecked.source, CapabilitySource::ProtocolDefault);
+
+        let found = checked(Some(false)).drops_earlier_reasoning(&chat);
+        assert!(!found.answer);
+        assert_eq!(found.source, CapabilitySource::Check);
+        assert_eq!(
+            found.why(),
+            "A check of the model on its provider found so."
+        );
+
+        let could_not_tell = checked(None).drops_earlier_reasoning(&chat);
+        assert_eq!(could_not_tell.source, CapabilitySource::NotKnown);
+        assert_eq!(
+            could_not_tell.answer, protocol_says,
+            "a request is still built on the protocol's answer"
+        );
+        assert!(
+            could_not_tell.why().starts_with("Not known: "),
+            "{}",
+            could_not_tell.why()
+        );
+
+        let mut own = checked(Some(false));
+        own.capabilities.drops_earlier_reasoning = Some(true);
+        let found = own.found_answers(&chat).drops_earlier_reasoning;
+        assert_eq!(
+            (found.answer, found.source),
+            (false, CapabilitySource::Check),
+            "what was found is still there to return to"
+        );
+        let own = own.drops_earlier_reasoning(&chat);
+        assert!(own.answer, "a person's own answer wins over what was found");
+        assert_eq!(own.source, CapabilitySource::Model);
+
+        let answers = checked(Some(false)).answers(&chat);
+        assert_eq!(
+            answers.drops_earlier_reasoning.source,
+            CapabilitySource::Check,
+            "the row states the answer a turn reads"
+        );
+    }
+
+    #[test]
+    fn a_listing_s_statement_wins_over_a_check() {
+        let checked = Some(Checked {
+            answer: Some(false),
+            checked_at: chrono::DateTime::UNIX_EPOCH,
+        });
+        assert_eq!(
+            Sourced::settle(None, Some(true), checked, true),
+            Sourced {
+                value: true,
+                source: CapabilitySource::Listing
+            }
+        );
+        assert_eq!(
+            Sourced::settle(None, None, checked, true),
+            Sourced {
+                value: false,
+                source: CapabilitySource::Check
+            }
+        );
+    }
+
     #[test]
     fn reasoning_answers_default_by_protocol_and_a_setting_overrides_them() {
         let unset = ModelEndpointConfig::default();
@@ -2212,6 +2386,7 @@ mod tests {
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
+                checked: CheckedCapabilities::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
@@ -2228,6 +2403,7 @@ mod tests {
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
+                checked: CheckedCapabilities::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,

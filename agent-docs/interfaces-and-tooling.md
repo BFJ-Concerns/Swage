@@ -442,7 +442,7 @@ protocol is the ceiling: over a protocol that cannot carry images
   Settings model row shows a **Reads images** choice only where the
   protocol carries images.
 - `model_provider` — `list`/`update` report `reads_images` and
-  `reads_images_source` (`model`, `listing`, `protocol_default`); `update` sets or clears it (action
+  `reads_images_source` (a `CapabilitySource`); `update` sets or clears it (action
   `set_model_reads_images`) and refuses `true` for a provider that cannot
   carry images.
 - `ProviderConfig::reads_images` (`with_images_read`, set from
@@ -560,9 +560,26 @@ Settings discovery and a plugin adapter's `models()` both return.
   `ConfigProblem` once; `resolve_layers` names an overlay's catalogue
   refusal against the layer file that brought it (`name_layer_files`).
 - Precedence: `ModelEndpointConfig` resolves each value as own setting →
-  `listed` → protocol default and reports the source (`Sourced<T>`,
-  `CapabilitySource` `model`/`listing`/`protocol_default`; `ModelAnswer`
-  carries `source`): `context_window_in_force`, `output_limit_in_force`,
+  `listed` → `checked` → protocol default and reports the source
+  (`Sourced<T>`, `CapabilitySource`
+  `model`/`listing`/`check`/`protocol_default`/`not_known`; `ModelAnswer`
+  carries `source`). `Sourced::settle` is the one place the four are
+  weighed, for an answer a check of the model can find; `Sourced::first`
+  (own → listed) serves a value no check can. `checked`
+  (`CheckedCapabilities`, each answer an `Option<Checked<T>>` with
+  `checked_at`) is what a check found: an answer of `None` inside a
+  `Checked` means the check ran and could not tell, which settles as the
+  protocol's value under the source `not_known`, never as a finding.
+  Findings are saved in `model-listings.json` under `checks`, by provider
+  and endpoint (`ProviderChecks`), then model, then the upstream provider a
+  relay named (`CheckedModel`); `serve` attaches a row's, and
+  `settings/model_check.rs::keep_check_findings` is the one writer, through
+  `change_catalogue`. `ModelSettings.answers` (`ModelAnswers`, from
+  `ModelEndpointConfig::answers`) carries the settled answers to the
+  Settings page, and `ModelSettings.found` (`::found_answers`) what stands
+  with nothing of a person's own set; `frontend/src/lib/model-answer-words.ts`
+  words one for a model's row. The accessors:
+  `context_window_in_force`, `output_limit_in_force`,
   `default_effort_in_force(protocol)` (a listing's on/off default only
   where the switch is what `served_effort` serves, and a named default only
   when the effective choices serve its level; callers holding a catalogue
@@ -855,12 +872,14 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 (`swage-protocol/src/client/settings.rs`), resolved by
 `ModelEndpointConfig::accepts_supplied_reasoning` and
 `::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
-`SettledAnswer { answer, source }` (`source`: `Model`, `Listing` or
-`ProtocolDefault`; `why()` words it, and it converts to the
+`SettledAnswer { answer, source }` (`source`: a `CapabilitySource`;
+`why()` words it, and it converts to the
 `ModelAnswer { answer, source, why }` that `swage.model()` gives): the
-model's own value, else `Protocol::accepts_supplied_reasoning` /
-`::drops_earlier_reasoning`. A model listing declares neither. The
-`model_provider` tool reads its `_source` fields from the same resolution.
+model's own value, else for `drops_earlier_reasoning` what a check of the
+model found (`checked.drops_earlier_reasoning`), else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning`. A
+model listing declares neither. The `model_provider` tool reads its
+`_source` fields from the same resolution.
 
 | Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
 |---|---|---|---|

@@ -521,6 +521,7 @@ mod validation_tests {
                 default_effort: None,
                 capabilities: swage_config::model::ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
+                checked: Default::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,

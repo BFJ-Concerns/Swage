@@ -798,7 +798,9 @@ row takes without a setting of its own, and names its source: **From
 listing** or **Protocol default**. Choosing it again clears the row's own
 setting, and the model takes the listing's answer once more. A context
 window from the listing shows as `(listed)`. The `model_provider` tool lists
-each value beside its source (`model`, `listing` or `protocol_default`;
+each value beside its source (`model`, `listing` or `protocol_default`,
+and for an answer Swage can find by asking the model, `check` where it
+found one and `not_known` where it could not tell;
 an output limit the model's endpoint stated, lower than the protocol's
 figure, is listed as `provider` until the gateway restarts or rebuilds its
 provider connections. Saving Settings, updating a stored provider
@@ -3205,7 +3207,10 @@ accepts_supplied_reasoning, drops_earlier_reasoning, reads_images,
 supports_tools }`, the model by its catalogue name and each answer as
 `{ answer, source, why }`: `source` is `model`, `listing` or
 `protocol_default` (see
-[What a model listing declares](#what-a-model-listing-declares)), and `why`
+[What a model listing declares](#what-a-model-listing-declares)), `check`
+where Swage found the answer by asking the model, or `not_known` where it
+asked and could not tell, in which case `answer` is the protocol's default
+and not a finding; and `why` is
 a sentence the plugin may show a person. The conversation's requests name
 its selected model and go only to the provider configured for that model,
 so where that provider fails, no other model answers in its place. Each

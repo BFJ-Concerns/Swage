@@ -63,6 +63,12 @@ impl<'a> ConfigChangeCaller<'a> {
         session_id: None,
     };
 
+    /// The gateway keeping what a check of a model on its provider found.
+    pub const MODEL_CHECK: Self = Self {
+        source: "model_check",
+        session_id: None,
+    };
+
     /// A person's message making another model the conversation's own,
     /// which carries what the conversation keeps for its model with it.
     pub const MODEL_CHOICE: Self = Self {

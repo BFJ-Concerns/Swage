@@ -23,6 +23,11 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      the provider's own model listing declares it, and `protocol_default` where neither says \
      and the default for its provider's `protocol` applies. A setting made for the model always \
      wins over the listing, and clearing it returns the model to what the listing declares. \
+     An answer Swage can find by sending the model a few requests has two more sources, which \
+     stand where neither a setting nor the listing gives it: `check`, where those requests \
+     found the answer, and `not_known`, where they could not tell. The value beside \
+     `not_known` is the protocol's default, which requests go by until a check can tell; it \
+     is not something Swage found. \
      These values are `context_window`, `output_limit` and `default_effort`, each null with a \
      null source where nothing gives one; `reasoning_replay`, how far its earlier reasoning is \
      sent back, in the values the argument of that name takes; and five answers, each true or \

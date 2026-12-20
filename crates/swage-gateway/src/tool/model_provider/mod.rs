@@ -88,7 +88,8 @@ struct ModelListing<'a> {
 
 /// What a model is served with as Settings stand, each value beside where
 /// it comes from: the model's own settings (`model`), its provider's model
-/// listing (`listing`), or the default for its provider's protocol
+/// listing (`listing`), a check of the model (`check`, or `not_known` where
+/// it could not tell), or the default for its provider's protocol
 /// (`protocol_default`). A value no source gives is null with a null source.
 #[derive(Serialize)]
 struct InForce {

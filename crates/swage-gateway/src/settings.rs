@@ -17,6 +17,7 @@ mod anthropic_discovery;
 mod google_discovery;
 mod listing_call;
 pub(crate) mod listing_refresh;
+pub mod model_check;
 mod model_listing;
 mod scope_files;
 
@@ -113,7 +114,17 @@ fn settings_from_config(
     let models = config
         .models
         .every_row()
-        .map(|(id, model)| (id.clone(), ModelSettings::from(model.clone())))
+        .map(|(id, model)| {
+            let mut row = ModelSettings::from(model.clone());
+            // The answers a turn on the model reads, and what stands
+            // without the person's own, so that the page states them and
+            // weighs no source for itself.
+            if let Some(provider) = config.providers.entries.get(&model.provider_id) {
+                row.answers = Some(model.answers(&provider.protocol));
+                row.found = Some(model.found_answers(&provider.protocol));
+            }
+            (id.clone(), row)
+        })
         .collect();
 
     let model_effort_choices = config
@@ -4186,6 +4197,7 @@ mod tests {
                     effort_change_costs_cache: None,
                 },
                 listed: Default::default(),
+                checked: Default::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
@@ -4250,6 +4262,9 @@ mod tests {
                         effort_change_costs_cache: None,
                     },
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -4527,6 +4542,9 @@ mod tests {
                     default_effort: None,
                     capabilities: Default::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -4929,6 +4947,9 @@ mod tests {
                     capabilities:
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -5093,6 +5114,9 @@ mod tests {
                     capabilities:
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -5239,6 +5263,9 @@ mod tests {
                 effort_change_costs_cache: None,
             },
             listed: Default::default(),
+            checked: Default::default(),
+            answers: None,
+            found: None,
             missing_from_listing: false,
             offered: true,
             from_listing: false,

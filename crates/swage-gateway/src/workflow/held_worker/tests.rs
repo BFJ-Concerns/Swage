@@ -523,6 +523,7 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
                 effort_change_costs_cache: None,
             },
             listed: Default::default(),
+            checked: Default::default(),
             missing_from_listing: false,
             offered: true,
             from_listing: false,
