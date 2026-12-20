@@ -266,8 +266,9 @@ impl Tool for AgentDefinitionTool {
          agent matters only when a new conversation is opened. `action` says which of six \
          things the call does.\n\n\
          `create` adds a definition and needs `id`, `display_name`, `description` and \
-         `instructions`; `model_id`, `tool_permissions`, `skills`, `output_schema` and \
-         `output_max_retries` are optional. `update` changes the fields it is given on an \
+         `instructions`; `model_id`, `light_work`, `tool_permissions`, `skills`, \
+         `output_schema` and `output_max_retries` are optional. \
+         `update` changes the fields it is given on an \
          existing definition: a field left out keeps its stored value, and an optional field \
          given as null is cleared. `delete` removes one. Deleting is permanent, though the \
          definition can be created again, and a session already running under a deleted \
@@ -294,6 +295,9 @@ impl Tool for AgentDefinitionTool {
          `tool_permissions` can only narrow what the configuration already grants, never widen \
          it, and approval requirements are set in configuration, not here. A `model_id` must \
          be one the gateway's model catalogue configures; a refusal names the configured ids. \
+         `light_work` marks the work other agents delegate to this one as light, so that it \
+         runs on the installation's Light work model where the person has chosen one; a \
+         definition that names a `model_id` runs on that model whatever the mark says. \
          A definition carries no reasoning effort of its own: a model's default effort is \
          changed with `model_provider`, for every session on that model."
     }
@@ -337,7 +341,11 @@ impl Tool for AgentDefinitionTool {
                 },
                 "model_id": {
                     "type": ["string", "null"],
-                    "description": "The id of a model in the gateway's configured catalogue that sessions under this agent use unless a person picks another at session start. Left out on create, sessions use the configured default. An id the catalogue does not configure is refused."
+                    "description": "The id of a model in the gateway's configured catalogue that sessions under this agent run on: a conversation opened under it, unless the person picks another, and a session another agent delegates to it. Left out on create, or cleared, a conversation opened under the agent starts on the default model, and a session delegated to it runs on the model of the conversation that delegated. An id the catalogue does not configure is refused."
+                },
+                "light_work": {
+                    "type": "boolean",
+                    "description": "Whether the work other agents delegate to this agent is light work: simple enough that a smaller model would do it as well. True runs each session another agent starts under this definition with `delegate` on the installation's Light work model, which the person chooses for work of this kind and `model_provider` shows, in place of the model of the conversation that delegated. A `model_id` on the definition wins over the mark: with one set, the mark changes nothing. With no Light work model chosen, those sessions run as an unmarked agent's would, and none is refused for it. The mark does not change what a conversation the person opens under the agent starts on. Left out on create, false; on update, left out keeps the stored mark and false removes it."
                 },
                 "tool_permissions": {
                     "type": ["object", "null"],
@@ -388,6 +396,7 @@ impl Tool for AgentDefinitionTool {
                     "description",
                     "instructions",
                     "model_id",
+                    "light_work",
                     "tool_permissions",
                     "skills",
                     "output_schema",

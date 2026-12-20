@@ -36,6 +36,10 @@ impl Tool for DelegateTool {
          to pass it, which may be nothing and which no argument here changes, so \
          `task` carries everything the child needs, the background as well as \
          the job. \
+         The child runs on the model this conversation is on, unless its \
+         task definition or the agent it runs as names a model of its own. \
+         `light_work` hands a simple task to the Light work model instead, \
+         where the person has chosen one. \
          `completion_mode` decides whether this turn waits for the child's \
          answer or carries on beside it. A job of many agent calls that has to \
          survive an interruption belongs to `workflow_run`. Name a \
@@ -65,7 +69,12 @@ impl Tool for DelegateTool {
                 },
                 "child": {
                     "type": "string",
-                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, skills, and working directory are fixed by the first call that names it."
+                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, model, skills, and working directory are fixed by the first call that names it."
+                },
+                "light_work": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "True where the task is simple enough that a smaller model would do it as well, such as looking something up, gathering or sorting material, or an edit that needs no judgement. The child then runs on the Light work model, which the person chooses for work of this kind, in place of the model this conversation is on. Leave it out for a task that turns on judgement or whose mistakes would be hard to notice. It changes nothing where the child's task definition or the agent it runs as names a model, and nothing where the person has chosen no Light work model: the child then runs as it would without the mark, and the call is not refused for it. An agent whose definition marks its work light runs so on every call, without this. A call that continues a named child does not read it."
                 },
                 "completion_mode": {
                     "type": "string",
