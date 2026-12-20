@@ -1476,21 +1476,27 @@ async fn a_step_runs_names_are_read_in_its_conversations_own_catalogue() {
 }
 
 /// A step's run for a conversation whose model is no longer offered where
-/// it came from is refused by that model's name, and nothing it would do
-/// reaches a model, the Default included.
+/// it came from as the model it is on is refused by that model's name, and
+/// nothing it would do reaches a model, the Default included.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_step_run_for_a_withdrawn_conversation_model_is_refused_by_name() {
-    for (conversation, handed) in [
-        ("a delegated child", true),
-        ("a conversation on its own model", false),
-    ] {
+    use crate::workflow::test_support::Withdrawal;
+    let cases = [
+        (true, Withdrawal::SwitchedOff),
+        (true, Withdrawal::Reassigned),
+        (true, Withdrawal::EverythingSwitchedOff),
+        (false, Withdrawal::SwitchedOff),
+        (false, Withdrawal::EverythingSwitchedOff),
+    ];
+    for (handed, withdrawal) in cases {
+        let case = format!("handed {handed}, {withdrawal:?}");
         let catalogues = SharedKeyCatalogues::new().await;
         let (session, key) = if handed {
-            catalogues.switch_off_handed_model();
+            catalogues.withdraw_handed_model(withdrawal);
             (catalogues.child.id, "handed")
         } else {
             let session = catalogues.conversation_on_its_own_shared_model().await;
-            catalogues.switch_off_the_childs_shared_model();
+            catalogues.withdraw_the_childs_shared_model(withdrawal);
             (session, "shared")
         };
 
@@ -1505,9 +1511,9 @@ async fn a_step_run_for_a_withdrawn_conversation_model_is_refused_by_name() {
         .expect_err("the step is refused");
 
         assert!(
-            refused.contains(&format!("'{key}'")) && refused.contains("switched off"),
-            "{conversation}: {refused}"
+            refused.contains(&format!("'{key}'")) && refused.contains(withdrawal.reason()),
+            "{case}: {refused}"
         );
-        catalogues.assert_nothing_served(conversation);
+        catalogues.assert_nothing_served(&case);
     }
 }

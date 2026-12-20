@@ -35,10 +35,25 @@ pub(crate) enum ModelStanding {
         entry: ModelEndpointConfig,
         provider: Option<ProviderEndpointConfig>,
     },
-    /// Switched off, or now naming a different model under the same key.
+    /// Switched off.
     SwitchedOff(ModelEndpointConfig),
+    /// Offered, but the key now names a different model, `ModelEndpointConfig`.
+    Replaced(ModelEndpointConfig),
     /// No longer in the configuration at all.
     Gone,
+}
+
+impl ModelStanding {
+    /// Why a model in this standing is not the one work may run on, in
+    /// words that end a sentence naming the model; `None` where it is.
+    pub(crate) fn unavailable_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Offered { .. } => None,
+            Self::SwitchedOff(_) => Some("switched off in Settings"),
+            Self::Replaced(_) => Some("now the name of a different model"),
+            Self::Gone => Some("no longer offered"),
+        }
+    }
 }
 
 /// The session metadata key under which a workflow worker records the
@@ -148,7 +163,7 @@ pub(crate) async fn conversation_model(
         // it came from still offers it, as the same model.
         let standing = match origin_model(state, &provider_scope, &selection.model_key).await {
             ModelStanding::Offered { entry: current, .. } if !same_model(&current, entry) => {
-                ModelStanding::SwitchedOff(current)
+                ModelStanding::Replaced(current)
             }
             standing => standing,
         };
@@ -312,7 +327,7 @@ fn put_model_in_place(config: &mut ResolvedConfig, key: &str, standing: ModelSta
             config.models.entries.insert(key.to_owned(), entry);
             config.models.withheld.remove(key);
         }
-        ModelStanding::SwitchedOff(entry) => {
+        ModelStanding::SwitchedOff(entry) | ModelStanding::Replaced(entry) => {
             config.models.entries.remove(key);
             config.models.withheld.insert(key.to_owned(), entry);
         }

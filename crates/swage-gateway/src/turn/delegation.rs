@@ -1562,6 +1562,18 @@ impl DelegationHandler for GatewayDelegationHandler {
                     conversation,
                 );
                 conversation_effort = settled.effort;
+                // A child on the conversation's model is refused by that
+                // model's name before anything else can refuse it in other
+                // words, even where it was the last model offered.
+                if settled.source == swage_storage::DelegatedModelSource::Conversation {
+                    super::ensure_model_offered(
+                        &target_resolved.models,
+                        &target_resolved.models.default,
+                        "The conversation's model",
+                        "Switch it back on, or choose an offered model for the conversation.",
+                    )
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                }
                 super::ensure_some_model_offered(
                     &target_resolved.models,
                     &format!("delegated agent '{target_agent_id}'"),

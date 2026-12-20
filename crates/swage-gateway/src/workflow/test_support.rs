@@ -1182,6 +1182,30 @@ pub(super) fn served_models(bodies: &CapturedBodies) -> Vec<String> {
         .collect()
 }
 
+/// How a person takes a conversation's model away from where it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Withdrawal {
+    /// It stays offered.
+    None,
+    /// It is switched off.
+    SwitchedOff,
+    /// Its key is pointed at a different model.
+    Reassigned,
+    /// It and every other model its catalogue offers are switched off.
+    EverythingSwitchedOff,
+}
+
+impl Withdrawal {
+    /// What a refusal says of a model withdrawn this way.
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::None => "offered",
+            Self::SwitchedOff | Self::EverythingSwitchedOff => "switched off",
+            Self::Reassigned => "different model",
+        }
+    }
+}
+
 /// A conversation that is a delegated child on a model another agent's
 /// catalogue handed it, where that agent's catalogue and the child's own
 /// both hold a model under the same key, `shared`, each served by a
@@ -1280,8 +1304,8 @@ impl SharedKeyCatalogues {
             root_url,
             child_url,
         };
-        catalogues.root_layer(true);
-        catalogues.child_layer(true);
+        catalogues.root_layer(Withdrawal::None);
+        catalogues.child_layer(Withdrawal::None);
         catalogues
     }
 
@@ -1290,27 +1314,36 @@ impl SharedKeyCatalogues {
         &self.root_url
     }
 
-    /// Write the child agent's own catalogue, with `shared` offered or
-    /// switched off.
-    fn child_layer(&self, shared_offered: bool) {
+    /// Write the child agent's own catalogue, with `shared` as `shared`
+    /// says.
+    fn child_layer(&self, shared: Withdrawal) {
         let url = &self.child_url;
-        let offered = if shared_offered {
-            ""
+        let (shared_wire, shared_offered) = match shared {
+            Withdrawal::None => ("child-shared-wire", ""),
+            Withdrawal::SwitchedOff | Withdrawal::EverythingSwitchedOff => {
+                ("child-shared-wire", "offered = false\n")
+            }
+            Withdrawal::Reassigned => ("replacement-wire", ""),
+        };
+        let (no_default, others_offered) = if shared == Withdrawal::EverythingSwitchedOff {
+            ("[models]\ndefault = \"\"\n\n", "offered = false\n")
         } else {
-            "offered = false\n"
+            ("", "")
         };
         self.agent_layer(
             &self.child.agent_id,
             &format!(
-                "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
-                 [models.entries.shared]\nprovider_id = \"own\"\nmodel_id = \"child-shared-wire\"\n{offered}"
+                "{no_default}[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+                 [models.entries.install-default]\nprovider_id = \"install\"\nmodel_id = \"default-wire\"\n{others_offered}\n\
+                 [models.entries.shared]\nprovider_id = \"own\"\nmodel_id = \"{shared_wire}\"\n{shared_offered}"
             ),
         );
     }
 
-    /// The person switches the child agent's own `shared` off.
-    pub(super) fn switch_off_the_childs_shared_model(&self) {
-        self.child_layer(false);
+    /// The person withdraws the child agent's own `shared`, as `withdrawal`
+    /// says.
+    pub(super) fn withdraw_the_childs_shared_model(&self, withdrawal: Withdrawal) {
+        self.child_layer(withdrawal);
     }
 
     /// A conversation of the child's agent, delegated nothing, that chose
@@ -1335,28 +1368,36 @@ impl SharedKeyCatalogues {
         std::fs::write(dir.join("config.toml"), text).expect("agent configuration");
     }
 
-    /// Write `root`'s catalogue, with the handed model offered or switched
-    /// off.
-    fn root_layer(&self, handed_offered: bool) {
+    /// Write `root`'s catalogue, with the handed model as `handed` says.
+    fn root_layer(&self, handed: Withdrawal) {
         let url = &self.root_url;
-        let offered = if handed_offered {
-            ""
+        let (handed_wire, handed_offered) = match handed {
+            Withdrawal::None => ("handed-wire", ""),
+            Withdrawal::SwitchedOff | Withdrawal::EverythingSwitchedOff => {
+                ("handed-wire", "offered = false\n")
+            }
+            Withdrawal::Reassigned => ("replacement-wire", ""),
+        };
+        let (no_default, others_offered) = if handed == Withdrawal::EverythingSwitchedOff {
+            ("[models]\ndefault = \"\"\n\n", "offered = false\n")
         } else {
-            "offered = false\n"
+            ("", "")
         };
         self.agent_layer(
             "root",
             &format!(
-                "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
-                 [models.entries.shared]\nprovider_id = \"own\"\nmodel_id = \"root-shared-wire\"\n\n\
-                 [models.entries.handed]\nprovider_id = \"own\"\nmodel_id = \"handed-wire\"\n{offered}"
+                "{no_default}[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+                 [models.entries.shared]\nprovider_id = \"own\"\nmodel_id = \"root-shared-wire\"\n{others_offered}\n\
+                 [models.entries.install-default]\nprovider_id = \"install\"\nmodel_id = \"default-wire\"\n{others_offered}\n\
+                 [models.entries.handed]\nprovider_id = \"own\"\nmodel_id = \"{handed_wire}\"\n{handed_offered}"
             ),
         );
     }
 
-    /// The person switches the handed model off where it came from.
-    pub(super) fn switch_off_handed_model(&self) {
-        self.root_layer(false);
+    /// The person withdraws the handed model where it came from, as
+    /// `withdrawal` says.
+    pub(super) fn withdraw_handed_model(&self, withdrawal: Withdrawal) {
+        self.root_layer(withdrawal);
     }
 
     /// Start `source` as a workflow of the child conversation and wait for

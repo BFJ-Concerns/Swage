@@ -5093,7 +5093,8 @@ conversation's turn take their models by two rules:
 
 - **A model that is named is read in its namer's catalogue.** Every model
   the run names (a role, a gate's `model`, a call's `model`, a held
-  worker's `model` or `workerModel(role)`) is read in the catalogue of the
+  worker's `model` or `workerModel(role)`, and a declared `fallbackModel`,
+  whichever catalogue the primary came from) is read in the catalogue of the
   conversation that started the run, recorded as `models.catalogue_scope`.
   For a delegated child that is the child's own, never the catalogue its
   handed model came from, so a key both hold reaches the child's endpoint.
@@ -5103,10 +5104,13 @@ conversation's turn take their models by two rules:
   agent's own catalogue.
 - **Work a conversation owns never falls to the Default.** Work that names
   no model runs on the conversation's model, recorded as `models.inherited`
-  with the scope it came from as `models.inherited_scope`, and is sent to
-  that scope's endpoint. Where that scope no longer offers it, the start,
+  with the scope it came from as `models.inherited_scope` and the provider
+  and model id it named as `models.inherited_model`, and is sent to that
+  scope's endpoint. Where that scope no longer offers it as that model
+  (switched off, removed, or the key now naming another model), the start,
   the worker or the gate is refused by the model's name (in the run's
-  failure, for a worker), including when the model is withdrawn while the
+  failure, for a worker) before any other refusal, even where it was the
+  last model offered, and including when the model is withdrawn while the
   run waits. A step run whose turn model is not the conversation's model
   takes the turn's model from the conversation's own catalogue.
 
@@ -5116,7 +5120,10 @@ A new call, or held worker opening, settles its model in
 (`WorkerModelChoice`) where the choice is made; the choice names the
 catalogue the model is read in and the source the worker's turn records
 (`request`, `light_work`, `conversation`, `configured_default`). A held
-worker keeps its opening's choice for every turn. A worker created on a
+worker keeps its opening's choice for every turn, and a replayed opening
+reads the script's names again in the catalogues the opening read them in
+(`held_worker_catalogues`). A worker on its fallback records the fallback's
+catalogue scope while that turn runs. A worker created on a
 catalogue other than its own records that scope in its session metadata
 (`model_catalogue_scope`), so its continued turns, delegations and
 workflows read its model, and that model's endpoint, from there.

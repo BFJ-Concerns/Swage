@@ -277,6 +277,7 @@ pub(super) async fn admit_child_workflow(
             inherited: parent.models.inherited,
             catalogue_scope: parent.models.catalogue_scope,
             inherited_scope: parent.models.inherited_scope,
+            inherited_model: parent.models.inherited_model,
             graph_step: parent.models.graph_step,
             roles: Default::default(),
         })

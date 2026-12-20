@@ -3004,13 +3004,25 @@ pub struct WorkflowRunModels {
     /// another agent's configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_scope: Option<WorkflowCatalogueScope>,
+    /// The model `inherited` named when the run started, so a key its
+    /// catalogue later points at another model is not taken for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_model: Option<WorkflowModelIdentity>,
     /// The id of the graph step the run serves. Its workers' turns, and
     /// those of the runs it composes, run without that step, so a step never
     /// starts itself again.
     pub graph_step: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Which model a catalogue key names: its provider and the model id sent
+/// to that provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowModelIdentity {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowCatalogueScope {
     pub topic_id: Uuid,
     pub agent_id: Option<String>,

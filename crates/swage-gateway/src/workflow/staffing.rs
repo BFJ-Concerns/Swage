@@ -21,9 +21,9 @@ pub(super) async fn capture_models(
     if roles.is_empty() && captured.inherited.is_none() {
         return Ok(captured);
     }
-    if let Some(key) = &captured.inherited {
+    if captured.inherited.is_some() {
         let origin = inherited_catalogue_config(state, topic_id, &captured).await?;
-        ensure_conversation_model_offered(&origin, key).map_err(ApiError::validation)?;
+        ensure_inherited_model_offered(&origin, &captured).map_err(ApiError::validation)?;
     }
     let config = match &captured.catalogue_scope {
         Some(scope) => scoped_catalogue_config(state, scope).await?,
@@ -118,22 +118,38 @@ pub(super) async fn inherited_catalogue_config(
 }
 
 /// Refuse work that would run on the model of the conversation that started
-/// its run, `key`, once `origin` (the configuration it came from) no longer
-/// offers it. The work is the conversation's, so it never moves to another
-/// model.
-pub(super) fn ensure_conversation_model_offered(
+/// its run, `models.inherited`, once `origin` (the configuration it came
+/// from) no longer offers it as the model the run started on. The work is
+/// the conversation's, so it never moves to another model.
+pub(super) fn ensure_inherited_model_offered(
     origin: &swage_config::ResolvedConfig,
-    key: &str,
+    models: &WorkflowRunModels,
 ) -> Result<(), String> {
-    if origin.models.entries.contains_key(key) {
+    let Some(key) = models.inherited.as_deref() else {
         return Ok(());
-    }
-    Err(format!(
-        "the model of the conversation that started this workflow, '{key}', is {}. \
+    };
+    let reason = match origin.models.entries.get(key) {
+        Some(entry)
+            if models.inherited_model.as_ref().is_some_and(|started_on| {
+                started_on.provider_id != entry.provider_id || started_on.model_id != entry.model_id
+            }) =>
+        {
+            "now the name of a different model"
+        }
+        Some(_) => return Ok(()),
+        None => crate::turn::model_unavailable_reason(&origin.models, key),
+    };
+    Err(conversation_model_refusal(key, reason))
+}
+
+/// Why work on the model of the conversation that started a workflow,
+/// `key`, cannot run: that model is `reason`.
+pub(super) fn conversation_model_refusal(key: &str, reason: &str) -> String {
+    format!(
+        "the model of the conversation that started this workflow, '{key}', is {reason}. \
          Switch it back on, or choose an offered model for the conversation and start the \
-         workflow again.",
-        crate::turn::model_unavailable_reason(&origin.models, key)
-    ))
+         workflow again."
+    )
 }
 
 async fn catalogue_config(

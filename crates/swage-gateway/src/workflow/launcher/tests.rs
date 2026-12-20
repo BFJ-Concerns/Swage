@@ -15,9 +15,9 @@ use crate::state::AppState;
 use crate::test_support::NamedTool;
 use crate::workflow::cancellation::cancel_run;
 use crate::workflow::test_support::{
-    ScriptedRecordingProvider, SharedKeyCatalogues, answer_open_hold, research_sweep_id,
-    research_sweep_source, scripted_state, scripted_text_output, wait_for_open_hold,
-    wait_for_run_state, wait_for_terminal, workflow_test_state,
+    ScriptedRecordingProvider, SharedKeyCatalogues, Withdrawal, answer_open_hold,
+    research_sweep_id, research_sweep_source, scripted_state, scripted_text_output, served_models,
+    wait_for_open_hold, wait_for_run_state, wait_for_terminal, workflow_test_state,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -857,90 +857,112 @@ async fn a_held_worker_naming_no_model_runs_on_the_childs_handed_model() {
     assert!(crate::workflow::test_support::served_models(&catalogues.default_endpoint).is_empty());
 }
 
-/// A conversation's work never falls to the Default. A conversation whose
-/// model is switched off while its run waits has that run's next worker
-/// refused by the model's name, in the run's failure, on a call and on a
-/// held worker's opening that name no model; whether the conversation chose
-/// that model from its own catalogue or was handed it from another agent's.
+/// A conversation's work never falls to the Default, nor to any model but
+/// the one it started on. Where the conversation's model is withdrawn while
+/// its run waits (switched off, its key pointed at a different model, or
+/// switched off with every other model its catalogue offers), the run's
+/// next worker naming no model is refused by the model's name, in the
+/// run's failure: on `agent()`, on `agentStart()` and on a held worker's
+/// opening; whether the conversation chose that model from its own
+/// catalogue or was handed it from another agent's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_withdrawn_while_a_run_waits_refuses_its_next_worker_by_name() {
     let hold = "await hold({content: 'Carry on?', verdicts: ['ship', 'stop']});\n";
     let workers = [
-        ("a call naming no model", "return await agent('x');"),
+        ("agent()", "return await agent('x');"),
         (
-            "a held worker naming no model",
+            "agentStart()",
+            "const w = agentStart('x'); return await w.result;",
+        ),
+        (
+            "a held worker",
             "const w = await session({label: 'w'}); return await send(w, 'x');",
         ),
+    ];
+    let withdrawals = [
+        Withdrawal::SwitchedOff,
+        Withdrawal::Reassigned,
+        Withdrawal::EverythingSwitchedOff,
     ];
     for (conversation, handed) in [
         ("a delegated child", true),
         ("a conversation on its own model", false),
     ] {
-        for (worker, script) in workers {
-            let case = format!("{conversation}, {worker}");
-            let catalogues = SharedKeyCatalogues::new().await;
-            let (session, key) = if handed {
-                (catalogues.child.id, "handed")
-            } else {
-                (
-                    catalogues.conversation_on_its_own_shared_model().await,
-                    "shared",
-                )
-            };
-            GatewayWorkflowLauncher::new(catalogues.state.clone())
-                .start_inline(
-                    session,
-                    &format!("{hold}{script}"),
-                    Value::Null,
-                    None,
-                    false,
-                )
-                .await
-                .expect("start");
-            let run = catalogues.latest_run().await;
-            let hold_id = wait_for_open_hold(&catalogues.storage, run.id).await;
-            if handed {
-                catalogues.switch_off_handed_model();
-            } else {
-                catalogues.switch_off_the_childs_shared_model();
-            }
-            answer_open_hold(&catalogues.state, hold_id).await;
-            wait_for_run_state(&catalogues.storage, run.id, "failed").await;
+        for withdrawal in withdrawals {
+            for (worker, script) in workers {
+                let case = format!("{conversation}, {withdrawal:?}, {worker}");
+                let catalogues = SharedKeyCatalogues::new().await;
+                let (session, key) = if handed {
+                    (catalogues.child.id, "handed")
+                } else {
+                    (
+                        catalogues.conversation_on_its_own_shared_model().await,
+                        "shared",
+                    )
+                };
+                GatewayWorkflowLauncher::new(catalogues.state.clone())
+                    .start_inline(
+                        session,
+                        &format!("{hold}{script}"),
+                        Value::Null,
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("start");
+                let run = catalogues.latest_run().await;
+                let hold_id = wait_for_open_hold(&catalogues.storage, run.id).await;
+                if handed {
+                    catalogues.withdraw_handed_model(withdrawal);
+                } else {
+                    catalogues.withdraw_the_childs_shared_model(withdrawal);
+                }
+                answer_open_hold(&catalogues.state, hold_id).await;
+                wait_for_run_state(&catalogues.storage, run.id, "failed").await;
 
-            let run = catalogues
-                .storage
-                .get_workflow_run(run.id)
-                .await
-                .expect("run")
-                .expect("present");
-            assert!(
-                run.error_message.as_deref().is_some_and(|message| {
-                    message.contains(&format!("'{key}'")) && message.contains("switched off")
-                }),
-                "{case}: the run says which model was withdrawn: {:?}",
-                run.error_message
-            );
-            catalogues.assert_nothing_served(&case);
+                let run = catalogues
+                    .storage
+                    .get_workflow_run(run.id)
+                    .await
+                    .expect("run")
+                    .expect("present");
+                assert!(
+                    run.error_message.as_deref().is_some_and(|message| {
+                        message.contains(&format!("'{key}'"))
+                            && message.contains(withdrawal.reason())
+                    }),
+                    "{case}: the run says which model was withdrawn: {:?}",
+                    run.error_message
+                );
+                catalogues.assert_nothing_served(&case);
+            }
         }
     }
 }
 
-/// A conversation whose model is no longer offered starts no workflow: the
-/// start is refused by the model's name, for a delegated child whose handed
-/// model was withdrawn and for a conversation on its own model.
+/// A conversation whose model is no longer offered as the model it is on
+/// starts no workflow: the start is refused by the model's name, for a
+/// delegated child whose handed model was switched off, pointed elsewhere
+/// or left the last of its catalogue switched off, and for a conversation
+/// whose own model was switched off.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conversation_whose_model_is_withdrawn_starts_no_workflow() {
-    for (conversation, handed) in [
-        ("a delegated child", true),
-        ("a conversation on its own model", false),
-    ] {
+    let cases = [
+        (true, Withdrawal::SwitchedOff),
+        (true, Withdrawal::Reassigned),
+        (true, Withdrawal::EverythingSwitchedOff),
+        (false, Withdrawal::SwitchedOff),
+        (false, Withdrawal::EverythingSwitchedOff),
+    ];
+    for (handed, withdrawal) in cases {
+        let case = format!("handed {handed}, {withdrawal:?}");
         let catalogues = SharedKeyCatalogues::new().await;
         let (session, key) = if handed {
-            catalogues.switch_off_handed_model();
+            catalogues.withdraw_handed_model(withdrawal);
             (catalogues.child.id, "handed")
         } else {
             let session = catalogues.conversation_on_its_own_shared_model().await;
-            catalogues.switch_off_the_childs_shared_model();
+            catalogues.withdraw_the_childs_shared_model(withdrawal);
             (session, "shared")
         };
 
@@ -950,9 +972,140 @@ async fn a_conversation_whose_model_is_withdrawn_starts_no_workflow() {
             .expect_err("the start is refused");
 
         assert!(
-            refused.contains(&format!("'{key}'")) && refused.contains("switched off"),
-            "{conversation}: {refused}"
+            refused.contains(&format!("'{key}'")) && refused.contains(withdrawal.reason()),
+            "{case}: {refused}"
         );
-        catalogues.assert_nothing_served(conversation);
+        catalogues.assert_nothing_served(&case);
+    }
+}
+
+/// A declared fallback is a model the script names, so it is read in the
+/// starting conversation's own catalogue, whichever catalogue the primary
+/// came from: the conversation's handed model, or a model the worker's
+/// agent names in its own. On `agent()`, `agentStart()` and a held worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_fallback_is_read_in_the_starting_conversations_catalogue() {
+    let sources = [
+        (
+            "agent()",
+            "return await agent('x', {AGENT fallbackModel: 'shared'});",
+        ),
+        (
+            "agentStart()",
+            "const w = agentStart('x', {AGENT fallbackModel: 'shared'}); return await w.result;",
+        ),
+        (
+            "a held worker",
+            "const w = await session({AGENT fallbackModel: 'shared'}); return await send(w, 'x');",
+        ),
+    ];
+    for (primary, agent) in [
+        ("the handed model", ""),
+        ("the agent's own model", "agent: 'reviewer', "),
+    ] {
+        for (call, source) in sources {
+            let case = format!("{call} with {primary} as primary");
+            let catalogues = SharedKeyCatalogues::new().await;
+            if !agent.is_empty() {
+                catalogues
+                    .storage
+                    .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                        light_work: false,
+                        id: "reviewer".into(),
+                        topic_id: Some(catalogues.topic_id),
+                        display_name: "Reviewer".into(),
+                        description: String::new(),
+                        instructions: String::new(),
+                        model_id: Some("reviewer-own".into()),
+                        tool_permissions: None,
+                        skills: Vec::new(),
+                        output_schema: None,
+                        output_max_retries: None,
+                    })
+                    .await
+                    .expect("reviewer definition");
+                let url = catalogues.root_url();
+                catalogues.agent_layer(
+                    "reviewer",
+                    &format!(
+                        "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+                         [models.entries.reviewer-own]\nprovider_id = \"own\"\nmodel_id = \"reviewer-own-wire\"\n\n\
+                         [models.entries.shared]\nprovider_id = \"own\"\nmodel_id = \"reviewer-shared-wire\"\n"
+                    ),
+                );
+            }
+
+            let _ = catalogues
+                .run_for_child(&source.replace("AGENT ", agent))
+                .await;
+
+            let primary_served = served_models(&catalogues.root_endpoint);
+            assert!(
+                !primary_served.is_empty()
+                    && primary_served
+                        .iter()
+                        .all(|model| model == "handed-wire" || model == "reviewer-own-wire"),
+                "{case}: the primary is tried and nothing else reaches its catalogue: {primary_served:?}"
+            );
+            assert_eq!(
+                served_models(&catalogues.child_endpoint),
+                vec!["child-shared-wire".to_owned()],
+                "{case}: the fallback reaches the conversation's own `shared`"
+            );
+            assert!(
+                served_models(&catalogues.default_endpoint).is_empty(),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A held worker's opening replayed after its run resumes reads the
+/// script's names in the catalogues its opening read them in, so a model
+/// only the starting conversation's catalogue holds is no cause for a
+/// replay mismatch: named, through `workerModel(role)` and as a fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_held_worker_opening_reads_its_names_where_it_opened() {
+    let hold = "await hold({content: 'Carry on?', verdicts: ['ship', 'stop']});\n";
+    let cases = [
+        ("a named model", String::new(), "{model: 'shared'}"),
+        (
+            "a model role",
+            SHARED_ROLE.to_owned(),
+            "{model: workerModel('r')}",
+        ),
+        (
+            "a fallback",
+            String::new(),
+            "{model: 'shared', fallbackModel: 'shared'}",
+        ),
+    ];
+    for (case, meta, options) in cases {
+        let catalogues = SharedKeyCatalogues::new().await;
+        let source =
+            format!("{meta}const w = await session({options});\n{hold}return await send(w, 'x');");
+        GatewayWorkflowLauncher::new(catalogues.state.clone())
+            .start_inline(catalogues.child.id, &source, Value::Null, None, false)
+            .await
+            .expect("start");
+        let run = catalogues.latest_run().await;
+        let hold_id = wait_for_open_hold(&catalogues.storage, run.id).await;
+        answer_open_hold(&catalogues.state, hold_id).await;
+        wait_for_run_state(&catalogues.storage, run.id, "failed").await;
+
+        let run = catalogues
+            .storage
+            .get_workflow_run(run.id)
+            .await
+            .expect("run")
+            .expect("present");
+        assert!(
+            run.error_message
+                .as_deref()
+                .is_none_or(|message| !message.contains("Nondeterministic")),
+            "{case}: the opening replays: {:?}",
+            run.error_message
+        );
+        catalogues.assert_only_the_childs_catalogue_served(case);
     }
 }

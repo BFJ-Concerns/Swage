@@ -19,8 +19,8 @@ use crate::workflow::run_event::complete_event_post;
 use crate::workflow::run_projection::get_run;
 use crate::workflow::start::source_hash;
 use crate::workflow::test_support::{
-    ScriptedGateProvider, SharedKeyCatalogues, event_gate_fixture, send_post_event, served_models,
-    spawn_event_loop,
+    ScriptedGateProvider, SharedKeyCatalogues, Withdrawal, event_gate_fixture, send_post_event,
+    served_models, spawn_event_loop,
 };
 
 struct RecordingGateProvider {
@@ -709,35 +709,45 @@ async fn a_gate_naming_no_model_runs_on_the_conversations_light_work_or_its_mode
 }
 
 /// A gate naming no model, in a run whose conversation's model has since
-/// been switched off where it came from, is refused by that model's name
-/// and reaches no model at all, the Default included: for a delegated
-/// child's handed model and a conversation's own.
+/// been withdrawn where it came from (switched off, its key pointed at a
+/// different model, or switched off with everything else its catalogue
+/// offers), is refused by that model's name and reaches no model at all,
+/// the Default included: for a delegated child's handed model and a
+/// conversation's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gate_naming_no_model_is_refused_once_the_conversations_model_is_withdrawn() {
+    let withdrawals = [
+        Withdrawal::SwitchedOff,
+        Withdrawal::Reassigned,
+        Withdrawal::EverythingSwitchedOff,
+    ];
     for (conversation, handed) in [
         ("a delegated child", true),
         ("a conversation on its own model", false),
     ] {
-        let catalogues = SharedKeyCatalogues::new().await;
-        let (run, key) = if handed {
-            let run = conversation_run_with_a_pending_event(&catalogues, None).await;
-            catalogues.switch_off_handed_model();
-            (run, "handed")
-        } else {
-            let session = catalogues.conversation_on_its_own_shared_model().await;
-            let run = conversation_run_with_a_pending_event(&catalogues, Some(session)).await;
-            catalogues.switch_off_the_childs_shared_model();
-            (run, "shared")
-        };
+        for withdrawal in withdrawals {
+            let case = format!("{conversation}, {withdrawal:?}");
+            let catalogues = SharedKeyCatalogues::new().await;
+            let (run, key) = if handed {
+                let run = conversation_run_with_a_pending_event(&catalogues, None).await;
+                catalogues.withdraw_handed_model(withdrawal);
+                (run, "handed")
+            } else {
+                let session = catalogues.conversation_on_its_own_shared_model().await;
+                let run = conversation_run_with_a_pending_event(&catalogues, Some(session)).await;
+                catalogues.withdraw_the_childs_shared_model(withdrawal);
+                (run, "shared")
+            };
 
-        let refused = gate_naming(&catalogues.state, run.id, None)
-            .await
-            .expect_err("the gate is refused");
+            let refused = gate_naming(&catalogues.state, run.id, None)
+                .await
+                .expect_err("the gate is refused");
 
-        assert!(
-            refused.contains(&format!("'{key}'")) && refused.contains("switched off"),
-            "{conversation}: {refused}"
-        );
-        catalogues.assert_nothing_served(conversation);
+            assert!(
+                refused.contains(&format!("'{key}'")) && refused.contains(withdrawal.reason()),
+                "{case}: {refused}"
+            );
+            catalogues.assert_nothing_served(&case);
+        }
     }
 }

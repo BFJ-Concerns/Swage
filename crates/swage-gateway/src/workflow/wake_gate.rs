@@ -108,7 +108,7 @@ async fn evaluate_run_gate(
                 super::staffing::inherited_catalogue_config(state, run.topic_id, &run.models)
                     .await
                     .map_err(|error| gate_error(error.message().to_owned()))?;
-            super::staffing::ensure_conversation_model_offered(&origin, inherited)
+            super::staffing::ensure_inherited_model_offered(&origin, &run.models)
                 .map_err(|error| gate_error(format!("the wake check cannot run: {error}")))?;
             (origin, inherited.to_owned())
         }

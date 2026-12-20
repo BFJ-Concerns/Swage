@@ -2132,29 +2132,47 @@ async fn run_host_commands_inner(
                                 serde_json::from_value::<HeldWorkerOpen>(value)
                                     .map_err(|error| error.to_string())
                             });
-                        match recorded {
-                            Ok(recorded)
-                                if held_worker_replay_matches(
-                                    &state.active_config(),
-                                    &open,
-                                    &recorded,
-                                ) =>
-                            {
-                                let mut creation = recorded;
-                                if let Some(id) = entry.request["resolved_agent"].as_str() {
-                                    creation.agent = Some(id.to_owned());
-                                }
-                                creation
-                            }
-                            Ok(_) => {
-                                let _ = reply.send(Err("NondeterministicReplayError".into()));
-                                continue;
-                            }
+                        let recorded = match recorded {
+                            Ok(recorded) => recorded,
                             Err(error) => {
                                 let _ = reply.send(Err(error));
                                 continue;
                             }
+                        };
+                        // The script's names are read again in the
+                        // catalogues the opening read them in.
+                        let resolved_agent = entry.request["resolved_agent"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| recorded.agent.clone())
+                            .unwrap_or_else(|| {
+                                super::agent_call::BARE_WORKFLOW_AGENT_ID.to_owned()
+                            });
+                        let catalogues = match super::held_worker::held_worker_catalogues(
+                            &state,
+                            topic_id,
+                            &run_models,
+                            &chosen,
+                            &resolved_agent,
+                            recorded.task.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(catalogues) => catalogues,
+                            Err(error) => {
+                                let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
+                                continue;
+                            }
+                        };
+                        if !held_worker_replay_matches(&catalogues, &open, &recorded) {
+                            let _ = reply.send(Err("NondeterministicReplayError".into()));
+                            continue;
                         }
+                        let mut creation = recorded;
+                        if let Some(id) = entry.request["resolved_agent"].as_str() {
+                            creation.agent = Some(id.to_owned());
+                        }
+                        creation
                     }
                     _ => {
                         match resolve_held_worker_open(&state, topic_id, &run_models, &chosen, open)

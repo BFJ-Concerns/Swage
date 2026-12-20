@@ -269,8 +269,10 @@ mod tests;
 /// in the conversation's own catalogue. Work that names none runs on the
 /// conversation's model, read in the catalogue it came from: its own, or
 /// for a delegated child on a model it was handed, the configuration that
-/// model came from. A model that configuration no longer offers is still
-/// the conversation's, so that work is refused by its name.
+/// model came from, and recorded as the model that key names now, so the
+/// key is not taken for another model later. A model that configuration no
+/// longer offers as that model is still the conversation's, so work on it
+/// (the run itself, here) is refused by its name.
 ///
 /// `turn_model` is the catalogue key the calling turn runs on, where a step
 /// of that turn starts the run; a key other than the conversation's model
@@ -289,23 +291,39 @@ pub(super) async fn conversation_run_models(
     let conversation = crate::turn::conversation_model(state, session)
         .await
         .map_err(|error| error.to_string())?;
-    let (inherited, inherited_scope) = match (conversation, turn_model) {
+    let (inherited, inherited_scope, inherited_model) = match (conversation, turn_model) {
         (Some(conversation), turn_model)
             if turn_model
                 .as_ref()
                 .is_none_or(|key| *key == conversation.key) =>
         {
+            let crate::turn::ModelStanding::Offered { entry, .. } = &conversation.standing else {
+                let reason = conversation
+                    .standing
+                    .unavailable_reason()
+                    .unwrap_or("no longer offered");
+                return Err(super::staffing::conversation_model_refusal(
+                    &conversation.key,
+                    reason,
+                ));
+            };
+            let started_on = swage_storage::WorkflowModelIdentity {
+                provider_id: entry.provider_id.clone(),
+                model_id: entry.model_id.clone(),
+            };
             (
                 Some(conversation.key),
                 Some(as_run_scope(conversation.provider_scope)),
+                Some(started_on),
             )
         }
-        (_, turn_model) => (turn_model, None),
+        (_, turn_model) => (turn_model, None, None),
     };
     Ok(swage_storage::WorkflowRunModels {
         catalogue_scope: Some(own),
         inherited,
         inherited_scope,
+        inherited_model,
         ..Default::default()
     })
 }

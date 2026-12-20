@@ -442,6 +442,7 @@ async fn run_ephemeral_agent_call_with_admission(
         source,
         pins_model,
         catalogue_scope: model_catalogue_scope,
+        fallback: fallback_catalogue,
         ..
     } = match admission {
         Some(admitted) => admitted,
@@ -871,16 +872,22 @@ async fn run_ephemeral_agent_call_with_admission(
             else {
                 return Err(error.into());
             };
-            let fallback_key = resolve_call_model(&call_config, &fallback_model, request.worker.is_some())
-                .map_err(|fallback_error| {
-                    format!(
-                        "AgentCallError: selected model failed before output ({error}); declared fallback {fallback_model:?} is unavailable: {fallback_error}"
-                    )
-                })?;
+            let unavailable = |fallback_error: String| {
+                format!(
+                    "AgentCallError: selected model failed before output ({error}); declared fallback {fallback_model:?} is unavailable: {fallback_error}"
+                )
+            };
+            let fallback_catalogue = fallback_catalogue
+                .unwrap_or_else(|| Err("its catalogue was not read".to_owned()))
+                .map_err(unavailable)?;
+            let fallback_config = &fallback_catalogue.config;
+            let fallback_key =
+                resolve_call_model(fallback_config, &fallback_model, request.worker.is_some())
+                    .map_err(|fallback_error| unavailable(fallback_error.to_string()))?;
             let fallback_admission = if let Some(budget) = attempt_budget {
                 let route = swage_config::resolve_provider_route(
-                    &call_config.models,
-                    &call_config.providers,
+                    &fallback_config.models,
+                    &fallback_config.providers,
                     Some(&fallback_key),
                 );
                 let pending =
@@ -921,18 +928,27 @@ async fn run_ephemeral_agent_call_with_admission(
             };
             // The worker is on its fallback model from here, so work its turn
             // sets going (a delegation, a workflow) runs on that model too.
+            // It is also read in the fallback's catalogue from here.
             let selected_before = if request.session.is_none() {
                 let before = state
                     .storage
                     .get_session(session_id)
                     .await
                     .map_err(|error| error.to_string())?
-                    .and_then(|session| session.selected_model_id);
-                state
-                    .storage
-                    .set_session_selected_model(session_id, Some(fallback_key.clone()))
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    .map(|session| {
+                        (
+                            session.selected_model_id.clone(),
+                            crate::turn::recorded_catalogue_scope(&session),
+                        )
+                    })
+                    .unwrap_or_default();
+                record_worker_model(
+                    state,
+                    session_id,
+                    Some(fallback_key.clone()),
+                    fallback_catalogue.scope.as_ref(),
+                )
+                .await?;
                 Some(before)
             } else {
                 None
@@ -952,7 +968,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 journal_entry_id,
                 Some(fallback_key.clone()),
                 crate::turn::WorkflowTurnModel {
-                    catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
+                    catalogue: crate::turn::WorkflowModelCatalogue::capture(fallback_config),
                     key: Some(fallback_key.clone()),
                     refusal: None,
                     source: "request",
@@ -964,14 +980,10 @@ async fn run_ephemeral_agent_call_with_admission(
                 fallback_admission.as_ref(),
             )
             .await?;
-            if let (Err(_), Some(before)) = (fallback.outcome.as_ref(), selected_before) {
+            if let (Err(_), Some((model, scope))) = (fallback.outcome.as_ref(), selected_before) {
                 // Neither model answered: the worker keeps the selection it
                 // was created with.
-                state
-                    .storage
-                    .set_session_selected_model(session_id, before)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                record_worker_model(state, session_id, model, scope.as_ref()).await?;
             }
             fallback.outcome.as_ref().map_err(|fallback_error| {
                 format!(
@@ -1120,6 +1132,17 @@ pub(super) struct AgentCallAdmission {
     /// The scope whose catalogue the worker's model was read in, where it
     /// is not the worker's own.
     catalogue_scope: Option<swage_storage::ModelProviderScope>,
+    /// The catalogue a declared fallback is read in, where the call declares
+    /// one, or why it could not be read.
+    fallback: Option<Result<FallbackCatalogue, String>>,
+}
+
+/// The catalogue a declared fallback model is read in: the run's own, as
+/// for any model the script names.
+pub(super) struct FallbackCatalogue {
+    config: Box<swage_config::ResolvedConfig>,
+    /// The scope whose catalogue it is, where it is not the worker's own.
+    scope: Option<swage_storage::ModelProviderScope>,
 }
 
 /// Held workers resolve their primary and fallback names when opened.
@@ -1140,6 +1163,31 @@ fn resolve_call_model(
     )))
 }
 
+/// Record `model` as the worker session's own selection, read in `scope`'s
+/// catalogue, or in the worker's own where `scope` is `None`.
+async fn record_worker_model(
+    state: &AppState,
+    session_id: Uuid,
+    model: Option<String>,
+    scope: Option<&swage_storage::ModelProviderScope>,
+) -> Result<(), String> {
+    state
+        .storage
+        .set_session_selected_model(session_id, model)
+        .await
+        .map_err(|error| error.to_string())?;
+    state
+        .storage
+        .set_session_metadata_key(
+            session_id,
+            crate::turn::MODEL_CATALOGUE_SCOPE_METADATA_KEY,
+            scope.map_or(Value::Null, |scope| serde_json::json!(scope)),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Admit one dispatch attempt. A new worker's model is `worker_model`, as
 /// it was chosen, read in the catalogue its choice names; a continued
 /// worker keeps the model and catalogue it was created with.
@@ -1152,9 +1200,40 @@ pub(super) async fn resolve_agent_admission(
 ) -> Result<AgentCallAdmission, AgentCallRouteError> {
     let chosen_by = worker_model.map_or(WorkerModelChoice::RunDefault, |model| model.choice);
     let pinned_model = worker_model.and_then(|model| model.key.as_deref());
+    // Work on the conversation's model is refused by that model's name
+    // before anything else can refuse it in other words.
+    if request.session.is_none() && chosen_by == WorkerModelChoice::Conversation {
+        let origin = super::staffing::inherited_catalogue_config(state, topic_id, run_models)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        super::staffing::ensure_inherited_model_offered(&origin, run_models)
+            .map_err(|error| AgentCallRouteError::Refused(format!("AgentCallError: {error}")))?;
+    }
     let (agent_id, mut config, selected_model, applied_scope) =
         resolve_agent_call_config(state, topic_id, chosen_by.catalogue(run_models), request)
             .await?;
+    // A declared fallback is a model the script names, so it is read in the
+    // run's own catalogue, whichever catalogue the primary came from.
+    let fallback = match declared_fallback_model(request) {
+        None => None,
+        Some(_) => {
+            let named = WorkerModelChoice::Named.catalogue(run_models);
+            Some(if named == chosen_by.catalogue(run_models) {
+                Ok(FallbackCatalogue {
+                    config: Box::new(config.clone()),
+                    scope: applied_scope.clone(),
+                })
+            } else {
+                resolve_agent_call_config(state, topic_id, named, request)
+                    .await
+                    .map(|(_, config, _, scope)| FallbackCatalogue {
+                        config: Box::new(config),
+                        scope,
+                    })
+                    .map_err(|error| error.to_string())
+            })
+        }
+    };
     let selected_model = selected_model
         .as_deref()
         .filter(|key| !key.trim().is_empty());
@@ -1166,13 +1245,6 @@ pub(super) async fn resolve_agent_admission(
         )));
     }
     let stored_key = selected_model.or(pinned_model);
-    if selected_model.is_none()
-        && chosen_by == WorkerModelChoice::Conversation
-        && let Some(key) = pinned_model
-    {
-        super::staffing::ensure_conversation_model_offered(&config, key)
-            .map_err(|error| AgentCallRouteError::Refused(format!("AgentCallError: {error}")))?;
-    }
     let primary = if let Some(key) = stored_key {
         crate::turn::ensure_model_offered(
             &config.models,
@@ -1213,20 +1285,42 @@ pub(super) async fn resolve_agent_admission(
             (key.clone(), key, None)
         }
         Err(error) => {
-            let Some(fallback) = declared_fallback_model(request)
+            let Some((fallback, catalogue)) = declared_fallback_model(request)
                 .filter(|_| pinned_model.is_none() && fallback_failure(&error).is_some())
-                .and_then(|model| {
-                    resolve_call_model(&config, model, request.worker.is_some()).ok()
+                .zip(
+                    fallback
+                        .as_ref()
+                        .and_then(|catalogue| catalogue.as_ref().ok()),
+                )
+                .and_then(|(model, catalogue)| {
+                    resolve_call_model(&catalogue.config, model, request.worker.is_some())
+                        .ok()
+                        .map(|key| (key, catalogue))
                 })
             else {
                 return Err(AgentCallRouteError::from(error));
             };
-            (Some(fallback), None, Some(error))
+            let route = swage_config::resolve_provider_route(
+                &catalogue.config.models,
+                &catalogue.config.providers,
+                Some(&fallback),
+            )
+            .map(|route| route.provider_id.to_owned());
+            (Some(fallback), None, Some((error, route)))
         }
     };
-    let route =
-        swage_config::resolve_provider_route(&config.models, &config.providers, choice.as_deref())
-            .map(|route| route.provider_id.to_owned());
+    let (refusal, route) = match refusal {
+        Some((error, route)) => (Some(error), route),
+        None => (
+            None,
+            swage_config::resolve_provider_route(
+                &config.models,
+                &config.providers,
+                choice.as_deref(),
+            )
+            .map(|route| route.provider_id.to_owned()),
+        ),
+    };
     let source = if request.session.is_none() {
         chosen_by.source()
     } else if selected_model.is_some() {
@@ -1245,6 +1339,7 @@ pub(super) async fn resolve_agent_admission(
         pins_model: request.session.is_none()
             && (chosen_by.pins_selection() || request.worker.is_some()),
         catalogue_scope: applied_scope,
+        fallback,
     })
 }
 
