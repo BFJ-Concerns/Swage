@@ -9,7 +9,9 @@
 //! is the one answered for and the answer takes the SHA-384 in its place.
 //! Where it is not, or no bundle is there, the answer covered nothing this
 //! build would run, and is left behind with its whole subject in the audit
-//! trail, so the person is asked again when the skill is next used.
+//! trail, so the person is asked again when the skill is next used. Where
+//! the data root cannot say, because a skill's files are there and could
+//! not be read, the step fails and the store is left for the next start.
 
 use rusqlite::{Connection, params};
 use swage_protocol::client::question::QuestionSubject;
