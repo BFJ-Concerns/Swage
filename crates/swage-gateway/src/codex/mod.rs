@@ -486,6 +486,9 @@ async fn run_turn_inner(
         response_text.clear();
         let round = attempt as usize + 1;
         let mut attempt_usage = None;
+        // Whether a model call of this attempt has had its use of the
+        // prompt cache recorded.
+        let mut attempt_cache_recorded = false;
         let mut attempt_tool_count = 0u32;
         let mut serving_model = thread_model.clone();
         // A retry corrects the shape of the previous answer. The user request
@@ -709,9 +712,8 @@ async fn run_turn_inner(
                         }
                         "thread/tokenUsage/updated" => {
                             let last = incoming.params.pointer("/tokenUsage/last").or_else(|| incoming.params.get("last"));
-                            if let Some(last) = last {
-                                record_cache_use(&state, &request, last, serving_model.as_ref()).await;
-                            }
+                            record_cache_use(&state, &request, last, serving_model.as_ref()).await;
+                            attempt_cache_recorded = true;
                             attempt_usage = last.and_then(|last| {
                                 let input = last
                                     .get("inputTokens")
@@ -738,6 +740,11 @@ async fn run_turn_inner(
                                 return Err(error);
                             }
                             record_output_model(&incoming.params, &serving_model);
+                            // A turn that answered made a model call, whose
+                            // usage Codex did not report.
+                            if !attempt_cache_recorded {
+                                record_cache_use(&state, &request, None, serving_model.as_ref()).await;
+                            }
                             settle_provider_round(
                                 &request,
                                 round,
@@ -1396,16 +1403,17 @@ fn provider_error(error: swage_codex::ClientError) -> AgentError {
 
 /// Record the prompt cache's part in one model call Codex made inside a
 /// turn, from the usage it reported for the call (`usage`, its `last`
-/// usage). Codex sends its requests itself, so the call is judged by its
-/// own report alone, and has no `completion` event for its record to name.
+/// usage; `None` where it reported none). Codex sends its requests itself,
+/// so the call is judged by its own report alone, and has no `completion`
+/// event for its record to name.
 async fn record_cache_use(
     state: &AppState,
     request: &CodexTurnRequest,
-    usage: &Value,
+    usage: Option<&Value>,
     serving: Option<&TurnServingModel>,
 ) {
     let count = |key: &str| {
-        usage
+        usage?
             .get(key)
             .and_then(Value::as_u64)
             .and_then(|count| u32::try_from(count).ok())
@@ -2152,7 +2160,52 @@ mod tests {
                 (None, None),
                 "{case} must remain unavailable instead of fabricating known usage"
             );
+            // The call is still recorded, as saying nothing of its cache.
+            let verdicts: Vec<_> = db
+                .prompt_cache_observations
+                .iter()
+                .map(|observation| observation.verdict)
+                .collect();
+            assert_eq!(
+                verdicts,
+                [swage_protocol::hosting::PromptCacheVerdict::Unreported],
+                "{case}"
+            );
         }
+    }
+
+    /// A turn that answered without any usage notification made a model
+    /// call all the same, recorded as saying nothing of its cache.
+    #[tokio::test]
+    async fn a_codex_turn_without_usage_records_its_call_as_unreported() {
+        let notifications = successful_turn_notifications();
+        let scenario = json!({"keepOpen":true,"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                    notifications[0].clone(),
+                    notifications[1].clone()
+                ]
+            }
+        ]});
+        let dispatcher = ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new());
+
+        let (result, _, storage, _) =
+            run_scripted_turn(scenario, dispatcher, permissions(&[], &[])).await;
+        let output = result.expect("the turn completes");
+        let observations = storage.db.lock().await.prompt_cache_observations.clone();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(
+            observations[0].verdict,
+            swage_protocol::hosting::PromptCacheVerdict::Unreported
+        );
+        assert_eq!(observations[0].input_tokens, None);
+        assert_eq!(observations[0].turn_id, Some(output.turn_id));
     }
 
     #[tokio::test]
