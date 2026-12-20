@@ -158,6 +158,19 @@ pub async fn serve_answering(
     (port, handle)
 }
 
+/// What secures a connection a test accepts itself, serving `certificates`
+/// with every group and suite rustls offers by default.
+pub fn acceptor(certificates: Certificates) -> tokio_rustls::TlsAcceptor {
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("the default suites serve a protocol version")
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(certificates));
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
 /// The certificates a test peer holds, served by the first signature
 /// scheme in the client's order that one of them can sign with.
 #[derive(Debug)]
