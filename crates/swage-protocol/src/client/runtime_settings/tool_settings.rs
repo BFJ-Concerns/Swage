@@ -92,7 +92,7 @@ crate::settings_section! {
         /// Where the interpreter is found.
         runtime_policy: PythonRuntimePolicy = PythonRuntimePolicy::BundledThenSystem,
         /// An interpreter to use in place of the one the policy finds.
-        #[schemars(extend("x-settings-host-program" = true))]
+        #[schemars(extend("x-settings-host-reach" = true))]
         runtime_path: Option<String> = None,
     }
     problems(section) {
@@ -142,7 +142,7 @@ crate::settings_section! {
     /// The gateway-hosted browser.
     section "tools.browser" as BrowserToolConfig / PartialBrowserToolConfig {
         /// The browser executable. Unset, the gateway looks for one.
-        #[schemars(extend("x-settings-host-program" = true))]
+        #[schemars(extend("x-settings-host-reach" = true))]
         binary_path: Option<String> = None,
         /// Seconds an idle page is kept open.
         #[ts(type = "number")]
@@ -155,7 +155,9 @@ crate::settings_section! {
         max_snapshot_bytes: usize = 40_000,
         /// Which actions keep a screenshot.
         screenshots: BrowserScreenshotPolicy = BrowserScreenshotPolicy::Actions,
-        /// Hosts the browser may reach beyond the defaults.
+        /// Hosts the browser may reach beyond the defaults, private and
+        /// loopback addresses included.
+        #[schemars(extend("x-settings-host-reach" = true))]
         allow_hosts: Vec<String> = Vec::new(),
     }
 }

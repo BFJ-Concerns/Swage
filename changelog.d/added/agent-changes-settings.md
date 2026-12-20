@@ -7,5 +7,6 @@
   is. It reads a provider's or the search backend's address by its origin
   alone and a provider's key only as whether there is one. It cannot
   attach a key the install already holds to a provider, change where or
-  how a provider holding one sends it, or choose the Python interpreter or
-  browser the gateway runs. A wildcard grant does not include it.
+  how a provider holding one sends it, choose the Python interpreter or
+  browser the gateway runs, or add hosts its browser may reach. A wildcard
+  grant does not include it.

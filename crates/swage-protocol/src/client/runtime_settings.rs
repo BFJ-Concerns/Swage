@@ -200,13 +200,15 @@ pub fn general_save_fields()
     &FIELDS
 }
 
-/// The path, section by section, of each setting that names a program the
-/// gateway runs on its own host, outside any turn's sandbox: a field marked
-/// `x-settings-host-program` in its section, such as the Python
-/// interpreter or the browser executable.
-pub fn host_program_fields() -> &'static [Vec<String>] {
+/// The path, section by section, of each setting that lets the gateway act
+/// on its own host past what holds a turn back: a field marked
+/// `x-settings-host-reach` in its section, such as a program the gateway
+/// runs outside any turn's sandbox (the Python interpreter, the browser
+/// executable) or the hosts its browser may reach past the checks that
+/// keep it off private and loopback addresses.
+pub fn host_reach_fields() -> &'static [Vec<String>] {
     static FIELDS: std::sync::LazyLock<Vec<Vec<String>>> =
-        std::sync::LazyLock::new(|| fields_marked("x-settings-host-program"));
+        std::sync::LazyLock::new(|| fields_marked("x-settings-host-reach"));
     &FIELDS
 }
 
@@ -782,15 +784,16 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_naming_a_host_program_are_the_browser_and_the_interpreter() {
+    fn the_settings_reaching_the_host_are_the_browser_and_the_interpreter() {
         let path = |path: &[&str]| {
             path.iter()
                 .map(|part| (*part).to_owned())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            super::host_program_fields(),
+            super::host_reach_fields(),
             [
+                path(&["tools", "browser", "allow_hosts"]),
                 path(&["tools", "browser", "binary_path"]),
                 path(&["tools", "python_execute", "runtime_path"]),
             ]

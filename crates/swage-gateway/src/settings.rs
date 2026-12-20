@@ -861,14 +861,16 @@ const KEY_TRANSPORT_FIELDS: [&str; 4] =
     ["base_url", "protocol", "adapter", "plaintext_credentials"];
 
 /// Refuse an agent's change that would reach beyond what the agent holds:
-/// a setting naming a program the gateway runs on its host, outside any
-/// turn's sandbox ([`host_program_fields`]), or a credential the agent was
-/// never given sent wherever it chooses.
+/// a setting that lets the gateway act on its own host past what holds a
+/// turn back, such as a program it runs outside any sandbox or a host its
+/// browser may reach past the private-address checks
+/// ([`swage_protocol::client::runtime_settings::host_reach_fields`]), or a
+/// credential the agent was never given sent wherever it chooses.
 fn refuse_what_an_agent_may_not_reach(
     document: &Value,
     change: &serde_json::Map<String, Value>,
 ) -> Result<(), ApiError> {
-    for path in swage_protocol::client::runtime_settings::host_program_fields() {
+    for path in swage_protocol::client::runtime_settings::host_reach_fields() {
         let (field, sections) = path.split_last().expect("a setting has a name");
         let given = sections
             .iter()
@@ -877,8 +879,8 @@ fn refuse_what_an_agent_may_not_reach(
             .is_some_and(|value| !value.is_null());
         if given {
             return Err(ApiError::validation(format!(
-                "An agent cannot set `{}`: it names a program the gateway runs on its own \
-                 host, outside any sandbox. Ask the person to set it on the Settings page.",
+                "An agent cannot set `{}`: it lets the gateway act on its own host past what \
+                 holds a turn back. Ask the person to set it on the Settings page.",
                 path.join(".")
             )));
         }

@@ -319,6 +319,10 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
             json!({"tools": {"browser": {"binary_path": "/workspace/browser"}}}),
             "`tools.browser.binary_path`",
         ),
+        (
+            json!({"tools": {"browser": {"allow_hosts": ["169.254.169.254"]}}}),
+            "`tools.browser.allow_hosts`",
+        ),
     ] {
         let error = tool
             .execute(change(refused), &context)
@@ -335,6 +339,7 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
     assert!(!held.providers.entries.contains_key("elsewhere"));
     assert!(held.runtime.tools.python_execute.runtime_path.is_none());
     assert!(held.runtime.tools.browser.binary_path.is_none());
+    assert!(held.runtime.tools.browser.allow_hosts.is_empty());
 
     // A provider holding no key moves, and one the agent gives its own key
     // is added.
