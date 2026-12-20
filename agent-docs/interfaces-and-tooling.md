@@ -745,6 +745,12 @@ provider entry receives its `api_key_secret_ref`. No shell export is needed.
 | Google | `google` | Google generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
 
+The Responses adapter sends each tool with `"strict": false`. The API takes
+a function whose `strict` is omitted as strict, which makes the model fill in
+every property, so an optional argument would arrive with an invented value
+and two that exclude one another would arrive together. The tool's own
+`required` list and its local validation decide what a call must carry.
+
 For a GPT-family Responses route choose **OpenAI Responses**. An OpenAI-family
 proxy's **Base URL** must include its API prefix (for example
 `https://api.example.com/v1`); a Responses route must serve Responses.
@@ -1978,6 +1984,15 @@ content states the cause; this message carries `TurnState::Incomplete` and
 is what the conversation shows after a reload. `MessageView` has no
 `incomplete_reason` field — the cause is in the platform message's content.
 The partial text the model produced is retained on the assistant message.
+
+The agent loop ends a turn as `Failed` (`AgentError::RepeatedToolFailure`)
+once one call, the same tool with the same arguments, has failed
+`tools.max_identical_failures` times (default 3, from 1 to 100). A call
+refused without running (`ToolOutcome::Refused`) counts in every turn; a
+call that ran and failed counts only where approval prompts are off, an
+unattended turn. The failure message names the tool, how many times, and
+the last call's result; it says the call never ran only when every one of
+those failures was a refusal.
 
 A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. A `MessageView` carries its

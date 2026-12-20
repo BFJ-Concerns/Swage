@@ -49,6 +49,11 @@ sequences by hand:
   Rust target, which is also its Rust type check.
 - `just build-dev-embedded` when the gateway needs the current frontend embedded.
 - `just test` for the full Rust, frontend, and desktop-smoke suite.
+- `just test-e2e` for the browser journeys, which drive the web UI against a
+  gateway built from the tree. Neither `just test`, `just verify` nor CI runs
+  them; a build run's shakedown runs them once over everything it landed.
+  `just test-e2e -g "<journey title>"` runs one journey through the launcher
+  that gives it its gateway and environment.
 - `just test-repeat <filter> <count>` for a test that fails by chance. It runs
   the tests the filter selects `<count>` times under the load a full gate
   makes, with the temporary directory on each of several kinds of filesystem,
