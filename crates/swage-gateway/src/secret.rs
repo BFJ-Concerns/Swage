@@ -31,7 +31,7 @@ use swage_storage::{
 
 use swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
 
-use crate::config_change::ConfigChangeCaller;
+use crate::config_change::{ConfigChangeCaller, HeldConfigChangeCaller};
 
 /// Backend identifiers as stored in `secrets.backend_kind`.
 pub const MANAGED_BACKEND: &str = "managed";
@@ -54,7 +54,7 @@ pub struct SecretManager {
     /// [`SecretManager::made_for`] names an agent's session. The record of
     /// each creation, rotation, revocation and restoration names it, and an
     /// agent's change is held to what an agent may do.
-    caller: ConfigChangeCaller<'static>,
+    caller: HeldConfigChangeCaller,
 }
 
 /// The owner a secret an agent stores is recorded under. Such a secret
@@ -205,15 +205,15 @@ impl SecretManager {
     pub fn new(storage: Arc<dyn Storage>) -> Self {
         Self {
             storage,
-            caller: ConfigChangeCaller::OPERATOR_HTTP,
+            caller: ConfigChangeCaller::OPERATOR_HTTP.into(),
         }
     }
 
     /// This manager making the changes `caller` asks for, recorded as theirs.
-    pub(crate) fn made_for(&self, caller: ConfigChangeCaller<'static>) -> Self {
+    pub(crate) fn made_for(&self, caller: ConfigChangeCaller<'_>) -> Self {
         Self {
             storage: Arc::clone(&self.storage),
-            caller,
+            caller: caller.into(),
         }
     }
 
@@ -224,7 +224,8 @@ impl SecretManager {
         event_kind: &str,
         summary: &str,
     ) -> NewAuditEvent {
-        let (source, session_id) = self.caller.audit_fields();
+        let caller = self.caller.caller();
+        let (source, session_id) = caller.audit_fields();
         let mut event = secret_event(subject, event_kind, summary, json!({}));
         event.session_id = session_id;
         event.metadata["source"] = json!(source);
@@ -235,7 +236,7 @@ impl SecretManager {
         &self,
         request: CreateSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
-        if self.caller.made_by_an_agent() {
+        if self.caller.caller().made_by_an_agent() {
             refuse_an_agents_creation(&request.backend_kind, &request.owner_kind)?;
         }
         self.create_prepared(prepare_secret_creation(request)?)
@@ -339,7 +340,7 @@ impl SecretManager {
         request: RotateSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
         let existing = self.required_secret(id).await?;
-        if self.caller.made_by_an_agent()
+        if self.caller.caller().made_by_an_agent()
             && (existing.backend_kind != MANAGED_BACKEND || request.external_reference.is_some())
         {
             return Err(GatewayError::ValidationError(
@@ -357,7 +358,7 @@ impl SecretManager {
         // is the person's.
         let owner_kind = if existing.owner_kind == AGENT_OWNER
             && request.value.is_some()
-            && !self.caller.made_by_an_agent()
+            && !self.caller.caller().made_by_an_agent()
         {
             PERSON_OWNER
         } else {

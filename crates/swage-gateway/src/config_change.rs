@@ -92,6 +92,32 @@ impl<'a> ConfigChangeCaller<'a> {
     }
 }
 
+/// A [`ConfigChangeCaller`] kept past the borrow it was made from, as by a
+/// service made to act for it ([`crate::secret::SecretManager::made_for`]).
+#[derive(Debug, Clone)]
+pub(crate) struct HeldConfigChangeCaller {
+    source: std::sync::Arc<str>,
+    session_id: Option<Uuid>,
+}
+
+impl HeldConfigChangeCaller {
+    pub(crate) fn caller(&self) -> ConfigChangeCaller<'_> {
+        ConfigChangeCaller {
+            source: &self.source,
+            session_id: self.session_id,
+        }
+    }
+}
+
+impl From<ConfigChangeCaller<'_>> for HeldConfigChangeCaller {
+    fn from(caller: ConfigChangeCaller<'_>) -> Self {
+        Self {
+            source: caller.source.into(),
+            session_id: caller.session_id,
+        }
+    }
+}
+
 /// The session a dispatched tool's call was made in.
 fn calling_session(name: &str, context: &dyn ToolContext) -> Result<Uuid, ToolError> {
     context.session_id().parse().map_err(|_| {

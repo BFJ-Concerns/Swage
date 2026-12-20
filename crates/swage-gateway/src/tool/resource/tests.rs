@@ -415,6 +415,63 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, session_id, _home) = configured_state().await;
+    let stored = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "agents-provider-key".into(),
+            material_kind: "provider_key".into(),
+            owner_kind: crate::secret::AGENT_OWNER.into(),
+            backend_kind: crate::secret::MANAGED_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some("the agent's first key".into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"providers": {"local": {"api_key_secret_ref": stored.reference}}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .await
+    .expect("the person makes it the provider's key");
+
+    resource_tool("settings")
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {
+                "providers": {"local": {"api_key": "the agent's next key"}},
+            }}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("the agent replaces the provider's key");
+
+    let replaced = state.storage.get_secret(stored.id).await.unwrap().unwrap();
+    assert_eq!(replaced.owner_kind, crate::secret::AGENT_OWNER);
+    assert!(crate::secret::an_agent_may_hand_on(&replaced));
+    let rotations: Vec<_> = state
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "rotated")
+        .collect();
+    assert_eq!(rotations.len(), 1, "{rotations:?}");
+    assert_eq!(rotations[0].session_id, Some(session_id));
+    assert_eq!(rotations[0].metadata["source"], "settings");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_address_an_agent_sets_stays_its_own_until_the_person_names_it() {
     use swage_config::{AgentSetEndpoints, EndpointChosenBy};
 
