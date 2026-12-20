@@ -1561,7 +1561,9 @@ pub trait PluginStore: Send + Sync {
 /// The turn graph's revisions: recorded in order, one active at a time.
 #[async_trait]
 pub trait TurnGraphStore: Send + Sync {
-    /// Record a revision as proposed, with its activation as decided.
+    /// Record a revision as proposed, with its activation as decided, and
+    /// `event` recording the change in the same transaction: where the
+    /// event cannot be written, neither is the revision.
     async fn record_turn_graph_revision(
         &self,
         revision: NewTurnGraphRevision,
@@ -1570,8 +1572,12 @@ pub trait TurnGraphStore: Send + Sync {
     async fn list_turn_graph_revisions(&self)
     -> Result<Vec<TurnGraphRevisionRecord>, StorageError>;
     /// Make `revision` the active one: the revision active before becomes
-    /// superseded, in one transaction.
-    async fn activate_turn_graph_revision(&self, revision: u32) -> Result<(), StorageError>;
+    /// superseded, and `event` is written, in one transaction.
+    async fn activate_turn_graph_revision(
+        &self,
+        revision: u32,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError>;
 }
 
 /// Store for human-in-the-loop approval requests.
@@ -1581,6 +1587,7 @@ pub trait TurnGraphStore: Send + Sync {
 /// `TurnState::AwaitingApproval` until the request reaches a terminal state
 /// (Approved / Rejected / Expired).
 #[async_trait]
+        event: Option<NewAuditEvent>,
 pub trait ApprovalStore: Send + Sync {
     /// Persist a new approval request. Assigns `id`, sets `state = Pending`,
     /// and leaves `decided_at` as `None`. Returns the stored record.
@@ -3899,7 +3906,11 @@ mod tests {
         ) -> Result<Vec<TurnGraphRevisionRecord>, StorageError> {
             Ok(Vec::new())
         }
-        async fn activate_turn_graph_revision(&self, _: u32) -> Result<(), StorageError> {
+        async fn activate_turn_graph_revision(
+            &self,
+            _: u32,
+            _: NewAuditEvent,
+        ) -> Result<(), StorageError> {
             Err(StorageError::QueryFailed("stub".into()))
         }
     }
@@ -3924,6 +3935,7 @@ mod tests {
         }
 
         async fn create_approval(
+            _: Option<NewAuditEvent>,
             &self,
             _: NewApprovalRequest,
         ) -> Result<ApprovalRequest, StorageError> {

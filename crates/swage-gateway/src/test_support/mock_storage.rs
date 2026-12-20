@@ -4214,7 +4214,11 @@ impl TurnGraphStore for MockStorage {
     async fn record_turn_graph_revision(
         &self,
         revision: swage_storage::model::NewTurnGraphRevision,
+        event: Option<NewAuditEvent>,
     ) -> Result<swage_storage::model::TurnGraphRevisionRecord, StorageError> {
+        if let Some(event) = event {
+            swage_storage::AuditStore::create_audit_event(self, event).await?;
+        }
         Ok(swage_storage::model::TurnGraphRevisionRecord {
             revision: revision.revision,
             graph: revision.graph,
@@ -4228,8 +4232,14 @@ impl TurnGraphStore for MockStorage {
     ) -> Result<Vec<swage_storage::model::TurnGraphRevisionRecord>, StorageError> {
         Ok(Vec::new())
     }
-    async fn activate_turn_graph_revision(&self, _: u32) -> Result<(), StorageError> {
-        Ok(())
+    async fn activate_turn_graph_revision(
+        &self,
+        _: u32,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError> {
+        swage_storage::AuditStore::create_audit_event(self, event)
+            .await
+            .map(|_| ())
     }
 }
 

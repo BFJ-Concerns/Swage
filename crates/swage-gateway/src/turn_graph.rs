@@ -7,7 +7,9 @@
 //! revision is validated against what is installed now (the plugins and
 //! the slots and hooks they provide, the saved workflows), recorded
 //! whether it validates or not — a failed one with why, the last good one
-//! still serving — and activated when it does. Every revision is
+//! still serving — and activated when it does. Each change is written with
+//! the audit event recording it, so a change that cannot be recorded is
+//! refused and nothing serves differently. Every revision is
 //! inspectable and any two are diffable. The coordinator asks the active
 //! revision which filler serves each slot and which hooks are attached at
 //! each point; enforcement — grants, approvals, the audit at the effect
@@ -109,13 +111,16 @@ impl TurnGraphService {
         if revisions.is_empty() {
             let shipped = self
                 .storage
-                .record_turn_graph_revision(NewTurnGraphRevision {
-                    revision: 0,
-                    graph: serde_json::to_value(TurnGraph::shipped())
-                        .expect("the shipped graph serialises"),
-                    activation: "active".into(),
-                    failure: None,
-                })
+                .record_turn_graph_revision(
+                    NewTurnGraphRevision {
+                        revision: 0,
+                        graph: serde_json::to_value(TurnGraph::shipped())
+                            .expect("the shipped graph serialises"),
+                        activation: "active".into(),
+                        failure: None,
+                    },
+                    None,
+                )
                 .await?;
             revisions.push(shipped);
         }
@@ -204,14 +209,33 @@ impl TurnGraphService {
         let verdict = self.validate(&graph, Checking::Revision).await;
         let graph_json = serde_json::to_value(&graph)
             .map_err(|error| TurnGraphError::Refused(error.to_string()))?;
+        let event = match &verdict {
+            Ok(()) => revision_event(
+                session_id,
+                next,
+                "turn_graph_revision_activated",
+                format!("Turn graph revision {next} validated and activated"),
+                serde_json::json!({ "revision": next, "graph": graph_json.clone() }),
+            ),
+            Err(reason) => revision_event(
+                session_id,
+                next,
+                "turn_graph_revision_failed",
+                format!("Turn graph revision {next} failed validation: {reason}"),
+                serde_json::json!({ "revision": next, "reason": reason, "serving": self.active().revision }),
+            ),
+        };
         let record = self
             .storage
-            .record_turn_graph_revision(NewTurnGraphRevision {
-                revision: next,
-                graph: graph_json,
-                activation: if verdict.is_ok() { "active" } else { "failed" }.into(),
-                failure: verdict.as_ref().err().cloned(),
-            })
+            .record_turn_graph_revision(
+                NewTurnGraphRevision {
+                    revision: next,
+                    graph: graph_json,
+                    activation: if verdict.is_ok() { "active" } else { "failed" }.into(),
+                    failure: verdict.as_ref().err().cloned(),
+                },
+                Some(event),
+            )
             .await?;
         {
             let mut revisions = self.write_revisions();
@@ -224,31 +248,11 @@ impl TurnGraphService {
             }
             revisions.push(record.clone());
         }
-        match &verdict {
-            Ok(()) => {
-                *self.write_active() = Arc::new(ActiveGraph {
-                    revision: next,
-                    graph: graph.clone(),
-                });
-                self.record_event(
-                    session_id,
-                    next,
-                    "turn_graph_revision_activated",
-                    format!("Turn graph revision {next} validated and activated"),
-                    serde_json::json!({ "revision": next, "graph": graph }),
-                )
-                .await;
-            }
-            Err(reason) => {
-                self.record_event(
-                    session_id,
-                    next,
-                    "turn_graph_revision_failed",
-                    format!("Turn graph revision {next} failed validation: {reason}"),
-                    serde_json::json!({ "revision": next, "reason": reason, "serving": self.active().revision }),
-                )
-                .await;
-            }
+        if verdict.is_ok() {
+            *self.write_active() = Arc::new(ActiveGraph {
+                revision: next,
+                graph,
+            });
         }
         self.compose().await;
         revision_view(&record)
@@ -268,30 +272,43 @@ impl TurnGraphService {
         let candidate = self.revision(revision)?;
         if let Err(reason) = self.validate(&candidate.graph, Checking::Revision).await {
             let next = self.next_revision_number();
-            let record = self
-                .storage
-                .record_turn_graph_revision(NewTurnGraphRevision {
-                    revision: next,
-                    graph: serde_json::to_value(&candidate.graph)
-                        .map_err(|error| TurnGraphError::Refused(error.to_string()))?,
-                    activation: "failed".into(),
-                    failure: Some(format!(
-                        "activation of revision {revision} refused: {reason}"
-                    )),
-                })
-                .await?;
-            self.write_revisions().push(record.clone());
-            self.record_event(
+            let event = revision_event(
                 session_id,
                 next,
                 "turn_graph_revision_failed",
                 format!("Turn graph revision {revision} could not be re-activated: {reason}"),
                 serde_json::json!({ "revision": next, "candidate": revision, "reason": reason, "serving": self.active().revision }),
-            )
-            .await;
+            );
+            let record = self
+                .storage
+                .record_turn_graph_revision(
+                    NewTurnGraphRevision {
+                        revision: next,
+                        graph: serde_json::to_value(&candidate.graph)
+                            .map_err(|error| TurnGraphError::Refused(error.to_string()))?,
+                        activation: "failed".into(),
+                        failure: Some(format!(
+                            "activation of revision {revision} refused: {reason}"
+                        )),
+                    },
+                    Some(event),
+                )
+                .await?;
+            self.write_revisions().push(record.clone());
             return revision_view(&record);
         }
-        self.storage.activate_turn_graph_revision(revision).await?;
+        self.storage
+            .activate_turn_graph_revision(
+                revision,
+                revision_event(
+                    session_id,
+                    revision,
+                    "turn_graph_revision_activated",
+                    format!("Turn graph revision {revision} activated"),
+                    serde_json::json!({ "revision": revision }),
+                ),
+            )
+            .await?;
         {
             let mut revisions = self.write_revisions();
             for record in revisions.iter_mut() {
@@ -308,14 +325,6 @@ impl TurnGraphService {
             revision,
             graph: candidate.graph.clone(),
         });
-        self.record_event(
-            session_id,
-            revision,
-            "turn_graph_revision_activated",
-            format!("Turn graph revision {revision} activated"),
-            serde_json::json!({ "revision": revision }),
-        )
-        .await;
         self.compose().await;
         self.revision(revision)
     }
@@ -538,31 +547,6 @@ impl TurnGraphService {
         }
     }
 
-    async fn record_event(
-        &self,
-        session_id: Option<Uuid>,
-        revision: u32,
-        kind: &str,
-        summary: String,
-        metadata: serde_json::Value,
-    ) {
-        if let Err(error) = self
-            .storage
-            .create_audit_event(NewAuditEvent {
-                id: Uuid::new_v4().to_string(),
-                session_id,
-                entity_kind: "turn_graph".to_owned(),
-                entity_id: revision.to_string(),
-                event_kind: kind.to_owned(),
-                summary,
-                metadata,
-            })
-            .await
-        {
-            tracing::warn!(%error, kind, "turn graph event could not be recorded");
-        }
-    }
-
     fn read_revisions(&self) -> std::sync::RwLockReadGuard<'_, Vec<TurnGraphRevisionRecord>> {
         self.revisions
             .read()
@@ -762,6 +746,26 @@ pub fn known_hook_point(name: &str) -> bool {
     ]
     .iter()
     .any(|point| point.as_str() == name)
+}
+
+/// The audit event recording a change to the turn graph. It is written with
+/// the change, so a change that cannot be recorded is not made.
+fn revision_event(
+    session_id: Option<Uuid>,
+    revision: u32,
+    kind: &str,
+    summary: String,
+    metadata: serde_json::Value,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id,
+        entity_kind: "turn_graph".to_owned(),
+        entity_id: revision.to_string(),
+        event_kind: kind.to_owned(),
+        summary,
+        metadata,
+    }
 }
 
 #[cfg(test)]
@@ -1383,12 +1387,15 @@ mod tests {
         // A revision whose recorded graph no longer reads is an error by
         // revision, never an empty graph.
         storage
-            .record_turn_graph_revision(NewTurnGraphRevision {
-                revision: 99,
-                graph: serde_json::json!({ "steps": [{ "id": "x", "slot": "gone", "filler": { "kind": "builtin" } }] }),
-                activation: "failed".into(),
-                failure: None,
-            })
+            .record_turn_graph_revision(
+                NewTurnGraphRevision {
+                    revision: 99,
+                    graph: serde_json::json!({ "steps": [{ "id": "x", "slot": "gone", "filler": { "kind": "builtin" } }] }),
+                    activation: "failed".into(),
+                    failure: None,
+                },
+                None,
+            )
             .await
             .unwrap();
         graph.load().await.unwrap();
