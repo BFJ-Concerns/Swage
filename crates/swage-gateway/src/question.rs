@@ -187,14 +187,17 @@ async fn remembered_answer_list(
     Ok(axum::Json(RememberedAnswerListResponse { answers }))
 }
 
-/// Forget a remembered answer and refresh the authorities that use it.
+/// Forget a remembered answer, recorded as forgotten by whoever the route
+/// serves, and refresh the authorities that use it.
 pub(crate) async fn forget_remembered_answer(
     axum::extract::State(state): axum::extract::State<AppState>,
+    caller: crate::config_change::RouteCaller,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
+    let (source, made_in) = caller.config_change().audit_fields();
     let answer = state
         .storage
-        .forget_answer(id)
+        .forget_answer(id, source, made_in)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
@@ -556,6 +559,7 @@ mod tests {
 
         forget_remembered_answer(
             axum::extract::State(state.clone()),
+            crate::config_change::RouteCaller::default(),
             axum::extract::Path(session_answer.id),
         )
         .await
@@ -572,6 +576,7 @@ mod tests {
 
         forget_remembered_answer(
             axum::extract::State(state.clone()),
+            crate::config_change::RouteCaller::default(),
             axum::extract::Path(shell.id),
         )
         .await
@@ -594,9 +599,13 @@ mod tests {
             "a forgotten answer is asked about again"
         );
         assert!(
-            forget_remembered_answer(axum::extract::State(state), axum::extract::Path(shell.id))
-                .await
-                .is_err()
+            forget_remembered_answer(
+                axum::extract::State(state),
+                crate::config_change::RouteCaller::default(),
+                axum::extract::Path(shell.id),
+            )
+            .await
+            .is_err()
         );
     }
 

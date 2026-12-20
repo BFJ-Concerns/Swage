@@ -56,6 +56,7 @@ use super::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
     },
     question::RememberedAnswerListResponse,
+    recovery::{RecoveryExportListResponse, RecoveryExportSummary},
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
         ModelDiscoveryQuery, ModelDiscoveryResponse, ProviderCapabilitiesRequest,
@@ -1995,6 +1996,34 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<SecretValidationResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_recovery_exports",
+            method: Method::Get,
+            path: "/api/recovery/exports",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "List the recovery exports this gateway process holds, newest first, each by what it counts.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<RecoveryExportListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "create_recovery_export",
+            method: Method::Post,
+            path: "/api/recovery/exports",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Capture a recovery export of this installation and return its summary; the bundle itself is downloaded from Settings → Recovery.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 201,
+                body: schema::<RecoveryExportSummary>(),
             },
         },
         Route {

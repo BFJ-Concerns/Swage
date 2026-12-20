@@ -187,3 +187,34 @@ async fn an_agent_cannot_delete_the_topic_its_own_session_is_in() {
     assert!(error.to_string().contains("in that topic"), "{error}");
     assert!(state.topic_store.get(topic_id).await.unwrap().is_some());
 }
+
+#[test]
+fn choosing_the_agent_new_conversations_start_as_admits() {
+    assert_eq!(
+        resource_tool("topic").effect(&json!({"operation": "set_default_agent"})),
+        CallEffect::Admit
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_chooses_the_agent_new_conversations_start_as() {
+    let (state, session_id, _home) = super::super::tests::sqlite_state().await;
+    assert_eq!(state.active_config().default_agent, None);
+
+    resource_tool("topic")
+        .execute(
+            json!({
+                "operation": "set_default_agent",
+                "body": {"topic_id": null, "agent_id": "assistant"},
+            }),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("the installation's starting agent is chosen");
+
+    assert!(state.active_config().default_agent.is_some());
+    let recorded = super::super::tests::changes_by(&state, "topic").await;
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].entity_kind, "agent_definition");
+    assert_eq!(recorded[0].session_id, Some(session_id));
+}

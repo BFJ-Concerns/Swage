@@ -140,3 +140,42 @@ async fn a_model_the_conversation_is_not_offered_is_refused() {
         .unwrap();
     assert_eq!(session.selected_model_id, None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_sets_another_conversations_effort() {
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let tool = resource_tool("conversation");
+    let context = context(&state, session_id);
+    let other = super::super::tests::started_conversation(&state, session_id).await;
+
+    let set = tool
+        .execute(
+            json!({
+                "operation": "set_conversation_effort",
+                "path": {"id": other},
+                "body": {"effort": "high"},
+            }),
+            &context,
+        )
+        .await
+        .expect("the effort is set");
+    assert_eq!(set["effort"], "high");
+
+    let read = tool
+        .execute(
+            json!({"operation": "get_conversation_effort", "path": {"id": other}}),
+            &context,
+        )
+        .await
+        .expect("a reading");
+    assert_eq!(read["effort"], "high");
+
+    let recorded = super::super::tests::changes_by(&state, "conversation").await;
+    assert!(
+        recorded
+            .iter()
+            .any(|event| event.entity_kind == "session_effort"
+                && event.session_id == Some(session_id)),
+        "{recorded:?}"
+    );
+}

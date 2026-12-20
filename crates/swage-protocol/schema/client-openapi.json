@@ -18232,6 +18232,48 @@
         "summary": "Save section defaults or change a catalogue override against the named plugin revision."
       }
     },
+    "/api/recovery/exports": {
+      "get": {
+        "operationId": "list_recovery_exports",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryExportListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the recovery exports this gateway process holds, newest first, each by what it counts."
+      },
+      "post": {
+        "operationId": "create_recovery_export",
+        "parameters": [],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryExportSummary"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Capture a recovery export of this installation and return its summary; the bundle itself is downloaded from Settings → Recovery."
+      }
+    },
     "/api/remembered-answers": {
       "get": {
         "operationId": "list_remembered_answers",
@@ -19080,18 +19122,18 @@
         "parameters": [
           {
             "in": "query",
-            "name": "topic_id",
+            "name": "agent_id",
             "required": false,
             "schema": {
-              "format": "uuid",
               "type": "string"
             }
           },
           {
             "in": "query",
-            "name": "agent_id",
+            "name": "topic_id",
             "required": false,
             "schema": {
+              "format": "uuid",
               "type": "string"
             }
           }

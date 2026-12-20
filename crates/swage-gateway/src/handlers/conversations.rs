@@ -144,17 +144,12 @@ pub async fn get_conversation_effort(
 /// default.
 pub async fn set_conversation_effort(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
     Json(request): Json<SetConversationEffortRequest>,
 ) -> Result<Json<ConversationEffortResponse>, ApiError> {
     Ok(Json(
-        crate::conversation_effort::set(
-            &state,
-            id,
-            request,
-            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
-        )
-        .await?,
+        crate::conversation_effort::set(&state, id, request, caller.config_change()).await?,
     ))
 }
 

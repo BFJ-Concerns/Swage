@@ -1841,6 +1841,7 @@ async fn a_granted_secret_reaches_its_header_and_is_masked_in_the_record() {
                 name: "proof".into(),
                 secret_id: secret.id,
             },
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await
         .unwrap();
@@ -2183,6 +2184,7 @@ async fn an_echoed_wrapper_credential_reaches_no_wrapper_without_its_grant() {
                 name: "proof".into(),
                 secret_id: secret.id,
             },
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await
         .unwrap();

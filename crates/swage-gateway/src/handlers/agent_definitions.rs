@@ -40,13 +40,14 @@ fn agent_definition_response(
 
 pub async fn set_default_agent(
     State(state): State<AppState>,
+    caller: crate::config_change::RouteCaller,
     Json(request): Json<swage_protocol::client::topic::SetDefaultAgentRequest>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     crate::service::default_agent::save(
         &state,
         request.topic_id,
         request.agent_id,
-        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        caller.config_change(),
     )
     .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)

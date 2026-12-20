@@ -396,9 +396,28 @@ pub async fn redeem_device_pairing_code(
     Ok(crate::device::device_response(device))
 }
 
+/// Capture a recovery export, as [`export_gateway_recovery_bundle`] does,
+/// and answer with its summary alone: what it holds, counted, and the id
+/// it is downloaded by. The bundle carries every managed secret's value, so
+/// whoever is answered this way never reads it.
+pub async fn capture_gateway_recovery_export(
+    state: &AppState,
+) -> Result<RecoveryExportSummary, GatewayError> {
+    let bundle = gateway_recovery_bundle(state).await?;
+    record_recovery_export(state, bundle).await
+}
+
+/// Capture a recovery export and answer with the bundle itself.
 pub async fn export_gateway_recovery_bundle(
     state: &AppState,
 ) -> Result<GatewayRecoveryBundle, GatewayError> {
+    let bundle = gateway_recovery_bundle(state).await?;
+    record_recovery_export(state, bundle.clone()).await?;
+    Ok(bundle)
+}
+
+/// What an export of the installation holds as it stands.
+async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBundle, GatewayError> {
     let topics = state.topic_store.list_scopes().await?;
     let mut workspaces = Vec::new();
     let mut sessions = Vec::new();
@@ -524,7 +543,6 @@ pub async fn export_gateway_recovery_bundle(
             })
             .collect(),
     };
-    record_recovery_export(state, bundle.clone()).await?;
     Ok(bundle)
 }
 
@@ -558,10 +576,11 @@ pub async fn get_gateway_recovery_export(
         })
 }
 
+/// Keep `bundle` among this process's exports and answer with its summary.
 async fn record_recovery_export(
     state: &AppState,
     bundle: GatewayRecoveryBundle,
-) -> Result<(), GatewayError> {
+) -> Result<RecoveryExportSummary, GatewayError> {
     let size_bytes = serde_json::to_vec(&bundle)
         .map_err(|error| GatewayError::ConfigError(format!("recovery export failed: {error}")))?
         .len();
@@ -579,12 +598,15 @@ async fn record_recovery_export(
     };
 
     let mut exports = state.recovery_exports.lock().await;
-    exports.push(RecoveryExportSnapshot { summary, bundle });
+    exports.push(RecoveryExportSnapshot {
+        summary: summary.clone(),
+        bundle,
+    });
     if exports.len() > 20 {
         let stale_count = exports.len() - 20;
         exports.drain(..stale_count);
     }
-    Ok(())
+    Ok(summary)
 }
 
 pub async fn import_gateway_recovery_bundle(

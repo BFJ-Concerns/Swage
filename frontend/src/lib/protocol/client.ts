@@ -63,6 +63,8 @@ import type { ProviderCapabilitiesRequest } from "./ProviderCapabilitiesRequest"
 import type { ProviderCapabilitiesResponse } from "./ProviderCapabilitiesResponse";
 import type { ProviderSignInState } from "./ProviderSignInState";
 import type { RecentSessionsResponse } from "./RecentSessionsResponse";
+import type { RecoveryExportListResponse } from "./RecoveryExportListResponse";
+import type { RecoveryExportSummary } from "./RecoveryExportSummary";
 import type { RelinkWorkspaceAttachmentRequest } from "./RelinkWorkspaceAttachmentRequest";
 import type { RememberedAnswerListResponse } from "./RememberedAnswerListResponse";
 import type { RenameSurfaceRequest } from "./RenameSurfaceRequest";
@@ -653,6 +655,16 @@ export async function validateSecret(id: string): Promise<SecretValidationRespon
   return request<SecretValidationResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/validate`);
 }
 
+/** List the recovery exports this gateway process holds, newest first, each by what it counts. */
+export async function listRecoveryExports(): Promise<RecoveryExportListResponse> {
+  return request<RecoveryExportListResponse>("GET", `/api/recovery/exports`);
+}
+
+/** Capture a recovery export of this installation and return its summary; the bundle itself is downloaded from Settings → Recovery. */
+export async function createRecoveryExport(): Promise<RecoveryExportSummary> {
+  return request<RecoveryExportSummary>("POST", `/api/recovery/exports`);
+}
+
 /** Read gateway settings. */
 export async function getSettings(): Promise<SettingsResponse> {
   return request<SettingsResponse>("GET", `/api/settings`);
@@ -664,10 +676,10 @@ export async function saveSettings(body: SaveSettingsRequest): Promise<SettingsR
 }
 
 /** Read the skills a topic, or the general scope without one, resolves to, each with whether it is switched on. */
-export async function listSkills(topicId?: string | null, agentId?: string | null): Promise<SkillListResponse> {
+export async function listSkills(agentId?: string | null, topicId?: string | null): Promise<SkillListResponse> {
   const query = new URLSearchParams();
-  if (topicId != null) query.set("topic_id", topicId);
   if (agentId != null) query.set("agent_id", agentId);
+  if (topicId != null) query.set("topic_id", topicId);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<SkillListResponse>("GET", `/api/skills${suffix}`);
 }

@@ -47,8 +47,10 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         "list_topic_default_surfaces",
         "add_topic_default_surface",
         "remove_topic_default_surface",
+        "set_default_agent",
     ],
     admits: &[
+        "set_default_agent",
         "attach_topic_workspace",
         "update_topic_workspace_trust",
         "relink_topic_workspace",

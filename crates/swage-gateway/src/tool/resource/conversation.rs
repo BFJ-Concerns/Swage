@@ -52,6 +52,8 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         "cancel_conversation_turn",
         "delete_conversation",
         "set_conversation_model",
+        "get_conversation_effort",
+        "set_conversation_effort",
         "list_session_materials",
         "create_material",
         "archive_material",

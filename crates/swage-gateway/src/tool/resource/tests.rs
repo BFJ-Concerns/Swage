@@ -231,7 +231,7 @@ async fn configured_state() -> (AppState, Uuid, crate::test_support::SwageHomeGu
     (state, session_id, home)
 }
 
-async fn changes_by(state: &AppState, tool: &str) -> Vec<swage_storage::AuditEvent> {
+pub(super) async fn changes_by(state: &AppState, tool: &str) -> Vec<swage_storage::AuditEvent> {
     state
         .storage
         .list_audit_events()
@@ -997,7 +997,7 @@ async fn an_agent_reads_a_linked_chats_webhook_by_its_origin() {
 
 /// An app over an in-memory SQLite store, with a session in the general
 /// scope and its configuration root in a directory of its own.
-async fn sqlite_state() -> (AppState, Uuid, tempfile::TempDir) {
+pub(super) async fn sqlite_state() -> (AppState, Uuid, tempfile::TempDir) {
     use swage_storage::{SessionStore, SqliteStorage, TopicStore};
 
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());

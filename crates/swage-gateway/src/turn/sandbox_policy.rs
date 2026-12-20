@@ -838,6 +838,7 @@ mod tests {
         let kept = state.storage.every_remembered_answer().await.unwrap();
         crate::question::forget_remembered_answer(
             axum::extract::State(state.clone()),
+            crate::config_change::RouteCaller::default(),
             axum::extract::Path(kept[0].id),
         )
         .await
