@@ -1203,11 +1203,11 @@ mod tests {
         );
     }
 
-    /// A `configuration` bundle a 0.0.7 Settings save wrote loads with the
+    /// A `configuration` bundle a 0.0.6 to 0.0.8 Settings save wrote loads with the
     /// tools a fresh install's has, so an agent granted it can make the
     /// changes Settings makes.
     #[test]
-    fn a_configuration_bundle_saved_by_the_latest_release_grants_what_a_fresh_one_does() {
+    fn a_configuration_bundle_saved_by_an_earlier_release_grants_what_a_fresh_one_does() {
         let saved = partial(
             "[tools.bundles]\nconfiguration = [\n    \"agent_definition\",\n    \"model_provider\",\n    \"topic\",\n    \"security_settings\",\n]\n",
         );

@@ -165,9 +165,9 @@ crate::settings_section! {
 /// The bundles every install starts with: tool groups granted or denied as one.
 ///
 /// A Settings save writes every bundle into `config.toml`, the shipped ones
-/// included, so a bundle changed here would stay as the latest release
-/// shipped it on an install upgraded from that release. Changing one adds
-/// what the latest release shipped it as to [`SHIPPED_BY_THE_LATEST_RELEASE`].
+/// included, so a bundle changed here would stay as a release shipped it on
+/// an install upgraded from that release. Changing a bundle a release has
+/// shipped adds what it shipped it as to [`SHIPPED_EARLIER_IN_THIS_LINE`].
 fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
     let bundle = |name: &str, tools: &[&str]| {
         (
@@ -230,9 +230,21 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
     ])
 }
 
-/// Each bundle this build ships otherwise than the latest release, 0.0.7,
-/// did, with the tools that release shipped it with.
-const SHIPPED_BY_THE_LATEST_RELEASE: &[(&str, &[&str])] = &[
+/// Each form a release of this line (0.0.x) shipped a bundle in that this
+/// build ships otherwise: the bundle's name and the tools it held.
+const SHIPPED_EARLIER_IN_THIS_LINE: &[(&str, &[&str])] = &[
+    // 0.0.2 to 0.0.5.
+    (
+        "configuration",
+        &[
+            "agent_definition",
+            "model_provider",
+            "topic",
+            "security_settings",
+            "session_permission_preset",
+        ],
+    ),
+    // 0.0.6 to 0.0.8.
     (
         "configuration",
         &[
@@ -242,18 +254,19 @@ const SHIPPED_BY_THE_LATEST_RELEASE: &[(&str, &[&str])] = &[
             "security_settings",
         ],
     ),
+    // 0.0.2 to 0.0.7.
     ("session-authoring", &["session_values"]),
 ];
 
 impl ToolPermissionConfig {
-    /// Give each bundle a configuration holds exactly as the latest release
-    /// shipped it the tools this build ships it with. A bundle saved that
+    /// Give each bundle a configuration holds exactly as a release of this
+    /// line shipped it the tools this build ships it with. A bundle saved that
     /// way was left as shipped, a Settings save having written it, so an
     /// upgraded install grants through it what a fresh one does. A bundle
     /// the person changed holds other tools and is kept as they set it.
     pub fn carry_shipped_bundles(&mut self) {
         let shipped = default_tool_bundles();
-        for (name, before) in SHIPPED_BY_THE_LATEST_RELEASE {
+        for (name, before) in SHIPPED_EARLIER_IN_THIS_LINE {
             let Some(held) = self.bundles.get_mut(*name) else {
                 continue;
             };
@@ -334,15 +347,15 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_saved_as_the_latest_release_shipped_it_takes_what_this_build_ships() {
-        let mut saved = bundles_of(SHIPPED_BY_THE_LATEST_RELEASE);
-        saved.carry_shipped_bundles();
+    fn a_bundle_saved_as_a_release_shipped_it_takes_what_this_build_ships() {
         let shipped = default_tool_bundles();
-        for (name, _) in SHIPPED_BY_THE_LATEST_RELEASE {
-            assert_eq!(saved.bundles[*name], shipped[*name], "{name}");
+        for form in SHIPPED_EARLIER_IN_THIS_LINE {
+            let mut saved = bundles_of(std::slice::from_ref(form));
+            saved.carry_shipped_bundles();
+            assert_eq!(saved.bundles[form.0], shipped[form.0], "{form:?}");
         }
         assert!(
-            saved.bundles["configuration"]
+            shipped["configuration"]
                 .iter()
                 .any(|tool| tool == "settings")
         );
@@ -360,9 +373,9 @@ mod tests {
     }
 
     #[test]
-    fn each_bundle_the_latest_release_shipped_otherwise_is_still_shipped_and_changed() {
+    fn each_earlier_form_is_of_a_bundle_still_shipped_and_shipped_otherwise() {
         let shipped = default_tool_bundles();
-        for (name, before) in SHIPPED_BY_THE_LATEST_RELEASE {
+        for (name, before) in SHIPPED_EARLIER_IN_THIS_LINE {
             let now = shipped
                 .get(*name)
                 .unwrap_or_else(|| panic!("{name} is still shipped"));
