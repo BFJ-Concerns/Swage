@@ -272,6 +272,7 @@ impl PythonWorkerRuntime {
             })?,
             sandboxed,
             reaped: false,
+            own: Vec::new(),
         };
 
         if !sandboxed {
@@ -320,8 +321,8 @@ impl PythonWorkerRuntime {
 
         match startup_result {
             Ok((transport, stdout)) => Ok(ReadyWorker {
+                child: child.with_own_processes_found(),
                 stdout: Some(stdout),
-                child,
                 transport,
                 uses_worker_directory: sandboxed && !scoped,
                 _egress_proxy: proxy,
@@ -440,7 +441,7 @@ impl PythonWorkerRuntime {
                     result.traceback = traceback;
                     // What the program left running ends before its
                     // interpreter runs its exit handlers and exits.
-                    worker.child.kill_descendants();
+                    worker.child.kill_program_processes();
                     if let Err(error) = worker.finish().await {
                         worker.child.kill().await;
                         result.interruption = Some(error);
@@ -658,6 +659,11 @@ struct WorkerProcess {
     child: ChildProcessManager,
     sandboxed: bool,
     reaped: bool,
+    /// The worker's own processes beneath the one the host started — the
+    /// interpreter, which the bootstrap forks off while staying behind to
+    /// hold everything beneath it (`_hold_descendants`), and any launcher
+    /// between them — found once the worker is ready, before a program runs.
+    own: Vec<u32>,
 }
 
 impl WorkerProcess {
@@ -675,17 +681,38 @@ impl WorkerProcess {
         reaped.map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))
     }
 
-    /// Kill every process the worker started, wherever its group or
-    /// session: as their subreaper (`adopt_orphans`), the worker holds them
-    /// all as descendants while it lives, however they were started.
+    /// Note the worker's own processes: once it is ready and before any
+    /// program runs, everything beneath the process the host started.
+    fn with_own_processes_found(mut self) -> Self {
+        if !self.sandboxed {
+            self.own = live_descendants(self.child.pid());
+        }
+        self
+    }
+
+    /// Kill every process the worker started, the interpreter included,
+    /// wherever its group or session: as their subreaper (`adopt_orphans`),
+    /// the worker holds them all as descendants while it lives, however
+    /// they were started.
     fn kill_descendants(&self) {
+        self.kill_descendants_but(&[]);
+    }
+
+    /// Kill every process the program started, leaving the worker's own to
+    /// shut down.
+    fn kill_program_processes(&self) {
+        self.kill_descendants_but(&self.own);
+    }
+
+    fn kill_descendants_but(&self, spared: &[u32]) {
         if self.sandboxed || self.reaped {
             return;
         }
         // A descendant may fork while it is being killed; a few rounds
         // catch what each one started.
         for _ in 0..16 {
-            let descendants = live_descendants(self.child.pid());
+            let mut descendants = live_descendants(self.child.pid());
+            descendants.retain(|pid| !spared.contains(pid));
             if descendants.is_empty() {
                 return;
             }
@@ -795,7 +822,9 @@ impl Drop for WorkerProcess {
 
 /// Make the worker its descendants' subreaper, so a process the program
 /// starts stays its descendant when the process that started it exits —
-/// whatever session or group it moves to — and can be found and ended.
+/// whatever session or group it moves to — and can be found and ended. The
+/// bootstrap keeps the process the host started alive past the
+/// interpreter, to end what the interpreter leaves when it exits.
 fn adopt_orphans(command: &mut Command) {
     // Safety: prctl is async-signal-safe and allocates nothing; the
     // setting survives the exec that follows.
@@ -1594,6 +1623,42 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             "{:?}",
             result.interruption
         );
+    }
+
+    /// A process in a session of its own ends with the program when the
+    /// interpreter exits before it can be swept: abruptly in the program,
+    /// or after a handler run at exit started it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_started_as_the_interpreter_exits_ends_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let start = format!(
+            "import subprocess\ndef start():\n    child = subprocess.Popen(['sleep', '30'], start_new_session=True, stdout=subprocess.DEVNULL)\n    open({:?}, 'w').write(str(child.pid))\n",
+            pid_file.display().to_string()
+        );
+        for (exit, code) in [
+            (
+                "abrupt",
+                format!("{start}import os\nstart()\nos._exit(7)\n"),
+            ),
+            (
+                "at exit",
+                format!("{start}import atexit\natexit.register(start)\n"),
+            ),
+        ] {
+            let _ = fs::remove_file(&pid_file);
+            let runtime = unsandboxed_test_runtime(5);
+            let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+            let _ = runtime
+                .execute_python(&mut worker, &code, Path::new("/tmp"), &NoopToolHost)
+                .await;
+            let pid = fs::read_to_string(&pid_file).expect("the child was started");
+            assert!(
+                gone(pid.trim()).await,
+                "the child outlived the program ({exit})"
+            );
+        }
     }
 
     /// An interpreter that exits abnormally after the program finished is

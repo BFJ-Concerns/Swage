@@ -1,6 +1,7 @@
 import builtins as _builtins
 import json
 import os
+import signal
 import socket
 import sys
 import traceback
@@ -199,7 +200,82 @@ def main():
         pass
 
 
+def _hold_descendants():
+    """Fork the worker off, and stay behind until it exits.
+
+    This process is its descendants' subreaper, so whatever the program
+    starts, in any session or group, stays beneath it. Once the
+    worker has exited, this process ends everything left beneath it, then
+    exits as the worker did. Returns in the worker; never returns here.
+    """
+    if not sys.platform.startswith("linux") or not hasattr(os, "fork"):
+        return
+    try:
+        import ctypes
+
+        # PR_SET_CHILD_SUBREAPER, for when a launcher between the host and
+        # this process holds the host's setting instead.
+        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
+    except Exception:
+        pass
+    worker = os.fork()
+    if worker == 0:
+        return
+    # The host's request to end the group reaches the worker; this process
+    # outlives it to end what it leaves.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 0)
+    os.dup2(devnull, 1)
+    os.closerange(3, 1 << 16)
+    status = None
+    while status is None:
+        try:
+            pid, waited = os.waitpid(-1, 0)
+        except ChildProcessError:
+            os._exit(1)
+        if pid == worker:
+            status = waited
+    me = os.getpid()
+    while True:
+        for pid in _children(me):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:
+            break
+    if os.WIFSIGNALED(status):
+        signal.signal(os.WTERMSIG(status), signal.SIG_DFL)
+        os.kill(me, os.WTERMSIG(status))
+        os._exit(128 + os.WTERMSIG(status))
+    os._exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+
+
+def _children(parent):
+    children = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return children
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as stat:
+                fields = stat.read().rsplit(b")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if int(fields[1]) == parent:
+            children.append(int(name))
+    return children
+
+
 if __name__ == "__main__":
+    _hold_descendants()
     try:
         main()
     except BaseException as error:
