@@ -82,11 +82,23 @@ pub async fn create_channel_link(
 }
 
 /// `POST /api/onboarding/channels/link-codes` — issue a one-time channel link code.
+///
+/// An agent's code links the chat alone: a `home_target` would send every
+/// later reply in that chat somewhere else too, and the person redeeming
+/// the code never sees it, so only the person may name one.
 pub async fn create_channel_link_code(
     State(state): State<AppState>,
     caller: crate::config_change::RouteCaller,
     Json(req): Json<channel_wire::CreateChannelLinkCodeRequest>,
 ) -> Result<(StatusCode, Json<channel_wire::ChannelLinkCodeResponse>), ApiError> {
+    if caller.agent().is_some() && req.home_target.is_some() {
+        return Err(ApiError::validation(
+            "An agent cannot name a `home_target` for a link code: it would send the linked \
+             chat's replies somewhere else as well, unseen by the person who links it. Issue the \
+             code without one; where else replies go is the person's to choose."
+                .into(),
+        ));
+    }
     Ok((
         StatusCode::CREATED,
         Json(

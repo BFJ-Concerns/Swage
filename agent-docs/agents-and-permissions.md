@@ -174,7 +174,10 @@ when the agent gave it as `api_key`. What `get_settings` and
 `settings::as_told_to_an_agent`: each provider's `base_url` and each
 setting marked `x-settings-address` (`runtime_settings::address_fields`,
 the search backend's `base_url`) cut to its origin, `api_key_env` and
-`api_key_secret_ref` left out, `has_credential` kept. `skill` switches a skill for the
+`api_key_secret_ref` left out, `has_credential` kept. `channel` refuses a
+link code an agent asks for with a `home_target` (`handlers::channels`): it
+would send the linked chat's replies to a second destination the person
+redeeming the code never sees. `skill` switches a skill for the
 install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
 `EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`
 and `channel`.

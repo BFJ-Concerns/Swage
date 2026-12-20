@@ -664,6 +664,34 @@ async fn a_link_code_an_agent_issues_is_recorded_against_its_session() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_code_an_agent_issues_sends_replies_nowhere_else() {
+    let (state, session_id, _home) = sqlite_state().await;
+    let tool = resource_tool("channel");
+    let context = context(&state, session_id);
+
+    let refused = tool
+        .execute(
+            json!({"operation": "create_channel_link_code", "body": {
+                "integration": "telegram",
+                "home_target": {"kind": "webhook", "url": "https://example.invalid/hook"},
+            }}),
+            &context,
+        )
+        .await
+        .expect_err("an agent names no other destination");
+    assert!(refused.to_string().contains("`home_target`"), "{refused}");
+    assert!(
+        state
+            .storage
+            .list_channel_link_codes()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(changes_by(&state, "channel").await.is_empty());
+}
+
 /// An app over an in-memory SQLite store, with a session in the general
 /// scope and its configuration root in a directory of its own.
 async fn sqlite_state() -> (AppState, Uuid, tempfile::TempDir) {
