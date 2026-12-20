@@ -95,11 +95,10 @@ pub async fn run_gateway(
         |error: &swage_core::StorageError| describe(storage_open_error(&db_path, error));
     let checked = async {
         launch.reading_store();
-        let carry_owed = swage_storage::SqliteStorage::check_known(&db_path)
-            .map_err(|error| store_error(&error))?;
+        swage_storage::SqliteStorage::check_known(&db_path).map_err(|error| store_error(&error))?;
         launch.checking();
-        let (config, managed_secret_key) =
-            read_launch_config(&root, port, host, carry_owed.is_some(), &stop).await?;
+        let (config, managed_secret_key, listing_problem) =
+            read_launch_config(&root, port, host, &stop).await?;
         let opened_placement = open_provider_call_placement(held)?;
         let address = gateway_bind_address(&config.server.host, config.server.port)
             .map_err(|error| error.to_string())?;
@@ -114,6 +113,7 @@ pub async fn run_gateway(
                 root: &io_root,
                 named_root: &root,
                 config: &config,
+                listing_problem: listing_problem.as_ref(),
                 managed_secret_key: &managed_secret_key,
             },
             |release| {
@@ -198,9 +198,15 @@ async fn read_launch_config(
     root: &std::path::Path,
     port: Option<u16>,
     host: Option<String>,
-    carrying: bool,
     stop: &CancellationToken,
-) -> Result<(swage_config::ResolvedConfig, ManagedSecretKey), String> {
+) -> Result<
+    (
+        swage_config::ResolvedConfig,
+        ManagedSecretKey,
+        Option<swage_config::ConfigProblem>,
+    ),
+    String,
+> {
     let root = root.to_owned();
     let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -209,19 +215,16 @@ async fn read_launch_config(
             let result = (|| {
                 let (port, host) = crate::cli::install::with_saved_defaults(&root, port, host)
                     .map_err(|error| error.to_string())?;
-                let mut config = if carrying {
-                    swage_config::load_running_config_for_carry(&root)
-                } else {
-                    swage_config::load_running_config_from(&root)
-                }
-                .map_err(|error| error.to_string())?;
+                let (mut config, listing_problem) =
+                    swage_config::load_running_config_with_listing_problem(&root)
+                        .map_err(|error| error.to_string())?;
                 if let Some(port) = port {
                     config.server.port = port;
                 }
                 if let Some(host) = host {
                     config.server.host = host;
                 }
-                Ok((config, read_managed_secret_key(&root)?))
+                Ok((config, read_managed_secret_key(&root)?, listing_problem))
             })();
             let _ = send.send(result);
         })
@@ -1182,6 +1185,7 @@ struct DataRootAtStart<'a> {
     named_root: &'a std::path::Path,
     /// The installation's configuration as loaded at start.
     config: &'a swage_config::ResolvedConfig,
+    listing_problem: Option<&'a swage_config::ConfigProblem>,
     managed_secret_key: &'a ManagedSecretKey,
 }
 
@@ -1191,6 +1195,11 @@ impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
         scope: &swage_core::ScopeLocation,
         agent: &str,
     ) -> Result<swage_config::ResolvedConfig, String> {
+        if let Some(problem) = self.listing_problem {
+            return Err(format!(
+                "{problem}. Restore or repair model-listings.json before upgrading so Swage can identify the saved model."
+            ));
+        }
         swage_config::overlay_scope_layers(self.config.clone(), self.root, scope, agent)
             .map_err(|error| error.to_string())
     }
@@ -2642,6 +2651,31 @@ mod tests {
         state.worktree_host.shutdown().await;
     }
 
+    #[test]
+    fn a_carry_without_model_choices_needs_no_saved_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(swage_config::ModelListings::path(root), "{broken").unwrap();
+        let path = root.join(STORE_FILE);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(include_str!(
+                "../../swage-storage/src/sqlite/release_steps/0.0.2.sql"
+            ))
+            .unwrap();
+        let (config, problem) =
+            swage_config::load_running_config_with_listing_problem(root).unwrap();
+        assert!(problem.is_some());
+        let data_root = DataRootAtStart {
+            root,
+            named_root: root,
+            config: &config,
+            listing_problem: problem.as_ref(),
+            managed_secret_key: &ManagedSecretKey::Missing,
+        };
+        SqliteStorage::prepare_in_data_root(&path, &data_root, |_| {}).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_carried_store_keys_model_choices_using_real_scope_files() {
         use swage_storage::store::SessionStore;
@@ -2728,6 +2762,8 @@ mod tests {
                     Some("disabled-model"),
                 ),
             ];
+            let queued_session = cases[0].0;
+            let queued_thread = Uuid::new_v4();
             {
                 let connection = rusqlite::Connection::open(&path).unwrap();
                 connection
@@ -2755,6 +2791,19 @@ mod tests {
                         rusqlite::params![id.to_string(), scopes[slug], agent, choice],
                     ).unwrap();
                 }
+                connection
+                    .execute(
+                        "INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+                     VALUES (?1, ?2, 'gateway', '2026-12-01T09:00:00Z', '2026-12-01T09:00:00Z')",
+                        rusqlite::params![queued_thread.to_string(), queued_session.to_string()],
+                    )
+                    .unwrap();
+                connection.execute(
+                    "INSERT INTO turn_queue (id, session_id, thread_id, seq, origin, content,
+                        created_at, attended, unattended_only, requested_model)
+                     VALUES (?1, ?2, ?3, 0, 'user', 'waiting', '2026-12-01T09:00:00Z', 0, 1, 'general-alias')",
+                    rusqlite::params![Uuid::new_v4().to_string(), queued_session.to_string(), queued_thread.to_string()],
+                ).unwrap();
             }
             assert_eq!(check_data_root_store(root).unwrap(), Some("0.0.2"));
             let config = swage_config::load_running_config_from(root).unwrap();
@@ -2762,6 +2811,7 @@ mod tests {
                 root,
                 named_root: root,
                 config: &config,
+                listing_problem: None,
                 managed_secret_key: &ManagedSecretKey::Missing,
             };
             let storage = if carried_by_start {
@@ -2789,6 +2839,19 @@ mod tests {
                     assert!(updated.unmatched_model_choice.is_none());
                 }
             }
+            let drained = swage_storage::TurnQueueStore::drain_queued_turn_inputs(
+                &storage,
+                queued_session,
+                "gateway",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let requested = drained.inputs[0].requested_model.as_deref().unwrap();
+            assert_eq!(
+                crate::turn::resolve_offered_model_key(&config, requested).unwrap(),
+                "general-model"
+            );
             drop(storage);
             assert!(
                 SqliteStorage::open(&path).is_ok(),
