@@ -1,5 +1,8 @@
-//! Drain both pipes even after filling the inline budget. Keep the capture
-//! outside the read futures so a deadline cannot discard what we have read.
+//! What a program wrote, as `shell` and `python_execute` keep it: a bounded
+//! part in memory for the result, and everything, byte for byte, in a saved
+//! file once it is too long to return whole. A stream is drained to its end
+//! even after the inline part is full. The capture lives outside the read
+//! futures, so a deadline that drops a read keeps what was read.
 
 use std::collections::VecDeque;
 use std::io;
@@ -8,12 +11,17 @@ use serde_json::{Value, json};
 use swage_tool::context::ToolContext;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::tool::workspace::{
+use super::workspace::{
     OutputSample, PendingToolOutput, create_pending_tool_output_artifact, tool_output_artifact_path,
 };
 
-#[derive(Default)]
 pub(super) struct Capture {
+    /// How many of the first bytes are kept in memory.
+    head_limit: usize,
+    /// How many of the last bytes are kept in memory.
+    tail_limit: usize,
+    /// How long the stream may grow before it is saved to a file.
+    spill_after: usize,
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total_bytes: usize,
@@ -24,6 +32,37 @@ pub(super) struct Capture {
 }
 
 impl Capture {
+    fn new(head_limit: usize, tail_limit: usize, spill_after: usize) -> Self {
+        // The saved file starts with the bytes held so far.
+        debug_assert!(head_limit >= spill_after);
+        Self {
+            head_limit,
+            tail_limit,
+            spill_after,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total_bytes: 0,
+            sample: OutputSample::default(),
+            artifact: None,
+            unwritten: bytes::BytesMut::new(),
+            artifact_error: None,
+        }
+    }
+
+    /// One of a command's two streams, which share `cap` between them
+    /// ([`report_streams`]): its beginning and end are kept, and it is saved
+    /// once the other stream could push it over its share.
+    pub(super) fn sharing(cap: usize) -> Self {
+        Self::new(cap.div_ceil(2), cap / 2, cap / 2)
+    }
+
+    /// A stream returned from its beginning up to `cap` bytes
+    /// ([`Capture::report_leading`]), and saved once it is longer.
+    pub(super) fn leading(cap: usize) -> Self {
+        // Enough past the limit to finish a character the limit splits.
+        Self::new(cap + 4, 0, cap)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.total_bytes == 0
     }
@@ -32,11 +71,9 @@ impl Capture {
         &mut self,
         ctx: &dyn ToolContext,
         mut reader: impl AsyncReadExt + Unpin,
-        cap: usize,
         filename: &str,
     ) -> io::Result<()> {
-        let head_limit = cap.div_ceil(2);
-        let tail_limit = cap / 2;
+        let (head_limit, tail_limit) = (self.head_limit, self.tail_limit);
         let mut tmp = [0u8; 8192];
         loop {
             let n = reader.read(&mut tmp).await?;
@@ -54,9 +91,7 @@ impl Capture {
                 .drain(..(self.tail.len() + recent.len()).saturating_sub(tail_limit));
             self.tail.extend(recent);
 
-            // Up to half the budget is guaranteed inline. Spill only when
-            // the other stream could push this one over its share.
-            if previous <= tail_limit && self.total_bytes > tail_limit {
+            if previous <= self.spill_after && self.total_bytes > self.spill_after {
                 let path = tool_output_artifact_path(ctx, filename);
                 match create_pending_tool_output_artifact(ctx, &path.absolute).await {
                     Ok((file, pending)) => {
@@ -133,6 +168,93 @@ impl Capture {
     }
 }
 
+impl Capture {
+    /// The stream as `python_execute` returns it: whole where it is within
+    /// `limit`, and otherwise its beginning, cut at a character boundary,
+    /// with the saved file and, where the file is text, the `file_read` call
+    /// that carries on from the cut.
+    pub(super) async fn report_leading(mut self, limit: usize, result: &mut Value) {
+        if self.total_bytes <= limit {
+            result["output"] = json!(String::from_utf8_lossy(&self.head));
+            return;
+        }
+        let end = leading_cut(&self.head, limit);
+        result["output"] = json!(String::from_utf8_lossy(&self.head[..end]));
+        result["truncated"] = json!(end < self.total_bytes);
+        result["total_bytes"] = json!(self.total_bytes);
+        if end == self.total_bytes {
+            return;
+        }
+        self.write_pending().await;
+        if let Some((file, _, _)) = &mut self.artifact
+            && let Err(error) = file.flush().await
+        {
+            self.artifact_error = Some(error);
+            self.artifact = None;
+        }
+        match self.artifact {
+            Some((_, path, pending)) => {
+                pending.commit();
+                result["stdout_artifact_path"] = json!(path);
+                if self.sample.is_text() {
+                    result["follow_up"] = json!({
+                        "tool": "file_read",
+                        "arguments": { "path": path, "offset_bytes": end }
+                    });
+                }
+            }
+            None => {
+                result["partial"] = json!(true);
+                result["stdout_artifact_error"] = json!(format!(
+                    "The full output could not be saved: {}",
+                    self.artifact_error.map_or_else(
+                        || "output collection was interrupted".to_owned(),
+                        |error| error.to_string()
+                    )
+                ));
+            }
+        }
+    }
+}
+
+/// Where to cut `bytes` to return at most `limit` of them: before the
+/// character the limit splits, or after the first character where that
+/// one alone is longer than the limit.
+fn leading_cut(bytes: &[u8], limit: usize) -> usize {
+    let is_continuation = |byte: u8| byte & 0b1100_0000 == 0b1000_0000;
+    let most = limit.min(bytes.len());
+    let mut end = most;
+    while end > 0 && end < bytes.len() && is_continuation(bytes[end]) && most - end < 3 {
+        end -= 1;
+    }
+    if end == 0 {
+        end = 1;
+        while end < bytes.len().min(4) && is_continuation(bytes[end]) {
+            end += 1;
+        }
+    }
+    end
+}
+
+/// A Python program's printout, read into a [`Capture`] for the call `ctx`
+/// serves.
+pub(super) struct Printout<'a> {
+    pub(super) ctx: &'a dyn ToolContext,
+    pub(super) capture: Capture,
+}
+
+#[async_trait::async_trait]
+impl swage_python::PrintoutSink for Printout<'_> {
+    async fn drain(
+        &mut self,
+        stream: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+    ) -> io::Result<()> {
+        self.capture
+            .read(self.ctx, stream, "python-stdout.txt")
+            .await
+    }
+}
+
 pub(super) async fn report_streams(
     stdout: Capture,
     stderr: Capture,
@@ -186,8 +308,8 @@ mod tests {
         ctx.working_directory = dir.path().into();
         let (mut writer, reader) = tokio::io::duplex(32);
         writer.write_all(b"unfinished output").await.unwrap();
-        let mut stream = Capture::default();
-        let read = stream.read(&ctx, reader, 8, "stdout.txt");
+        let mut stream = Capture::sharing(8);
+        let read = stream.read(&ctx, reader, "stdout.txt");
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(1), read)
                 .await
@@ -206,15 +328,70 @@ mod tests {
         drop(writer);
     }
 
+    fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(walkdir(&path));
+            } else {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    /// A read dropped while it is writing the saved file keeps every byte
+    /// it had read, and the report finishes writing them.
+    #[tokio::test]
+    async fn a_read_dropped_mid_write_keeps_what_it_read_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        let input: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8 | 1).collect();
+        let mut stream = Capture::sharing(8);
+        let saved = || {
+            walkdir(dir.path())
+                .into_iter()
+                .any(|path| path.ends_with("stdout.txt"))
+        };
+        {
+            let read = stream.read(&ctx, input.as_slice(), "stdout.txt");
+            tokio::pin!(read);
+            // Polled until its file exists and once more, which starts a
+            // write, then dropped there.
+            let mut after_saved = 0;
+            while after_saved < 2 {
+                assert!(
+                    futures::poll!(read.as_mut()).is_pending(),
+                    "the read finished before it could be dropped"
+                );
+                if saved() {
+                    after_saved += 1;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+        let read_bytes = stream.total_bytes;
+        assert!(read_bytes > 0 && read_bytes < input.len());
+        let mut result = json!({});
+        stream.report("stdout", 8, &mut result).await;
+        let path = result["stdout_artifact_path"].as_str().unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(path)).unwrap(),
+            &input[..read_bytes]
+        );
+    }
+
     #[tokio::test]
     async fn spilling_after_multiple_reads_saves_the_entire_prefix_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
         ctx.working_directory = dir.path().into();
         let input = "abcdef".repeat(7000);
-        let mut stream = Capture::default();
+        let mut stream = Capture::sharing(32_000);
         stream
-            .read(&ctx, input.as_bytes(), 32_000, "stdout.txt")
+            .read(&ctx, input.as_bytes(), "stdout.txt")
             .await
             .unwrap();
         let mut result = json!({});

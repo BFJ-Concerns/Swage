@@ -1,7 +1,5 @@
 //! Shell execution tool — runs commands in the topic's workspace directory.
 
-mod output;
-
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::time::Duration;
@@ -14,7 +12,7 @@ use swage_tool::context::ToolContext;
 use tokio::process::{Child, Command};
 
 use super::Tool;
-use output::{Capture, report_streams};
+use super::program_output::{Capture, report_streams};
 
 /// Executes shell commands in the turn workspace.
 ///
@@ -179,37 +177,46 @@ impl Tool for ShellTool {
             }
         };
 
-        let mut stdout = Capture::default();
-        let mut stderr = Capture::default();
+        let cap = self.max_output_bytes;
+        let mut stdout = Capture::sharing(cap);
+        let mut stderr = Capture::sharing(cap);
         let out = child.stdout.take().expect("stdout was piped");
         let err = child.stderr.take().expect("stderr was piped");
-        let cap = self.max_output_bytes;
         let mut attended = ctx.call_stop().map(|stop| stop.attend());
+        let mut output_incomplete = None;
         let end = {
             let stopped = super::program_stop(&mut attended);
             tokio::pin!(stopped);
             let reads = async {
                 tokio::try_join!(
-                    stdout.read(ctx, out, cap, "stdout.txt"),
-                    stderr.read(ctx, err, cap, "stderr.txt"),
+                    stdout.read(ctx, out, "stdout.txt"),
+                    stderr.read(ctx, err, "stderr.txt"),
                 )
             };
             tokio::pin!(reads);
             // Keep the group leader unreaped while the pipes are open. EOF
             // alone does not imply exit, so both waits share one deadline.
+            // Where the command's exit and a Stop or the time limit are
+            // ready together, the exit is reported: the command finished.
+            // Between a Stop and the time limit, the Stop is.
             let mut drained = false;
             let end = tokio::select! {
+                biased;
                 result = async {
                     let read = (&mut reads).await;
                     drained = true;
-                    read?;
+                    if let Err(error) = read {
+                        output_incomplete =
+                            Some(format!("Reading the command's output failed: {error}"));
+                        return Err(error);
+                    }
                     child.wait().await
                 } => match result {
                     Ok(status) => CommandEnd::Exited(status),
                     Err(error) => CommandEnd::Failed(error),
                 },
-                _ = tokio::time::sleep(timeout) => CommandEnd::TimedOut,
                 by = &mut stopped => CommandEnd::Stopped(by),
+                () = tokio::time::sleep(timeout) => CommandEnd::TimedOut,
             };
             if matches!(end, CommandEnd::Exited(_)) {
                 process_group.disarm();
@@ -226,17 +233,30 @@ impl Tool for ShellTool {
                         CommandEnd::Stopped(by) => finish(by),
                         _ => tokio::time::Instant::now() + Duration::from_secs(1),
                     };
-                    tokio::select! {
-                        _ = tokio::time::timeout_at(deadline, &mut reads) => {},
+                    let collected = tokio::select! {
+                        biased;
+                        collected = tokio::time::timeout_at(deadline, &mut reads) => collected,
                         by = &mut stopped, if !matches!(end, CommandEnd::Stopped(_)) => {
-                            let _ = tokio::time::timeout_at(finish(by), reads).await;
+                            tokio::time::timeout_at(finish(by), reads).await
                         }
-                    }
+                    };
+                    output_incomplete = match collected {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(error)) => Some(format!("Reading the command's output failed: {error}")),
+                        Err(_) => Some(
+                            "Something the command started outside its process group still held its output open, so what was written after the command ended was not collected."
+                                .to_owned(),
+                        ),
+                    };
                 }
             }
             end
         };
         let mut result = command_result(end, timeout, ctx, stdout.is_empty() && stderr.is_empty());
+        if let Some(reason) = output_incomplete {
+            result["partial"] = json!(true);
+            result["output_incomplete"] = json!(reason);
+        }
         report_streams(stdout, stderr, cap, &mut result).await;
         if let Some(stop) = attended {
             stop.answered();
@@ -395,7 +415,7 @@ async fn kill_child(child: &mut Child, process_group: &mut ShellProcessGroup) {
 mod tests {
     use std::time::Duration;
 
-    use super::output::share_output_limit;
+    use super::super::program_output::share_output_limit;
     use super::*;
     use swage_tool::context::MockToolContext;
 
@@ -513,6 +533,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(killed["signal"], libc::SIGTERM);
+        assert_eq!(killed["partial"], true);
         assert!(killed["exit_code"].is_null());
         assert!(killed["diagnostic"].as_str().unwrap().contains("signal"));
         let missing = shell
@@ -683,6 +704,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["exit_code"], 2);
+        assert_eq!(result["partial"], true);
         assert!(result["stdout_artifact_error"].is_string());
         assert!(result.get("stdout_artifact_path").is_none());
         assert!(
@@ -746,6 +768,49 @@ mod tests {
             next.expect("the next shell call must work")["output"],
             "fresh"
         );
+    }
+
+    /// A process that left the command's group and still holds its output
+    /// at the time limit leaves the output marked incomplete, with why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn output_held_by_an_escaped_process_is_marked_incomplete() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let context = ctx_in_dir_with_ids(&workspace);
+        let t = ShellTool {
+            timeout: Duration::from_millis(300),
+            ..tool(1)
+        };
+        let result = t
+            .execute(
+                json!({"command": "printf before; setsid sh -c 'echo $$ > escaped.pid; exec sleep 5' & wait"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        if let Ok(pid) = std::fs::read_to_string(workspace.path().join("escaped.pid")) {
+            unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+        }
+        assert_eq!(result["timed_out"], true);
+        assert_eq!(result["partial"], true);
+        assert!(result["output"].as_str().unwrap().starts_with("before"));
+        assert!(
+            result["output_incomplete"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("outside its process group")),
+            "{result}"
+        );
+    }
+
+    /// A command whose output was all collected has no such mark.
+    #[tokio::test]
+    async fn a_collected_output_is_not_marked_incomplete() {
+        let shell = tool(1);
+        let result = shell
+            .execute(json!({"command": "printf done; sleep 5"}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(result["timed_out"], true);
+        assert!(result.get("output_incomplete").is_none(), "{result}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
