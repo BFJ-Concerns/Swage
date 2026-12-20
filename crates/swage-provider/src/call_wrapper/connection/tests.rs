@@ -23,6 +23,9 @@ const LEAF: &[u8] =
     include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/p384-leaf.pem");
 const LEAF_KEY: &[u8] =
     include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/p384-leaf.key");
+// The ML-DSA-87 leaf the test peer serves, signed by `test_peer::ML_DSA_87_CA`.
+const ML_DSA_87_LEAF: &[u8] =
+    include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/ml-dsa-87-leaf.pem");
 
 /// The SHA-384 digest of the leaf's SubjectPublicKeyInfo, as OpenSSL gives
 /// it: `openssl x509 -in p384-leaf.pem -pubkey -noout | openssl pkey -pubin
@@ -40,6 +43,8 @@ struct PeerSaw {
     connections: Vec<Vec<String>>,
     exporter: Option<String>,
     group: Option<rustls::NamedGroup>,
+    /// How each connection's handshake went, in the order accepted.
+    handshakes: Vec<Option<rustls::HandshakeKind>>,
 }
 
 /// A TLS peer on loopback offering only `version`, which answers every
@@ -57,7 +62,16 @@ async fn tls_peer(
             PrivateKeyDer::from_pem_slice(LEAF_KEY).unwrap(),
         )
         .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    tls_peers_taking_turns(vec![Arc::new(config)]).await
+}
+
+/// [`tls_peer`] at one address served by each of `configs` in turn, one
+/// connection each, as peers behind one endpoint may be.
+async fn tls_peers_taking_turns(configs: Vec<Arc<ServerConfig>>) -> (u16, Arc<Mutex<PeerSaw>>) {
+    let acceptors: Vec<_> = configs
+        .into_iter()
+        .map(tokio_rustls::TlsAcceptor::from)
+        .collect();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let saw = Arc::new(Mutex::new(PeerSaw::default()));
@@ -72,12 +86,14 @@ async fn tls_peer(
                 saw.connections.push(Vec::new());
                 saw.connections.len() - 1
             };
+            let acceptor = &acceptors[index % acceptors.len()];
             let Ok(stream) = acceptor.accept(socket).await else {
                 continue;
             };
             {
                 let connection = stream.get_ref().1;
                 let mut saw = kept.lock().unwrap();
+                saw.handshakes.push(connection.handshake_kind());
                 saw.group = connection
                     .negotiated_key_exchange_group()
                     .map(|group| group.name());
@@ -208,6 +224,83 @@ async fn a_wrapper_is_told_the_tls_session_its_request_then_leaves_on() {
             "POST /v1/messages HTTP/1.1".to_owned(),
         ]],
         "what the wrapper read and the request it let go share the one connection"
+    );
+}
+
+/// A later wrapped call to a peer it met before makes a full handshake,
+/// so its wrapper is told the peer's certificate as the first was, never a
+/// session resumed without one.
+#[tokio::test]
+async fn a_later_wrapped_call_to_the_same_peer_makes_a_full_handshake() {
+    let (port, saw) = tls_peer(&rustls::version::TLS13).await;
+    let checking = Checking::trusting(test_peer::trusting(&[test_peer::P384_CA]));
+    let wrapper: Arc<dyn CallWrapper> = checking.clone();
+    for _ in 0..2 {
+        send(Some(&wrapper), "hosted", "", request(port))
+            .await
+            .expect("sent")
+            .text()
+            .await
+            .expect("read");
+    }
+    assert_eq!(
+        saw.lock().unwrap().handshakes,
+        [Some(rustls::HandshakeKind::Full); 2]
+    );
+    let told = checking.told.lock().unwrap();
+    assert_eq!(told.len(), 2);
+    for (peer, _) in told.iter() {
+        let session = peer.tls.as_ref().expect("a TLS session");
+        assert_eq!(session.public_key_sha384, LEAF_PUBLIC_KEY_SHA384);
+        assert_eq!(session.certificates.len(), 1);
+    }
+}
+
+/// Two peers taking turns at one address, each with its own key, are each
+/// told apart to the wrapper deciding on the call that reached it.
+#[tokio::test]
+async fn two_peers_at_one_address_are_told_apart() {
+    let config = |certificates: test_peer::Certificates| {
+        Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(certificates)),
+        )
+    };
+    let (port, _) = tls_peers_taking_turns(vec![
+        config(test_peer::Certificates::p384_only()),
+        config(test_peer::Certificates::ml_dsa_only()),
+    ])
+    .await;
+    let checking = Checking::trusting(test_peer::trusting(&[
+        test_peer::P384_CA,
+        test_peer::ML_DSA_87_CA,
+    ]));
+    let wrapper: Arc<dyn CallWrapper> = checking.clone();
+    for _ in 0..2 {
+        send(Some(&wrapper), "hosted", "", request(port))
+            .await
+            .expect("sent");
+    }
+    let told = checking.told.lock().unwrap();
+    let [(first, _), (second, _)] = told.as_slice() else {
+        panic!("two calls: {told:?}");
+    };
+    assert_eq!(first.address, second.address, "one address");
+    let (first, second) = (first.tls.as_ref().unwrap(), second.tls.as_ref().unwrap());
+    assert_eq!(first.public_key_sha384, LEAF_PUBLIC_KEY_SHA384);
+    assert_ne!(first.public_key_sha384, second.public_key_sha384);
+    assert_ne!(first.certificates, second.certificates);
+    assert_eq!(
+        second.certificates[0],
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            CertificateDer::from_pem_slice(ML_DSA_87_LEAF).unwrap()
+        )
     );
 }
 
