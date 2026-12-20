@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use sha2::{Digest as _, Sha384};
 use swage_plugin::EvidenceClock;
-use swage_protocol::plugin::provider_call::ProviderEvidence;
+use swage_protocol::plugin::provider_call::{PeerConnection, ProviderEvidence};
 use swage_provider::{HeldConnection, Published};
 
 use super::{CallRecord, ServingWrapper, audit_failure, call_bytes, described, text_headers};
@@ -242,32 +242,7 @@ impl KeptEvidence {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let keeps = Duration::from_secs(declared.max_age_seconds);
-        let mut event = record.of(&wrapper.placed).event(
-            EVIDENCE_READ_EVENT,
-            format!(
-                "What provider {} publishes at {} was read for a wrapper",
-                record.scope.provider, declared.path
-            ),
-            json!({
-                "evidence": declared.name,
-                "path": declared.path,
-                "peer_address": peer.address,
-                "peer_public_key_sha384": peer
-                    .tls
-                    .as_ref()
-                    .map(|session| &session.public_key_sha384),
-                "status": published.status.as_u16(),
-                "bytes": published.body.len(),
-                "sha384": sha384,
-            }),
-            &record.secret_values(),
-        );
-        // An answer that may be kept is handed to calls in any
-        // conversation, and the read their decisions name outlives the
-        // deletion of the one it was made for.
-        if !keeps.is_zero() {
-            event.session_id = None;
-        }
+        let event = read_event(record, &wrapper.placed, declared, peer, &published, &sha384);
         let answer = Answer {
             published,
             read: arrived,
@@ -324,23 +299,68 @@ impl KeptEvidence {
 
 /// `declared` as `wrapper` reads it from the peer `connection` reached for
 /// the call `record` describes.
+/// The record of a read of `declared` from `peer` for the wrapper `placed`,
+/// which answered `published`, whose body's SHA-384 is `sha384`.
+pub(super) fn read_event(
+    record: &CallRecord,
+    placed: &swage_config::PlacedWrapper,
+    declared: &swage_plugin::EvidenceDeclaration,
+    peer: &PeerConnection,
+    published: &Published,
+    sha384: &str,
+) -> swage_storage::model::NewAuditEvent {
+    let mut event = record.of(placed).event(
+        EVIDENCE_READ_EVENT,
+        format!(
+            "What provider {} publishes at {} was read for a wrapper",
+            record.scope.provider, declared.path
+        ),
+        json!({
+            "evidence": declared.name,
+            "path": declared.path,
+            "peer_address": peer.address,
+            "peer_public_key_sha384": peer
+                .tls
+                .as_ref()
+                .map(|session| &session.public_key_sha384),
+            "status": published.status.as_u16(),
+            "bytes": published.body.len(),
+            "sha384": sha384,
+        }),
+        &record.secret_values(),
+    );
+    // An answer that may be kept is handed to calls in any conversation,
+    // and the read their decisions name outlives the deletion of the one
+    // it was made for.
+    if declared.max_age_seconds > 0 {
+        event.session_id = None;
+    }
+    event
+}
+
+/// Who a kept answer was read from: the peer's public key over TLS, so
+/// that another key answering at the same address is never handed it, and
+/// its address without.
+fn peer_identity(peer: &PeerConnection) -> String {
+    peer.tls.as_ref().map_or_else(
+        || peer.address.clone(),
+        |session| session.public_key_sha384.clone(),
+    )
+}
+
 fn source(
     wrapper: &ServingWrapper,
     declared: &swage_plugin::EvidenceDeclaration,
     connection: &HeldConnection,
     record: &CallRecord,
 ) -> Source {
-    let peer = connection.peer();
     Source {
         plugin: wrapper.placed.plugin.clone(),
         revision: wrapper.placed.revision,
         wrapper: wrapper.placed.wrapper.clone(),
         name: declared.name.clone(),
         endpoint: record.scope.url.clone(),
-        peer: peer.tls.as_ref().map_or_else(
-            || peer.address.clone(),
-            |session| session.public_key_sha384.clone(),
-        ),
+        peer: peer_identity(connection.peer()),
     }
 }
 
@@ -373,6 +393,58 @@ mod tests {
                 sha384: String::new(),
             },
         }
+    }
+
+    fn tls_peer(address: &str, key: &str) -> PeerConnection {
+        PeerConnection {
+            address: address.to_owned(),
+            tls: Some(swage_protocol::plugin::provider_call::TlsSession {
+                version: swage_protocol::plugin::provider_call::TlsVersion::Tls13,
+                group: "X25519MLKEM768".to_owned(),
+                cipher_suite: "TLS_AES_256_GCM_SHA384".to_owned(),
+                certificates: vec![format!("certificate-of-{key}")],
+                public_key_sha384: key.to_owned(),
+                exporter: None,
+            }),
+        }
+    }
+
+    /// A kept answer from a TLS peer is held for the key that answered it:
+    /// another key answering at the same address is never handed it, and
+    /// the same key at another address is.
+    #[test]
+    fn a_tls_peers_kept_answer_is_held_for_its_key_not_its_address() {
+        let kept = KeptEvidence::default();
+        let held_for = |peer: &PeerConnection| Source {
+            peer: peer_identity(peer),
+            ..source()
+        };
+        let keeps = Duration::from_secs(60);
+        kept.keep(
+            held_for(&tls_peer("203.0.113.7:443", "key-a")),
+            &answer("attested by a", Instant::now()),
+            keeps,
+        );
+        assert!(
+            kept.kept(&held_for(&tls_peer("203.0.113.7:443", "key-b")))
+                .is_none(),
+            "another key at the same address"
+        );
+        let same_key = kept
+            .kept(&held_for(&tls_peer("203.0.113.8:443", "key-a")))
+            .expect("the same key keeps its own");
+        assert_eq!(same_key.published.body, "attested by a");
+
+        // Without TLS, a peer is known by its address alone.
+        let plain = PeerConnection {
+            address: "203.0.113.9:80".to_owned(),
+            tls: None,
+        };
+        kept.keep(held_for(&plain), &answer("plain", Instant::now()), keeps);
+        assert_eq!(
+            kept.kept(&held_for(&plain)).expect("held").published.body,
+            "plain"
+        );
     }
 
     #[test]
