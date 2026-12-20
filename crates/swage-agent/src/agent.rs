@@ -2116,7 +2116,10 @@ impl Agent {
         // zero, so a reader can tell "spent nothing" from "cannot say".
         let mut usage_reported = false;
         let mut total_tool_calls: u32 = 0;
-        let mut identical_failures: std::collections::HashMap<(String, String), u32> =
+        // Keyed by the tool and its arguments with every object's keys
+        // sorted, so a call whose arguments differ only in key order is the
+        // same call.
+        let mut identical_failures: std::collections::HashMap<(String, Vec<u8>), u32> =
             Default::default();
         let mut tool_position: i32 = 0;
         let mut round = 0usize;
@@ -2554,7 +2557,7 @@ impl Agent {
                     if is_error && (refused || !self.config.approval_prompts_enabled) {
                         let identity = (
                             call.name.clone(),
-                            serde_json::to_string(&call.arguments).expect("JSON arguments"),
+                            swage_core::canonical_json_bytes(&call.arguments),
                         );
                         let failures = identical_failures.entry(identity).or_default();
                         *failures += 1;

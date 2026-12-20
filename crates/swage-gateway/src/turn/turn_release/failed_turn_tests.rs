@@ -1138,6 +1138,24 @@ async fn repeat_the_same_call(
     limit: usize,
     tools: Vec<Arc<dyn Tool>>,
 ) -> RepeatedCalls {
+    repeat_a_call(
+        tool,
+        attendance,
+        limit,
+        tools,
+        |_| serde_json::json!({"same":"arguments"}),
+    )
+    .await
+}
+
+/// As `repeat_the_same_call`, with round `n`'s arguments `arguments(n)`.
+async fn repeat_a_call(
+    tool: &str,
+    attendance: TurnAttendance,
+    limit: usize,
+    tools: Vec<Arc<dyn Tool>>,
+    arguments: impl Fn(usize) -> serde_json::Value,
+) -> RepeatedCalls {
     let _home = SwageHomeGuard::new();
     let rounds = (0..4)
         .map(|n| {
@@ -1148,7 +1166,7 @@ async fn repeat_the_same_call(
                 StreamChunk::ToolUse {
                     call_id: format!("failure-{n}"),
                     name: tool.into(),
-                    arguments: serde_json::json!({"same":"arguments"}),
+                    arguments: arguments(n),
                 },
                 StreamChunk::Done {
                     finish_reason: None,
@@ -1291,6 +1309,32 @@ async fn an_attended_turn_ends_when_the_same_call_keeps_being_refused() {
             ),
         );
     }
+}
+
+/// Arguments whose keys arrive in another order, at the top or inside a
+/// nested object, are the same arguments, so the turn ends at the bound
+/// however the model orders them.
+#[tokio::test]
+async fn the_same_arguments_in_another_key_order_count_as_the_same_call() {
+    let outcome = repeat_a_call(
+        "unavailable_tool",
+        TurnAttendance::Attended,
+        3,
+        vec![],
+        |n| {
+            if n % 2 == 0 {
+                serde_json::json!({"path": "stock.txt", "start_line": 1, "window": {"from": 1, "to": 2}})
+            } else {
+                serde_json::json!({"window": {"to": 2, "from": 1}, "start_line": 1, "path": "stock.txt"})
+            }
+        },
+    )
+    .await;
+    assert_ended_at_bound(
+        &outcome,
+        3,
+        "Stopped after `unavailable_tool` was refused 3 times for the same arguments",
+    );
 }
 
 /// A call that ran and failed may fairly be run again once the work it
