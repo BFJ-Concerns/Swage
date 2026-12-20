@@ -1,6 +1,7 @@
 <!--
-  Accessibility: movement, contrast and text, in this browser. Each choice
-  applies as it is made. Where the device already states a preference (reduced
+  Accessibility: movement, contrast and text. Each choice applies here as it
+  is made, and the gateway holds it so that every browser the person uses
+  follows. Where the device already states a preference (reduced
   motion, more contrast), "Match the system" follows it, and the page says
   what the system is asking for so the choice is not a guess.
 -->
@@ -9,11 +10,32 @@
   import {
     DEFAULT_DISPLAY_PREFERENCES,
     readDisplayPreferences,
-    writeDisplayPreferences,
+    DISPLAY_PREFERENCES_CHANGED,
     type DisplayPreferences,
   } from "../../display-preferences";
+  import { saveDisplayPreferences } from "../../gateway-display-preferences";
 
   let preferences = $state<DisplayPreferences>(readDisplayPreferences());
+  let failure = $state<string | null>(null);
+
+  // A change the gateway announces, such as one an agent made, is drawn here too.
+  onMount(() => {
+    const follow = (event: Event) => {
+      preferences = (event as CustomEvent<DisplayPreferences>).detail;
+    };
+    window.addEventListener(DISPLAY_PREFERENCES_CHANGED, follow);
+    return () => window.removeEventListener(DISPLAY_PREFERENCES_CHANGED, follow);
+  });
+
+  function save(next: DisplayPreferences): void {
+    preferences = next;
+    failure = null;
+    saveDisplayPreferences(next).catch((error: unknown) => {
+      failure = `Applied in this browser only; the gateway did not keep it: ${
+        error instanceof Error ? error.message : "it could not be reached"
+      }`;
+    });
+  }
   let systemReducesMotion = $state(false);
   let systemWantsContrast = $state(false);
 
@@ -35,8 +57,7 @@
   });
 
   function set<K extends keyof DisplayPreferences>(key: K, value: DisplayPreferences[K]): void {
-    preferences = { ...preferences, [key]: value };
-    writeDisplayPreferences(preferences);
+    save({ ...preferences, [key]: value });
   }
 
   const ACCESSIBILITY_KEYS = ["motion", "background_field", "contrast", "text_size", "text_spacing", "link_underlines"] as const;
@@ -45,8 +66,7 @@
   function reset(): void {
     const next = { ...preferences };
     for (const key of ACCESSIBILITY_KEYS) (next[key] as string) = DEFAULT_DISPLAY_PREFERENCES[key];
-    preferences = next;
-    writeDisplayPreferences(preferences);
+    save(next);
   }
 
   const movementOff = $derived(preferences.motion === "off" || (preferences.motion === "system" && systemReducesMotion));
@@ -60,6 +80,8 @@
     {/each}
   </div>
 {/snippet}
+
+{#if failure}<p class="setting-error" role="alert">{failure}</p>{/if}
 
 <section class="settings-group">
   <h2>Movement</h2>

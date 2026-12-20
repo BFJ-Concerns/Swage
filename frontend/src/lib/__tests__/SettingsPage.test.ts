@@ -228,6 +228,7 @@ describe("SettingsPage", () => {
       pricing: payload.pricing ?? emptySettings().pricing,
       observability: payload.observability ?? emptySettings().observability,
       communication: payload.communication ?? emptySettings().communication,
+      display: payload.display ?? emptySettings().display,
       sessions: payload.sessions ?? emptySettings().sessions,
       memory: payload.memory ?? emptySettings().memory,
       judge: payload.judge ?? emptySettings().judge,

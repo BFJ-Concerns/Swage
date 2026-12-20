@@ -414,6 +414,83 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
     .expect("changes reaching only what the agent holds");
 }
 
+/// How the person's browsers draw Swage is held by the gateway, so an
+/// agent changes it as the Appearance and Accessibility pages do: the
+/// settings the browsers read show the new choice, the change is recorded
+/// against the agent's conversation, and the page's own save keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
+    let (state, session_id, _home) = configured_state().await;
+    let mut events = state.broadcast.subscribe();
+    let page = crate::settings::load_settings(&state).await.unwrap();
+    assert_eq!(
+        page.runtime.display.theme, None,
+        "each browser keeps its own"
+    );
+
+    resource_tool("settings")
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {"display": {
+                "theme": "dark",
+                "text_size": "largest",
+                "motion": "off",
+            }}}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("an agent changes the display preferences");
+
+    let page = crate::settings::load_settings(&state).await.unwrap();
+    let display = &page.runtime.display;
+    use swage_protocol::client::runtime_settings::{MotionChoice, TextSizeChoice, ThemeChoice};
+    assert_eq!(display.theme, Some(ThemeChoice::Dark));
+    assert_eq!(display.text_size, Some(TextSizeChoice::Largest));
+    assert_eq!(display.motion, Some(MotionChoice::Off));
+    assert_eq!(
+        display.contrast, None,
+        "what the agent did not name stays unset"
+    );
+    assert_eq!(changes_by(&state, "settings").await.len(), 1);
+    let announced = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            swage_protocol::client::websocket::ServerEvent::SettingsChanged
+        )
+    });
+    assert!(
+        announced,
+        "every browser is told to read the settings again"
+    );
+
+    // The page's own save of everything as it stands keeps the choice.
+    crate::settings::save_settings(&state, crate::settings::saved_document(&page))
+        .await
+        .expect("the page saved as it stands");
+    assert_eq!(
+        crate::settings::load_settings(&state)
+            .await
+            .unwrap()
+            .runtime
+            .display
+            .theme,
+        Some(ThemeChoice::Dark)
+    );
+
+    let refused = resource_tool("settings")
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {"display": {
+                "theme": "sepia",
+            }}}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect_err("a choice the pages do not offer");
+    assert!(
+        refused.to_string().contains("system, light, dark"),
+        "{refused}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_address_an_agent_sets_stays_its_own_until_the_person_names_it() {
     use swage_config::{AgentSetEndpoints, EndpointChosenBy};

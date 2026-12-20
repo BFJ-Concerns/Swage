@@ -277,6 +277,139 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "background_field": {
+        "description": "Whether the page's background pattern is drawn.",
+        "enum": [
+          "on",
+          "off",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "contrast": {
+        "description": "The device's contrast setting, standard contrast, or more.",
+        "enum": [
+          "system",
+          "standard",
+          "more",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "conversation_rendering": {
+        "description": "Whether replies are drawn from their Markdown or shown as plain text.",
+        "enum": [
+          "markdown",
+          "plain",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "density": {
+        "description": "How much space surrounds the page's contents.",
+        "enum": [
+          "compact",
+          "comfortable",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "link_underlines": {
+        "description": "Whether links are underlined always or only under the pointer.",
+        "enum": [
+          "on-hover",
+          "always",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "message_model_display": {
+        "description": "Which messages name the model that wrote them.",
+        "enum": [
+          "off",
+          "assistant",
+          "all",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "motion": {
+        "description": "Whether things on the page move.",
+        "enum": [
+          "system",
+          "on",
+          "off",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text_size": {
+        "description": "The size of the page's text.",
+        "enum": [
+          "smaller",
+          "standard",
+          "larger",
+          "largest",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text_spacing": {
+        "description": "The space between letters, words and lines.",
+        "enum": [
+          "standard",
+          "wider",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "theme": {
+        "description": "Light, dark, or the device's own setting.",
+        "enum": [
+          "system",
+          "light",
+          "dark",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "panel": "none",
+    "saveRoute": "general",
+    "section": "display"
+  },
+  {
+    "fields": {
       "location": {
         "additionalProperties": false,
         "description": "The timer for a question about a location outside the granted ones.",

@@ -2,6 +2,9 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+
+// The gateway holds each choice; these tests are about how the page draws it.
+vi.mock("../protocol/client", () => ({ changeSettings: vi.fn().mockResolvedValue({}) }));
 import AccessibilitySettingsPanel from "../components/settings/AccessibilitySettingsPanel.svelte";
 import {
   applyDisplayPreferences,

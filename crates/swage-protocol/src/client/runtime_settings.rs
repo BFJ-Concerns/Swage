@@ -9,10 +9,15 @@
 //! either declaration with `update Name / PartialName`. Shared section rules
 //! can refer to the fields present in the general update.
 
+mod display_settings;
 #[cfg(test)]
 mod example;
 mod save;
 mod tool_settings;
+pub use display_settings::{
+    BackgroundPattern, ContrastChoice, LinkUnderlineChoice, MessageModelLabels, MotionChoice,
+    ReplyRendering, SpacingChoice, TextSizeChoice, TextSpacingChoice, ThemeChoice,
+};
 use save::{GeneralSettingsSave, declare_section};
 pub use tool_settings::{
     BrowserScreenshotPolicy, BrowserToolConfig, MAX_IDENTICAL_FAILURES, PartialBrowserToolConfig,
@@ -730,6 +735,33 @@ runtime_settings! {
         problems
     }
     update ToolConfigUpdate / PartialToolConfigUpdate
+
+    /// How every browser the person uses draws Swage, as Settings →
+    /// Appearance and Accessibility set it. A choice left unset leaves each
+    /// browser to the one it keeps for itself. The browser pages are its
+    /// controls.
+    section display in "none" as DisplayConfig / PartialDisplayConfig {
+        /// Light, dark, or the device's own setting.
+        theme: Option<ThemeChoice> = None,
+        /// How much space surrounds the page's contents.
+        density: Option<SpacingChoice> = None,
+        /// Which messages name the model that wrote them.
+        message_model_display: Option<MessageModelLabels> = None,
+        /// Whether replies are drawn from their Markdown or shown as plain text.
+        conversation_rendering: Option<ReplyRendering> = None,
+        /// Whether things on the page move.
+        motion: Option<MotionChoice> = None,
+        /// Whether the page's background pattern is drawn.
+        background_field: Option<BackgroundPattern> = None,
+        /// The device's contrast setting, standard contrast, or more.
+        contrast: Option<ContrastChoice> = None,
+        /// The size of the page's text.
+        text_size: Option<TextSizeChoice> = None,
+        /// The space between letters, words and lines.
+        text_spacing: Option<TextSpacingChoice> = None,
+        /// Whether links are underlined always or only under the pointer.
+        link_underlines: Option<LinkUnderlineChoice> = None,
+    }
 
     /// Session list housekeeping and delegation bounds.
     section sessions in "automation" as SessionsConfig / PartialSessionsConfig {

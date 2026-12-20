@@ -2,6 +2,7 @@
 import type { AttachmentsConfig } from "./AttachmentsConfig";
 import type { CommunicationConfig } from "./CommunicationConfig";
 import type { ContextConfig } from "./ContextConfig";
+import type { DisplayConfig } from "./DisplayConfig";
 import type { EffortChoices } from "./EffortChoices";
 import type { GenerationPresetConfig } from "./GenerationPresetConfig";
 import type { HitlConfig } from "./HitlConfig";
@@ -43,4 +44,4 @@ default_model_automatic: boolean, generation_presets: { [key in string]: Generat
  * address; a change from the person that names the address makes it
  * theirs, called wherever it leads.
  */
-agent_set_addresses?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };
+agent_set_addresses?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };

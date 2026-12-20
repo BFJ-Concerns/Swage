@@ -584,6 +584,14 @@
       ],
       "type": "object"
     },
+    "BackgroundPattern": {
+      "description": "Whether the page's background pattern is drawn.",
+      "enum": [
+        "on",
+        "off"
+      ],
+      "type": "string"
+    },
     "BrowserScreenshotPolicy": {
       "description": "Which browser actions keep a screenshot.",
       "enum": [
@@ -1377,6 +1385,15 @@
         }
       },
       "type": "object"
+    },
+    "ContrastChoice": {
+      "description": "The device's contrast setting, standard contrast, or more.",
+      "enum": [
+        "system",
+        "standard",
+        "more"
+      ],
+      "type": "string"
     },
     "ConversationBranchListResponse": {
       "properties": {
@@ -2566,6 +2583,125 @@
         "id"
       ],
       "type": "object"
+    },
+    "DisplayConfig": {
+      "additionalProperties": false,
+      "description": "How every browser the person uses draws Swage, as Settings →\nAppearance and Accessibility set it. A choice left unset leaves each\nbrowser to the one it keeps for itself. The browser pages are its\ncontrols.",
+      "properties": {
+        "background_field": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackgroundPattern"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the page's background pattern is drawn."
+        },
+        "contrast": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContrastChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The device's contrast setting, standard contrast, or more."
+        },
+        "conversation_rendering": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReplyRendering"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether replies are drawn from their Markdown or shown as plain text."
+        },
+        "density": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpacingChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How much space surrounds the page's contents."
+        },
+        "link_underlines": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LinkUnderlineChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether links are underlined always or only under the pointer."
+        },
+        "message_model_display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MessageModelLabels"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which messages name the model that wrote them."
+        },
+        "motion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MotionChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether things on the page move."
+        },
+        "text_size": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextSizeChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The size of the page's text."
+        },
+        "text_spacing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextSpacingChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The space between letters, words and lines."
+        },
+        "theme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThemeChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Light, dark, or the device's own setting."
+        }
+      },
+      "type": "object",
+      "x-settings-panel": "none",
+      "x-settings-save-route": "general"
     },
     "DocumentListResponse": {
       "properties": {
@@ -3886,6 +4022,14 @@
       ],
       "type": "object"
     },
+    "LinkUnderlineChoice": {
+      "description": "Whether links are underlined always or only under the pointer.",
+      "enum": [
+        "on-hover",
+        "always"
+      ],
+      "type": "string"
+    },
     "ListedCapabilities": {
       "description": "What a provider's model listing declares about one model. Each value is\nunset where the listing says nothing of it; a value the model's own\nsettings give overrides the listing's, and a value neither gives takes\nthe default for its provider's protocol.",
       "properties": {
@@ -4364,6 +4508,15 @@
           "type": "object"
         }
       ]
+    },
+    "MessageModelLabels": {
+      "description": "Which messages name the model that wrote them.",
+      "enum": [
+        "off",
+        "assistant",
+        "all"
+      ],
+      "type": "string"
     },
     "MessageOrigin": {
       "description": "Who put a message into the conversation. `role` is what the model is\nshown; the origin is the authorship fact a person reads — only a `User`\nmessage was typed by them, whatever role carries it to the provider.",
@@ -5041,6 +5194,15 @@
           "type": "object"
         }
       ]
+    },
+    "MotionChoice": {
+      "description": "Whether things on the page move: the device's reduced-motion setting, or always or never.",
+      "enum": [
+        "system",
+        "on",
+        "off"
+      ],
+      "type": "string"
     },
     "MoveSurfaceModuleRequest": {
       "description": "Place a module among its surface's modules: 0 is first, and a position\npast the end is the end.",
@@ -7674,6 +7836,14 @@
       ],
       "type": "object"
     },
+    "ReplyRendering": {
+      "description": "Whether replies are drawn from their Markdown or shown as plain text.",
+      "enum": [
+        "markdown",
+        "plain"
+      ],
+      "type": "string"
+    },
     "RequestParameter": {
       "additionalProperties": false,
       "description": "One field of a request body, named by its key and where it sits.",
@@ -8103,6 +8273,17 @@
         },
         "default_provider": {
           "type": "string"
+        },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisplayConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "generation_presets": {
           "additionalProperties": {
@@ -10781,6 +10962,9 @@
         "default_provider": {
           "type": "string"
         },
+        "display": {
+          "$ref": "#/$defs/DisplayConfig"
+        },
         "generation_presets": {
           "additionalProperties": {
             "$ref": "#/$defs/GenerationPresetConfig"
@@ -10866,6 +11050,7 @@
         "hitl",
         "communication",
         "tools",
+        "display",
         "sessions",
         "restart_required",
         "can_restart"
@@ -11073,6 +11258,14 @@
           "type": "string"
         }
       ]
+    },
+    "SpacingChoice": {
+      "description": "How much space surrounds the page's contents.",
+      "enum": [
+        "compact",
+        "comfortable"
+      ],
+      "type": "string"
     },
     "StartInlineWorkflowRunRequest": {
       "properties": {
@@ -11789,6 +11982,33 @@
         "voice"
       ],
       "type": "object"
+    },
+    "TextSizeChoice": {
+      "description": "The size of the page's text.",
+      "enum": [
+        "smaller",
+        "standard",
+        "larger",
+        "largest"
+      ],
+      "type": "string"
+    },
+    "TextSpacingChoice": {
+      "description": "The space between letters, words and lines.",
+      "enum": [
+        "standard",
+        "wider"
+      ],
+      "type": "string"
+    },
+    "ThemeChoice": {
+      "description": "Light, dark, or the device's own setting.",
+      "enum": [
+        "system",
+        "light",
+        "dark"
+      ],
+      "type": "string"
     },
     "TokenUsage": {
       "description": "Token usage statistics.",
