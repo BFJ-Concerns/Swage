@@ -694,6 +694,12 @@ provider entry receives its `api_key_secret_ref`. No shell export is needed.
 | Google | `google` | Google generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
 
+The Responses adapter sends each tool with `"strict": false`. The API takes
+a function whose `strict` is omitted as strict, which makes the model fill in
+every property, so an optional argument would arrive with an invented value
+and two that exclude one another would arrive together. The tool's own
+`required` list and its local validation decide what a call must carry.
+
 For a GPT-family Responses route choose **OpenAI Responses**. An OpenAI-family
 proxy's **Base URL** must include its API prefix (for example
 `https://api.example.com/v1`); a Responses route must serve Responses.
