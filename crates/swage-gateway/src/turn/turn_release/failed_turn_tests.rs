@@ -1265,6 +1265,16 @@ fn assert_ended_at_bound(outcome: &RepeatedCalls, limit: usize, says: &str) {
     }
 }
 
+/// The failure names what the last call answered, not only that it failed.
+fn assert_last_result_shown(outcome: &RepeatedCalls, result: &str) {
+    let reply = outcome.reply.as_ref().expect("a failed turn's reply");
+    let failure = reply.failure_message.as_deref().unwrap();
+    let (_, last) = failure
+        .split_once("The last ")
+        .unwrap_or_else(|| panic!("no last result in {failure}"));
+    assert!(last.contains(result), "{failure}");
+}
+
 #[tokio::test]
 async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
     for limit in [1, 2] {
@@ -1276,6 +1286,7 @@ async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
         )
         .await;
         assert_ended_at_bound(&outcome, limit, "`unavailable_tool` was refused");
+        assert_last_result_shown(&outcome, "`unavailable_tool` is not available");
     }
 }
 
@@ -1288,7 +1299,12 @@ async fn an_unattended_turn_ends_when_a_call_that_ran_keeps_failing() {
         vec![Arc::new(AlwaysFailingTool)],
     )
     .await;
-    assert_ended_at_bound(&outcome, 2, "Stopped after `failing_check` failed twice");
+    assert_ended_at_bound(
+        &outcome,
+        2,
+        "Stopped after `failing_check` failed twice with the same arguments. The last call's result: ",
+    );
+    assert_last_result_shown(&outcome, "the check failed");
 }
 
 /// A person watching a turn cannot tell a model correcting a refused call
@@ -1308,6 +1324,7 @@ async fn an_attended_turn_ends_when_the_same_call_keeps_being_refused() {
                 "Stopped after `unavailable_tool` was refused {times} for the same arguments without running. The last refusal: "
             ),
         );
+        assert_last_result_shown(&outcome, "`unavailable_tool` is not available");
     }
 }
 

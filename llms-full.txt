@@ -3560,7 +3560,8 @@ once one call, the same tool with the same arguments, has failed
 refused without running (`ToolOutcome::Refused`) counts in every turn; a
 call that ran and failed counts only where approval prompts are off, an
 unattended turn. The failure message names the tool, how many times, and
-the last result the model was given.
+the last call's result; it says the call never ran only when every one of
+those failures was a refusal.
 
 A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. A `MessageView` carries its

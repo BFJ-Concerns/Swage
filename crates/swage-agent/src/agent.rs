@@ -2118,8 +2118,9 @@ impl Agent {
         let mut total_tool_calls: u32 = 0;
         // Keyed by the tool and its arguments with every object's keys
         // sorted, so a call whose arguments differ only in key order is the
-        // same call.
-        let mut identical_failures: std::collections::HashMap<(String, Vec<u8>), u32> =
+        // same call. Each holds how many times it failed and whether every
+        // one of those was refused without running.
+        let mut identical_failures: std::collections::HashMap<(String, Vec<u8>), (u32, bool)> =
             Default::default();
         let mut tool_position: i32 = 0;
         let mut round = 0usize;
@@ -2559,14 +2560,16 @@ impl Agent {
                             call.name.clone(),
                             swage_core::canonical_json_bytes(&call.arguments),
                         );
-                        let failures = identical_failures.entry(identity).or_default();
+                        let (failures, all_refused) =
+                            identical_failures.entry(identity).or_insert((0, true));
                         *failures += 1;
+                        *all_refused &= refused;
                         if *failures >= self.config.max_identical_tool_failures.clamp(1, 100) {
                             return Err(AgentError::RepeatedToolFailure(
                                 repeated_tool_failure_reason(
                                     &call.name,
                                     *failures,
-                                    refused,
+                                    *all_refused,
                                     &safe_result,
                                 ),
                             ));
@@ -3811,21 +3814,21 @@ fn tool_dispatch_result(
 }
 
 /// What a turn ended by the same call failing again and again tells the
-/// person: which tool, how many times, whether it ran, and the last answer
-/// it gave.
-fn repeated_tool_failure_reason(tool: &str, times: u32, refused: bool, last: &str) -> String {
+/// person: which tool, how many times, whether none of those times ran,
+/// and the last call's result.
+fn repeated_tool_failure_reason(tool: &str, times: u32, all_refused: bool, last: &str) -> String {
     let times = match times {
         1 => "once".to_owned(),
         2 => "twice".to_owned(),
         n => format!("{n} times"),
     };
-    if refused {
+    if all_refused {
         format!(
             "Stopped after `{tool}` was refused {times} for the same arguments without running. The last refusal: {last}"
         )
     } else {
         format!(
-            "Stopped after `{tool}` failed {times} with the same arguments. The last failure: {last}"
+            "Stopped after `{tool}` failed {times} with the same arguments. The last call's result: {last}"
         )
     }
 }
