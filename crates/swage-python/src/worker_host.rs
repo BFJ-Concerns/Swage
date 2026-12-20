@@ -849,11 +849,17 @@ fn live_descendants(root: u32) -> Vec<u32> {
         else {
             continue;
         };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+        // Bytes, not text: the kernel cuts a process's name at 15 bytes,
+        // which can leave half a character.
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
             continue;
         };
         // `pid (comm) state ppid ...`, where comm may hold spaces or ')'.
-        let Some(after) = stat.rfind(')').map(|end| &stat[end + 1..]) else {
+        let Some(after) = stat
+            .iter()
+            .rposition(|&byte| byte == b')')
+            .and_then(|end| std::str::from_utf8(&stat[end + 1..]).ok())
+        else {
             continue;
         };
         let mut fields = after.split_whitespace();
@@ -1659,6 +1665,48 @@ print([name for name in dir(swage) if name.startswith("memory_")])
                 "the child outlived the program ({exit})"
             );
         }
+    }
+
+    /// A process whose name the kernel cuts part-way through a character
+    /// is found and ended like any other.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_whose_name_is_cut_mid_character_ends_with_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("12345678901234é");
+        std::os::unix::fs::symlink(which_sleep().expect("sleep is installed"), &named).unwrap();
+        let code = format!(
+            "import subprocess, time\nprint(subprocess.Popen([{:?}, '30'], start_new_session=True, stdout=subprocess.DEVNULL).pid, flush=True)\ntime.sleep(30)\n",
+            named.display().to_string()
+        );
+        let runtime = unsandboxed_test_runtime(1);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let mut stdout = Vec::new();
+        let result = runtime
+            .execute_python_with_timeout(
+                &mut worker,
+                &code,
+                Path::new("/tmp"),
+                &NoopToolHost,
+                Duration::from_secs(1),
+                std::future::pending(),
+                &mut stdout,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result.interruption,
+            Some(PythonWorkerError::ExecutionTimeout(_))
+        ));
+        let pid = String::from_utf8(stdout).unwrap();
+        assert!(gone(pid.trim()).await, "the child outlived the program");
+    }
+
+    fn which_sleep() -> Option<PathBuf> {
+        ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.exists())
     }
 
     /// An interpreter that exits abnormally after the program finished is
