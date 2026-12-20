@@ -1361,14 +1361,14 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
     let calls = action.take_calls();
     assert_eq!(calls.len(), 1);
     let call = serde_json::to_value(&calls[0]).unwrap();
-    assert_eq!(call["status"], "error");
+    assert_eq!(call["status"], "cancelled");
     let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let events = fixture.storage.list_audit_events().await.unwrap();
             if events.iter().any(|event| {
                 event.event_kind == "plugin_reply_control_call_settled"
                     && event.metadata["call_id"] == call["call_id"]
-                    && event.metadata["status"] == "error"
+                    && event.metadata["status"] == "cancelled"
             }) {
                 return;
             }
@@ -1442,12 +1442,12 @@ async fn an_interrupt_ends_a_python_program_that_catches_its_failed_call() {
         .find(|call| call["tool"] == "python_execute")
         .expect("the program's call is in the account")
         .clone();
-    assert_eq!(program_call["status"], "error");
+    assert_eq!(program_call["status"], "cancelled");
     assert!(
         events.iter().any(|event| {
             event.event_kind == "plugin_reply_control_call_settled"
                 && event.metadata["call_id"] == program_call["call_id"]
-                && event.metadata["status"] == "error"
+                && event.metadata["status"] == "cancelled"
         }),
         "the program's call is settled before the action's account"
     );
@@ -1932,6 +1932,20 @@ async fn a_stopped_action_keeps_what_its_call_answered() {
         .expect_err("a stopped command is a failure");
     stopping.await.unwrap();
     assert_eq!(stopped.result, Some(printed));
+    let accounted = action.take_calls();
+    assert_eq!(
+        serde_json::to_value(&accounted[0]).unwrap()["status"],
+        "cancelled",
+        "a stopped call is accounted as stopped"
+    );
+    let settled = fixture.storage.list_audit_events().await.unwrap();
+    assert!(
+        settled.iter().any(|event| {
+            event.event_kind == "plugin_reply_control_call_settled"
+                && event.metadata["status"] == "cancelled"
+        }),
+        "a stopped call is settled as stopped"
+    );
 
     let started = tokio::time::Instant::now();
     let abandoned = action
@@ -1947,4 +1961,92 @@ async fn a_stopped_action_keeps_what_its_call_answered() {
     assert_eq!(abandoned.failure.name, "InterruptedError");
     assert_eq!(abandoned.result, None);
     assert!(started.elapsed() < swage_tool::call_stop::STOP_ANSWER_WAIT);
+}
+
+/// A call whose settlement is being written when what runs it ends is
+/// settled with the outcome it returned, and accounted for once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_while_its_settlement_is_written_keeps_its_outcome() {
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", 1, Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        "Save to notes",
+        place,
+        swage_config::model::HitlConfig::default(),
+    );
+    let mock = Arc::new(crate::test_support::MockStorage::new());
+    let storage: Arc<dyn swage_storage::Storage> = mock.clone();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let arguments = json!({ "command": "x" });
+    let mut call = Box::pin(action.call_keeping_result(
+        &storage,
+        Some("call_program"),
+        "shell",
+        &arguments,
+        |_, _, _| async move {
+            released.await.unwrap();
+            Ok(swage_tool::output::ToolOutput {
+                execution: ToolExecution::cancelled(true),
+                result: json!({ "output": "half written", "partial": true }),
+                cost: None,
+                duration: std::time::Duration::ZERO,
+                raw: None,
+            })
+        },
+    ));
+    assert!(futures::poll!(call.as_mut()).is_pending(), "the call runs");
+    let held = mock.db.lock().await;
+    release.send(()).unwrap();
+    assert!(
+        futures::poll!(call.as_mut()).is_pending(),
+        "the settlement write waits"
+    );
+    drop(call);
+    drop(held);
+
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let events = swage_storage::store::AuditStore::list_audit_events(mock.as_ref())
+                .await
+                .unwrap();
+            if let Some(event) = events
+                .into_iter()
+                .find(|event| event.event_kind == "plugin_reply_control_call_settled")
+            {
+                return event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the call's settlement is written");
+    assert_eq!(settled.metadata["status"], "cancelled");
+    assert_eq!(settled.metadata["result"]["output"], "half written");
+    let accounted = action.take_calls();
+    assert_eq!(accounted.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&accounted[0]).unwrap()["result"]["output"],
+        "half written"
+    );
 }

@@ -218,26 +218,35 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         // The call's own stop, raised when the program is stopped while it
         // waits on this call, so the call answers with what it had done. A
         // program stopped before the call could start runs none of it.
-        let dispatched = match self
+        let stop = swage_tool::call_stop::CallStop::default();
+        let run = self
             .stops
-            .register(swage_tool::call_stop::CallStop::default())
-        {
-            Some(stop) => {
-                let dispatched = self
-                    .dispatch_reviewed(
-                        &ctx,
-                        tool_name,
-                        arguments.clone(),
-                        &agent_id,
-                        &admission,
-                        cut_short.progress(),
-                        stop.stop(),
-                    )
-                    .await;
-                drop(stop);
-                dispatched
+            .run(
+                &stop,
+                self.dispatch_reviewed(
+                    &ctx,
+                    tool_name,
+                    arguments.clone(),
+                    &agent_id,
+                    &admission,
+                    cut_short.progress(),
+                    &stop,
+                ),
+            )
+            .await;
+        let dispatched = match run {
+            NestedRun::Ran(dispatched) => dispatched,
+            // Dropped where it was; the armed record settles it as cut
+            // short, with what it had reported doing.
+            NestedRun::CutOff => {
+                return Err(WorkerToolError {
+                    message: format!(
+                        "'{tool_name}' did not finish: the program running it was stopped"
+                    ),
+                    result: None,
+                });
             }
-            None => Ok(swage_tool::output::ToolOutput {
+            NestedRun::NotRun => Ok(swage_tool::output::ToolOutput {
                 execution: swage_protocol::client::conversation::ToolExecution::cancelled(false),
                 result: Value::String(
                     "Not run: the program running this call was stopped before it started."
@@ -335,68 +344,71 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
     }
 }
 
-/// The stops of the calls a running program has in flight, and whether the
-/// program has been stopped, under one lock: a call registered after the
-/// program was stopped is refused, so none starts after the stop.
+/// Whether a running program has been stopped, and by when its result is
+/// due, for the calls it makes: a call started after the stop runs none of
+/// it, and one in flight is stopped where it is.
 #[derive(Default)]
-pub(crate) struct NestedStops(std::sync::Mutex<NestedStopsState>);
+pub(crate) struct NestedStops(tokio::sync::watch::Sender<Option<tokio::time::Instant>>);
 
-#[derive(Default)]
-struct NestedStopsState {
-    stopped_by: Option<tokio::time::Instant>,
-    in_flight: Vec<swage_tool::call_stop::CallStop>,
+/// How a call the program made ended, as its program's stop left it.
+pub(crate) enum NestedRun<T> {
+    /// The call returned, on its own or answering the stop.
+    Ran(T),
+    /// The program was stopped before the call started; none of it ran.
+    NotRun,
+    /// The program was stopped, and the call answered nothing in time:
+    /// nothing attended its stop, or the answer was not due before the
+    /// program's own. It was dropped where it was.
+    CutOff,
 }
 
 impl NestedStops {
-    fn state(&self) -> std::sync::MutexGuard<'_, NestedStopsState> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The program is stopped: stop every call in flight, to answer by
-    /// `answer_by`, and refuse any call it raises after.
+    /// The program is stopped, to answer by `answer_by`.
     pub(crate) fn stop_all(&self, answer_by: tokio::time::Instant) {
-        let mut state = self.state();
-        state.stopped_by.get_or_insert(answer_by);
-        for stop in &state.in_flight {
-            stop.raise_by(answer_by);
-        }
+        self.0.send_if_modified(|stopped_by| {
+            let first = stopped_by.is_none();
+            stopped_by.get_or_insert(answer_by);
+            first
+        });
     }
 
-    /// List `stop`, a call's about to start, while the returned value
-    /// lives, or answer `None` where the program has already been stopped.
-    pub(crate) fn register(
+    /// Run `dispatch`, the call whose stop is `stop`, unless or until the
+    /// program is stopped. Then the call's stop is raised, and the call is
+    /// waited for only where something attends the stop, and only until
+    /// the answer is due; it is not polled after that.
+    pub(crate) async fn run<T>(
         &self,
-        stop: swage_tool::call_stop::CallStop,
-    ) -> Option<InFlightStop<'_>> {
-        let mut state = self.state();
-        if state.stopped_by.is_some() {
-            return None;
+        stop: &swage_tool::call_stop::CallStop,
+        dispatch: impl std::future::Future<Output = T>,
+    ) -> NestedRun<T> {
+        let mut stopped = self.0.subscribe();
+        if stopped.borrow_and_update().is_some() {
+            return NestedRun::NotRun;
         }
-        state.in_flight.push(stop.clone());
-        Some(InFlightStop { stop, stops: self })
-    }
-}
-
-/// A nested call's stop, listed among the calls in flight while it lives.
-pub(crate) struct InFlightStop<'a> {
-    stop: swage_tool::call_stop::CallStop,
-    stops: &'a NestedStops,
-}
-
-impl InFlightStop<'_> {
-    pub(crate) fn stop(&self) -> &swage_tool::call_stop::CallStop {
-        &self.stop
-    }
-}
-
-impl Drop for InFlightStop<'_> {
-    fn drop(&mut self) {
-        self.stops
-            .state()
-            .in_flight
-            .retain(|stop| !stop.same_as(&self.stop));
+        tokio::pin!(dispatch);
+        let by = tokio::select! {
+            biased;
+            ran = &mut dispatch => return NestedRun::Ran(ran),
+            stopped_by = stopped.wait_for(Option::is_some) => match stopped_by {
+                Ok(by) => by.expect("waited for a stop"),
+                // The program's host is gone, and the call with it.
+                Err(_) => return NestedRun::CutOff,
+            },
+        };
+        let Some(answer_by) = stop.raise_by(by) else {
+            return NestedRun::CutOff;
+        };
+        let answer = std::future::poll_fn(|cx| {
+            if tokio::time::Instant::now() >= answer_by {
+                std::task::Poll::Ready(None)
+            } else {
+                dispatch.as_mut().poll(cx).map(Some)
+            }
+        });
+        match tokio::time::timeout_at(answer_by, answer).await {
+            Ok(Some(ran)) => NestedRun::Ran(ran),
+            _ => NestedRun::CutOff,
+        }
     }
 }
 
@@ -1008,6 +1020,66 @@ impl CutShortNestedCall {
 
 #[cfg(test)]
 mod tests {
+
+    mod stopped_program {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use swage_tool::call_stop::{CallStop, STOP_ANSWER_WAIT};
+
+        use super::super::{NestedRun, NestedStops};
+
+        /// A call the program has made, whose stop nothing attends yet —
+        /// waiting on a question or a handover — is dropped at once when
+        /// the program is stopped, and never goes on to run.
+        #[tokio::test]
+        async fn an_unattended_call_is_cut_off_at_the_stop_and_runs_nothing() {
+            let stops = Arc::new(NestedStops::default());
+            let stop = CallStop::default();
+            let ran = Arc::new(AtomicBool::new(false));
+            let stopper = Arc::clone(&stops);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                stopper.stop_all(tokio::time::Instant::now() + Duration::from_secs(5));
+            });
+            let started = tokio::time::Instant::now();
+            let run = stops
+                .run(&stop, async {
+                    // Handed over after the program was stopped.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    ran.store(true, Ordering::SeqCst);
+                })
+                .await;
+            assert!(matches!(run, NestedRun::CutOff));
+            assert!(started.elapsed() < Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!ran.load(Ordering::SeqCst), "the call ran after the stop");
+        }
+
+        /// A call attending its stop is waited for, and answers with what
+        /// it had done; a call made after the stop runs none of it.
+        #[tokio::test]
+        async fn an_attending_call_answers_and_a_later_one_is_not_run() {
+            let stops = NestedStops::default();
+            let stop = CallStop::default();
+            let run = stops.run(&stop, async {
+                let mut attended = stop.attend();
+                attended.raised().await;
+                "answered"
+            });
+            tokio::pin!(run);
+            assert!(futures::poll!(run.as_mut()).is_pending());
+            stops.stop_all(tokio::time::Instant::now() + STOP_ANSWER_WAIT);
+            assert!(matches!(run.await, NestedRun::Ran("answered")));
+
+            let later = CallStop::default();
+            assert!(matches!(
+                stops.run(&later, async { "ran" }).await,
+                NestedRun::NotRun
+            ));
+        }
+    }
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};

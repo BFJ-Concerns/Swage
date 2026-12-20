@@ -136,6 +136,14 @@ impl Tool for ShellTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let command = shell_command(&params, self.name())?;
         let timeout = shell_timeout(&params, self.timeout)?;
+        // Attended from before the command starts, so a stop raised while it
+        // starts is answered; one raised already starts nothing.
+        let mut attended = ctx.call_stop().map(|stop| stop.attend());
+        if let Some(stop) = attended.as_mut()
+            && futures::FutureExt::now_or_never(stop.raised()).is_some()
+        {
+            return Err(stop.cut_off(swage_tool::call_stop::CutOff::NotStarted, self.name()));
+        }
 
         // Spawn the command under sh -c so standard shell features are available.
         let mut process = Command::new("sh");
@@ -187,7 +195,6 @@ impl Tool for ShellTool {
         let mut stderr = Capture::sharing(cap, "stderr.txt");
         let out = child.stdout.take().expect("stdout was piped");
         let err = child.stderr.take().expect("stderr was piped");
-        let mut attended = ctx.call_stop().map(|stop| stop.attend());
         let mut output_incomplete = None;
         let end = {
             let stopped = super::program_stop(&mut attended);
@@ -865,6 +872,24 @@ mod tests {
         assert_eq!(result["stdout_not_utf8"], true, "{result}");
         let path = result["stdout_artifact_path"].as_str().unwrap();
         assert_eq!(std::fs::read(workspace.path().join(path)).unwrap(), b"\xe2");
+    }
+
+    /// A call stopped before its command starts starts none of it.
+    #[tokio::test]
+    async fn a_call_stopped_before_its_command_starts_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = swage_agent::context::AgentToolContext::new("agent", "session", dir.path());
+        let _attending = ctx.stop.attend();
+        ctx.stop.raise();
+        let error = tool(5)
+            .execute(json!({"command": "touch ran"}), &ctx)
+            .await
+            .expect_err("a stopped call answers that it was cut off");
+        assert!(error.to_string().contains("stopped"), "{error}");
+        assert!(
+            !dir.path().join("ran").exists(),
+            "the command ran after the stop"
+        );
     }
 
     /// A command whose output was all collected has no such mark.
