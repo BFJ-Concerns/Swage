@@ -153,6 +153,7 @@ fn settings_from_config(
         models,
         default_model: config.models.default.clone(),
         default_model_automatic: config.models.default_is_automatic(),
+        light_model: config.models.light.clone(),
         generation_presets: config.generation.presets.clone(),
         sandbox: config.sandbox.clone(),
         runtime: config.runtime,
@@ -456,6 +457,7 @@ fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
             .collect(),
         default_model: settings.default_model.clone(),
         default_model_automatic: settings.default_model_automatic,
+        light_model: Some(settings.light_model.clone()),
         models: settings.models.clone().into_iter().collect(),
         generation_presets: settings.generation_presets.clone(),
         runtime: Default::default(),
@@ -484,6 +486,7 @@ fn settle_default_model(
     previous: &swage_config::ModelCatalogConfig,
 ) -> (String, bool) {
     let mut offered = swage_config::ModelCatalogConfig {
+        light: String::new(),
         default: String::new(),
         // The rows as the save writes them: one that sets anything of its
         // own, being switched off included, is the owner's, so the listing
@@ -535,6 +538,7 @@ struct OwnerCatalogue<'a> {
     default_provider: &'a str,
     providers: &'a HashMap<String, swage_config::ProviderEndpointConfig>,
     default_model: &'a str,
+    light_model: &'a str,
     models: &'a HashMap<String, swage_config::ModelEndpointConfig>,
     generation_presets: &'a HashMap<String, swage_config::GenerationPresetConfig>,
 }
@@ -547,6 +551,7 @@ fn write_owner_catalogue(partial: &mut swage_config::PartialConfig, catalogue: O
     });
     partial.models = Some(swage_config::merge::PartialModelCatalogConfig {
         default: Some(catalogue.default_model.to_owned()),
+        light: (!catalogue.light_model.is_empty()).then(|| catalogue.light_model.to_owned()),
         default_model_id: None,
         entries: Some(catalogue.models.clone()),
     });
@@ -716,6 +721,10 @@ pub async fn save_settings(
                     request
                         .default_provider
                         .clone_from(&document.default_provider);
+                }
+                // So is the Light work model.
+                if request.light_model.is_none() || request.light_model == baseline.light_model {
+                    request.light_model.clone_from(&document.light_model);
                 }
                 request.providers = apply_catalogue_edits(
                     "Provider",
@@ -918,12 +927,15 @@ pub(super) async fn change_catalogue_on_publish(
         providers: requested_providers,
         default_model,
         default_model_automatic: _,
+        light_model,
         models: mut requested_models,
         generation_presets,
         runtime,
     } = request;
 
     let previous_config = state.active_config();
+    // A save that does not speak of the Light work model leaves it be.
+    let light_model = light_model.unwrap_or_else(|| previous_config.models.light.clone());
     let mut providers = HashMap::new();
     for (provider_id, provider) in &requested_providers {
         providers.insert(
@@ -1032,6 +1044,10 @@ pub(super) async fn change_catalogue_on_publish(
             previous_owners_default,
         ),
         newly_named(
+            Some(&light_model).filter(|name| !name.is_empty()),
+            Some(&previous_config.models.light),
+        ),
+        newly_named(
             next_runtime.context.diagnosis_reader_model.as_ref(),
             previous_config
                 .runtime
@@ -1090,6 +1106,7 @@ pub(super) async fn change_catalogue_on_publish(
                     &previous_config.models.default,
                     false,
                 ),
+                light_model: &previous_config.models.light,
                 models: &previous_config
                     .models
                     .every_row()
@@ -1116,6 +1133,7 @@ pub(super) async fn change_catalogue_on_publish(
                 &default_model,
                 previous_owners_default.is_some(),
             ),
+            light_model: &light_model,
             models: &models,
             generation_presets: &generation_presets,
         },
@@ -1165,6 +1183,7 @@ pub(super) async fn change_catalogue_on_publish(
                 default_provider: default_provider.clone(),
                 providers: providers.clone(),
                 default_model: default_model.clone(),
+                light_model: light_model.clone(),
                 models: models.clone(),
                 listings: listings.clone(),
                 generation_presets: generation_presets.clone(),
@@ -1218,6 +1237,7 @@ pub(super) async fn change_catalogue_on_publish(
             default_provider,
             providers: saved_providers.clone(),
             default_model,
+            light_model,
             models,
             listings,
             generation_presets,
@@ -1682,6 +1702,7 @@ struct NextCatalogue {
     default_provider: String,
     providers: HashMap<String, swage_config::ProviderEndpointConfig>,
     default_model: String,
+    light_model: String,
     models: HashMap<String, swage_config::ModelEndpointConfig>,
     listings: swage_config::ModelListings,
     generation_presets: HashMap<String, swage_config::GenerationPresetConfig>,
@@ -1697,6 +1718,7 @@ fn next_runtime_config(
     config.providers.default = next.default_provider;
     config.providers.entries = next.providers;
     config.models = swage_config::ModelCatalogConfig {
+        light: next.light_model,
         default: next.default_model,
         entries: next.models,
         withheld: HashMap::new(),
@@ -1847,6 +1869,7 @@ fn settings_response_from_saved_config(
         model_effort_choices: Default::default(),
         default_model,
         default_model_automatic: false,
+        light_model: String::new(),
         listed_model_counts: Default::default(),
         generation_presets: wire_from_config(generation_presets),
         sandbox: wire_from_config(sandbox),
@@ -1934,6 +1957,14 @@ fn validate_settings_request(
         return Err(ApiError::validation(
             "default model does not exist".to_string(),
         ));
+    }
+    if let Some(light) = request.light_model.as_deref()
+        && !light.is_empty()
+        && !request.models.contains_key(light)
+    {
+        return Err(ApiError::validation(format!(
+            "Light work model '{light}' does not exist"
+        )));
     }
     // An empty preset is one the configuration loader takes, so a save may
     // carry it back; only its name is required.
@@ -2884,6 +2915,71 @@ mod tests {
         serde_json::from_value(value).expect("settings request")
     }
 
+    /// The Light work model is saved beside the default, kept by a save
+    /// that does not speak of it, and cleared by one that empties it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_light_work_model_is_saved_kept_and_cleared() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut request = succession_settings_request(None);
+        let mut small = request.models["kept"].clone();
+        small.model_id = "small-wire".into();
+        request.models.insert("small".into(), small);
+        request.light_model = Some("small".into());
+        let saved = save_settings(&state, request.clone()).await.unwrap();
+        assert_eq!(saved.light_model, "small");
+        assert_eq!(state.active_config().models.light, "small");
+        let path = global_config_path(home.path());
+        let written: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["models"]["light"].as_str(), Some("small"));
+
+        // A page that never read the Light work model leaves it as it is.
+        request.light_model = None;
+        let saved = save_settings(&state, request.clone()).await.unwrap();
+        assert_eq!(saved.light_model, "small");
+
+        // A page that read it and left it alone does not undo a change
+        // saved since it read.
+        let mut stale = saved_document(&saved);
+        stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            light_model: Some(String::new()),
+            default_provider: stale.default_provider.clone(),
+            providers: stale.providers.clone(),
+            default_model: stale.default_model.clone(),
+            default_model_automatic: false,
+            models: stale.models.clone(),
+            generation_presets: stale.generation_presets.clone(),
+        });
+        stale.light_model = Some(String::new());
+        let saved = save_settings(&state, stale).await.unwrap();
+        assert_eq!(saved.light_model, "small");
+
+        let mut unknown = request.clone();
+        unknown.light_model = Some("absent".into());
+        let error = save_settings(&state, unknown).await.unwrap_err();
+        assert!(
+            error.message().contains("Light work model 'absent'"),
+            "{error:?}"
+        );
+
+        request.light_model = Some(String::new());
+        let saved = save_settings(&state, request).await.unwrap();
+        assert_eq!(saved.light_model, "");
+        let written: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(written["models"].get("light").is_none(), "{written:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn settings_save_keeps_a_concurrently_added_default_provider() {
         let home = SwageHomeGuard::new();
@@ -2905,6 +3001,7 @@ mod tests {
 
         let mut stale = saved_document(&initial);
         stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            light_model: None,
             default_provider: stale.default_provider.clone(),
             providers: stale.providers.clone(),
             default_model: stale.default_model.clone(),
@@ -2954,6 +3051,7 @@ mod tests {
 
         let mut stale = saved_document(&initial);
         stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            light_model: None,
             default_provider: stale.default_provider.clone(),
             providers: stale.providers.clone(),
             default_model: stale.default_model.clone(),
@@ -3077,6 +3175,7 @@ mod tests {
 
         let mut removal = saved_document(&initial);
         removal.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            light_model: None,
             default_provider: removal.default_provider.clone(),
             providers: removal.providers.clone(),
             default_model: removal.default_model.clone(),
@@ -4203,6 +4302,7 @@ mod tests {
         );
 
         let request = SaveSettingsRequest {
+            light_model: None,
             model_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
@@ -4494,6 +4594,7 @@ mod tests {
         voice: Option<swage_protocol::client::settings::VoiceConfig>,
     ) -> SaveSettingsRequest {
         SaveSettingsRequest {
+            light_model: None,
             model_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
@@ -4818,6 +4919,7 @@ mod tests {
             .collect();
         // The save changes another setting, so the file is written.
         let request = SaveSettingsRequest {
+            light_model: None,
             model_baseline: None,
             default_provider: "unset".to_string(),
             providers,
@@ -4895,6 +4997,7 @@ mod tests {
             base_url: search_url.clone(),
         });
         let request = SaveSettingsRequest {
+            light_model: None,
             model_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
@@ -5059,6 +5162,7 @@ mod tests {
         };
 
         let request = SaveSettingsRequest {
+            light_model: None,
             model_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
@@ -5134,6 +5238,7 @@ mod tests {
     #[test]
     fn validate_settings_rejects_invalid_runtime_controls() {
         let mut request = SaveSettingsRequest {
+            light_model: None,
             model_baseline: None,
             default_provider: String::new(),
             providers: HashMap::new(),
@@ -5250,6 +5355,7 @@ mod tests {
             metadata: None,
         };
         let mut request = SaveSettingsRequest {
+            light_model: None,
             model_baseline: None,
             default_provider: String::new(),
             providers: HashMap::new(),

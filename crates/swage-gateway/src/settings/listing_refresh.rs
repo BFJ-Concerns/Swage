@@ -2532,6 +2532,7 @@ mod tests {
     ) -> swage_protocol::client::settings::ModelCatalogueBaseline {
         let document = super::super::saved_document(page);
         swage_protocol::client::settings::ModelCatalogueBaseline {
+            light_model: None,
             default_provider: document.default_provider,
             providers: document.providers,
             default_model: document.default_model,

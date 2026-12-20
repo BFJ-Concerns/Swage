@@ -4752,6 +4752,13 @@
             },
             "type": "object"
           },
+          "light_model": {
+            "description": "The Light work model the page read; absent, the page did not read one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "models": {
             "additionalProperties": {
               "$ref": "#/components/schemas/ModelSettings"
@@ -8039,6 +8046,13 @@
             ],
             "default": null
           },
+          "light_model": {
+            "description": "The Light work model by catalogue key, or empty for none. Absent,\nthe save leaves the Light work model as it stands.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "memory": {
             "anyOf": [
               {
@@ -10661,6 +10675,11 @@
           },
           "judge": {
             "$ref": "#/components/schemas/JudgeConfig"
+          },
+          "light_model": {
+            "default": "",
+            "description": "The installation's Light work model, by catalogue key: what work\nmarked light runs on. Empty where none is chosen, and light work\nthen runs on the model the same work would run on unmarked.",
+            "type": "string"
           },
           "listed_model_counts": {
             "additionalProperties": {

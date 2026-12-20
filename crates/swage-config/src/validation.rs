@@ -220,7 +220,7 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
     match section {
         "server" => &["host", "port", "access"],
         "providers" => &["default", "entries"],
-        "models" => &["default", "default_model_id", "entries"],
+        "models" => &["default", "light", "default_model_id", "entries"],
         "sandbox" => &[
             "enabled",
             "allow_degraded_execution",
@@ -946,6 +946,26 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
+    }
+
+    // The Light work model is the owner's choice as the default is: one
+    // the catalogue does not offer is refused where it is named, never
+    // silently replaced by whatever unmarked work runs on.
+    let light = &config.models.light;
+    if !light.is_empty() && !config.models.entries.contains_key(light) {
+        let message = if config.models.withheld.contains_key(light) {
+            format!(
+                "models.light names model '{light}', which is switched off; choose another \
+                 Light work model, or clear it, before switching this one off"
+            )
+        } else {
+            format!("models.light references missing model entry '{light}'")
+        };
+        problems.push(make_problem(
+            file_path,
+            Some("models.light".to_string()),
+            ConfigProblemKind::SemanticError { message },
+        ));
     }
 
     // The owner's default with no row of the owner's names its model by a
@@ -3356,6 +3376,55 @@ offered = false
             problems
                 .iter()
                 .any(|problem| problem.to_string().contains("which is switched off")),
+            "{problems:?}"
+        );
+    }
+
+    fn light_work_catalogue(light: &str, light_row: &str) -> ResolvedConfig {
+        crate::merge::resolve(
+            parse_and_validate(
+                &format!(
+                    "[providers]\ndefault = \"p\"\n[providers.entries.p]\nprotocol = \"openai\"\n\
+                     [models]\ndefault = \"m\"\nlight = \"{light}\"\n\
+                     [models.entries.m]\nprovider_id = \"p\"\nmodel_id = \"m\"\n\
+                     [models.entries.small]\nprovider_id = \"p\"\nmodel_id = \"small\"\n{light_row}"
+                ),
+                Path::new("config.toml"),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_light_work_model_names_an_offered_model_or_is_refused_by_name() {
+        let offered = light_work_catalogue("small", "");
+        assert_eq!(offered.models.light, "small");
+        assert_eq!(offered.models.light_work_key("m"), "small");
+        assert!(
+            validate_resolved_catalog_references(&offered, Path::new("config.toml")).is_empty()
+        );
+
+        let switched_off = light_work_catalogue("small", "offered = false\n");
+        let problems =
+            validate_resolved_catalog_references(&switched_off, Path::new("config.toml"));
+        assert!(
+            problems.iter().any(|problem| {
+                problem.field_path.as_deref() == Some("models.light")
+                    && problem.to_string().contains("which is switched off")
+            }),
+            "{problems:?}"
+        );
+        // Light work is never refused for want of its model: it runs where
+        // unmarked work would.
+        assert_eq!(switched_off.models.light_work_key("m"), "m");
+
+        let missing = light_work_catalogue("absent", "");
+        let problems = validate_resolved_catalog_references(&missing, Path::new("config.toml"));
+        assert!(
+            problems.iter().any(|problem| {
+                problem.field_path.as_deref() == Some("models.light")
+                    && problem.to_string().contains("missing model entry 'absent'")
+            }),
             "{problems:?}"
         );
     }

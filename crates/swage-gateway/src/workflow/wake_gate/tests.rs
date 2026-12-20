@@ -77,13 +77,20 @@ impl swage_provider::LlmProvider for RecordingGateProvider {
     }
 }
 
-async fn configured_event_gate_fixture() -> (
+type GateFixture = (
     Arc<SqliteStorage>,
     AppState,
     swage_storage::WorkflowRunRecord,
     Arc<RecordingGateProvider>,
     Arc<RecordingGateProvider>,
-) {
+);
+
+async fn configured_event_gate_fixture() -> GateFixture {
+    event_gate_fixture_with_light_work("").await
+}
+
+/// The fixture with `light` as the Light work model, empty for none.
+async fn event_gate_fixture_with_light_work(light: &str) -> GateFixture {
     let default_provider_model = "default-provider-model";
     let selected_provider_model = "provider-facing-model";
     let default = Arc::new(RecordingGateProvider::new(default_provider_model));
@@ -97,6 +104,7 @@ async fn configured_event_gate_fixture() -> (
     let config = swage_config::ResolvedConfig {
         models: swage_config::ModelCatalogConfig {
             default: "default".into(),
+            light: light.into(),
             entries: [
                 (
                     "default".into(),
@@ -214,8 +222,10 @@ async fn configured_gate_model_reaches_its_non_default_provider() {
     assert_eq!(default.calls.load(Ordering::SeqCst), 0);
 }
 
+/// With no Light work model, a gate belonging to no conversation runs on
+/// the Default.
 #[tokio::test(flavor = "multi_thread")]
-async fn gate_without_a_model_uses_the_default_model_and_provider() {
+async fn gate_without_a_model_or_light_work_model_uses_the_default_model_and_provider() {
     let (_storage, state, run, default, selected) = configured_event_gate_fixture().await;
 
     evaluate_run_gate(
@@ -234,6 +244,31 @@ async fn gate_without_a_model_uses_the_default_model_and_provider() {
     assert_eq!(selected.calls.load(Ordering::SeqCst), 0);
     let requests = default.requests.lock().expect("requests");
     assert_eq!(requests[0].model.as_deref(), Some("default-provider-model"));
+}
+
+/// A gate that names no model is light work, and runs on the Light work
+/// model where one is chosen.
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_without_a_model_runs_on_the_light_work_model() {
+    let (_storage, state, run, default, selected) =
+        event_gate_fixture_with_light_work("gate-alias").await;
+
+    evaluate_run_gate(
+        &state,
+        run.id,
+        &GateRequest {
+            criteria: "wake on completion".into(),
+            model: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("gate verdict");
+
+    assert_eq!(default.calls.load(Ordering::SeqCst), 0);
+    let requests = selected.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model.as_deref(), Some("provider-facing-model"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

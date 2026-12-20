@@ -36,8 +36,8 @@ pub(super) async fn complete_gate_entry(
 
 const RUN_GATE_MAX_TOKENS: u32 = 500;
 
-/// Evaluate the wake gate: read the run's pending events and ask a cheap
-/// model whether they are worth waking the lead for. Zero pending events
+/// Evaluate the wake gate: read the run's pending events and ask the model
+/// the gate names, else the Light work model, whether they are worth waking the lead for. Zero pending events
 /// short-circuits deterministically to "don't wake" without a model call.
 /// Gate spend is bounded per evaluation by `RUN_GATE_MAX_TOKENS` and sits
 /// outside the run's agent-call token ledger.
@@ -81,10 +81,20 @@ async fn evaluate_run_gate(
                     "RunEventError: gate model '{model}' is not in the configured model catalogue"
                 )
             })?,
-        None => (
-            config.models.default.clone(),
-            config.default_model_id().to_string(),
-        ),
+        // A gate that names no model is light work. It belongs to no
+        // conversation, so with no Light work model it runs on the Default.
+        None => {
+            let key = config.models.light_work_key(&config.models.default);
+            (
+                key.to_owned(),
+                config
+                    .models
+                    .entries
+                    .get(key)
+                    .map(|model| model.model_id.clone())
+                    .unwrap_or_default(),
+            )
+        }
     };
     let prompt = build_run_gate_prompt(&request.criteria, &events);
     let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;

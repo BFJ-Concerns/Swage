@@ -947,6 +947,12 @@ pub struct SettingsResponse {
     /// the owner having chosen none. Swage chooses again when what is
     /// offered no longer includes it.
     pub default_model_automatic: bool,
+    /// The installation's Light work model, by catalogue key: what work
+    /// marked light runs on. Empty where none is chosen, and light work
+    /// then runs on the model the same work would run on unmarked.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub light_model: String,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
     pub sandbox: SandboxConfig,
     #[serde(flatten)]
@@ -966,6 +972,10 @@ pub struct ModelCatalogueBaseline {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub default_model_automatic: bool,
+    /// The Light work model the page read; absent, the page did not read one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub light_model: Option<String>,
     pub models: HashMap<String, ModelSettings>,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
 }
@@ -989,6 +999,11 @@ pub struct SaveSettingsRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub default_model_automatic: bool,
+    /// The Light work model by catalogue key, or empty for none. Absent,
+    /// the save leaves the Light work model as it stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub light_model: Option<String>,
     pub models: HashMap<String, ModelSettings>,
     /// With a baseline, apply only the catalogue fields the caller edited.
     /// Without one, replace the catalogue with the supplied settings.

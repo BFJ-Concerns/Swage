@@ -480,6 +480,7 @@ mod tests {
         listings: ModelListings,
     ) -> ModelCatalogConfig {
         ModelCatalogConfig {
+            light: String::new(),
             default: String::new(),
             entries: rows
                 .iter()

@@ -267,6 +267,7 @@
       providers: providersForSave(current, last),
       default_model: current.default_model,
       default_model_automatic: current.default_model_automatic,
+      light_model: current.light_model ?? "",
       models: modelsForSave(current, last, presets),
       generation_presets: presets,
       ...runtimeSettingsForSave(current, last, refused),
@@ -284,7 +285,7 @@
     if (!settings.providers[settings.default_provider]) settings.default_provider = "";
   }
 
-  type ModelCatalogue = Pick<SettingsResponse, "models" | "generation_presets" | "default_model" | "default_provider"> & { default_model_automatic?: boolean | null };
+  type ModelCatalogue = Pick<SettingsResponse, "models" | "generation_presets" | "default_model" | "default_provider"> & { default_model_automatic?: boolean | null; light_model?: string | null };
 
   function adoptCatalogue(draft: ModelCatalogue, baseline: ModelCatalogue, live: ModelCatalogue): void {
     draft.models = adoptRows(draft.models, baseline.models, live.models);
@@ -296,6 +297,7 @@
       draft.default_model_automatic = live.default_model_automatic;
       draft.default_provider = live.default_provider;
     }
+    if ((draft.light_model ?? "") === (baseline.light_model ?? "")) draft.light_model = live.light_model ?? "";
   }
 
   function adoptRows<Row extends object>(
@@ -346,6 +348,7 @@
         generation_presets: live.generation_presets,
         default_model: live.default_model,
         default_model_automatic: live.default_model_automatic,
+        light_model: live.light_model,
         default_provider: live.default_provider,
         listed_model_counts: live.listed_model_counts,
       };
@@ -384,6 +387,7 @@
           providers: providersForSave(saved, saved),
           default_model: saved.default_model,
           default_model_automatic: saved.default_model_automatic,
+          light_model: saved.light_model ?? "",
           models: JSON.parse(JSON.stringify(saved.models)),
           generation_presets: JSON.parse(JSON.stringify(saved.generation_presets)),
         },

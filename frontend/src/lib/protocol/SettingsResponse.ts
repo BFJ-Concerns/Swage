@@ -35,4 +35,10 @@ model_effort_choices: { [key in string]: EffortChoices }, default_model: string,
  * the owner having chosen none. Swage chooses again when what is
  * offered no longer includes it.
  */
-default_model_automatic: boolean, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };
+default_model_automatic: boolean,
+/**
+ * The installation's Light work model, by catalogue key: what work
+ * marked light runs on. Empty where none is chosen, and light work
+ * then runs on the model the same work would run on unmarked.
+ */
+light_model?: string, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };

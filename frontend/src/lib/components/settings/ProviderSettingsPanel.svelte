@@ -475,7 +475,7 @@
 </script>
 
 <div class="provider-settings-surface">
-  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} />
+  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} lightModel={settings.light_model ?? ""} onlightselect={(id) => settings.light_model = id} />
 
   <section class="settings-group" aria-label="Providers">
     <div class="settings-group-head">

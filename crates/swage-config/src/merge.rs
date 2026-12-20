@@ -38,6 +38,8 @@ pub struct PartialProviderCatalogConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartialModelCatalogConfig {
     pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
     pub default_model_id: Option<String>,
     pub entries: Option<HashMap<String, ModelEndpointConfig>>,
 }
@@ -202,6 +204,7 @@ impl From<ResolvedConfig> for PartialConfig {
                 } else {
                     models.default
                 }),
+                light: (!models.light.is_empty()).then_some(models.light),
                 default_model_id: None,
                 entries: if models.entries.is_empty() && models.withheld.is_empty() {
                     None
@@ -386,6 +389,7 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
             };
             PartialModelCatalogConfig {
                 default: o.default.or(b.default),
+                light: o.light.or(b.light),
                 default_model_id: if o.default_model_id.is_some() {
                     o.default_model_id
                 } else if overlay_changes_default || overlay_replaces_default_entry {
@@ -485,6 +489,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
 
     let mut model_catalog = ModelCatalogConfig::default();
     model_catalog.default = models.default.unwrap_or(model_catalog.default);
+    model_catalog.light = models.light.unwrap_or_default();
     if let Some(entries) = models.entries {
         model_catalog.entries.extend(entries);
     }
@@ -892,6 +897,7 @@ mod tests {
     fn changing_default_model_clears_inherited_default_model_id_override() {
         let base = PartialConfig {
             models: Some(PartialModelCatalogConfig {
+                light: None,
                 default: Some("smart".to_string()),
                 default_model_id: Some("parent-model-id".to_string()),
                 entries: Some(HashMap::from([(
@@ -947,6 +953,7 @@ mod tests {
     fn replacing_default_entry_clears_inherited_default_model_id_override() {
         let base = PartialConfig {
             models: Some(PartialModelCatalogConfig {
+                light: None,
                 default: Some("smart".to_string()),
                 default_model_id: Some("parent-model-id".to_string()),
                 entries: Some(HashMap::from([(
@@ -1816,5 +1823,32 @@ mod tests {
         let encoded = toml::to_string(&PartialConfig::from(resolved.clone())).unwrap();
         let again = resolve(toml::from_str(&encoded).unwrap());
         assert_eq!(again.runtime.attachments, resolved.runtime.attachments);
+    }
+
+    #[test]
+    fn an_inner_layer_light_work_model_overrides_the_installations_and_survives_resolution() {
+        let base = PartialConfig {
+            models: Some(PartialModelCatalogConfig {
+                light: Some("install-small".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let topic = PartialConfig {
+            models: Some(PartialModelCatalogConfig {
+                light: Some("topic-small".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let silent = PartialConfig::default();
+        let merged = merge_partial(merge_partial(base, topic), silent);
+        let resolved = resolve(merged);
+        assert_eq!(resolved.models.light, "topic-small");
+        let round_trip = PartialConfig::from(resolved);
+        assert_eq!(
+            round_trip.models.and_then(|models| models.light).as_deref(),
+            Some("topic-small")
+        );
     }
 }

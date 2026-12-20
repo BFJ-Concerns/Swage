@@ -1,7 +1,8 @@
 <!--
-  The model a new session uses unless its agent or the person chooses another.
-  One menu of every offered model, grouped by provider, so the choice stays
-  one control however many models there are.
+  The installation's two model picks: the Default, what a new conversation
+  opens on, and Light work, what work marked light runs on. Each is one
+  menu of every offered model, grouped by provider, so the choice stays one
+  control however many models there are.
 -->
 <script lang="ts">
   import { settingsLabels } from "../../protocol/settings-labels";
@@ -14,9 +15,17 @@
     // having chosen none.
     automatic: boolean;
     onselect: (id: string) => void;
+    // The Light work model, or "" for none.
+    lightModel: string;
+    onlightselect: (id: string) => void;
   }
 
-  let { models, providerName, modelIds, defaultModel, automatic, onselect }: Props = $props();
+  let { models, providerName, modelIds, defaultModel, automatic, onselect, lightModel, onlightselect }: Props = $props();
+
+  function optionLabel(id: string): string {
+    const listedName = models[id].listed?.name;
+    return listedName && listedName !== models[id].model_id ? `${listedName} (${models[id].model_id})` : models[id].model_id;
+  }
   // A choice names its model and provider; where two providers share a
   // name, the provider's id tells their choices apart.
   const labels = $derived.by(() => {
@@ -63,7 +72,7 @@
           {#each groups as group (group.providerId)}
             <optgroup label={group.name}>
               {#each group.ids as id (id)}
-                <option value={id} title={labels[id]}>{models[id].listed?.name && models[id].listed?.name !== models[id].model_id ? `${models[id].listed?.name} (${models[id].model_id})` : models[id].model_id}</option>
+                <option value={id} title={labels[id]}>{optionLabel(id)}</option>
               {/each}
             </optgroup>
           {/each}
@@ -76,6 +85,32 @@
       {/if}
     </div>
   </div>
+  {#if modelIds.length > 0}
+    <div class="setting">
+      <div class="setting-text">
+        <label for="light-model">{settingsLabels["light_model"]}</label>
+        <small>What simpler work runs on, such as a workflow's wake check and agents marked for light work. With none chosen, light work runs on the conversation's own model.</small>
+      </div>
+      <div class="setting-control">
+        <select
+          id="light-model"
+          class="input default-model"
+          value={lightModel}
+          onchange={(event) => onlightselect(event.currentTarget.value)}
+        >
+          <option value="">None: use the conversation's model</option>
+          {#if lightModel && !modelIds.includes(lightModel)}<option value={lightModel} disabled>{lightModel} (not offered)</option>{/if}
+          {#each groups as group (group.providerId)}
+            <optgroup label={group.name}>
+              {#each group.ids as id (id)}
+                <option value={id} title={labels[id]}>{optionLabel(id)}</option>
+              {/each}
+            </optgroup>
+          {/each}
+        </select>
+      </div>
+    </div>
+  {/if}
 </section>
 
 <style>
