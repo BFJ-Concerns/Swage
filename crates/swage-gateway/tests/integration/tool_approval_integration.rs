@@ -138,7 +138,7 @@ impl swage_tool::tool::Tool for OutsideReadTool {
         {
             Ok(json!({ "read": path }))
         } else {
-            Err(swage_core::ToolError::RequiresLocationApproval {
+            Err(swage_core::ToolError::from(swage_core::LocationRequest {
                 name: "outside_read".into(),
                 path,
                 access: swage_protocol::client::question::LocationAccess::Read,
@@ -146,7 +146,7 @@ impl swage_tool::tool::Tool for OutsideReadTool {
                 within_private: None,
                 timeout_secs: None,
                 timeout_policy: None,
-            })
+            }))
         }
     }
 }

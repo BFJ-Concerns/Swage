@@ -347,23 +347,15 @@ async fn dispatch_on_behalf_with(
                 // A location the person has already allowed, with the
                 // access the call asks for, is reached as the turn's own
                 // gate reaches it: this call runs with it granted.
-                Err(swage_core::ToolError::RequiresLocationApproval {
-                    name,
-                    path,
-                    access,
-                    holds,
-                    within_private,
-                    timeout_secs,
-                    timeout_policy,
-                }) => {
+                Err(swage_core::ToolError::RequiresLocationApproval { request }) => {
                     let root = match (ctx.app_state(), Uuid::parse_str(ctx.session_id())) {
                         (Some(state), Ok(session_id)) => {
                             crate::question::remembered_location_root(
                                 state,
                                 session_id,
-                                std::path::Path::new(&path),
-                                access,
-                                within_private.as_deref().map(std::path::Path::new),
+                                std::path::Path::new(&request.path),
+                                request.access,
+                                request.within_private.as_deref().map(std::path::Path::new),
                             )
                             .await
                         }
@@ -372,15 +364,7 @@ async fn dispatch_on_behalf_with(
                     if let Some(root) = root {
                         dispatch(arguments, ctx.clone().with_allowed_path(root)).await
                     } else {
-                        Err(swage_core::ToolError::RequiresLocationApproval {
-                            name,
-                            path,
-                            access,
-                            holds,
-                            within_private,
-                            timeout_secs,
-                            timeout_policy,
-                        })
+                        Err(swage_core::ToolError::RequiresLocationApproval { request })
                     }
                 }
                 other => other,
@@ -448,16 +432,16 @@ impl NestedToolRuntime {
                     .await
             };
             match result {
-                Err(swage_core::ToolError::RequiresApproval {
-                    name: gated_name,
-                    arguments: gated_arguments,
-                    subject,
-                    timeout_secs,
-                    timeout_policy,
-                }) if !reviewed => {
+                Err(swage_core::ToolError::RequiresApproval { call }) if !reviewed => {
                     // The dispatcher's subject for the paused call: its
                     // action too, where the tool is asked about by action.
-                    let subject = *subject;
+                    let swage_core::PausedCall {
+                        name: gated_name,
+                        arguments: gated_arguments,
+                        subject,
+                        timeout_secs,
+                        timeout_policy,
+                    } = *call;
                     if !self.answered(ctx, &subject).await {
                         let prompt = self
                             .dispatcher
@@ -484,35 +468,29 @@ impl NestedToolRuntime {
                     action = (gated_name, gated_arguments);
                     reviewed = true;
                 }
-                Err(swage_core::ToolError::RequiresLocationApproval {
-                    name,
-                    path,
-                    access,
-                    holds,
-                    within_private,
-                    timeout_secs,
-                    timeout_policy,
-                    // A location an answer here already opened and still refused
-                    // is not asked about again; a private place inside a granted
-                    // one is, like any other.
-                }) if !opened.iter().any(|root| {
-                    use std::path::Path;
-                    swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
-                        root,
-                        Path::new(&path),
-                        within_private.as_deref().map(Path::new),
-                    )
-                }) =>
+                // A location an answer here already opened and still refused
+                // is not asked about again; a private place inside a granted
+                // one is, like any other.
+                Err(swage_core::ToolError::RequiresLocationApproval { request })
+                    if !opened.iter().any(|root| {
+                        use std::path::Path;
+                        swage_tool::filesystem_authority::FilesystemAuthority::root_covers(
+                            root,
+                            Path::new(&request.path),
+                            request.within_private.as_deref().map(Path::new),
+                        )
+                    }) =>
                 {
-                    let refusal = swage_core::ToolError::RequiresLocationApproval {
-                        name,
-                        path: path.clone(),
+                    let swage_core::LocationRequest {
+                        path,
                         access,
-                        holds: holds.clone(),
-                        within_private: within_private.clone(),
+                        holds,
+                        within_private,
                         timeout_secs,
-                        timeout_policy: timeout_policy.clone(),
-                    };
+                        timeout_policy,
+                        ..
+                    } = request.as_ref().clone();
+                    let refusal = swage_core::ToolError::RequiresLocationApproval { request };
                     // The location was asked for from inside execution, so
                     // the call has met the hook and every gate as the
                     // invocation handed over.

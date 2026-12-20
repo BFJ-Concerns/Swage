@@ -928,3 +928,73 @@ async fn regression_read_only_workspace_shell_returns_output_and_readable_runtim
         .collect();
     assert_eq!(entries, vec![std::ffi::OsString::from("reference")]);
 }
+
+#[tokio::test]
+async fn stopped_shell_keeps_binary_output_for_a_later_sandboxed_command() {
+    let mut env_guard = ProcessEnvGuard::new();
+    env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
+    let workspace = crate::support::scratch_tempdir();
+    let output = crate::support::scratch_tempdir();
+    let tools = swage_config::ToolConfig {
+        max_output_bytes: 16,
+        ..Default::default()
+    };
+    let config = SandboxConfig::builder()
+        .working_directory(workspace.path())
+        .write_path(workspace.path())
+        .write_path(output.path())
+        .tool_output_directory(output.path())
+        .tool_runtime(tools)
+        .build()
+        .unwrap();
+    let mut sandbox = BubblewrapSandbox::new(config);
+    sandbox.spawn_agent().await.unwrap();
+    let stop = swage_tool::call_stop::CallStop::default();
+    let call = sandbox.execute_tool_with_stop(
+        "shell",
+        json!({
+            "command": r"printf 'before\0000123456789after'; printf err >&2; touch ready; sleep 60"
+        }),
+        Some(&stop),
+    );
+    let raise = async {
+        while !workspace.path().join("ready").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(stop.raise().is_some());
+    };
+    let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(call, raise)
+    })
+    .await
+    .unwrap();
+    let result = reply.unwrap().output;
+    use swage_gateway::tool::shell::{ShellEnvironment, ShellTool};
+    use swage_tool::tool::Tool;
+    let shell = ShellTool::new(
+        &swage_config::ToolConfig::default(),
+        ShellEnvironment::Inherited,
+    );
+    assert_eq!(
+        shell.execution_outcome(&result),
+        swage_protocol::client::conversation::ToolExecution::cancelled(true)
+    );
+    assert_eq!(result["success"], false, "{result}");
+    assert_eq!(result["partial"], true);
+    assert!(result.get("timed_out").is_none());
+    assert!(result["output"].as_str().unwrap().ends_with("stderr: err"));
+    assert!(result.get("stdout_follow_up").is_none());
+    let path = result["stdout_artifact_path"].as_str().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"before\x000123456789after");
+    let inspect = sandbox
+        .execute_tool(
+            "shell",
+            json!({
+                "command": format!("wc -c < '{path}'")
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inspect.output["output"], "22\n");
+    sandbox.shutdown().await.unwrap();
+}

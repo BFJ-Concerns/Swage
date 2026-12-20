@@ -149,8 +149,8 @@ impl Fixture {
         {
             Ok(output) => Ok(output.result),
             // The person approves: the call runs as it was asked.
-            Err(ToolError::RequiresApproval { arguments, .. }) => dispatcher
-                .dispatch_approved(NAME, arguments, &ctx, "gateway")
+            Err(ToolError::RequiresApproval { call }) => dispatcher
+                .dispatch_approved(NAME, call.arguments, &ctx, "gateway")
                 .await
                 .map(|output| output.result),
             Err(error) => Err(error),

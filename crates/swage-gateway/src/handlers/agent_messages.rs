@@ -369,7 +369,7 @@ async fn execute_external_delegate_message(
             sender_turn_id,
             None,
             topic_id,
-            target_agent_config,
+            Arc::new(target_agent_config),
             target_context_transfer_config,
             None,
             session_metadata,

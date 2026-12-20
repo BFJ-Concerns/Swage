@@ -527,7 +527,7 @@ async fn ptc_sub_tool_events_include_parent_call_id() {
     );
 }
 
-/// Python errors surface as tool result with traceback.
+/// A failed program returns its printout alongside its reason for ending.
 ///
 /// Journey: Task Execution — error surfacing
 /// Spans: Python worker runtime, PythonExecuteTool, sub-tool events
@@ -536,9 +536,10 @@ async fn ptc_sub_tool_events_include_parent_call_id() {
 /// traceback appears in the error result visible to both the model and the
 /// user in the activity display.
 #[tokio::test(flavor = "multi_thread")]
-async fn ptc_python_error_surfaces_as_traceback() {
+async fn ptc_python_error_and_timeout_keep_the_printout() {
     // Code with a deliberate runtime error.
     let python_code = r#"
+print("before raising")
 x = 1 / 0  # ZeroDivisionError
 "#;
 
@@ -547,6 +548,11 @@ x = 1 / 0  # ZeroDivisionError
             call_id: "ptc_003".into(),
             name: "python_execute".into(),
             arguments: json!({ "code": python_code }),
+        },
+        StreamChunk::ToolUse {
+            call_id: "ptc_timeout".into(),
+            name: "python_execute".into(),
+            arguments: json!({"code": "print('before timeout')\nwhile True: pass", "timeout_secs": 1}),
         },
         StreamChunk::Done {
             finish_reason: None,
@@ -590,33 +596,26 @@ x = 1 / 0  # ZeroDivisionError
 
     let events = collect_events_until_complete(&mut ws_read).await;
 
-    // The python_execute tool_end should report failure with a traceback.
-    let ptc_tool_end = events
-        .iter()
-        .find(|e| e["type"] == "tool_end" && e["tool"] == "python_execute");
-
-    assert!(
-        ptc_tool_end.is_some(),
-        "Expected tool_end for python_execute (even on error). Events: {:?}",
-        events
+    let failure = |id: &str| {
+        let end = events
             .iter()
-            .map(|e| e["type"].as_str())
-            .collect::<Vec<_>>()
-    );
-
-    let ptc_tool_end = ptc_tool_end.unwrap();
-    assert_eq!(
-        ptc_tool_end["status"], "error",
-        "python_execute should fail when Python raises; got: {ptc_tool_end}"
-    );
-
-    assert_eq!(
-        ptc_tool_end["execution"],
-        json!(swage_protocol::client::conversation::ToolExecution::failed())
-    );
-
-    let result_text = ptc_tool_end["result"].as_str().unwrap_or("");
-    assert!(result_text.starts_with("Tool error: `python_execute` failed:"));
+            .find(|event| event["type"] == "tool_end" && event["call_id"] == id)
+            .unwrap_or_else(|| panic!("missing result for {id}: {events:?}"));
+        assert_eq!(end["status"], "error");
+        assert_eq!(
+            end["execution"],
+            json!(swage_protocol::client::conversation::ToolExecution::failed())
+        );
+        assert_eq!(end["result"]["success"], false);
+        &end["result"]
+    };
+    let timeout = failure("ptc_timeout");
+    assert_eq!(timeout["output"], "before timeout\n");
+    assert_eq!(timeout["timed_out"], true);
+    assert_eq!(timeout["partial"], true);
+    let result = failure("ptc_003");
+    assert_eq!(result["output"], "before raising\n");
+    let result_text = result["traceback"].as_str().unwrap();
     assert!(
         result_text.contains("ZeroDivisionError"),
         "Python runtime errors should produce a traceback containing the \

@@ -170,15 +170,17 @@ pub async fn run_gateway(
             Some(placement) => placement,
             None => hold_provider_call_placement(held)?,
         };
-        run_admitted(
-            placement,
-            config,
-            held,
-            listener,
-            Arc::new(storage),
-            &mut admitted,
-            stop,
-        )
+        crate::heap_future::build(|| {
+            run_admitted(
+                placement,
+                config,
+                held,
+                listener,
+                Arc::new(storage),
+                &mut admitted,
+                stop,
+            )
+        })
         .await
     }
     .await;

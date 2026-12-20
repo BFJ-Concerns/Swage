@@ -1,5 +1,4 @@
 import builtins as _builtins
-import io
 import json
 import os
 import socket
@@ -83,20 +82,20 @@ def _make_python_execute_module(connection, reader, request_id):
             {key: value for key, value in arguments.items() if value is not None},
         )
 
-    module.read_file = lambda path, *, start_line=None, line_count=None, offset_bytes=None, max_output_bytes=None: call(
-        "file_read", path=path, start_line=start_line, line_count=line_count, offset_bytes=offset_bytes,
+    module.read_file = lambda path, *, start_line=None, line_count=None, offset_bytes=None, max_output_bytes=None, justification=None: call(
+        "file_read", justification=justification, path=path, start_line=start_line, line_count=line_count, offset_bytes=offset_bytes,
         max_output_bytes=max_output_bytes
     )
-    module.write_file = lambda path, content, *, append=None: call(
-        "file_write", path=path, content=content, append=append
+    module.write_file = lambda path, content, *, append=None, justification=None: call(
+        "file_write", justification=justification, path=path, content=content, append=append
     )
-    module.edit_files = lambda changes: call("file_edit", changes=changes)
-    module.list_files = lambda path=".", *, glob=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None: call(
-        "file_list", path=path, glob=glob, offset_bytes=offset_bytes,
+    module.edit_files = lambda changes, *, justification=None: call("file_edit", justification=justification, changes=changes)
+    module.list_files = lambda path=".", *, glob=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None, justification=None: call(
+        "file_list", justification=justification, path=path, glob=glob, offset_bytes=offset_bytes,
         max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
     )
-    module.search_files = lambda pattern, path=".", *, glob=None, case_sensitive=None, files_only=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None: call(
-        "file_search", pattern=pattern, path=path, glob=glob,
+    module.search_files = lambda pattern, path=".", *, glob=None, case_sensitive=None, files_only=None, offset_bytes=None, max_output_bytes=None, timeout_secs=None, justification=None: call(
+        "file_search", justification=justification, pattern=pattern, path=path, glob=glob,
         case_sensitive=case_sensitive, files_only=files_only, offset_bytes=offset_bytes,
         max_output_bytes=max_output_bytes, timeout_secs=timeout_secs
     )
@@ -128,10 +127,7 @@ def _program_builtins(allowed_imports):
 
 def _execute_python(request_id, connection, reader, payload):
     module = _make_python_execute_module(connection, reader, request_id)
-    stdout = io.StringIO()
-    previous_stdout = sys.stdout
     previous_working_directory = os.getcwd()
-    sys.stdout = stdout
 
     globals_dict = {
         "__builtins__": _program_builtins({"swage": module}),
@@ -144,12 +140,11 @@ def _execute_python(request_id, connection, reader, payload):
         # imports and file access behave like the host-side invocation.
         os.chdir(payload["working_directory"])
         exec(compile(payload["code"], "<python_execute>", "exec"), globals_dict, globals_dict)
-        return stdout.getvalue(), None, None
+        return None, None
     except BaseException as error:
-        return stdout.getvalue(), error.__class__.__name__, traceback.format_exc()
+        return error.__class__.__name__, traceback.format_exc()
     finally:
         os.chdir(previous_working_directory)
-        sys.stdout = previous_stdout
 
 
 def main():
@@ -161,6 +156,13 @@ def main():
     connection.connect(socket_path)
     reader = connection.makefile("rb")
 
+    # Only the interpreter writes to the second connection. The launcher
+    # keeps its own stdout, so its diagnostics cannot enter the printout.
+    # Configure the original stream before dup2 changes its seekability.
+    sys.stdout.reconfigure(encoding="utf-8", write_through=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as output:
+        output.connect(socket_path)
+        os.dup2(output.fileno(), sys.stdout.fileno())
     _send(connection, {"type": "ready"})
 
     message = _recv(reader)
@@ -175,7 +177,7 @@ def main():
 
     if payload["kind"] != "python_execute":
         raise RuntimeError(f"unknown execute payload kind: {payload['kind']}")
-    stdout, exception_type, traceback_text = _execute_python(
+    exception_type, traceback_text = _execute_python(
         request_id, connection, reader, payload
     )
 
@@ -184,10 +186,8 @@ def main():
         {
             "type": "execution_result",
             "request_id": request_id,
-            "stdout": stdout,
             "exception_type": exception_type,
             "traceback": traceback_text,
-            "timed_out": False,
         },
     )
 

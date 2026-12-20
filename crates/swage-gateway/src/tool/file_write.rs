@@ -244,10 +244,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ToolError::RequiresLocationApproval {
-                    access: LocationAccess::Write,
-                    ..
-                }
+                ToolError::RequiresLocationApproval { ref request } if request.access == LocationAccess::Write
             ),
             "got: {err}"
         );
@@ -273,10 +270,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ToolError::RequiresLocationApproval {
-                    access: LocationAccess::Write,
-                    ..
-                }
+                ToolError::RequiresLocationApproval { ref request } if request.access == LocationAccess::Write
             ),
             "got: {err}"
         );

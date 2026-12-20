@@ -105,12 +105,18 @@ impl GatewayWebSocket {
             value.set_sensitive(true);
             request.headers_mut().insert("X-Swage-Token", value);
         }
+        // Boxed: the handshake's future is kilobytes, and every way of
+        // opening a socket here awaits this one.
         // No WebSocket settings of the caller's and Nagle's algorithm left
         // on, as `connect_async` opens one.
-        let (stream, _response) =
-            connect_async_tls_with_config(request, None, false, Some(connector))
-                .await
-                .map_err(|error| failed(error.to_string()))?;
+        let (stream, _response) = Box::pin(connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            Some(connector),
+        ))
+        .await
+        .map_err(|error| failed(error.to_string()))?;
 
         Ok(Self {
             inner: stream,

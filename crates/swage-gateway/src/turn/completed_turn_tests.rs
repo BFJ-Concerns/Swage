@@ -447,3 +447,42 @@ async fn a_turn_whose_provider_call_panics_ends_as_failed_and_says_why() {
     });
     assert!(told, "the person is told why the turn failed");
 }
+
+/// The frame that polls the turn coordinator lies beneath everything a turn
+/// does before its runtime starts, and an unoptimised build gives it a slot
+/// for every future it awaits. A whole turn runs within half the 2 MiB stack
+/// a runtime worker has, leaving the other half to what it calls.
+#[test]
+fn a_turn_runs_within_half_a_workers_stack() {
+    const HALF_A_WORKERS_STACK: usize = 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(HALF_A_WORKERS_STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for the turn")
+                .block_on(async {
+                    let _home = SwageHomeGuard::isolate();
+                    let (state, session_id) = make_state_with_session(vec![StreamChunk::Done {
+                        finish_reason: None,
+                    }])
+                    .await;
+                    let state = state.with_test_sandbox();
+                    Box::pin(process_turn(
+                        &state,
+                        session_id,
+                        None,
+                        "Hello",
+                        mpsc::unbounded_channel().0,
+                        Arc::new(Mutex::new(SubscriptionState::new(true))),
+                        None,
+                    ))
+                    .await
+                    .expect("the turn completes");
+                });
+        })
+        .expect("a thread for the turn")
+        .join()
+        .expect("the turn ran within the stack");
+}

@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use swage_core::{SandboxError, ToolError};
+use swage_tool::call_stop::CallStop;
 use swage_tool::context::{ToolContext, UserInfo};
 use swage_tool::tool::Tool;
 use tokio::net::UnixStream;
@@ -62,6 +63,7 @@ fn apply_child_landlock_from_env() -> Result<(), SandboxError> {
 /// fixed sentinel values. Tools should rely on `working_directory` for any
 /// path operations.
 struct SandboxToolContext {
+    stop: CallStop,
     working_directory: PathBuf,
     tool_output_directory: Option<PathBuf>,
     // Allowed paths are empty by default; the Landlock layer enforces kernel-
@@ -79,6 +81,10 @@ impl ToolContext for SandboxToolContext {
 
     fn session_id(&self) -> &str {
         "sandbox"
+    }
+
+    fn call_stop(&self) -> Option<&CallStop> {
+        Some(&self.stop)
     }
 
     fn working_directory(&self) -> &Path {
@@ -107,7 +113,7 @@ impl ToolContext for SandboxToolContext {
 /// Sends `Ready`, then dispatches incoming messages until `Shutdown` arrives:
 ///
 /// A request returns a tool result, or a matching error if dispatch is
-/// refused. A cancel drops a matching execution and is ignored after it
+/// refused. A cancel stops a matching execution and is ignored after it
 /// answers. Shutdown ends the loop after acknowledgement. Unexpected frames
 /// get a protocol error.
 ///
@@ -124,10 +130,6 @@ pub(crate) async fn run_loop(
     let working_directory = config
         .map(|config| config.working_directory)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-    let ctx = SandboxToolContext {
-        working_directory,
-        tool_output_directory,
-    };
 
     // Index tools by name for O(1) lookup per request.
     let tool_map: HashMap<String, Box<dyn Tool>> = tools
@@ -147,10 +149,16 @@ pub(crate) async fn run_loop(
             } => {
                 match tool_map.get(&tool_name) {
                     Some(tool) => {
+                        let ctx = SandboxToolContext {
+                            stop: CallStop::default(),
+                            working_directory: working_directory.clone(),
+                            tool_output_directory: tool_output_directory.clone(),
+                        };
                         let start = Instant::now();
                         let outcome = execute_until_cancelled(
                             &mut conn,
                             &request_id,
+                            &ctx.stop,
                             tool.execute(parameters, &ctx),
                         )
                         .await?;
@@ -231,13 +239,12 @@ enum ToolOutcome {
     ShutdownRequested,
 }
 
-/// Drive `execution` while still reading the host's messages, so a cancel for
-/// `request_id` can drop it. Dropping the execution ends the wait. The
-/// shell tool kills its command's process group on drop, and work that
-/// already took effect or runs outside that group may survive.
+/// A tool attending Stop can return what it collected before cancellation.
+/// Drop other executions immediately and bound the wait for an answer.
 async fn execute_until_cancelled(
     conn: &mut AgentConnection,
     request_id: &str,
+    stop: &CallStop,
     execution: impl Future<Output = Result<Value, ToolError>>,
 ) -> Result<ToolOutcome, SandboxError> {
     tokio::pin!(execution);
@@ -247,6 +254,12 @@ async fn execute_until_cancelled(
             result = &mut execution => return Ok(ToolOutcome::Finished(result)),
             message = conn.receive_message() => match message? {
                 IpcMessage::ToolCallCancel { request_id: cancelled } if cancelled == request_id => {
+                    if let Some(deadline) = stop.raise()
+                        && let Ok(result) = tokio::time::timeout_at(deadline, execution).await
+                        && stop.reported_cut_off().is_none()
+                    {
+                        return Ok(ToolOutcome::Finished(result));
+                    }
                     return Ok(ToolOutcome::Cancelled);
                 }
                 // A cancel for an earlier call that has already been answered.
