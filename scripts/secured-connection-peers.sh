@@ -18,20 +18,26 @@
 #   classical, neither  an ECDSA P-256 certificate, X25519 and P-256
 #
 # Each serves an OpenAI-compatible model listing. The gateway is given one
-# provider for each peer and asked for each listing, which is a connection it
-# makes itself; it trusts the peers' authorities through SSL_CERT_FILE in its
-# own environment and nothing is added to the machine's trust store. A peer
-# the installed OpenSSL cannot provide is named and skipped.
+# provider for each peer and asked for each listing, which is an HTTPS
+# connection it makes itself; no secure WebSocket link is driven. It trusts
+# the peers' authorities through SSL_CERT_FILE in its own environment and
+# nothing is added to the machine's trust store. A peer the installed OpenSSL
+# cannot provide, because it offers no key or group the peer needs, is named
+# and skipped.
 #
 # Everything runs in a directory of its own under $TMPDIR (or the directory
 # SWAGE_PEERS_DIR names), which is kept with the peers' traces and the
 # gateway's log for reading afterwards; the script says where. The gateway and
 # the peers are stopped when it ends.
 #
-# Exit status: 0 when every peer the OpenSSL provides was started and
-# connected to, and the second and third peers' records show the exchange and
-# certificate the proof ladder asks of them; 1 otherwise, including when the
-# OpenSSL provides no peer at all; 2 when the gateway cannot start.
+# Exit status: 0 when every peer the OpenSSL provides was started, the
+# gateway read its whole listing, and the peer's record shows one handshake
+# with the exchange and certificate the peer is there to prove: a
+# post-quantum exchange and an ML-DSA signature for the first two peers, and
+# a P-384 or P-521 exchange with an ECDSA P-384 or P-521 signature for the
+# third. 1 otherwise, including when a certificate whose key the OpenSSL
+# offers could not be made, and when the OpenSSL provides no peer at all; 2
+# when the gateway cannot start.
 
 set -euo pipefail
 
@@ -86,7 +92,7 @@ else
     ! grep -q 'SSL_CONF_cmd(-groups' <<<"$said"
   }
 fi
-offers_key() { openssl genpkey -algorithm "$1" -out /dev/null >/dev/null 2>&1; }
+offers_key() { openssl genpkey "$@" -out /dev/null >/dev/null 2>&1; }
 
 # Keep the groups of `$@` the OpenSSL offers, joined for `-groups`.
 offered() {
@@ -121,22 +127,31 @@ issue() {
   fi
 }
 
+# Certificates whose key the OpenSSL offers and that could not be made: a
+# fault of this run, not something the machine cannot provide.
+unmade=()
+# Issue the certificate `$1` (genpkey arguments follow) where the OpenSSL
+# offers its key, and print its directory.
+certificate() {
+  local name="$1"
+  shift
+  offers_key "$@" || return 0
+  if issue "$name" "$@" >&2; then
+    echo "$work/certs/$name"
+  else
+    echo "$name" >>"$work/unmade"
+  fi
+}
+
 : >"$work/authorities.pem"
-pq_certificate=""
-if offers_key ML-DSA-87 && issue ml-dsa-87 -algorithm ML-DSA-87; then
-  pq_certificate="$work/certs/ml-dsa-87"
-fi
-p384_certificate=""
-if issue p-384 -algorithm EC -pkeyopt ec_paramgen_curve:P-384; then
-  p384_certificate="$work/certs/p-384"
-fi
-p256_certificate=""
-if issue p-256 -algorithm EC -pkeyopt ec_paramgen_curve:P-256; then
-  p256_certificate="$work/certs/p-256"
-fi
+: >"$work/unmade"
+pq_certificate="$(certificate ml-dsa-87 -algorithm ML-DSA-87)"
+p384_certificate="$(certificate p-384 -algorithm EC -pkeyopt ec_paramgen_curve:P-384)"
+p256_certificate="$(certificate p-256 -algorithm EC -pkeyopt ec_paramgen_curve:P-256)"
+mapfile -t unmade <"$work/unmade"
 
 pq_groups="$(offered MLKEM1024 MLKEM768)"
-both_groups="$(offered SecP384r1MLKEM1024 X25519MLKEM768 MLKEM1024 secp384r1 X25519 secp256r1)"
+both_groups="$(offered SecP384r1MLKEM1024 X25519MLKEM768 SecP256r1MLKEM768 MLKEM1024 MLKEM768 secp384r1 X25519 secp256r1)"
 p384_groups="$(offered secp384r1 secp521r1 X25519 secp256r1)"
 neither_groups="$(offered X25519 secp256r1)"
 
@@ -162,6 +177,12 @@ if [[ -n "$p256_certificate" && -n "$neither_groups" ]]; then
 else
   peers+=("classical-without-p-384-or-p-521|unavailable: this OpenSSL offers no P-256 key or neither X25519 nor P-256")
 fi
+
+failed=0
+for name in "${unmade[@]}"; do
+  echo "the $name certificate was NOT made though this OpenSSL offers its key; see $work/certs/$name/errors"
+  failed=1
+done
 
 declare -A port_of=()
 declare -A not_started=()
@@ -246,6 +267,21 @@ for _ in $(seq 600); do
 done
 echo "gateway on 127.0.0.1:$gateway_port, data root $home"
 
+# Whether the gateway's answer `$2` is the whole listing of provider `$1`:
+# JSON that parses, for that provider, naming its model.
+listed() {
+  python3 -c '
+import json, sys
+name, body = sys.argv[1], sys.argv[2]
+try:
+    listing = json.loads(body)
+except ValueError:
+    sys.exit(1)
+ids = [model.get("id") for model in listing.get("models", []) if isinstance(model, dict)]
+sys.exit(0 if listing.get("provider_id") == name and f"{name}-model" in ids else 1)
+' "$1" "$2"
+}
+
 # The group and signature scheme of each handshake the peer's trace records.
 handshakes() {
   [[ -f "$1" ]] || return 0
@@ -258,7 +294,6 @@ handshakes() {
   ' "$1" | sort -u
 }
 
-failed=0
 echo
 for peer in "${peers[@]}"; do
   IFS='|' read -r name groups _ <<<"$peer"
@@ -266,22 +301,25 @@ for peer in "${peers[@]}"; do
     [[ -v "not_started[$name]" ]] && failed=1
     continue
   fi
-  listing="$(curl -s "http://127.0.0.1:$gateway_port/api/settings/providers/$name/models")" || true
-  if grep -q "\"$name-model\"" <<<"$listing"; then
+  listing="$(curl -sf "http://127.0.0.1:$gateway_port/api/settings/providers/$name/models" 2>&1)" ||
+    listing="the gateway refused the listing: ${listing:-no answer}"
+  if listed "$name" "$listing"; then
     connected="connected, listed $name-model"
   else
     connected="NOT connected: $listing"
     failed=1
   fi
-  used="$(handshakes "$work/peers/$name.trace" | paste -sd ',' -)"
-  echo "$name: $connected; the peer's record: ${used:-no completed handshake}"
+  recorded="$(handshakes "$work/peers/$name.trace")"
+  echo "$name: $connected; the peer's record: $(paste -sd ',' - <<<"$recorded" | sed 's/^$/no completed handshake/')"
+  # Each line is one handshake's group and signature, so a match is both
+  # found in the same handshake.
   case "$name" in
-    post-quantum-and-classical)
-      [[ "$used" == *MLKEM* && "$used" == *mldsa* ]] ||
-        { echo "  the record does not show the post-quantum exchange and certificate used"; failed=1; } ;;
+    post-quantum-only | post-quantum-and-classical)
+      grep -Eq '^[^ ]*MLKEM[^ ]* mldsa' <<<"$recorded" ||
+        { echo "  the record shows no handshake with a post-quantum exchange and certificate"; failed=1; } ;;
     classical-with-p-384)
-      [[ "$used" =~ secp(384|521)r1\ ecdsa_secp(384|521)r1 ]] ||
-        { echo "  the record does not show P-384 or P-521 used"; failed=1; } ;;
+      grep -Eq '^secp(384|521)r1 ecdsa_secp(384|521)r1' <<<"$recorded" ||
+        { echo "  the record shows no handshake on P-384 or P-521"; failed=1; } ;;
   esac
 done
 
