@@ -7,11 +7,12 @@ import type { PromptCacheVerdictCount } from "./PromptCacheVerdictCount";
  */
 export type PromptCacheModelRecord = { provider_id: string, model: string,
 /**
- * Calls whose provider reported their usage.
+ * Calls judged, whether or not their provider reported their usage.
  */
 calls: number,
 /**
- * Every input token those calls sent, cached or not.
+ * Every input token the calls that reported their usage sent, cached
+ * or not.
  */
 input_tokens: number,
 /**
@@ -37,13 +38,15 @@ verdicts: Array<PromptCacheVerdictCount>,
  */
 changes: Array<PromptCacheChange>,
 /**
- * The longest wait after an earlier request that a cache still served,
- * a floor for how long it lasts as this installation reaches it.
+ * The longest wait, since the cache an extended request left was last
+ * written or read, after which it still served a call: a floor for
+ * how long it lasts as this installation reaches it.
  */
 longest_wait_served_seconds?: number | null,
 /**
- * The shortest wait after an earlier request, within any lifetime the
- * provider stated, after which an unchanged opening was served nothing.
+ * The shortest wait, since the cache an extended request left was last
+ * written or read and within any lifetime the provider stated, after
+ * which it served a call nothing.
  */
 shortest_wait_missed_seconds?: number | null,
 /**

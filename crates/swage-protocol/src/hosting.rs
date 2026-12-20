@@ -426,23 +426,30 @@ pub struct OperatorUsageResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptCacheVerdict {
-    /// The cache served some of it: where it belongs to a conversation,
-    /// as the earlier request it opened as could leave it.
+    /// The cache served it: where it extends an earlier request of its
+    /// conversation, all but a little of that request's input.
     Served,
-    /// It opened as an earlier request did, within that request's cache
-    /// lifetime where the provider said what it was, and the cache served
-    /// none of it.
+    /// It extended an earlier request of its conversation and the cache
+    /// served some of that request's input, but well short of all of it.
+    PartlyServed,
+    /// It extended an earlier request the provider had cached, within that
+    /// cache's lifetime where the provider said what it was, and the cache
+    /// served none of it.
     Missed,
-    /// It opened as an earlier request did, after the lifetime that
-    /// request's cache was written for had run out.
+    /// It extended an earlier request the provider had cached, after the
+    /// lifetime that cache was last written or read for had run out, and
+    /// the cache served none of it.
     Lapsed,
-    /// Its opening differed from that of every earlier request it could
-    /// have read, at the part `changed_at` names.
+    /// It shared most with an earlier request the provider had cached, or
+    /// may have, but did not extend it: their openings differ at the part
+    /// `changed_at` names, and the cache could serve no more than the
+    /// part before it.
     Changed,
-    /// No earlier request could have left it anything to read: it is its
-    /// conversation's first on this provider and model since the gateway
-    /// started, outside a conversation, or follows only prompts too short
-    /// to cache.
+    /// The cache served none of it and no earlier request is known to have
+    /// left anything to read: it is its conversation's first on this
+    /// provider and model since the gateway started, outside a
+    /// conversation, its request was not seen, or it follows only requests
+    /// the provider did not cache or said nothing of.
     NothingToRead,
     /// The provider said nothing of its cache for this call.
     Unreported,
@@ -473,10 +480,11 @@ pub struct PromptCacheChange {
 pub struct PromptCacheModelRecord {
     pub provider_id: String,
     pub model: String,
-    /// Calls whose provider reported their usage.
+    /// Calls judged, whether or not their provider reported their usage.
     #[ts(type = "number")]
     pub calls: u64,
-    /// Every input token those calls sent, cached or not.
+    /// Every input token the calls that reported their usage sent, cached
+    /// or not.
     #[ts(type = "number")]
     pub input_tokens: u64,
     /// Of `input_tokens`, those the cache served, which the provider
@@ -494,12 +502,14 @@ pub struct PromptCacheModelRecord {
     /// Where the openings of the `changed` calls first differed, most
     /// frequent first.
     pub changes: Vec<PromptCacheChange>,
-    /// The longest wait after an earlier request that a cache still served,
-    /// a floor for how long it lasts as this installation reaches it.
+    /// The longest wait, since the cache an extended request left was last
+    /// written or read, after which it still served a call: a floor for
+    /// how long it lasts as this installation reaches it.
     #[ts(optional, type = "number | null")]
     pub longest_wait_served_seconds: Option<u64>,
-    /// The shortest wait after an earlier request, within any lifetime the
-    /// provider stated, after which an unchanged opening was served nothing.
+    /// The shortest wait, since the cache an extended request left was last
+    /// written or read and within any lifetime the provider stated, after
+    /// which it served a call nothing.
     #[ts(optional, type = "number | null")]
     pub shortest_wait_missed_seconds: Option<u64>,
     /// The lifetime the provider said its latest writes got, where it says.

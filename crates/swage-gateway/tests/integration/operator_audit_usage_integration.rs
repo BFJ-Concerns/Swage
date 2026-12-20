@@ -598,13 +598,13 @@ fn prompt_cache_observation(
     cache_read_tokens: u32,
 ) -> swage_storage::PromptCacheObservation {
     swage_storage::PromptCacheObservation {
-        completion_id: Uuid::new_v4(),
+        call_id: Uuid::new_v4(),
         observed_at: chrono::Utc::now() - chrono::Duration::days(days_ago),
         provider_id: "anthropic".into(),
         model: "claude-test".into(),
         session_id: None,
         turn_id: None,
-        input_tokens: 4_000,
+        input_tokens: Some(4_000),
         cache_read_tokens: Some(cache_read_tokens),
         cache_write_tokens: Some(200),
         cache_write_hour_tokens: Some(200),

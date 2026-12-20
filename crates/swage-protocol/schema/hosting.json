@@ -1937,7 +1937,7 @@
           "type": "integer"
         },
         "calls": {
-          "description": "Calls whose provider reported their usage.",
+          "description": "Calls judged, whether or not their provider reported their usage.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -1950,13 +1950,13 @@
           "type": "array"
         },
         "input_tokens": {
-          "description": "Every input token those calls sent, cached or not.",
+          "description": "Every input token the calls that reported their usage sent, cached\nor not.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "longest_wait_served_seconds": {
-          "description": "The longest wait after an earlier request that a cache still served,\na floor for how long it lasts as this installation reaches it.",
+          "description": "The longest wait, since the cache an extended request left was last\nwritten or read, after which it still served a call: a floor for\nhow long it lasts as this installation reaches it.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -1971,7 +1971,7 @@
           "type": "string"
         },
         "shortest_wait_missed_seconds": {
-          "description": "The shortest wait after an earlier request, within any lifetime the\nprovider stated, after which an unchanged opening was served nothing.",
+          "description": "The shortest wait, since the cache an extended request left was last\nwritten or read and within any lifetime the provider stated, after\nwhich it served a call nothing.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -2048,27 +2048,32 @@
       "oneOf": [
         {
           "const": "served",
-          "description": "The cache served some of it: where it belongs to a conversation,\nas the earlier request it opened as could leave it.",
+          "description": "The cache served it: where it extends an earlier request of its\nconversation, all but a little of that request's input.",
+          "type": "string"
+        },
+        {
+          "const": "partly_served",
+          "description": "It extended an earlier request of its conversation and the cache\nserved some of that request's input, but well short of all of it.",
           "type": "string"
         },
         {
           "const": "missed",
-          "description": "It opened as an earlier request did, within that request's cache\nlifetime where the provider said what it was, and the cache served\nnone of it.",
+          "description": "It extended an earlier request the provider had cached, within that\ncache's lifetime where the provider said what it was, and the cache\nserved none of it.",
           "type": "string"
         },
         {
           "const": "lapsed",
-          "description": "It opened as an earlier request did, after the lifetime that\nrequest's cache was written for had run out.",
+          "description": "It extended an earlier request the provider had cached, after the\nlifetime that cache was last written or read for had run out, and\nthe cache served none of it.",
           "type": "string"
         },
         {
           "const": "changed",
-          "description": "Its opening differed from that of every earlier request it could\nhave read, at the part `changed_at` names.",
+          "description": "It shared most with an earlier request the provider had cached, or\nmay have, but did not extend it: their openings differ at the part\n`changed_at` names, and the cache could serve no more than the\npart before it.",
           "type": "string"
         },
         {
           "const": "nothing_to_read",
-          "description": "No earlier request could have left it anything to read: it is its\nconversation's first on this provider and model since the gateway\nstarted, outside a conversation, or follows only prompts too short\nto cache.",
+          "description": "The cache served none of it and no earlier request is known to have\nleft anything to read: it is its conversation's first on this\nprovider and model since the gateway started, outside a\nconversation, its request was not seen, or it follows only requests\nthe provider did not cache or said nothing of.",
           "type": "string"
         },
         {

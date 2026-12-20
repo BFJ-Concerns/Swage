@@ -223,11 +223,14 @@ impl CompletionAccount {
         }
     }
 
-    /// Judge the call against the cache it could expect, once it reported
-    /// its usage; `None` for a call whose provider reported none.
+    /// Judge the call against the cache it could expect, whether or not its
+    /// provider reported its usage; `None` for a call that failed having
+    /// reported nothing, which no provider can be said to have read.
     fn judge_prompt_cache(&mut self) -> Option<PromptCacheAccount> {
-        let (input_tokens, _) = self.reported_tokens();
-        let input_tokens = input_tokens?;
+        let (input_tokens, output_tokens) = self.reported_tokens();
+        if self.error.is_some() && input_tokens.is_none() && output_tokens.is_none() {
+            return None;
+        }
         let mut usage = self.cache_usage.clone();
         if let Some(witnessed) = self
             .provider_witness
@@ -248,7 +251,7 @@ impl CompletionAccount {
                 witnessed.cache_write_hour_input_tokens,
             );
         }
-        usage.input_tokens = input_tokens;
+        usage.input_tokens = input_tokens.unwrap_or(0);
         let provider_id = self.provider_id.clone().unwrap_or_default();
         let judgement = crate::prompt_cache::LEDGER.judge(CallToJudge {
             scope: self.attribution.map(|attribution| CacheScope {
@@ -258,10 +261,12 @@ impl CompletionAccount {
             }),
             sent_at: self.sent_at,
             opening: self.opening.take(),
+            input_tokens,
             usage: usage.clone(),
         });
         Some(PromptCacheAccount {
             provider_id,
+            input_tokens,
             usage,
             judgement,
         })
@@ -501,6 +506,7 @@ impl CompletionAccount {
 /// with the cache counts reconciled, and how it fared.
 struct PromptCacheAccount {
     provider_id: String,
+    input_tokens: Option<u32>,
     usage: TokenUsage,
     judgement: Judgement,
 }
@@ -512,7 +518,7 @@ impl PromptCacheAccount {
         account: &CompletionAccount,
     ) -> PromptCacheObservation {
         PromptCacheObservation {
-            completion_id,
+            call_id: completion_id,
             observed_at: account.sent_at,
             provider_id: self.provider_id.clone(),
             model: account.requested_model.clone(),
@@ -522,7 +528,7 @@ impl PromptCacheAccount {
             turn_id: account
                 .attribution
                 .and_then(|attribution| attribution.turn_id),
-            input_tokens: self.usage.input_tokens,
+            input_tokens: self.input_tokens,
             cache_read_tokens: self.usage.cache_read_input_tokens,
             cache_write_tokens: self.usage.cache_write_input_tokens,
             cache_write_hour_tokens: self.usage.cache_write_hour_input_tokens,
@@ -1224,7 +1230,9 @@ mod tests {
 
     /// A provider whose streams each report the next of `usages`.
     struct CachingProvider {
-        usages: std::sync::Mutex<std::collections::VecDeque<swage_core::TokenUsage>>,
+        /// What each call reports of its usage, in turn; `None` for a call
+        /// that reports none.
+        usages: std::sync::Mutex<std::collections::VecDeque<Option<swage_core::TokenUsage>>>,
     }
 
     #[async_trait]
@@ -1258,21 +1266,26 @@ mod tests {
 
         fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
             let usage = self.usages.lock().unwrap().pop_front().unwrap();
-            Box::pin(futures::stream::iter([
-                StreamChunk::Delta {
+            let chunks: Vec<StreamChunk> = [
+                Some(StreamChunk::Delta {
                     content: "answer".into(),
-                },
-                StreamChunk::Usage(usage),
-                StreamChunk::Done {
+                }),
+                usage.map(StreamChunk::Usage),
+                Some(StreamChunk::Done {
                     finish_reason: Some(FinishReason::Stop),
-                },
-            ]))
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            Box::pin(futures::stream::iter(chunks))
         }
     }
 
     /// Each streamed call of a conversation records how much of its input
     /// the cache served and wrote and how it fared with the cache it could
-    /// expect, in its event and in the record kept by provider and model.
+    /// expect, in its event and in the record kept by provider and model;
+    /// a call that reports no usage is recorded as saying nothing of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_conversations_calls_record_what_the_cache_served() {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
@@ -1293,16 +1306,17 @@ mod tests {
             Arc::new(CachingProvider {
                 usages: std::sync::Mutex::new(
                     [
-                        swage_core::TokenUsage::new(3000, 5).with_cache(
+                        Some(swage_core::TokenUsage::new(3000, 5).with_cache(
                             Some(0),
                             Some(3000),
                             Some(3000),
-                        ),
-                        swage_core::TokenUsage::new(3100, 5).with_cache(
+                        )),
+                        Some(swage_core::TokenUsage::new(3100, 5).with_cache(
                             Some(3000),
                             Some(100),
                             Some(100),
-                        ),
+                        )),
+                        None,
                     ]
                     .into(),
                 ),
@@ -1318,7 +1332,11 @@ mod tests {
                 .collect(),
             ..request(None)
         };
-        for texts in [&["hello"][..], &["hello", "answer", "again"][..]] {
+        for texts in [
+            &["hello"][..],
+            &["hello", "answer", "again"][..],
+            &["hello", "answer", "again", "answer", "more"][..],
+        ] {
             let _: Vec<StreamChunk> = COMPLETION_ATTRIBUTION
                 .scope(
                     CompletionAttribution {
@@ -1332,21 +1350,35 @@ mod tests {
             completion_records_written(std::time::Duration::from_secs(5)).await;
         }
 
-        let events = completions(&storage, 2).await;
+        let events = completions(&storage, 3).await;
         let verdicts: Vec<&Value> = events
             .iter()
             .rev()
             .map(|event| &event.metadata["prompt_cache"]["verdict"])
             .collect();
-        assert_eq!(verdicts, [&json!("nothing_to_read"), &json!("served")]);
-        assert_eq!(events[0].metadata["prompt_cache"]["read_tokens"], 3000);
-        assert_eq!(events[0].metadata["prompt_cache"]["expected_tokens"], 3000);
+        assert_eq!(
+            verdicts,
+            [
+                &json!("nothing_to_read"),
+                &json!("served"),
+                &json!("unreported")
+            ]
+        );
+        assert_eq!(events[1].metadata["prompt_cache"]["read_tokens"], 3000);
+        assert_eq!(events[1].metadata["prompt_cache"]["expected_tokens"], 3000);
 
         let observations = storage
             .list_prompt_cache_observations(chrono::Utc::now() - chrono::Duration::hours(1))
             .await
             .unwrap();
-        assert_eq!(observations.len(), 2);
+        assert_eq!(observations.len(), 3);
+        assert_eq!(
+            observations
+                .iter()
+                .filter(|observation| observation.input_tokens.is_none())
+                .count(),
+            1
+        );
         assert!(observations.iter().all(|observation| {
             observation.provider_id == "house"
                 && observation.model == "caching-model"

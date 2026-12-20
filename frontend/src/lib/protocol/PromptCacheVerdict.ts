@@ -6,4 +6,4 @@
  * what it could read from the cache, as far as it opens the way one of
  * them did.
  */
-export type PromptCacheVerdict = "served" | "missed" | "lapsed" | "changed" | "nothing_to_read" | "unreported";
+export type PromptCacheVerdict = "served" | "partly_served" | "missed" | "lapsed" | "changed" | "nothing_to_read" | "unreported";

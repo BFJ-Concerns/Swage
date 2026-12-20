@@ -101,6 +101,7 @@ fn verdict_text(verdict: PromptCacheVerdict) -> &'static str {
         PromptCacheVerdict::Missed => "missed",
         PromptCacheVerdict::Lapsed => "lapsed",
         PromptCacheVerdict::Changed => "changed",
+        PromptCacheVerdict::PartlyServed => "partly_served",
         PromptCacheVerdict::NothingToRead => "nothing_to_read",
         PromptCacheVerdict::Unreported => "unreported",
     }
@@ -112,6 +113,7 @@ fn parse_verdict(text: &str) -> rusqlite::Result<PromptCacheVerdict> {
         "missed" => PromptCacheVerdict::Missed,
         "lapsed" => PromptCacheVerdict::Lapsed,
         "changed" => PromptCacheVerdict::Changed,
+        "partly_served" => PromptCacheVerdict::PartlyServed,
         "nothing_to_read" => PromptCacheVerdict::NothingToRead,
         "unreported" => PromptCacheVerdict::Unreported,
         other => {
@@ -133,7 +135,7 @@ fn observation_time(at: DateTime<Utc>) -> String {
 fn row_to_prompt_cache_observation(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<PromptCacheObservation> {
-    let completion_id: String = row.get(0)?;
+    let call_id: String = row.get(0)?;
     let observed_at: String = row.get(1)?;
     let session_id: Option<String> = row.get(4)?;
     let turn_id: Option<String> = row.get(5)?;
@@ -141,7 +143,7 @@ fn row_to_prompt_cache_observation(
     let wait_ms: Option<i64> = row.get(12)?;
     let stated_lifetime: Option<i64> = row.get(14)?;
     Ok(PromptCacheObservation {
-        completion_id: parse_uuid(&completion_id)?,
+        call_id: parse_uuid(&call_id)?,
         observed_at: parse_dt(&observed_at)?,
         provider_id: row.get(2)?,
         model: row.get(3)?,
@@ -168,13 +170,13 @@ impl AuditStore for SqliteStorage {
         self.with_conn(move |conn| {
             conn.execute(
                 "INSERT INTO prompt_cache_observations (
-                    completion_id, observed_at, provider_id, model, session_id, turn_id,
+                    call_id, observed_at, provider_id, model, session_id, turn_id,
                     input_tokens, cache_read_tokens, cache_write_tokens,
                     cache_write_hour_tokens, verdict, changed_at, wait_ms, expected_tokens,
                     stated_lifetime_seconds
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
-                    observation.completion_id.to_string(),
+                    observation.call_id.to_string(),
                     observation_time(observation.observed_at),
                     observation.provider_id,
                     observation.model,
@@ -206,7 +208,7 @@ impl AuditStore for SqliteStorage {
     ) -> Result<Vec<PromptCacheObservation>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT completion_id, observed_at, provider_id, model, session_id, turn_id,
+                "SELECT call_id, observed_at, provider_id, model, session_id, turn_id,
                         input_tokens, cache_read_tokens, cache_write_tokens,
                         cache_write_hour_tokens, verdict, changed_at, wait_ms, expected_tokens,
                         stated_lifetime_seconds
@@ -749,13 +751,13 @@ mod tests {
         let storage = SqliteStorage::in_memory().unwrap();
         let earlier = Utc::now() - chrono::Duration::hours(2);
         let observation = |at, verdict| crate::PromptCacheObservation {
-            completion_id: uuid::Uuid::new_v4(),
+            call_id: uuid::Uuid::new_v4(),
             observed_at: at,
             provider_id: "anthropic".into(),
             model: "claude-opus-5-5".into(),
             session_id: None,
             turn_id: Some(uuid::Uuid::new_v4()),
-            input_tokens: 12_000,
+            input_tokens: Some(12_000),
             cache_read_tokens: Some(11_000),
             cache_write_tokens: Some(900),
             cache_write_hour_tokens: Some(900),
@@ -766,7 +768,10 @@ mod tests {
             stated_lifetime_seconds: Some(3600),
         };
         let old = observation(earlier, PromptCacheVerdict::Changed);
-        let recent = observation(Utc::now(), PromptCacheVerdict::Served);
+        let recent = crate::PromptCacheObservation {
+            input_tokens: None,
+            ..observation(Utc::now(), PromptCacheVerdict::PartlyServed)
+        };
         storage
             .record_prompt_cache_observation(old.clone())
             .await
@@ -783,7 +788,18 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].verdict, PromptCacheVerdict::Changed);
         assert_eq!(all[0].changed_at.as_deref(), Some("message 4"));
-        assert_eq!(all[1].completion_id, recent.completion_id);
+        // Kept to the microsecond.
+        assert_eq!(
+            all[1],
+            crate::PromptCacheObservation {
+                observed_at: all[1].observed_at,
+                ..recent.clone()
+            }
+        );
+        assert_eq!(
+            all[1].observed_at.timestamp_micros(),
+            recent.observed_at.timestamp_micros()
+        );
         assert_eq!(all[1].cache_read_tokens, Some(11_000));
         assert_eq!(all[1].stated_lifetime_seconds, Some(3600));
 
@@ -792,6 +808,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(since_an_hour.len(), 1);
-        assert_eq!(since_an_hour[0].completion_id, recent.completion_id);
+        assert_eq!(since_an_hour[0].call_id, recent.call_id);
     }
 }

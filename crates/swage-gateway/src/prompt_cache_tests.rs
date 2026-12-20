@@ -27,6 +27,7 @@ fn call(session_id: Uuid, sent_at: DateTime<Utc>, body: &Value, usage: TokenUsag
         scope: Some(scope(session_id)),
         sent_at,
         opening: RequestOpening::of(body),
+        input_tokens: Some(usage.input_tokens),
         usage,
     }
 }
@@ -216,9 +217,138 @@ fn a_provider_that_reports_no_cache_is_unreported() {
         scope: None,
         sent_at: start,
         opening: RequestOpening::of(&body("s", &["a"])),
+        input_tokens: Some(5000),
         usage: TokenUsage::new(5000, 5).with_cache(Some(4000), None, None),
     });
     assert_eq!(outside.verdict, PromptCacheVerdict::Served);
+}
+
+/// A request that extends one whose provider said nothing of its cache,
+/// and says nothing itself, is unreported; one that reports reads after a
+/// request the provider neither read nor wrote was still served.
+#[test]
+fn what_a_provider_left_unsaid_is_not_taken_for_nothing_to_read() {
+    let ledger = PromptCacheLedger::default();
+    let session = Uuid::new_v4();
+    let start = Utc::now();
+    let unsaid = |input| TokenUsage::new(input, 5);
+    for (minute, messages) in [(0, &["a"][..]), (1, &["a", "b", "c"][..])] {
+        let judged = ledger.judge(call(
+            session,
+            start + chrono::Duration::minutes(minute),
+            &body("s", messages),
+            unsaid(3000),
+        ));
+        assert_eq!(judged.verdict, PromptCacheVerdict::Unreported);
+    }
+
+    let other = Uuid::new_v4();
+    ledger.judge(call(other, start, &body("s", &["a"]), written(3000, 0, 0)));
+    let read = ledger.judge(call(
+        other,
+        start + chrono::Duration::minutes(1),
+        &body("s", &["a", "b", "c"]),
+        written(3100, 3000, 100),
+    ));
+    assert_eq!(read.verdict, PromptCacheVerdict::Served);
+    assert_eq!(read.expected_tokens, Some(3000));
+}
+
+/// A read well short of the input of the request a call extends is a
+/// partial service, not a success, and leaves the record's timing alone.
+#[test]
+fn a_read_well_short_of_what_was_cached_is_partly_served() {
+    let ledger = PromptCacheLedger::default();
+    let session = Uuid::new_v4();
+    let start = Utc::now();
+    ledger.judge(call(
+        session,
+        start,
+        &body("s", &["a"]),
+        written(30_000, 0, 30_000),
+    ));
+    let short = ledger.judge(call(
+        session,
+        start + chrono::Duration::minutes(2),
+        &body("s", &["a", "b", "c"]),
+        written(30_100, 3000, 27_100),
+    ));
+    assert_eq!(short.verdict, PromptCacheVerdict::PartlyServed);
+    assert_eq!(short.expected_tokens, Some(30_000));
+}
+
+/// A tool round's request, then the next turn's request sending that
+/// round's result otherwise: the next turn still extends the turn's first
+/// request whole, but lost what the round's request cached, and is
+/// changed at the result.
+#[test]
+fn a_result_sent_otherwise_is_a_change_though_a_shorter_request_still_matches() {
+    let ledger = PromptCacheLedger::default();
+    let session = Uuid::new_v4();
+    let start = Utc::now();
+    ledger.judge(call(
+        session,
+        start,
+        &body("s", &["ask"]),
+        written(3000, 0, 3000),
+    ));
+    ledger.judge(call(
+        session,
+        start + chrono::Duration::seconds(5),
+        &body("s", &["ask", "call", "a long result"]),
+        written(20_000, 3000, 17_000),
+    ));
+    let next_turn = ledger.judge(call(
+        session,
+        start + chrono::Duration::minutes(3),
+        &body("s", &["ask", "call", "its envelope", "reply", "more"]),
+        written(20_200, 3000, 17_200),
+    ));
+    assert_eq!(next_turn.verdict, PromptCacheVerdict::Changed);
+    assert_eq!(next_turn.changed_at.as_deref(), Some("message 2"));
+}
+
+/// A fork that reads the conversation's cache keeps it alive, so the
+/// conversation's next turn, an hour after the conversation's own request
+/// but well within an hour of the fork, is served, and its wait is timed
+/// from the fork.
+#[test]
+fn a_forks_read_keeps_the_conversations_cache_alive() {
+    let ledger = PromptCacheLedger::default();
+    let session = Uuid::new_v4();
+    let start = Utc::now();
+    ledger.judge(call(
+        session,
+        start,
+        &body("s", &["hello", "hi", "again"]),
+        written(3000, 0, 3000),
+    ));
+    let fork = ledger.judge(call(
+        session,
+        start + chrono::Duration::minutes(40),
+        &body("s", &["hello", "hi", "again", "answer", "write memory"]),
+        TokenUsage::new(3100, 10).with_cache(Some(3000), Some(0), Some(0)),
+    ));
+    assert_eq!(fork.verdict, PromptCacheVerdict::Served);
+    let turn = ledger.judge(call(
+        session,
+        start + chrono::Duration::minutes(65),
+        &body("s", &["hello", "hi", "again", "answer", "and then"]),
+        TokenUsage::new(3100, 10).with_cache(Some(3000), Some(100), Some(100)),
+    ));
+    assert_eq!(turn.verdict, PromptCacheVerdict::Served);
+    assert_eq!(turn.wait_ms, Some(25 * 60 * 1000));
+
+    let quiet = ledger.judge(call(
+        session,
+        start + chrono::Duration::minutes(65 + 61),
+        &body(
+            "s",
+            &["hello", "hi", "again", "answer", "and then", "ok", "now"],
+        ),
+        written(3300, 0, 3300),
+    ));
+    assert_eq!(quiet.verdict, PromptCacheVerdict::Lapsed);
 }
 
 fn observation(
@@ -228,13 +358,13 @@ fn observation(
     changed_at: Option<&str>,
 ) -> PromptCacheObservation {
     PromptCacheObservation {
-        completion_id: Uuid::new_v4(),
+        call_id: Uuid::new_v4(),
         observed_at: Utc::now(),
         provider_id: "anthropic".into(),
         model: model.into(),
         session_id: None,
         turn_id: None,
-        input_tokens: 1000,
+        input_tokens: Some(1000),
         cache_read_tokens: Some(800),
         cache_write_tokens: Some(200),
         cache_write_hour_tokens: Some(200),
@@ -254,6 +384,14 @@ fn the_record_is_read_by_provider_and_model() {
     let records = summarize(&[
         observation("opus", PromptCacheVerdict::Served, Some(1200), None),
         observation("opus", PromptCacheVerdict::Served, Some(90), None),
+        observation("opus", PromptCacheVerdict::PartlyServed, Some(5000), None),
+        PromptCacheObservation {
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_write_hour_tokens: None,
+            ..observation("opus", PromptCacheVerdict::Unreported, None, None)
+        },
         observation("opus", PromptCacheVerdict::Missed, Some(2400), None),
         observation("opus", PromptCacheVerdict::Changed, Some(5), Some("system")),
         observation(
@@ -270,10 +408,10 @@ fn the_record_is_read_by_provider_and_model() {
         .iter()
         .find(|record| record.model == "opus")
         .unwrap();
-    assert_eq!(opus.calls, 6);
-    assert_eq!(opus.input_tokens, 6000);
-    assert_eq!(opus.cache_read_tokens, 4800);
-    assert_eq!(opus.cache_write_tokens, 1200);
+    assert_eq!(opus.calls, 8);
+    assert_eq!(opus.input_tokens, 7000);
+    assert_eq!(opus.cache_read_tokens, 5600);
+    assert_eq!(opus.cache_write_tokens, 1400);
     assert_eq!(
         opus.verdicts,
         [
@@ -282,12 +420,20 @@ fn the_record_is_read_by_provider_and_model() {
                 calls: 2
             },
             PromptCacheVerdictCount {
+                verdict: PromptCacheVerdict::PartlyServed,
+                calls: 1
+            },
+            PromptCacheVerdictCount {
                 verdict: PromptCacheVerdict::Missed,
                 calls: 1
             },
             PromptCacheVerdictCount {
                 verdict: PromptCacheVerdict::Changed,
                 calls: 3
+            },
+            PromptCacheVerdictCount {
+                verdict: PromptCacheVerdict::Unreported,
+                calls: 1
             },
         ]
     );
