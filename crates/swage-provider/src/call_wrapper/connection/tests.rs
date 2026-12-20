@@ -363,3 +363,54 @@ async fn an_answer_up_to_a_mebibyte_is_read_and_a_longer_one_is_not() {
         .expect_err("one byte more is not");
     assert_eq!(error.stage, ConnectionStage::Evidence, "{error}");
 }
+
+#[tokio::test]
+async fn a_connection_closed_after_its_evidence_answer_sends_nothing() {
+    // Answers the first request on a connection, closes it, and keeps
+    // whatever else arrived.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (heard, mut received) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await.unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let reply =
+                    "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nevidence";
+                let _ = socket.get_mut().write_all(reply.as_bytes()).await;
+                let _ = socket.get_mut().shutdown().await;
+                let mut rest = Vec::new();
+                let _ = socket.read_to_end(&mut rest).await;
+                let _ = heard.send(rest);
+            });
+        }
+    });
+    let wrapper = Checking::trusting(PeerTrust::for_address("http://127.0.0.1"));
+    let as_wrapper: Arc<dyn CallWrapper> = wrapper.clone();
+    let error = send(
+        Some(&as_wrapper),
+        "hosted",
+        "",
+        reqwest::Client::new()
+            .post(format!("http://{address}/v1/messages"))
+            .body("abc"),
+    )
+    .await
+    .expect_err("the connection is gone");
+    assert!(
+        matches!(&error, SendError::Connection(error)
+            if error.stage == ConnectionStage::Sending && !error.request_left()),
+        "{error:?}"
+    );
+    assert_eq!(wrapper.told.lock().unwrap()[0].1, "evidence");
+    assert_eq!(
+        received.recv().await.unwrap(),
+        b"",
+        "nothing of the request reached the endpoint"
+    );
+}
