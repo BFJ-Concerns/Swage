@@ -3095,3 +3095,92 @@ async fn each_placed_wrapper_is_handed_and_recorded_against_its_own_reads() {
         );
     }
 }
+
+/// Refuses every call, saying it was handed evidence, once it is.
+const HANDED: (&str, &str) = (
+    r#"
+    name = "handed-calls"
+    version = "1"
+    description = "Refuses every call it is handed evidence for."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "handed"
+    [[provides.provider_wrappers.evidence]]
+    name = "report"
+    path = "/attestation/report?fresh=1"
+    "#,
+    r#"swage.provide.providerWrapper("handed", {
+        request(call) {
+            return { action: "veto", reason: `handed ${call.evidence.report.body.text}` };
+        },
+    });"#,
+);
+
+/// An answer whose read could not be recorded reaches no wrapper: the
+/// read is recorded before its answer is handed on, and the call is
+/// stopped unsent where it cannot be.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_whose_read_is_not_recorded_reaches_no_wrapper() {
+    let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
+    let (base_url, _) = spawn_evidence_endpoint(Arc::clone(&seen), false).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[HANDED],
+        vec![placed("handed-calls", "handed", 1)],
+    )
+    .await;
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_evidence_read BEFORE INSERT ON audit_events
+                 WHEN NEW.event_kind = 'provider_evidence_read'
+                 BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+            )
+        })
+        .await
+        .unwrap();
+
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("stopped");
+    let ProviderError::CallStopped { reason, sent, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(!sent);
+    assert!(reason.contains("could not be recorded"), "{reason}");
+    assert!(
+        !reason.contains("handed"),
+        "the wrapper was handed it: {reason}"
+    );
+    let paths: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|(path, ..)| path.clone())
+        .collect();
+    assert_eq!(
+        paths,
+        ["/attestation/report?fresh=1"],
+        "the request never went"
+    );
+    assert!(
+        events(&storage, super::evidence::EVIDENCE_READ_EVENT)
+            .await
+            .is_empty()
+    );
+
+    // With the record kept, the same call reaches the wrapper.
+    storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_evidence_read"))
+        .await
+        .unwrap();
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("handed"), "{error}");
+}
