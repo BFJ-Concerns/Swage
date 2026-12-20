@@ -52,7 +52,13 @@ pub(crate) fn watch_startup_signals(
 ///
 /// Called when a process signal or the HTTP shutdown request ends serving.
 pub async fn shutdown_active_turns(state: &AppState) {
-    state.turn_shutdown_started.store(true, Ordering::Release);
+    // Order the flag with the queue transaction, including its commit.
+    // Release the queue lock before waiting for claims held by drains.
+    {
+        let _arrivals = state.queue_arrivals.lock().await;
+        state.turn_shutdown_started.store(true, Ordering::Release);
+        state.queue_takes_stopped.cancel();
+    }
     let turns = state.turn_ownership.held().await;
     let count = turns.len();
     let mut sealed = std::collections::HashMap::with_capacity(count);
@@ -89,6 +95,7 @@ pub async fn shutdown_active_turns(state: &AppState) {
     let _ = state.turn_interruption.set(TURN_SHUTDOWN_REASON.to_owned());
     // Halt workflow runs before cancelling held turns so their workers can
     // distinguish shutdown from failure.
+    state.turn_endings_sealed.cancel();
     state.workflow_shutdown.cancel();
     for held in &turns {
         held.token.cancel();

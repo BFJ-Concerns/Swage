@@ -56,7 +56,13 @@ pub(super) async fn hand_off_with_hooks(
             tokio::spawn(async move {
                 let mut delay = tokio::time::Duration::from_millis(100);
                 loop {
-                    tokio::time::sleep(delay).await;
+                    // A shutdown snapshots the owner and seals the ending
+                    // before waking its token. Give that ending one last try.
+                    let last = tokio::select! {
+                        biased;
+                        () = state.turn_endings_sealed.cancelled() => true,
+                        () = tokio::time::sleep(delay) => false,
+                    };
                     match settle_handoff(&state, &owner, &reason).await {
                         Ok(recorded) => {
                             publish_recorded_ending(&state, owner.session_id(), owner.id(), true)
@@ -66,6 +72,10 @@ pub(super) async fn hand_off_with_hooks(
                             {
                                 crate::turn_queue::spawn_drain_after(state.clone(), permission);
                             }
+                            return;
+                        }
+                        Err(storage) if last => {
+                            tracing::warn!(turn_id = %owner.id(), %storage, "turn settlement unavailable at shutdown");
                             return;
                         }
                         Err(storage) => {
