@@ -3,6 +3,10 @@
 //! body, so the OpenAPI document and the generated TypeScript client are
 //! projections of the same table the router is checked against.
 //!
+//! The manifest also says whether calling a route can change anything
+//! ([`Route::effect`]), which whatever admits or refuses a call by its
+//! effect reads here and never from the method.
+//!
 //! A route's request and response types are the protocol crate's own; the
 //! manifest names them by their schema name, which is how the JSON Schema
 //! document already refers to them under `$defs`. Failures are not listed
@@ -102,7 +106,43 @@ impl Method {
             Method::Delete => "delete",
         }
     }
+
+    /// The effect HTTP gives the method: `GET` reads and every other method
+    /// changes. A route's own effect is [`Route::effect`], which this only
+    /// supplies where nothing is declared.
+    const fn stated_effect(self) -> Effect {
+        match self {
+            Method::Get => Effect::Reads,
+            Method::Post | Method::Put | Method::Delete => Effect::Changes,
+        }
+    }
 }
+
+/// What calling a route does beyond answering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Changes nothing: the answer is all the call leaves behind.
+    Reads,
+    /// Can change something the gateway stores or does, or something
+    /// outside it, whether or not a given call does.
+    Changes,
+}
+
+/// The routes whose method misstates their effect, each by its
+/// `operation_id` with the effect its handler has, under a comment saying
+/// what the handler does that the method does not.
+///
+/// A handler that can store or start anything under `GET` is declared
+/// [`Effect::Changes`]; one that only answers under another method, as a
+/// query too large for a URL does under `POST`, is declared
+/// [`Effect::Reads`]. A route whose method already states its effect has no
+/// entry, and the tests refuse one.
+const DECLARED_EFFECTS: &[(&str, Effect)] = &[
+    // Saves the listing it reads as the provider's models where that
+    // differs from the saved one, which can change the automatic default
+    // model.
+    ("discover_provider_models", Effect::Changes),
+];
 
 /// One route on the client surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +236,15 @@ impl Route {
                 )
             })
     }
+
+    /// What calling this route does: the effect declared for it in
+    /// [`DECLARED_EFFECTS`], and otherwise the one its method states.
+    pub fn effect(&self) -> Effect {
+        DECLARED_EFFECTS
+            .iter()
+            .find(|(operation, _)| *operation == self.operation_id)
+            .map_or(self.method.stated_effect(), |(_, effect)| *effect)
+    }
 }
 
 fn schema<T: JsonSchema>() -> Option<Cow<'static, str>> {
@@ -256,7 +305,8 @@ fn ordered_query_parameters<T: JsonSchema>(order: &[&str]) -> Vec<QueryParameter
 ///
 /// Adding a route is one entry here beside its handler: the OpenAPI
 /// document, the generated client, and the router-coverage test all read
-/// this table.
+/// this table. A route whose handler does other than its method states also
+/// takes an entry in [`DECLARED_EFFECTS`].
 pub fn routes() -> Vec<Route> {
     vec![
         Route {
@@ -2118,6 +2168,46 @@ mod tests {
                 route.path,
             );
         }
+    }
+
+    #[test]
+    fn every_declared_effect_is_one_routes_and_not_what_its_method_states() {
+        let routes = routes();
+        for (index, (operation, effect)) in DECLARED_EFFECTS.iter().enumerate() {
+            let route = routes
+                .iter()
+                .find(|route| route.operation_id == *operation)
+                .unwrap_or_else(|| panic!("{operation} has a declared effect and is no route"));
+            assert_ne!(
+                *effect,
+                route.method.stated_effect(),
+                "{operation}: its method already states this effect, so the declaration goes"
+            );
+            assert!(
+                DECLARED_EFFECTS[..index]
+                    .iter()
+                    .all(|(earlier, _)| earlier != operation),
+                "{operation} has more than one declared effect"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_has_its_declared_effect_and_otherwise_its_methods() {
+        let effect_of = |operation: &str| {
+            routes()
+                .into_iter()
+                .find(|route| route.operation_id == operation)
+                .unwrap_or_else(|| panic!("{operation} is no route"))
+                .effect()
+        };
+        // Declared: a `GET` that saves what it lists.
+        assert_eq!(effect_of("discover_provider_models"), Effect::Changes);
+        // Undeclared: each takes what its method states.
+        assert_eq!(effect_of("get_topic"), Effect::Reads);
+        assert_eq!(effect_of("create_topic"), Effect::Changes);
+        assert_eq!(effect_of("save_settings"), Effect::Changes);
+        assert_eq!(effect_of("delete_topic"), Effect::Changes);
     }
 
     #[test]
