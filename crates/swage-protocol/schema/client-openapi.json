@@ -116,6 +116,44 @@
         ],
         "type": "object"
       },
+      "ApprovalDecisionRequest": {
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/ApprovalDecisionValue"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/AnswerScope",
+            "default": "once"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "type": "object"
+      },
+      "ApprovalDecisionResponse": {
+        "description": "The answer a question was settled with.",
+        "properties": {
+          "approval_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/ApprovalDecisionValue"
+          }
+        },
+        "required": [
+          "approval_id",
+          "decision"
+        ],
+        "type": "object"
+      },
       "ApprovalDecisionValue": {
         "description": "The human verdict on a pending approval.",
         "enum": [
@@ -123,6 +161,20 @@
           "rejected"
         ],
         "type": "string"
+      },
+      "ApprovalListResponse": {
+        "properties": {
+          "approvals": {
+            "items": {
+              "$ref": "#/components/schemas/ApprovalSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "approvals"
+        ],
+        "type": "object"
       },
       "ApprovalSummary": {
         "description": "The execution waiting for the person's decision. Only a turn-owned\nquestion can suspend a model turn.",
@@ -16641,6 +16693,79 @@
           }
         },
         "summary": "Choose the starting agent for the installation or a topic."
+      }
+    },
+    "/api/approvals": {
+      "get": {
+        "operationId": "list_pending_questions",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the questions sessions are waiting on the person to answer, optionally those one agent asked."
+      }
+    },
+    "/api/approvals/{id}": {
+      "post": {
+        "operationId": "answer_pending_question",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalDecisionResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Answer a waiting question: allow what it asks, with one of the scopes it offers, or refuse it."
       }
     },
     "/api/capabilities": {

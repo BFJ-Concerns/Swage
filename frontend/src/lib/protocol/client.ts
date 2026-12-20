@@ -3,6 +3,9 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
+import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
+import type { ApprovalListResponse } from "./ApprovalListResponse";
 import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse";
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
@@ -701,6 +704,19 @@ export async function listTopicRememberedAnswers(id: string): Promise<Remembered
 /** Forget a remembered answer, so that what it allowed is asked about again. */
 export async function forgetRememberedAnswer(id: string): Promise<void> {
   return request<void>("DELETE", `/api/remembered-answers/${encodeURIComponent(id)}`);
+}
+
+/** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */
+export async function listPendingQuestions(agentId?: string | null): Promise<ApprovalListResponse> {
+  const query = new URLSearchParams();
+  if (agentId != null) query.set("agent_id", agentId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<ApprovalListResponse>("GET", `/api/approvals${suffix}`);
+}
+
+/** Answer a waiting question: allow what it asks, with one of the scopes it offers, or refuse it. */
+export async function answerPendingQuestion(id: string, body: ApprovalDecisionRequest): Promise<ApprovalDecisionResponse> {
+  return request<ApprovalDecisionResponse>("POST", `/api/approvals/${encodeURIComponent(id)}`, body);
 }
 
 /** List the platform's own documentation, hosted by the gateway. */

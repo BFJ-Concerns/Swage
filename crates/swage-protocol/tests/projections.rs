@@ -288,6 +288,7 @@ fn typescript_bindings_are_regenerated() {
     hosting::PresenceSnapshotResponse::export_all(&cfg).expect("export hosting presence");
     hosting::ApprovalListResponse::export_all(&cfg).expect("export hosting approvals");
     hosting::ApprovalDecisionRequest::export_all(&cfg).expect("export hosting approval decision");
+    hosting::ApprovalDecisionResponse::export_all(&cfg).expect("export hosting approval answer");
     hosting::OperatorOverviewResponse::export_all(&cfg).expect("export operator overview");
     hosting::OperatorHistoryResponse::export_all(&cfg).expect("export operator history");
     hosting::RunListQuery::export_all(&cfg).expect("export supervised run query");

@@ -21,6 +21,11 @@
 //!   file here holding its [`ResourceRoutes`] (`turn_graph` is the one to
 //!   copy), and a line in [`catalogue::RESOURCES`]. It is granted,
 //!   refused and asked about by that kind, like any tool.
+//! - **A resource through which an agent stands in for the person** in a
+//!   session that is not its own, as by answering a question that session
+//!   is waiting on, is added as any resource is and held to more besides:
+//!   [`crate::stand_in`] says what, and `pending_question` is the one to
+//!   copy.
 //! - **A change no route makes**, as of a preference a browser keeps for
 //!   itself, is given a route first, with its body in `swage-protocol`
 //!   like any other, and then joins a resource. Whatever carries the
@@ -59,6 +64,7 @@
 mod catalogue;
 mod conversation;
 mod definition;
+mod pending_question;
 mod route_call;
 mod surface;
 #[cfg(test)]

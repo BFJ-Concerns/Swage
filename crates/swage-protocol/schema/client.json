@@ -103,6 +103,44 @@
       ],
       "type": "object"
     },
+    "ApprovalDecisionRequest": {
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/ApprovalDecisionValue"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/AnswerScope",
+          "default": "once"
+        }
+      },
+      "required": [
+        "decision"
+      ],
+      "type": "object"
+    },
+    "ApprovalDecisionResponse": {
+      "description": "The answer a question was settled with.",
+      "properties": {
+        "approval_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/$defs/ApprovalDecisionValue"
+        }
+      },
+      "required": [
+        "approval_id",
+        "decision"
+      ],
+      "type": "object"
+    },
     "ApprovalDecisionValue": {
       "description": "The human verdict on a pending approval.",
       "enum": [
@@ -110,6 +148,20 @@
         "rejected"
       ],
       "type": "string"
+    },
+    "ApprovalListResponse": {
+      "properties": {
+        "approvals": {
+          "items": {
+            "$ref": "#/$defs/ApprovalSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "approvals"
+      ],
+      "type": "object"
     },
     "ApprovalSummary": {
       "description": "The execution waiting for the person's decision. Only a turn-owned\nquestion can suspend a model turn.",
@@ -16582,6 +16634,9 @@
     "access_status": {
       "$ref": "#/$defs/AccessStatusResponse"
     },
+    "answer_pending_question": {
+      "$ref": "#/$defs/ApprovalDecisionRequest"
+    },
     "answer_workflow_run_hold_response": {
       "$ref": "#/$defs/AnswerWorkflowRunHoldResponse"
     },
@@ -16773,6 +16828,12 @@
     },
     "pairing_code": {
       "$ref": "#/$defs/PairingCodeResponse"
+    },
+    "pending_question_answer": {
+      "$ref": "#/$defs/ApprovalDecisionResponse"
+    },
+    "pending_questions": {
+      "$ref": "#/$defs/ApprovalListResponse"
     },
     "permission_preset": {
       "$ref": "#/$defs/PermissionPresetResponse"
@@ -17152,6 +17213,9 @@
     "save_settings",
     "security_settings",
     "remembered_answers",
+    "pending_questions",
+    "answer_pending_question",
+    "pending_question_answer",
     "switch_permission_preset",
     "set_conversation_effort",
     "conversation_effort",

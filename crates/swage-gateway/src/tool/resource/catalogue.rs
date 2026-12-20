@@ -11,6 +11,7 @@ use super::ResourceRoutes;
 /// Every resource whose tool is made from its routes.
 pub(super) const RESOURCES: &[ResourceRoutes] = &[
     super::conversation::CONVERSATION,
+    super::pending_question::PENDING_QUESTION,
     super::surface::SURFACE,
     super::topic::TOPIC,
     super::turn_graph::TURN_GRAPH,
@@ -124,6 +125,48 @@ mod tests {
                  screen calls it, or say in NOT_A_PERSONS_CHANGE why no person makes this change",
                 route.operation_id
             );
+        }
+    }
+
+    /// What [`crate::stand_in`] asks of a resource before any handler
+    /// runs: no wildcard and no shipped bundle grants it, and a session
+    /// that reviews calls asks before every change it makes.
+    #[test]
+    fn a_resource_that_stands_in_for_the_person_is_granted_by_name_and_asked_about_each_change() {
+        let manifest = routes();
+        let bundles = swage_config::ResolvedConfig::default()
+            .runtime
+            .tools
+            .permissions
+            .bundles;
+        assert!(
+            bundles.contains_key("configuration"),
+            "the shipped bundles were not read"
+        );
+        for resource in RESOURCES {
+            let kind = resource.resource.kind();
+            if !swage_tool::configuration::STAND_INS.contains(&resource.resource) {
+                continue;
+            }
+            assert!(
+                swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(&kind),
+                "{kind} would be granted by a wildcard"
+            );
+            for (bundle, tools) in &bundles {
+                assert!(
+                    !tools.iter().any(|tool| tool == kind),
+                    "{kind} is in the shipped bundle {bundle}"
+                );
+            }
+            let tool = ResourceTool::new(resource, &manifest);
+            for route in tool.operations.iter().filter(|route| !reads(route)) {
+                assert_eq!(
+                    tool.effect(&serde_json::json!({ "operation": route.operation_id })),
+                    swage_tool::session_policy::CallEffect::Admit,
+                    "{kind}: {} changes something and is not in `admits`",
+                    route.operation_id
+                );
+            }
         }
     }
 

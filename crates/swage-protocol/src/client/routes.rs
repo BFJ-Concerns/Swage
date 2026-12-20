@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use schemars::JsonSchema;
 
 use crate::hosting::{
+    ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery, ApprovalListResponse,
     CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
     SecretResponse, SecretValidationResponse,
 };
@@ -2124,6 +2125,39 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 204,
                 body: None,
+            },
+        },
+        Route {
+            operation_id: "list_pending_questions",
+            method: Method::Get,
+            path: "/api/approvals",
+            path_parameters: vec![],
+            query_parameters: query_parameters::<ApprovalListQuery>(),
+            summary: "List the questions sessions are waiting on the person to answer, optionally \
+                      those one agent asked.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<ApprovalListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "answer_pending_question",
+            method: Method::Post,
+            path: "/api/approvals/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Answer a waiting question: allow what it asks, with one of the scopes it \
+                      offers, or refuse it.",
+            request_optional: false,
+            request: schema::<ApprovalDecisionRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ApprovalDecisionResponse>(),
             },
         },
         Route {
