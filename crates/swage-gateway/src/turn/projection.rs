@@ -648,6 +648,8 @@ pub(super) async fn project_agent_events<T>(
                     output_unavailable_reason,
                     cost_microcents = ?cost_microcents,
                     cost_unavailable_reason,
+                    %session_id,
+                    %turn_id,
                     "turn_complete",
                 );
 
@@ -655,8 +657,21 @@ pub(super) async fn project_agent_events<T>(
                 // (record_durability.rs): activity is reconstructable from
                 // turn and message timestamps, so losing this write is
                 // accepted with a warning.
-                if let Err(e) = state.storage.update_activity(session_id).await {
-                    tracing::warn!(error = %e, "failed to update session activity");
+                // A stalled timestamp must not keep a completed turn in
+                // the replay buffer or prevent the next message running.
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    state.storage.update_activity(session_id),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%session_id, %turn_id, %error, "failed to update session activity")
+                    }
+                    Err(_) => {
+                        tracing::warn!(%session_id, %turn_id, "session activity write timed out")
+                    }
                 }
 
                 // Populate usage fields only for context-subscribed connections.

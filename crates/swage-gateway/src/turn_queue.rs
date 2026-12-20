@@ -1033,7 +1033,9 @@ mod tests {
         .unwrap();
         state.vacate_session(session_id).await;
         let draining = state.clone();
-        let mut first = tokio::spawn(async move { drain_queue(&draining, session_id).await });
+        let trace = swage_agent::fixtures::TraceRecorder::default();
+        let first =
+            tokio::spawn(trace.capture(async move { drain_queue(&draining, session_id).await }));
         let first_turn = loop {
             let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 tokio::select! {
@@ -1097,11 +1099,25 @@ mod tests {
             settled.is_ok(),
             "the first turn must actually settle while delivery is blocked"
         );
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), &mut first)
-                .await
-                .is_err(),
-            "the drained turn must wait for its completion to enter the session before handing off"
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if trace.messages().iter().any(|event| {
+                    event.message() == Some("turn waiting to hand on")
+                        && event.fields["step"] == "delivering session events"
+                        && event.fields["turn_id"] == first_turn.to_string()
+                        && event.fields["session_id"] == session_id.to_string()
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the journal identifies the session relay holding the completed turn");
+        assert!(!first.is_finished());
+        assert_eq!(
+            state.turn_ownership.session(session_id).held_turn().await,
+            Some(first_turn)
         );
         assert_eq!(
             state
@@ -1116,6 +1132,12 @@ mod tests {
             "the next drain must not claim its input before the preceding completion is delivered"
         );
         drop(listeners);
+        let ran = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("hand-off resumed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ran, Some(first_turn));
         let mut delivered = Vec::new();
         loop {
             let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())

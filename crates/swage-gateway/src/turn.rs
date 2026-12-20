@@ -2053,28 +2053,33 @@ async fn coordinate_turn(
         }
     }
 
+    let final_turn_id = turn_id.unwrap_or(prepared_turn_id);
     if let Some(content) = terminal_account
-        && let Err(error) = heap_future::build(|| {
-            crate::service::append_platform_message(
-                state,
-                crate::service::PlatformMessage {
-                    session_id,
-                    thread_id,
-                    turn_id: Some(turn_id.unwrap_or(prepared_turn_id)),
-                    agent_id: session.agent_id.clone(),
-                    origin: swage_storage::MessageOrigin::Platform,
-                    content,
-                },
-            )
-        })
+        && let Err(error) = turn_release::await_ending(
+            session_id,
+            final_turn_id,
+            "recording the terminal account",
+            heap_future::build(|| {
+                crate::service::append_platform_message(
+                    state,
+                    crate::service::PlatformMessage {
+                        session_id,
+                        thread_id,
+                        turn_id: Some(final_turn_id),
+                        agent_id: session.agent_id.clone(),
+                        origin: swage_storage::MessageOrigin::Platform,
+                        content,
+                    },
+                )
+            }),
+        )
         .await
     {
-        let account_turn_id = turn_id.unwrap_or(prepared_turn_id);
-        tracing::error!(%error, %account_turn_id, "failed to record the turn's terminal account");
+        tracing::error!(%error, %final_turn_id, "failed to record the turn's terminal account");
         let _ = record_durability::record_reconstruction_gap(
             state.storage.as_ref(),
             Some(session_id),
-            account_turn_id,
+            final_turn_id,
             "terminal_account",
             &error,
         )
@@ -2087,15 +2092,20 @@ async fn coordinate_turn(
     // reply: the reply could give only the state the child had at launch.
     // A failed delivery leaves the result pending in the mailbox, where the
     // thread's next turn delivers it as it begins.
-    if let Err(error) = heap_future::build(|| {
-        deliver_detached_results(
-            state,
-            session_id,
-            &session.agent_id,
-            thread_id,
-            DeliveryPoint::Turn(turn_id.unwrap_or(prepared_turn_id)),
-        )
-    })
+    if let Err(error) = turn_release::await_ending(
+        session_id,
+        final_turn_id,
+        "delivering detached results",
+        heap_future::build(|| {
+            deliver_detached_results(
+                state,
+                session_id,
+                &session.agent_id,
+                thread_id,
+                DeliveryPoint::Turn(final_turn_id),
+            )
+        }),
+    )
     .await
     {
         tracing::warn!(%error, %session_id, "detached results that ended during the turn could not be delivered with its reply; the next turn delivers them");
@@ -2113,7 +2123,6 @@ async fn coordinate_turn(
     if let Some(reason) = record_integrity_lost {
         tracing::error!(turn_id = ?turn_id, %reason, "turn record integrity lost");
         let message = format!("The turn's audit record is incomplete: {reason}");
-        let target_turn_id = turn_id.unwrap_or(prepared_turn_id);
         // A person's Stop keeps Cancelled; a shutdown whose own ending failed
         // to land fails the turn so it is never read as a clean interruption
         // without the reply it lost.
@@ -2121,18 +2130,21 @@ async fn coordinate_turn(
             && (state.turn_interruption.get().is_none()
                 || state
                     .storage
-                    .get_turn(target_turn_id)
+                    .get_turn(final_turn_id)
                     .await
                     .ok()
                     .flatten()
                     .is_some_and(|turn| turn.state.is_terminal()));
         if keep_stopped_state {
-            projection::record_failure_explanation(state, session_id, target_turn_id, &message)
+            projection::record_failure_explanation(state, session_id, final_turn_id, &message)
                 .await;
-        } else if let Err(error) = state
-            .storage
-            .force_turn_failure(target_turn_id, &message)
-            .await
+        } else if let Err(error) = turn_release::await_ending(
+            session_id,
+            final_turn_id,
+            "recording audit failure",
+            state.storage.force_turn_failure(final_turn_id, &message),
+        )
+        .await
         {
             tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
         }
@@ -2143,7 +2155,13 @@ async fn coordinate_turn(
     }
 
     if let Some(guard) = &sandbox_guard
-        && let Err(error) = guard.shutdown().await
+        && let Err(error) = turn_release::await_ending(
+            session_id,
+            final_turn_id,
+            "stopping the sandbox",
+            guard.shutdown(),
+        )
+        .await
     {
         tracing::warn!(error = %error, "failed to shut down turn sandbox");
     }
@@ -2154,8 +2172,14 @@ async fn coordinate_turn(
     // The state is read back from the turn's row — a reconstructive read
     // (record durability contract): a row that cannot be read is a
     // recorded gap.
-    let final_turn_id = turn_id.unwrap_or(prepared_turn_id);
-    let final_state = match state.storage.get_turn(final_turn_id).await {
+    let final_state = match turn_release::await_ending(
+        session_id,
+        final_turn_id,
+        "reading the final state",
+        state.storage.get_turn(final_turn_id),
+    )
+    .await
+    {
         Ok(Some(turn)) => turn.state,
         unreadable => {
             let reason = match unreadable {
