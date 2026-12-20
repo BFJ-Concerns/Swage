@@ -1057,7 +1057,12 @@ A remembered answer covers a later question only by the subject's own rule
   access it was given: `write` includes `read`, `read` never includes
   `write`;
 - a site answer covers that host;
-- the sandbox answer covers the sandbox question.
+- a skill answer covers a question about the same skill `name`,
+  `directory` and `digest` alone, so a changed file in the bundle asks
+  again;
+- the sandbox answer covers the sandbox question;
+- the unrestricted answer covers the question that confirms a switch to
+  the Unrestricted preset.
 
 A turn applies remembered answers in three places. When it is configured,
 `SessionAnswers::load` reads those that apply to the session: a tool they

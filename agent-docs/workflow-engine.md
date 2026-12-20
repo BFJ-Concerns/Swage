@@ -22,7 +22,10 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 For an argument-free script send `"args": {}`. The `workflow_run` tool
 starts a workflow by name. A saved workflow can also fill the turn graph's
 succession slot. New top-level starts check a soft cap of four active
-runs. Composition and resumption bypass that check.
+runs. Composition and resumption bypass that check, and concurrent starts
+can all pass it (the count is read under a lock released before the run
+registers, `workflow/start.rs`), so the active count can exceed four; no
+mechanism reduces it but runs parking or ending.
 
 A returned script produces `completed` with `final_output`. Failure
 produces `failed` with an error and handover. A parked or interrupted run
@@ -409,7 +412,8 @@ metadata. Cancellation writes that metadata on a row stored as `failed`.
 ### Completion-order preservation
 
 Concurrent host calls can complete in any order. The original run's
-`completed_order` column records the interleaving. On replay, completed
+`completed_order` column records the interleaving of `agent_call`,
+`workflow_call`, `gate`, `await_event` and `hold` entries. On replay, completed
 entries wait in `await_replay_release` until a rank counter reaches their
 rank, preserving the original interleaving for deterministic scripts.
 `failed` entries return their recorded error at once and take no part in

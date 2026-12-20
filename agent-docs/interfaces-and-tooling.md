@@ -5,7 +5,8 @@ description: Provider setup and credentials, protocol selection, Settings, turn 
 # Interfaces and tooling
 
 CLI examples assume `swage` is on `PATH`; see the build and `PATH` steps in
-the [README quick start](../README.md#quick-start).
+the README's quick start (`README.md` at the root of the source
+repository).
 
 ## Access gate beyond loopback
 
@@ -174,6 +175,14 @@ Outside the provider:
   pushes through the credential helper), the Codex app server
   (`swage-codex`), the Chromium that chromiumoxide drives for browser
   tools, shell and Python commands, and plugin processes.
+
+Two recipes check this from a checkout, each without writing to the data
+root it reads:
+
+| Command | Does | Exit |
+|---|---|---|
+| `just secured-connection-peers [swage]` | Starts four `openssl s_server` peers on loopback (post-quantum only; post-quantum and classical; classical with P-384; classical with neither P-384 nor P-521), points a gateway on a fresh data root at each through a model listing, and prints what each peer recorded. The binary defaults to `debug/swage` under Cargo's target directory; build it first (`just build-dev`). A peer the machine's OpenSSL cannot provide is named and skipped. Its directory is under `$TMPDIR` or `SWAGE_PEERS_DIR`, and kept | 0 when every peer provided connected and the second and third show the expected exchange and certificate; 1 otherwise, or when no peer can be provided; 2 when the gateway cannot start |
+| `just data-root-algorithms <data root>` | Names the algorithm of each hash and key Swage keeps in the data root to protect something, and how it was read | 0 when every hash is SHA-384 or SHA-512 and every public-key algorithm Swage chose is post-quantum, P-384 or P-521; 1 otherwise; 2 when the data root cannot be read |
 
 ## Settings memory view
 
@@ -807,9 +816,9 @@ against the session's scope (`conversation_model_config`,
   refusal meets an attachment and a reply control. Choosing a model for
   the conversation clears it.
 
-`SubmitTurnRequest.model` (`POST /api/turns`, the follow stream's `submit`,
-`swage run --model`) runs that one request on another model and leaves
-`selected_model_id` as it is; a conversation with no key does not take the
+`SubmitTurnRequest.model` (`POST /api/turns`, the follow stream's `submit`)
+runs that one request on another model and leaves `selected_model_id` as
+it is; a conversation with no key does not take the
 default from it. The name is resolved to its catalogue key once, at
 submission (`resolve_requested_turn_model`), and a queued request runs on
 that key. The checks above do not apply to it; the submission is refused
@@ -818,6 +827,15 @@ instead with 422 where the name is a key switched off in Settings
 offered model."), an alias several entries share ("ambiguous model alias
 '<name>'; choose a catalogue key"), or names nothing ("unknown model
 '<name>'; available models: …"), and where the scope offers no model.
+
+`swage run --model <key>` creates its new conversation with
+`selected_model_id` set to that key and also sends it as
+`SubmitTurnRequest.model` (`cli/run.rs`), so the conversation keeps the
+model for later turns. A `send_message` frame's `selected_model_id` is not
+a one-request override either: it makes the named model the
+conversation's model, as its key, and fits the conversation's effort to it
+(`websocket/dispatch.rs`, `select_conversation_model`), and a message
+that waits in the queue runs on that key.
 
 For file configuration, register a governed secret first (below), then use
 the returned `reference` verbatim. The IDs below are placeholders:
@@ -1674,11 +1692,12 @@ into `ClientError::Gateway`.
 ## API reference
 
 The published client OpenAPI reference is
-[`client-openapi.json`](../crates/swage-protocol/schema/client-openapi.json).
+`crates/swage-protocol/schema/client-openapi.json` in the source
+repository; the gateway does not serve it.
 It covers a subset of client routes, including `GET /api/secrets`.
 See [Provider credentials](#provider-credentials) for registration requests.
 JSON Schema contracts for the client, hosting, device and channel surfaces
-are in [`crates/swage-protocol/schema/`](../crates/swage-protocol/schema/).
+are in `crates/swage-protocol/schema/` in the source repository.
 HTTP failures use the [wire error contract](#wire-error-contract).
 
 ### Stream a conversation's events
@@ -1738,8 +1757,8 @@ read subsequent frames as live. A turn's
 frames open with `turn_started` or `queue_drained` and close with
 `turn_complete`, `turn_failed`, `turn_interrupted`, `cancelled`,
 `output_schema_failed`, or a turn-ending `error` (such as `approval_timeout`
-or a runtime failure; request-level `error` codes such as `request_failed`
-and `invalid_frame` leave any running turn carrying on). The `token`,
+or a runtime failure; a request-level `error`, such as `request_failed`,
+leaves any running turn carrying on). The `token`,
 `reasoning`, `context_compaction`, `tool_preparing`, `tool_arguments`,
 `tool_preparation_ended`, `tool_start` and `tool_end` frames belong
 to the turn opened last. A `context_compaction` frame's `active` flag
@@ -1782,7 +1801,29 @@ conversation's model is switched off — neither starts a turn nor joins the
 queue, and nothing of it is recorded. The gateway answers that socket with
 `message_refused` (`client_id` as the frame carried it, `code`
 `request_failed`, `message` saying why); a running turn carries on. Give
-the message's text and attachments back to the composer.
+the message's text and attachments back to the composer. A send that has
+its turn and then fails ends that turn's frames with `turn_failed` or a
+turn-ending `error`, on the turn's own stream.
+
+A frame that does not parse as a client frame, one missing a required
+field included, is answered with `error` (`code` `request_failed`,
+`message` beginning `invalid event:` and naming the fault) and changes
+nothing.
+
+An `approval_required` frame (`approval_id`, `subject`, `offered`, `prompt`,
+`timeout_at` where the question has a timer) asks the person a question.
+Answer it with `approval_decision` (`approval_id`, `decision` `approved` or
+`rejected`, `scope` one of `offered`, `once` when omitted, optional
+`reason`). The gateway answers:
+
+| Frame | When |
+|---|---|
+| `approval_confirmed` (`approval_id`, `decision`, `reason`) | The answer is recorded |
+| `approval_decision_error` `invalid_decision` | `decision` is neither `approved` nor `rejected` |
+| `approval_decision_error` `not_found` | No question has that `approval_id` |
+| `approval_decision_error` `already_decided` (`current_state`) | The question was already settled |
+| `error` `request_failed` | The answer could not be recorded, or the frame did not parse: a frame missing `approval_id` or `decision`, or with an `approval_id` that is not a UUID, names no question, and the question stays open |
+| `approval_expired` (`approval_id`, `timeout_policy` `reject` or `interrupt`) | Nobody answered before `timeout_at`; where that ends the turn, `error` `approval_timeout` follows |
 
 Wait for `attached` before submitting over HTTP.
 
@@ -1825,8 +1866,11 @@ or validated `structured_output` when available. Handle failure and
 cancellation events as well. For recorded state and results, poll
 `GET /api/turns/<turn_id>`. The socket delivers live events and may miss
 events sent while it is disconnected. A Stop that cuts off inbound
-admission puts the untouched inputs back at the front of the queue under
-their queue IDs and sends `queue_restored` (`session_id`, `inputs`).
+admission of a turn the queue drained puts the untouched inputs back at the
+front of the queue under their queue IDs and sends `queue_restored`
+(`session_id`, `inputs`). A request that started its turn directly, without
+waiting in the queue, is not put back: its turn ends `cancelled` and its
+message is not recorded.
 
 `GET /api/turns/<turn_id>` (`TurnPollResponse`) gives `serving_models` once
 the turn has ended: the distinct `{model_id, provider, provider_id?}`
@@ -1853,7 +1897,9 @@ views the same conversation. The client contract defines
    is answered with `not_accepted` and the stream closes.
 3. Read `accepted` with the thread and submission state, or `not_accepted`
    with the API error. After acceptance, `started` marks execution and
-   `requeued` reports a return to the queue during admission. A submission
+   `requeued` reports a queued submission's return to the queue when a
+   Stop cuts off its admission; a submission that started its turn
+   directly is not requeued, and that Stop ends it `cancelled`. A submission
    discarded before execution receives no `started` frame; it ends with
    `ended` whose outcome has `state: "discarded"`.
 4. Read masked `token` frames, any `incomplete` reason, and
@@ -1898,8 +1944,22 @@ non-zero where the speech cannot be synthesised or written.
 
 ## Build and test commands
 
-See [Build and test commands](../docs/interfaces-and-tooling.md#build-and-test-commands)
-for test prerequisites, runner selection and scratch scope.
+Run these from the repository root; each needs `just`.
+
+| Command | Does |
+|---|---|
+| `just test` | The Rust workspace, frontend and desktop-shell suites. The Rust runner is cargo-nextest; `SWAGE_TEST_RUNNER=cargo` uses Cargo alone. `SWAGE_BROWSER_TESTS=required` fails the Rust browser tool tests where no Chromium is found, where they would otherwise skip. Electron smoke checks need a graphical session and skip without one |
+| `just test-e2e [args]` | The browser journeys, which neither `just test` nor `just verify` runs: builds the gateway with the frontend embedded, starts it on disposable data, installs the Playwright-pinned headless Chromium where missing, and passes `args` to Playwright; `just test-e2e -g "<journey title>"` runs one journey |
+| `just check-gate` | The static checks of `just verify` alone, stopping at the first failure |
+| `just verify` (`just ci`) | The whole gate |
+| `just fetch-v8` | Downloads the V8 static library pinned in `v8-archive.toml` and checks its checksum; the build and test recipes run it first |
+| `just build-dev-embedded` | Builds the gateway with the current frontend embedded |
+
+`SWAGE_TEST_SCRATCH_DIR` sets the parent directory of browser and desktop
+test state and of the gateway integration tests that use the shared scratch
+helper. `V8_FROM_SOURCE=1 cargo build --locked --bin swage` compiles V8
+from source instead of the pinned archive, which exists for
+`x86_64-unknown-linux-gnu` alone.
 
 ## Client-side route preservation
 
@@ -2283,8 +2343,8 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   (`placements`, `changed`, `withdrawn`), seeded from the last one at
   load so a restart that changes nothing records nothing.
 
-See the [client schema](../crates/swage-protocol/schema/client.json)
-(`$defs.ProposeTurnGraphRequest`).
+See the client schema, `crates/swage-protocol/schema/client.json` in the
+source repository (`$defs.ProposeTurnGraphRequest`).
 
 | Request | Response and behaviour |
 |---|---|
@@ -3051,7 +3111,10 @@ checks and applies the answers and calls `AttemptWatch::leaving`, where
 (`body` as passed on where the rewrite replaced it, otherwise null;
 `headers` set) and, for an attempt with an id, `provider_call_leaving`
 against the `provider_attempt` (the masked request the inspector joins by
-attempt id, `leaving_request`); a failed commit stops the call before
+attempt id, `leaving_request`: credential and sensitive headers left out
+(`visible_headers`), the transport's credentials masked in body and
+headers, then `CallRecord::secret_values`, registered and delivered
+secrets, masked; not the bytes on the wire); a failed commit stops the call before
 dispatch. Each request let go unchanged records `provider_call_admitted`;
 each wrapper's reply rewrites one `provider_call_reply_rewritten`
 (`parts`: `part`, `handed`, `passed`), committed in

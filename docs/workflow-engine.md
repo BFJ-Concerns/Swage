@@ -35,8 +35,10 @@ Start a run over HTTP with inline source
 configured for the turn graph's succession slot also start runs. These paths
 check the budget, are refused while four runs are already active, and
 record the run before it starts. Composed child runs and resumed runs are
-not held to that limit, and starts that arrive together can briefly exceed
-it.
+not held to that limit, and starts that arrive together can all pass the
+check, so more than four runs can be active. Nothing stops the extra runs:
+the count falls only as runs park or end, and until it is below four again
+new starts are refused.
 
 Interrupted runs replay their journal on resume. A completed run exposes
 its output; a failed run exposes its error and handover.
@@ -277,8 +279,8 @@ the recorded kind. Keep those calls in the same positions on replay.
 
 ### Completion-order preservation
 
-Concurrent host calls (agent calls, workflow calls, gate evaluations) can
-complete in any order. Replay hands the results of calls that succeeded to
+Concurrent host calls (agent calls, workflow calls, gate evaluations, waits
+for an event and decision holds) can complete in any order. Replay hands the results of calls that succeeded to
 the script in the order they completed on the original run, so a script
 that branches on which call finished first takes the same branch on replay.
 A call recorded as failed is not held to that order: replay returns its
@@ -668,7 +670,9 @@ run's wire representation.
 Four mechanisms bound concurrent work:
 
 - **Active-run cap**: `start_run` checks the count of active runs and rejects
-  new runs beyond four. Child runs and resumed runs bypass this check.
+  a new run while four are active. Child runs and resumed runs bypass this
+  check, and starts that arrive together can all pass it; runs above four
+  run to their ending.
 - **Agent-call semaphore**: each run holds a per-run semaphore (default size 4)
   gating concurrent agent dispatches.
 - **In-flight counter**: tracks outstanding agent calls, workflow calls, and
