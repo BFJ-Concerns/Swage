@@ -2104,13 +2104,25 @@ async fn discovery_credential_for_endpoint(
     Ok(api_key)
 }
 
-/// The listing of `provider`'s models as `state` sends it.
+/// The listing of `provider`'s models as `state` sends it: under what the
+/// install has placed around its provider calls, and reaching only a public
+/// peer where an agent set the provider's address
+/// ([`swage_provider::endpoint_reach`]). Who set it is asked of the running
+/// configuration, which holds an agent's address once the change that set
+/// it is saved.
 fn listing_call(
     state: &AppState,
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
 ) -> Result<listing_call::ListingCall, ApiError> {
-    listing_call::ListingCall::for_provider(provider_id, provider, state.provider_call_wrapper())
+    let chosen_by = state
+        .active_config()
+        .provider_endpoint_chosen_by(provider_id, provider);
+    listing_call::ListingCall::for_provider(
+        provider_id,
+        provider,
+        swage_provider::endpoint_reach::around_calls(chosen_by, state.provider_call_wrapper()),
+    )
 }
 
 async fn discover_openai_compatible_models(
