@@ -58,8 +58,9 @@ pub struct SecretManager {
 }
 
 /// The owner a secret an agent stores is recorded under. Such a secret
-/// holds a value the agent itself gave or was given at its generation, so
-/// it is the only kind an agent may hand on, as by granting it to a plugin.
+/// holds a value the agent gave, or one generated for it and shown to no
+/// one, so it is not the person's credential and is the only kind an agent
+/// may hand on, as by granting it to a plugin.
 pub const AGENT_OWNER: &str = "agent";
 
 /// The owner a secret an agent stored is recorded under once someone other
@@ -171,11 +172,11 @@ fn secret_event(
 }
 
 /// Whether an agent may hand a secret's value on, as by granting it to a
-/// plugin: only where the value is one an agent already had, a managed
-/// secret an agent stored whose value no one else has since replaced
+/// plugin: only a managed secret an agent stored, whose value the agent gave
+/// or had generated, and which no one else has since given a value
 /// (`rotate_secret` makes such a secret [`PERSON_OWNER`]'s). Anything else
-/// would give the agent's choice of recipient a credential the agent was
-/// never given.
+/// holds the person's credential, which the agent would be handing to a
+/// recipient of its own choosing.
 pub(crate) fn an_agent_may_hand_on(record: &SecretRecord) -> bool {
     record.backend_kind == MANAGED_BACKEND && record.owner_kind == AGENT_OWNER
 }
@@ -350,9 +351,10 @@ impl SecretManager {
         let metadata = request
             .metadata
             .unwrap_or_else(|| existing.metadata.clone());
-        // A value an agent no longer knows is no longer one it may hand on
-        // (`an_agent_may_hand_on`): once anyone else gives an agent's secret
-        // a new value, the secret is the person's.
+        // A value someone other than an agent gives is the person's
+        // credential, which no agent may hand on (`an_agent_may_hand_on`):
+        // once anyone else gives an agent's secret a new value, the secret
+        // is the person's.
         let owner_kind = if existing.owner_kind == AGENT_OWNER
             && request.value.is_some()
             && !self.caller.made_by_an_agent()

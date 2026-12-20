@@ -227,7 +227,7 @@ installs a package from a path on the gateway host, enables or disables
 a plugin, by default where the conversation is, and removes one. It also
 grants a plugin a secret the plugin asks for, or takes the grant away. It
 grants only a secret an agent stored with `secret`, whose value the agent
-gave or was given; a secret you stored, one you have since given a value
+gave or had generated; a secret you stored, one you have since given a value
 of your own, or one read from the gateway's environment or a file, is
 yours to grant on the Plugins page, because a
 plugin's code reads what it is granted and an agent can install the plugin
@@ -244,9 +244,11 @@ history. See
 `secret`, outside the bundle, lists the secrets the gateway keeps, never
 with their values, and stores, rotates, revokes, restores and checks them.
 The secrets an agent stores are managed ones whose value it gives or has
-generated, owned by `agent`; registering a secret read from the gateway's
-environment or a file on its host, or changing where one is read from,
-stays yours. It can rotate a managed secret you stored by giving its new
+generated, owned by `agent`. No reading shows a value, to the agent or to
+you, so a generated value is used only through the secret: by a plugin
+granted it, or by a tool given its `secret://` reference. Registering a
+secret read from the gateway's environment or a file on its host, or
+changing where one is read from, stays yours. It can rotate a managed secret you stored by giving its new
 value, so it can put a new key you give it in place. A secret an agent
 stored becomes yours once you give it a new value. Grant this tool by
 name: a wildcard grant excludes it, because a rotated or restored secret

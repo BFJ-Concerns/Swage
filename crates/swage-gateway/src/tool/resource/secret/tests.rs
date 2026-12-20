@@ -196,3 +196,33 @@ async fn a_secret_an_agent_stored_is_the_persons_once_the_person_replaces_its_va
     assert_eq!(replaced.owner_kind, crate::secret::PERSON_OWNER);
     assert!(!crate::secret::an_agent_may_hand_on(&replaced));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_value_is_masked_before_the_agent_reads_the_answer() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = sqlite_state_with_session().await;
+    let generated = resource_tool("secret")
+        .execute(
+            json!({
+                "operation": "generate_secret",
+                "body": {
+                    "name": "webhook-signing",
+                    "material_kind": "token",
+                    "owner_kind": AGENT_OWNER,
+                    "scope_kind": "global",
+                    "scope_id": null,
+                },
+            }),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("generated");
+
+    // The answer is masked by the registered values on its way to the model,
+    // so the value must be registered by the time the tool answers.
+    let mut answer = generated.to_string();
+    let value = generated["revealed_value"].as_str().expect("a value");
+    assert!(answer.contains(value));
+    assert!(state.storage.registered_secret_values().mask(&mut answer));
+    assert!(!answer.contains(value), "{answer}");
+}
