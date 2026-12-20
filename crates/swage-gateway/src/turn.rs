@@ -1609,10 +1609,9 @@ async fn coordinate_turn(
         Some(
             crate::memory::load_memory_index(swage_root, &scope)
                 .await
-                .into_element(swage_context::memory::MemoryReach::for_tools(
-                    offered_tools.is_offered(crate::tool::memory::MEMORY_READ_TOOL),
-                    offered_tools.is_offered(crate::tool::memory::MEMORY_WRITE_TOOL),
-                )),
+                .into_element(swage_context::memory::MemoryReach::for_tools(|name| {
+                    offered_tools.is_offered(name)
+                })),
         )
     } else {
         None
