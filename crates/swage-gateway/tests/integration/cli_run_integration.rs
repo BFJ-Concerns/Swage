@@ -323,6 +323,7 @@ async fn stop_during_queued_admission_restores_the_same_request_ahead_of_later_i
                 output_schema: None,
                 compaction_focus: None,
                 model: None,
+                retry_of: None,
             },
         )
         .await

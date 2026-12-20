@@ -1292,6 +1292,7 @@ mod tests {
                         access: LocationAccess::Read,
                     },
                     remembered_for: RememberedFor::Session { session_id },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
@@ -1316,6 +1317,7 @@ mod tests {
                             access: LocationAccess::Read,
                         },
                         remembered_for: RememberedFor::Session { session_id },
+                        leaves_out: Vec::new(),
                     },
                     None,
                 )
@@ -1359,6 +1361,7 @@ mod tests {
                             access: LocationAccess::Write,
                         },
                         remembered_for: RememberedFor::Session { session_id },
+                        leaves_out: Vec::new(),
                     },
                     None,
                 )
@@ -1400,6 +1403,7 @@ mod tests {
                             access: LocationAccess::Write,
                         },
                         remembered_for: RememberedFor::Session { session_id },
+                        leaves_out: Vec::new(),
                     },
                     None,
                 )

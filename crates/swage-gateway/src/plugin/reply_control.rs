@@ -1222,6 +1222,7 @@ mod tests {
                     remembered_for: RememberedFor::Session {
                         session_id: fixture.session_id,
                     },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
@@ -1277,6 +1278,7 @@ mod tests {
                 scope,
                 reason: None,
             },
+            &[],
         )
         .await
         .expect("the answer is taken");

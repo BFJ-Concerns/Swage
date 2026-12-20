@@ -27,6 +27,7 @@ pub mod plugin_package;
 pub mod plugin_settings;
 mod program_output;
 pub mod python_execute;
+pub mod resource;
 pub(crate) mod result_images;
 pub mod run_event;
 pub mod schedule;
@@ -38,7 +39,6 @@ pub mod skill_activate;
 pub mod surface;
 pub mod task_definition;
 pub mod tool_result_read;
-pub mod topic;
 pub mod url_fetch;
 pub mod web_search;
 pub mod workflow_list;
@@ -163,15 +163,28 @@ fn invalid_configuration_call(name: &str, message: String) -> swage_core::ToolEr
 }
 
 fn configuration_call_error(name: &str, error: crate::error::ApiError) -> swage_core::ToolError {
+    configuration_failure(name, error.code(), error.to_string())
+}
+
+/// A configuration service's failure as its tool reports it. A request the
+/// service refused changed nothing and is told as refused; any other
+/// failure leaves open whether the change was made.
+fn configuration_failure(
+    name: &str,
+    code: swage_protocol::client::error::ErrorCode,
+    message: String,
+) -> swage_core::ToolError {
     use swage_protocol::client::error::ErrorCode;
 
-    match error.code() {
-        ErrorCode::ValidationError | ErrorCode::NotFound | ErrorCode::Conflict => {
-            invalid_configuration_call(name, error.to_string())
-        }
+    match code {
+        ErrorCode::ValidationError
+        | ErrorCode::NotFound
+        | ErrorCode::Conflict
+        | ErrorCode::Forbidden
+        | ErrorCode::MalformedBody => invalid_configuration_call(name, message),
         _ => swage_core::ToolError::ExecutionFailed {
             name: name.into(),
-            message: error.to_string(),
+            message,
         },
     }
 }
@@ -190,7 +203,6 @@ mod action_validation_tests {
             .find(|tool| tool.name() == "browser_act")
             .expect("browser_act is registered");
         let cases: &[(&dyn Tool, Value, &str)] = &[
-            (&topic::TopicTool, json!({"action": "update"}), "topic_id"),
             (
                 &plugin_package::PluginPackageTool,
                 json!({"action": "install"}),

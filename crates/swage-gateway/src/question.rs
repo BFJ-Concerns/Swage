@@ -6,6 +6,12 @@
 //! Nothing here restates them, and nothing here differs by kind of question:
 //! the route that takes an answer keeps it with [`remember_answer`], and a
 //! turn reads what applies to it with [`SessionAnswers::load`].
+//!
+//! An answer an agent gave in the person's place is kept with that agent's
+//! work left out ([`crate::stand_in`]). [`SessionAnswers::load`] is where
+//! that is honoured, for every reader at once: it names the work a question
+//! is asked in and applies no answer that leaves that work out. So nothing
+//! reads the store's remembered answers for a session but through it.
 
 pub(crate) mod deadline;
 
@@ -13,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use swage_core::GatewayError;
 use swage_protocol::client::question::{
-    AnswerScope, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
-    RememberedAnswerEntry, RememberedAnswerListResponse, RememberedFor,
+    AnswerScope, AskingWork, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject,
+    RememberedAnswer, RememberedAnswerEntry, RememberedAnswerListResponse, RememberedFor,
 };
 use swage_storage::model::ApprovalRequest;
 use uuid::Uuid;
@@ -54,13 +60,18 @@ pub(crate) fn session_question_place(
     }
 }
 
-/// Keep the person's allowing answer to `approval` for the scope they
-/// chose. `Once` keeps nothing. The answer is kept as the question's own
-/// subject, so it covers what was asked, with the access that was asked.
+/// Keep an allowing answer to `approval` for the scope it was given with.
+/// `Once` keeps nothing. The answer is kept as the question's own subject,
+/// so it covers what was asked, with the access that was asked.
+///
+/// `leaves_out` is the work the answer does not apply to: empty for the
+/// person's own answer, and the answering agent's lineage for one an agent
+/// gave in their place ([`crate::stand_in::work_left_out`]).
 pub(crate) async fn remember_answer(
     state: &AppState,
     approval: &ApprovalRequest,
     scope: AnswerScope,
+    leaves_out: &[Uuid],
 ) -> Result<(), ApiError> {
     if scope.is_once() {
         return Ok(());
@@ -76,7 +87,7 @@ pub(crate) async fn remember_answer(
     };
     state
         .storage
-        .remember_answer(answer, Some(approval.id))
+        .remember_answer(answer.leaving_out(leaves_out.to_vec()), Some(approval.id))
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
     // A remembered location is a grant the turn's sandbox is derived from.
@@ -169,6 +180,7 @@ async fn remembered_answer_list(
             id: stored.id,
             subject: stored.answer.subject,
             remembered_for: stored.answer.remembered_for,
+            leaves_out: stored.answer.leaves_out,
             remembered_at: stored.created_at.to_rfc3339(),
         })
         .collect();
@@ -211,17 +223,22 @@ pub(crate) async fn forget_remembered_answer(
 /// when a turn is configured.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionAnswers {
-    /// The subjects the person has allowed for this session, each from an
-    /// answer whose scope includes it.
+    /// The subjects allowed for this session, each from an answer whose
+    /// scope includes it and that does not leave its work out.
     allowed: Vec<QuestionSubject>,
 }
 
 impl SessionAnswers {
-    /// Read what the person has allowed for `session_id`. Work with no
-    /// session of its own yet, such as a delegated turn, takes what was
-    /// allowed for every session of `topic_id` and for every session
-    /// everywhere, and nothing allowed for one particular session. A store
-    /// that cannot be read remembers nothing, so the person is asked again.
+    /// Read what has been allowed for `session_id`. Work with no session of
+    /// its own yet, such as a delegated turn, takes what was allowed for
+    /// every session of `topic_id` and for every session everywhere, and
+    /// nothing allowed for one particular session. A store that cannot be
+    /// read remembers nothing, so the person is asked again.
+    ///
+    /// An answer that leaves work out is weighed against the session's
+    /// lineage, read only where such an answer is among those kept for the
+    /// place. Work with no session, and a session whose lineage cannot be
+    /// read to its end, take no such answer.
     pub(crate) async fn load(
         state: &AppState,
         session_id: Option<Uuid>,
@@ -242,24 +259,49 @@ impl SessionAnswers {
                 topic_id,
             },
         };
-        match state.storage.remembered_answers(place).await {
-            Ok(stored) => Self::applying(stored.into_iter().map(|stored| stored.answer), &place),
+        let stored = match state.storage.remembered_answers(place).await {
+            Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(session_id = %place.session_id, %error, "cannot read the session's remembered answers");
-                Self::default()
+                return Self::default();
             }
-        }
+        };
+        let lineage = match session_id {
+            Some(session_id)
+                if stored
+                    .iter()
+                    .any(|stored| !stored.answer.leaves_out.is_empty()) =>
+            {
+                match crate::session_lineage::whole_lineage(state, session_id).await {
+                    Ok(lineage) => lineage,
+                    Err(error) => {
+                        tracing::warn!(%session_id, %error, "cannot read the session's lineage; answers that leave work out are not applied");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        Self::applying(
+            stored.into_iter().map(|stored| stored.answer),
+            &place,
+            lineage
+                .as_deref()
+                .map_or(AskingWork::Unread, AskingWork::Lineage),
+        )
     }
 
-    /// The answers among `answers` that apply at `place`.
+    /// The answers among `answers` that apply to a question asked at
+    /// `place` in `work`.
     pub(crate) fn applying(
         answers: impl IntoIterator<Item = RememberedAnswer>,
         place: &QuestionPlace,
+        work: AskingWork<'_>,
     ) -> Self {
         Self {
             allowed: answers
                 .into_iter()
-                .filter(|answer| answer.remembered_for.includes(place))
+                .filter(|answer| answer.applies(place, work))
                 .map(|answer| answer.subject)
                 .collect(),
         }
@@ -427,6 +469,7 @@ mod tests {
                         action: None,
                     },
                     remembered_for: RememberedFor::Everywhere,
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
@@ -437,6 +480,7 @@ mod tests {
                 RememberedAnswer {
                     subject: read_of("/srv/notes"),
                     remembered_for: RememberedFor::Topic { topic_id },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
@@ -453,6 +497,7 @@ mod tests {
                     remembered_for: RememberedFor::Session {
                         session_id: topic_session.id,
                     },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
@@ -465,6 +510,7 @@ mod tests {
                     remembered_for: RememberedFor::Session {
                         session_id: session.id,
                     },
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
@@ -539,6 +585,7 @@ mod tests {
                     .into_iter()
                     .map(|stored| stored.answer),
                 &place,
+                AskingWork::Unread,
             )
             .cover(&QuestionSubject::ToolCall {
                 tool: "shell".into(),
@@ -551,6 +598,76 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_that_leaves_work_out_is_read_by_other_work_alone() {
+        use std::sync::Arc;
+        use swage_storage::{
+            ApprovalStore, NewSession, SessionOrigin, SessionStore, SqliteStorage, TopicStore,
+        };
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let topic = storage.general_scope().await.unwrap().id;
+        let open = async |origin: SessionOrigin| {
+            storage
+                .create_session(NewSession {
+                    origin,
+                    ..swage_storage::fixtures::new_session(topic)
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        let started_by = |parent_session_id| SessionOrigin::Delegation { parent_session_id };
+        let conversation = open(SessionOrigin::Direct).await;
+        let agent = open(started_by(conversation)).await;
+        let stranger = open(SessionOrigin::Direct).await;
+        let shell = QuestionSubject::ToolCall {
+            tool: "shell".into(),
+            action: None,
+        };
+        // The agent allows the stranger's question everywhere: the answer
+        // is kept with the agent's lineage as it stands then.
+        let lineage = crate::session_lineage::whole_lineage(&state, agent)
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: shell.clone(),
+                    remembered_for: RememberedFor::Everywhere,
+                    leaves_out: lineage,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // Work the agent's side starts afterwards is left out as well.
+        let started_later = open(started_by(agent)).await;
+        let beside_agent = open(started_by(conversation)).await;
+        let started_by_stranger = open(started_by(stranger)).await;
+
+        let covered = async |session_id| {
+            SessionAnswers::load(&state, session_id, None)
+                .await
+                .cover(&shell)
+        };
+        for own_work in [agent, conversation, started_later, beside_agent] {
+            assert!(!covered(Some(own_work)).await, "{own_work}");
+        }
+        assert!(!covered(None).await, "work with no session to name");
+        for other_work in [stranger, started_by_stranger] {
+            assert!(covered(Some(other_work)).await, "{other_work}");
+        }
     }
 
     #[test]
@@ -566,15 +683,18 @@ mod tests {
                     remembered_for: RememberedFor::Session {
                         session_id: place.session_id,
                     },
+                    leaves_out: Vec::new(),
                 },
                 RememberedAnswer {
                     subject: read_of("/srv/elsewhere"),
                     remembered_for: RememberedFor::Session {
                         session_id: Uuid::from_u128(9),
                     },
+                    leaves_out: Vec::new(),
                 },
             ],
             &place,
+            AskingWork::Unread,
         );
 
         assert!(answers.cover(&read_of("/srv/here/notes")));

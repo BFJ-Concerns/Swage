@@ -1461,6 +1461,7 @@ async fn allow_tools_everywhere(storage: &SqliteStorage, tools: &[&str]) {
                         action: None,
                     },
                     remembered_for: RememberedFor::Everywhere,
+                    leaves_out: Vec::new(),
                 },
                 None,
             )
