@@ -26,8 +26,8 @@ use swage_storage::{MessageHistory, MessageOrigin};
 use swage_tool::context::ToolContext;
 
 use crate::memory::{
-    MEMORY_CURATOR_AGENT_ID, MemoryEntry, MemoryReference, read_entry, scope_location_for,
-    write_entry,
+    MEMORY_CURATOR_AGENT_ID, MemoryEntry, MemoryReference, delete_entry, read_entry,
+    scope_location_for, write_entry,
 };
 use crate::state::AppState;
 use crate::tool::Tool;
@@ -44,6 +44,9 @@ pub(crate) use swage_context::memory::{
 /// The record's kind for a change that leaves the entry holding text,
 /// whichever tool made it; the record's `tool` says which.
 const ENTRY_WRITTEN: &str = "memory_entry_written";
+/// The record's kind for an entry removed whole. Its record keeps the
+/// summary and body the entry held, since no call restores them.
+const ENTRY_DELETED: &str = "memory_entry_deleted";
 
 fn invalid(tool: &str, message: impl Into<String>) -> ToolError {
     ToolError::InvalidParameters {
@@ -680,15 +683,40 @@ impl Tool for MemoryDeleteTool {
         true
     }
 
-    /// Not built: the store has no way to remove an entry yet. The call
-    /// follows [`MemorySaveTool`]'s — resolve, read the entry before the
-    /// change and fail a reference with none, remove it, record the
-    /// removal under its own kind through [`record_entry_change`] — and
-    /// returns the reference with the summary and body the entry held.
+    /// Resolve the entry, remove it, and record the removal under its own
+    /// kind with what the entry held, so that the record can restore what
+    /// no call can. Returns the reference with the summary and body.
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let tool = self.name();
-        EntryTarget::resolve(tool, &params, ctx).await?;
-        Err(failed(tool, "deleting a memory entry is not built").before_execution())
+        let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        let removed = delete_entry(
+            &target.state.config_root,
+            &target.location,
+            &target.reference,
+        )
+        .await
+        .map_err(|error| failed(tool, error))?;
+        let Some(entry) = removed else {
+            return Err(unchanged(
+                tool,
+                format!("no memory entry is recorded at '{}'", target.reference),
+            ));
+        };
+        record_entry_change(
+            tool,
+            &target,
+            ctx,
+            ENTRY_DELETED,
+            "deleted",
+            json!({ "summary": entry.summary, "body": entry.body }),
+        )
+        .await?;
+        Ok(json!({
+            "reference": target.reference.to_string(),
+            "deleted": true,
+            "summary": entry.summary,
+            "body": entry.body,
+        }))
     }
 }
 
@@ -714,6 +742,79 @@ mod tests {
 
     /// A real session and scope row under a temporary config root.
     async fn ctx_for_scope(dir: &TempDir, named_topic: bool) -> GatewayToolContext {
+        session_fixture(dir, named_topic).await.ctx(None)
+    }
+
+    /// A session's store, row and gateway state, from which a call's context
+    /// is made with or without the turn it runs in.
+    struct SessionFixture {
+        storage: Arc<SqliteStorage>,
+        session: swage_storage::Session,
+        state: AppState,
+        scratch: std::path::PathBuf,
+    }
+
+    impl SessionFixture {
+        fn ctx(&self, turn_id: Option<uuid::Uuid>) -> GatewayToolContext {
+            let base = MockToolContext {
+                agent_id: "test-agent".into(),
+                session_id: self.session.id.to_string(),
+                working_directory: self.scratch.clone(),
+                allowed_paths: vec![],
+                user_info: None,
+                call_id: None,
+                turn_id,
+            };
+            let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+            GatewayToolContext::new(&base, ws_tx, Arc::clone(&self.storage) as Arc<dyn Storage>)
+                .with_app_state(Some(self.state.clone()))
+        }
+
+        /// A turn in `state` on `thread_id` answering the operator messages
+        /// given, each appended in order with an assistant reply after it.
+        async fn turn_answering(
+            &self,
+            thread_id: uuid::Uuid,
+            said: &[&str],
+            state: swage_storage::TurnState,
+        ) -> uuid::Uuid {
+            use swage_storage::store::{MessageStore, TurnStore};
+            for text in said {
+                for (role, origin) in [
+                    (swage_core::Role::User, MessageOrigin::User),
+                    (swage_core::Role::Assistant, MessageOrigin::Assistant),
+                ] {
+                    self.storage
+                        .append_message(swage_storage::model::AppendMessage {
+                            client_id: None,
+                            thread_id,
+                            turn_id: None,
+                            role,
+                            origin,
+                            delivered: false,
+                            content: (*text).into(),
+                            attachments: vec![],
+                            agent_id: "test-agent".into(),
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+            self.storage
+                .create_turn(swage_storage::NewTurn {
+                    thread_id,
+                    agent_id: "test-agent".into(),
+                    state,
+                    user_input: None,
+                    parent_turn_id: None,
+                })
+                .await
+                .unwrap()
+                .id
+        }
+    }
+
+    async fn session_fixture(dir: &TempDir, named_topic: bool) -> SessionFixture {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let topic = if named_topic {
             storage
@@ -748,18 +849,12 @@ mod tests {
         );
         let scratch = dir.path().join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        let base = MockToolContext {
-            agent_id: "test-agent".into(),
-            session_id: session.id.to_string(),
-            working_directory: scratch,
-            allowed_paths: vec![],
-            user_info: None,
-            call_id: None,
-            turn_id: None,
-        };
-        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
-        GatewayToolContext::new(&base, ws_tx, storage as Arc<dyn Storage>)
-            .with_app_state(Some(state))
+        SessionFixture {
+            storage,
+            session,
+            state,
+            scratch,
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1016,6 +1111,221 @@ mod tests {
             body_now().await,
             format!("Alice lives in York. {source}\n\nAlice keeps bees."),
             "the new statement carries this conversation as its source; a removal adds none"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_removes_the_entry_and_returns_and_records_what_it_held() {
+        let dir = TempDir::new().unwrap();
+        let fixture = session_fixture(&dir, true).await;
+        let ctx = fixture.ctx(None);
+        MemoryWriteTool
+            .execute(
+                json!({
+                    "reference": "topic/units/length",
+                    "summary": "How this topic measures length.",
+                    "body": "Metric only."
+                }),
+                &ctx,
+            )
+            .await
+            .expect("write");
+        MemoryWriteTool
+            .execute(
+                json!({
+                    "reference": "topic/units",
+                    "summary": "Units in general.",
+                    "body": "SI."
+                }),
+                &ctx,
+            )
+            .await
+            .expect("write a neighbour");
+
+        let deleted = MemoryDeleteTool
+            .execute(json!({ "reference": "topic/units/length" }), &ctx)
+            .await
+            .expect("delete");
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["summary"], "How this topic measures length.");
+        assert_eq!(deleted["body"], "Metric only.");
+
+        let gone = MemoryReadTool
+            .execute(json!({ "reference": "topic/units/length" }), &ctx)
+            .await
+            .expect_err("the entry is gone");
+        assert!(gone.to_string().contains("no memory entry"), "{gone}");
+        MemoryReadTool
+            .execute(json!({ "reference": "topic/units" }), &ctx)
+            .await
+            .expect("a neighbour stays");
+
+        let memory = dir.path().join("topics/my-topic/memory");
+        assert!(
+            memory.join("units.md").exists(),
+            "the neighbour's file stays"
+        );
+        assert!(
+            !memory.join("units").exists(),
+            "the directory the deletion emptied goes with it"
+        );
+
+        let records = swage_storage::store::AuditStore::list_audit_events_by_session(
+            fixture.storage.as_ref(),
+            fixture.session.id,
+        )
+        .await
+        .unwrap();
+        let record = records
+            .iter()
+            .find(|record| record.event_kind == "memory_entry_deleted")
+            .expect("the deletion is recorded");
+        assert_eq!(record.entity_id, "topic/units/length");
+        assert_eq!(record.session_id, Some(fixture.session.id));
+        assert_eq!(record.metadata["tool"], "memory_delete");
+        assert_eq!(record.metadata["body"], "Metric only.");
+
+        let again = MemoryDeleteTool
+            .execute(json!({ "reference": "topic/units/length" }), &ctx)
+            .await
+            .expect_err("nothing left to delete");
+        assert!(again.to_string().contains("no memory entry"), "{again}");
+        assert!(
+            again.to_string().contains("Nothing was changed."),
+            "{again}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_in_a_turn_cites_the_operator_message_it_answers() {
+        use swage_storage::store::ThreadStore;
+        let dir = TempDir::new().unwrap();
+        let fixture = session_fixture(&dir, false).await;
+        let thread = ThreadStore::create(
+            fixture.storage.as_ref(),
+            swage_storage::NewThread {
+                session_id: fixture.session.id,
+                agent_id: "test-agent".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = fixture
+            .turn_answering(
+                thread.id,
+                &["Hello.", "Please remember I am vegetarian."],
+                swage_storage::TurnState::Processing,
+            )
+            .await;
+        let stated = swage_storage::store::MessageStore::list_messages_by_thread(
+            fixture.storage.as_ref(),
+            thread.id,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .rfind(|message| matches!(message.origin, MessageOrigin::User))
+        .unwrap()
+        .position;
+
+        let ctx = fixture.ctx(Some(turn));
+        MemorySaveTool
+            .execute(
+                json!({
+                    "reference": "general/profile",
+                    "text": "The operator is vegetarian.",
+                    "summary": "Who the operator is."
+                }),
+                &ctx,
+            )
+            .await
+            .expect("save");
+        let read = MemoryReadTool
+            .execute(json!({ "reference": "general/profile" }), &ctx)
+            .await
+            .expect("read");
+        assert_eq!(
+            read["body"],
+            format!(
+                "The operator is vegetarian. (conversation {}, message {stated})",
+                fixture.session.id
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_on_a_branch_cites_the_branch_with_its_message() {
+        use swage_storage::store::{MessageStore, ThreadStore};
+        let dir = TempDir::new().unwrap();
+        let fixture = session_fixture(&dir, false).await;
+        let main = ThreadStore::create(
+            fixture.storage.as_ref(),
+            swage_storage::NewThread {
+                session_id: fixture.session.id,
+                agent_id: "test-agent".into(),
+            },
+        )
+        .await
+        .unwrap();
+        fixture
+            .turn_answering(
+                main.id,
+                &["I live in Leeds."],
+                swage_storage::TurnState::Completed,
+            )
+            .await;
+        let cut = fixture
+            .storage
+            .list_messages_by_thread(main.id)
+            .await
+            .unwrap()
+            .last()
+            .unwrap()
+            .id;
+        let branch = fixture
+            .storage
+            .create_branch(main.id, cut, false)
+            .await
+            .unwrap();
+        let turn = fixture
+            .turn_answering(
+                branch.child_thread_id,
+                &["Actually I moved to York."],
+                swage_storage::TurnState::Processing,
+            )
+            .await;
+        let stated = fixture
+            .storage
+            .list_messages_by_thread(branch.child_thread_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .rfind(|message| matches!(message.origin, MessageOrigin::User))
+            .unwrap()
+            .position;
+
+        let ctx = fixture.ctx(Some(turn));
+        MemorySaveTool
+            .execute(
+                json!({
+                    "reference": "general/home",
+                    "text": "The operator lives in York.",
+                    "summary": "Where the operator lives."
+                }),
+                &ctx,
+            )
+            .await
+            .expect("save");
+        let read = MemoryReadTool
+            .execute(json!({ "reference": "general/home" }), &ctx)
+            .await
+            .expect("read");
+        assert_eq!(
+            read["body"],
+            format!(
+                "The operator lives in York. (conversation {}, branch {}, message {stated})",
+                fixture.session.id, branch.child_thread_id
+            )
         );
     }
 

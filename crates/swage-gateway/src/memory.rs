@@ -263,6 +263,38 @@ pub async fn write_entry(
         .map_err(|error| MemoryError::Io { path: file, error })
 }
 
+/// Remove one entry — its file, and with it its line in the index — and
+/// return what it held; `None` when nothing is recorded under that path.
+/// Directories the removal leaves empty, between the entry and its scope's
+/// memory directory, go with it, so that the store holds no trace of a
+/// subject nobody keeps.
+pub async fn delete_entry(
+    root: &Path,
+    scope_location: &ScopeLocation,
+    reference: &MemoryReference,
+) -> Result<Option<MemoryEntry>, MemoryError> {
+    let Some(entry) = read_entry(root, scope_location, reference).await? else {
+        return Ok(None);
+    };
+    let file = entry_file(root, scope_location, &reference.path);
+    match tokio::fs::remove_file(&file).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(MemoryError::Io { path: file, error }),
+    }
+    let memory = memory_dir(root, scope_location);
+    let mut parent = file.parent();
+    while let Some(dir) = parent.filter(|dir| *dir != memory && dir.starts_with(&memory)) {
+        // A directory that still holds anything, or cannot be removed,
+        // stays: an empty directory is untidy, never wrong.
+        if tokio::fs::remove_dir(dir).await.is_err() {
+            break;
+        }
+        parent = dir.parent();
+    }
+    Ok(Some(entry))
+}
+
 /// One line of the index: the reference and the curator's summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryIndexLine {
