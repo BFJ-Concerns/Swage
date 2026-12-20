@@ -1613,12 +1613,32 @@ pub(super) async fn change_catalogue_on_publish(
 /// Where the provider asked is the saved one — no draft, or a draft naming
 /// the saved endpoint and credential — its listing is also followed: each
 /// catalogue row on the provider takes what the listing now declares
-/// (`listing_refresh`). A draft for another endpoint changes nothing.
+/// (`listing_refresh`), recorded as the gateway following a listing. A
+/// draft for another endpoint changes nothing.
 pub async fn discover_models(
     state: &AppState,
     provider_id: String,
     query: Option<String>,
     draft_provider: Option<SaveProviderSettings>,
+) -> Result<ModelDiscoveryResponse, ApiError> {
+    discover_models_for(
+        state,
+        provider_id,
+        query,
+        draft_provider,
+        ConfigChangeCaller::MODEL_LISTING,
+    )
+    .await
+}
+
+/// [`discover_models`], with a listing it follows recorded against
+/// `caller`.
+pub async fn discover_models_for(
+    state: &AppState,
+    provider_id: String,
+    query: Option<String>,
+    draft_provider: Option<SaveProviderSettings>,
+    caller: ConfigChangeCaller<'_>,
 ) -> Result<ModelDiscoveryResponse, ApiError> {
     let config = state.active_config();
     let names_saved_endpoint = |draft: &swage_config::ProviderEndpointConfig| {
@@ -1656,8 +1676,16 @@ pub async fn discover_models(
     let read = state.listing_reads.begin();
     let mut models = list_models(state, &keys, &provider_id, &provider, draft_api_key).await?;
     if follows_listing {
-        listing_refresh::follow_listing(state, &keys, read, &provider_id, &provider, &models)
-            .await?;
+        listing_refresh::follow_listing_for(
+            state,
+            &keys,
+            read,
+            &provider_id,
+            &provider,
+            &models,
+            caller,
+        )
+        .await?;
     }
 
     if let Some(query) = query.filter(|q| !q.trim().is_empty()) {

@@ -395,6 +395,51 @@ async fn an_agent_reads_a_provider_by_its_origin_and_whether_it_holds_a_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_listing_an_agent_asks_for_is_recorded_against_its_session() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let endpoint = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(|| async { axum::Json(json!({"data": [{"id": "newly-listed"}]})) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, session_id, _home) = configured_state().await;
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"providers": {"listed": {"protocol": "openai", "base_url": base_url}}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .await
+    .expect("the person's provider");
+
+    let listed = resource_tool("settings")
+        .execute(
+            json!({"operation": "discover_provider_models", "path": {"id": "listed"}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("a listing");
+    server.abort();
+    assert_eq!(listed["models"][0]["id"], "newly-listed", "{listed}");
+
+    // The catalogue followed the listing, and that change is the agent's.
+    let recorded = changes_by(&state, "settings").await;
+    assert!(!recorded.is_empty(), "the listing's change is recorded");
+    assert!(
+        recorded
+            .iter()
+            .all(|event| event.session_id == Some(session_id)),
+        "{recorded:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothing() {
     let (state, session_id, _home) = configured_state().await;
     let tool = resource_tool("settings");
