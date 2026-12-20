@@ -2031,9 +2031,11 @@ of the attached workspace's write permission:
 <session scratch directory>/.swage/tool-output/<turn_id>/<call_id>/<filename>
 ```
 
-`shell` retains stdout and stderr artefacts only when the output stream was
-truncated — a stream that fits in the tool result is reported inline and the
-artefact file is removed. The two streams share the output limit: a short
+`shell` and `python_execute` keep a stream's artefact when the stream was
+truncated, or when it holds bytes that are not UTF-8, however short, so its
+exact bytes survive the replacement characters in the result. Any other
+stream that fits in the tool result is reported inline and has no artefact
+file. The two shell streams share the output limit: a short
 stream is reported whole beside a long one, and two long streams take half
 the limit each. With screenshots enabled, `browser_act` can capture the page
 after a click, selection or scroll. It skips capture after typing.

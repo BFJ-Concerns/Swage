@@ -4285,8 +4285,9 @@ independently of attached workspace write permission:
 <session scratch directory>/.swage/tool-output/<turn_id>/<call_id>/<filename>
 ```
 
-`shell` retains stdout and stderr artefacts only when the stream was truncated;
-a non-truncated stream is reported inline and the artefact file is removed.
+`shell` and `python_execute` keep a stream's artefact when the stream was
+truncated, or when it holds bytes that are not UTF-8, however short; any other
+stream that fits in the result is reported inline with no artefact file.
 With screenshots enabled, `browser_act` can capture the page after a click,
 selection or scroll. It skips capture after typing. The executor identifies
 registered secrets it resolved (`GatewayToolContext::is_resolved_secret`).
