@@ -13,9 +13,16 @@
 #
 #   post-quantum only   an ML-DSA-87 certificate, ML-KEM key exchange alone
 #   both                ML-DSA-87 and ECDSA P-384 certificates, ML-KEM and
-#                       hybrid exchanges beside X25519, P-256 and P-384
-#   classical, P-384    an ECDSA P-384 certificate, X25519, P-256, P-384, P-521
-#   classical, neither  an ECDSA P-256 certificate, X25519 and P-256
+#                       hybrid exchanges beside every classical one
+#   classical, P-384    an ECDSA P-384 certificate, P-384 or P-521 beside
+#                       every other classical exchange
+#   classical, neither  an ECDSA P-256 certificate, the classical exchanges
+#                       other than P-384 and P-521
+#
+# A classical exchange is an elliptic-curve group: P-256, P-384, P-521,
+# X25519, X448, the Brainpool curves and SM2, each where the OpenSSL offers
+# it. Finite-field groups are left out, since Swage refuses a server that
+# offers only those.
 #
 # Each serves an OpenAI-compatible model listing. The gateway is given one
 # provider for each peer and asked for each listing, which is an HTTPS
@@ -159,10 +166,20 @@ if [[ -n "${groups_offered:-}" ]]; then
   mapfile -t listed_mlkem < <(grep -i mlkem <<<"$groups_offered" |
     grep -vixF -f <(printf '%s\n' "${pure_mlkem[@]}" "${hybrid_mlkem[@]}") || true)
 fi
+# The classical exchanges: P-384 and P-521, and every other elliptic-curve
+# group an OpenSSL may offer. Finite-field groups are left out, since Swage
+# refuses a server that offers only those.
+large_classical=(secp384r1 secp521r1)
+other_classical=(X25519 secp256r1 X448 brainpoolP256r1tls13 brainpoolP384r1tls13
+  brainpoolP512r1tls13 curveSM2)
 pq_groups="$(offered "${pure_mlkem[@]}")"
-both_groups="$(offered "${hybrid_mlkem[@]}" "${listed_mlkem[@]}" "${pure_mlkem[@]}" secp384r1 X25519 secp256r1)"
-p384_groups="$(offered secp384r1 secp521r1 X25519 secp256r1)"
-neither_groups="$(offered X25519 secp256r1)"
+mlkem_groups="$(offered "${hybrid_mlkem[@]}" "${listed_mlkem[@]}" "${pure_mlkem[@]}")"
+large_groups="$(offered "${large_classical[@]}")"
+other_groups="$(offered "${other_classical[@]}")"
+classical_groups="$(offered "${large_classical[@]}" "${other_classical[@]}")"
+both_groups="${mlkem_groups}:${classical_groups}"
+p384_groups="$classical_groups"
+neither_groups="$other_groups"
 
 # name|groups|certificate arguments, or name|why the OpenSSL cannot provide it.
 peers=()
@@ -171,12 +188,12 @@ if [[ -n "$pq_certificate" && -n "$pq_groups" ]]; then
 else
   peers+=("post-quantum-only|unavailable: this OpenSSL offers no ML-DSA key or no ML-KEM group")
 fi
-if [[ -n "$pq_certificate" && -n "$p384_certificate" && "$both_groups" == *MLKEM* ]]; then
+if [[ -n "$pq_certificate" && -n "$p384_certificate" && -n "$mlkem_groups" && -n "$classical_groups" ]]; then
   peers+=("post-quantum-and-classical|$both_groups|-cert $pq_certificate/leaf.pem -key $pq_certificate/leaf.key -dcert $p384_certificate/leaf.pem -dkey $p384_certificate/leaf.key")
 else
-  peers+=("post-quantum-and-classical|unavailable: this OpenSSL offers no ML-DSA key, no P-384 key or no ML-KEM group")
+  peers+=("post-quantum-and-classical|unavailable: this OpenSSL offers no ML-DSA key, no P-384 key, no ML-KEM group or no classical group")
 fi
-if [[ -n "$p384_certificate" && "$p384_groups" =~ secp(384|521)r1 ]]; then
+if [[ -n "$p384_certificate" && -n "$large_groups" ]]; then
   peers+=("classical-with-p-384|$p384_groups|-cert $p384_certificate/leaf.pem -key $p384_certificate/leaf.key")
 else
   peers+=("classical-with-p-384|unavailable: this OpenSSL offers no P-384 key or no P-384 or P-521 group")
@@ -184,7 +201,7 @@ fi
 if [[ -n "$p256_certificate" && -n "$neither_groups" ]]; then
   peers+=("classical-without-p-384-or-p-521|$neither_groups|-cert $p256_certificate/leaf.pem -key $p256_certificate/leaf.key")
 else
-  peers+=("classical-without-p-384-or-p-521|unavailable: this OpenSSL offers no P-256 key or neither X25519 nor P-256")
+  peers+=("classical-without-p-384-or-p-521|unavailable: this OpenSSL offers no P-256 key or no classical group but P-384 and P-521")
 fi
 
 failed=0
