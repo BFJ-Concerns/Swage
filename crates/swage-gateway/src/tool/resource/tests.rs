@@ -373,6 +373,77 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_address_an_agent_sets_stays_its_own_until_the_person_names_it() {
+    use swage_config::{AgentSetEndpoints, EndpointChosenBy};
+
+    let (state, session_id, _home) = configured_state().await;
+    let chosen_by = |state: &AppState| {
+        let config = state.active_config();
+        config.provider_endpoint_chosen_by("own", &config.providers.entries["own"])
+    };
+    let recorded = |state: &AppState| {
+        AgentSetEndpoints::load(&state.config_root)
+            .unwrap()
+            .holds("providers.own.base_url", "https://1.1.1.1/v1")
+    };
+    let person = |change: Value| {
+        crate::settings::apply_settings_change(
+            &state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::ChangeMadeBy::Person,
+            change.as_object().unwrap().clone(),
+        )
+    };
+
+    resource_tool("settings")
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {"providers": {"own": {
+                "protocol": "openai",
+                "base_url": "https://1.1.1.1/v1",
+            }}}}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("an agent adds a provider at a public address");
+    assert_eq!(chosen_by(&state), EndpointChosenBy::Agent);
+    assert!(recorded(&state), "the record beside config.toml holds it");
+    assert_eq!(
+        crate::settings::load_settings(&state)
+            .await
+            .unwrap()
+            .agent_set_addresses,
+        ["providers.own.base_url"],
+        "the person's Settings page is told"
+    );
+
+    // The person saving something else, or the whole page as it stands,
+    // leaves the address the agent's.
+    person(json!({"sessions": {"archive_after_days": 30}}))
+        .await
+        .expect("the person's other change");
+    let page = crate::settings::load_settings(&state).await.unwrap();
+    crate::settings::save_settings(&state, crate::settings::saved_document(&page))
+        .await
+        .expect("the person's page saved as it stands");
+    assert_eq!(chosen_by(&state), EndpointChosenBy::Agent);
+    assert!(recorded(&state));
+
+    // Naming the address makes it the person's.
+    person(json!({"providers": {"own": {"base_url": "https://1.1.1.1/v1"}}}))
+        .await
+        .expect("the person takes the address as theirs");
+    assert_eq!(chosen_by(&state), EndpointChosenBy::Person);
+    assert!(!recorded(&state));
+    assert!(
+        crate::settings::load_settings(&state)
+            .await
+            .unwrap()
+            .agent_set_addresses
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_agent_reads_an_address_by_its_origin_and_a_key_by_whether_there_is_one() {
     let (state, session_id, _home) = configured_state().await;
     crate::settings::apply_settings_change(

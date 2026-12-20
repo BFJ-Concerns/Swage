@@ -35,4 +35,12 @@ model_effort_choices: { [key in string]: EffortChoices }, default_model: string,
  * the owner having chosen none. Swage chooses again when what is
  * offered no longer includes it.
  */
-default_model_automatic: boolean, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };
+default_model_automatic: boolean, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean,
+/**
+ * The settings holding a service address an agent set, each named by
+ * its dotted path (`providers.<id>.base_url`, `tools.search.base_url`).
+ * The gateway calls such an address only where it leads to a public
+ * address; a change from the person that names the address makes it
+ * theirs, called wherever it leads.
+ */
+agent_set_addresses?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };

@@ -166,6 +166,7 @@ pub(crate) async fn follow_listing_for(
         keys,
         caller,
         SettingsEntity::ModelProvider(provider_id),
+        &[],
         |document, listings| {
             let saved = document
                 .providers

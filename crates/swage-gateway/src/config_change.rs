@@ -83,6 +83,12 @@ impl<'a> ConfigChangeCaller<'a> {
     pub(crate) fn audit_fields(&self) -> (&'a str, Option<Uuid>) {
         (self.source, self.session_id)
     }
+
+    /// Whether an agent made the change: only an agent's tool makes one
+    /// inside a conversation, and only such a change carries its session.
+    pub(crate) fn made_by_an_agent(&self) -> bool {
+        self.session_id.is_some()
+    }
 }
 
 /// The session a dispatched tool's call was made in.

@@ -83,7 +83,16 @@ impl SearchProvider for SearxNgProvider {
             .timeout(self.timeout)
             .send()
             .await
-            .map_err(|e| search_failure(format!("Failed to reach search provider: {e}")))?;
+            .map_err(|error| {
+                // A peer the guard refused was never sent the query.
+                match swage_provider::endpoint_reach::refused_peer_in(&error) {
+                    Some(refused) => {
+                        search_failure(format!("Search provider not called: {refused}."))
+                            .before_execution()
+                    }
+                    None => search_failure(format!("Failed to reach search provider: {error}")),
+                }
+            })?;
 
         if !response.status().is_success() {
             return Err(search_failure(format!(
@@ -127,6 +136,26 @@ pub struct WebSearchTool {
     pub max_output_bytes: usize,
     /// None means web search is not configured — the tool returns an error.
     pub provider_config: Option<SearchProviderConfig>,
+    /// Who chose the search backend's address, which bounds the peers a
+    /// search may reach ([`swage_provider::endpoint_reach`]).
+    pub chosen_by: swage_config::EndpointChosenBy,
+}
+
+impl WebSearchTool {
+    /// The search tool `config` describes: its backend, and what a search
+    /// may reach by who chose the backend's address.
+    pub fn for_config(config: &swage_config::ResolvedConfig) -> Self {
+        let provider_config = config.runtime.tools.search.clone();
+        Self {
+            max_output_bytes: config.runtime.tools.max_output_bytes,
+            chosen_by: provider_config
+                .as_ref()
+                .map_or(swage_config::EndpointChosenBy::Person, |search| {
+                    config.search_endpoint_chosen_by(search)
+                }),
+            provider_config,
+        }
+    }
 }
 
 #[async_trait]
@@ -227,7 +256,8 @@ impl Tool for WebSearchTool {
             SearchBackend::SearxNg => Box::new(SearxNgProvider {
                 base_url: config.base_url.clone(),
                 timeout: call_limits::timeout(&params, self.name(), call_limits::WEB_TIMEOUT)?,
-                client: swage_provider::http::build_client_for(
+                client: swage_provider::endpoint_reach::build_client_for_endpoint(
+                    self.chosen_by,
                     &config.base_url,
                     std::convert::identity,
                 )
@@ -266,6 +296,7 @@ mod tests {
     fn unconfigured_tool() -> WebSearchTool {
         WebSearchTool {
             max_output_bytes: 100_000,
+            chosen_by: swage_config::EndpointChosenBy::Person,
             provider_config: None,
         }
     }
@@ -273,6 +304,7 @@ mod tests {
     fn configured_tool() -> WebSearchTool {
         WebSearchTool {
             max_output_bytes: 100_000,
+            chosen_by: swage_config::EndpointChosenBy::Person,
             provider_config: Some(SearchProviderConfig {
                 provider_type: SearchBackend::SearxNg,
                 base_url: "http://localhost:8080".to_string(),
@@ -317,6 +349,7 @@ mod tests {
 
         let tool = WebSearchTool {
             max_output_bytes: 100_000,
+            chosen_by: swage_config::EndpointChosenBy::Person,
             provider_config: Some(SearchProviderConfig {
                 provider_type: SearchBackend::SearxNg,
                 base_url,
@@ -418,6 +451,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tool = WebSearchTool {
             max_output_bytes: 100_000,
+            chosen_by: swage_config::EndpointChosenBy::Person,
             provider_config: Some(SearchProviderConfig {
                 provider_type: SearchBackend::SearxNg,
                 base_url: format!("http://{}", listener.local_addr().unwrap()),
@@ -439,9 +473,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agents_backend_address_reaches_no_private_peer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use swage_protocol::client::conversation::ToolExecution;
+
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async { axum::Json(json!({"results": []})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tool = |chosen_by| WebSearchTool {
+            max_output_bytes: 100_000,
+            chosen_by,
+            provider_config: Some(SearchProviderConfig {
+                provider_type: SearchBackend::SearxNg,
+                base_url: base_url.clone(),
+            }),
+        };
+
+        let refused = tool(swage_config::EndpointChosenBy::Agent)
+            .execute(json!({"query": "test"}), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "the query was sent");
+        assert!(refused.to_string().contains("set by an agent"), "{refused}");
+        assert_eq!(
+            refused.execution_uncertain().execution(),
+            ToolExecution::refused()
+        );
+
+        tool(swage_config::EndpointChosenBy::Person)
+            .execute(json!({"query": "test"}), &ctx())
+            .await
+            .expect("the person's local backend answers");
+        server.abort();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn gracefully_fails_when_provider_unreachable() {
         let tool = WebSearchTool {
             max_output_bytes: 100_000,
+            chosen_by: swage_config::EndpointChosenBy::Person,
             provider_config: Some(SearchProviderConfig {
                 provider_type: SearchBackend::SearxNg,
                 base_url: "http://127.0.0.1:19999".to_string(),

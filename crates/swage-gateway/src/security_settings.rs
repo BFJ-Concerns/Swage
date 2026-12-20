@@ -1249,6 +1249,7 @@ mod tests {
             "listed_model_counts",
             "restart_required",
             "can_restart",
+            "agent_set_addresses",
         ] {
             fields.remove(field);
         }

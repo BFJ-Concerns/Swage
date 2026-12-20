@@ -953,6 +953,14 @@ pub struct SettingsResponse {
     pub runtime: RuntimeSettings,
     pub restart_required: bool,
     pub can_restart: bool,
+    /// The settings holding a service address an agent set, each named by
+    /// its dotted path (`providers.<id>.base_url`, `tools.search.base_url`).
+    /// The gateway calls such an address only where it leads to a public
+    /// address; a change from the person that names the address makes it
+    /// theirs, called wherever it leads.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub agent_set_addresses: Vec<String>,
 }
 
 /// Providers, models, generation presets and defaults the Settings page

@@ -145,7 +145,16 @@ fn settings_from_config(
             Some((id.clone(), u32::try_from(named).unwrap_or(u32::MAX)))
         })
         .collect();
+    let agent_set_addresses = config
+        .service_endpoints()
+        .into_iter()
+        .filter(|(setting, address)| {
+            config.endpoint_chosen_by(setting, address) == swage_config::EndpointChosenBy::Agent
+        })
+        .map(|(setting, _)| setting)
+        .collect();
     Ok(SettingsResponse {
+        agent_set_addresses,
         providers,
         listed_model_counts,
         model_effort_choices,
@@ -456,7 +465,7 @@ pub struct SettingsEdit {
 /// The Settings document as it stands, in the form a save takes. No
 /// credential is pasted and no runtime section is given, so saving it back
 /// unedited leaves both as they are.
-fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
+pub(crate) fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
     SaveSettingsRequest {
         model_baseline: None,
         default_provider: settings.default_provider.clone(),
@@ -803,11 +812,19 @@ pub async fn apply_settings_change(
                 .to_owned(),
         ));
     }
-    if made_by == ChangeMadeBy::Agent {
-        refuse_private_endpoints_an_agent_names(state, &change).await?;
-    }
+    // An address the person names is theirs, even one an agent set first.
+    let adopting: Vec<String> = match made_by {
+        ChangeMadeBy::Agent => {
+            refuse_private_endpoints_an_agent_names(state, &change).await?;
+            Vec::new()
+        }
+        ChangeMadeBy::Person => endpoints_named(&change)
+            .into_iter()
+            .map(|(setting, _)| setting)
+            .collect(),
+    };
     let named: Vec<String> = change.keys().cloned().collect();
-    change_settings(state, caller, SettingsEntity::Document, |document| {
+    change_settings_adopting(state, caller, &adopting, |document| {
         let mut base = serde_json::to_value(&*document)
             .map_err(|error| ApiError::validation(error.to_string()))?;
         let running = serde_json::to_value(state.active_config().runtime)
@@ -976,7 +993,10 @@ fn endpoints_named(document: &serde_json::Map<String, Value>) -> Vec<(String, &s
 /// to have chosen and stays open to the agent, so it can add a model
 /// provider beside a local one the person runs.
 ///
-/// The address is judged as it resolves when the change is made.
+/// This tells the agent at once. What holds every later call to the
+/// address, wherever it resolves or redirects then, is the record the save
+/// keeps of it ([`agent_set_endpoints_after`],
+/// [`swage_provider::endpoint_reach`]).
 async fn refuse_private_endpoints_an_agent_names(
     state: &AppState,
     change: &serde_json::Map<String, Value>,
@@ -985,14 +1005,14 @@ async fn refuse_private_endpoints_an_agent_names(
     if named.is_empty() {
         return Ok(());
     }
-    let current = serde_json::to_value(load_settings(state).await?)
-        .map_err(|error| ApiError::validation(error.to_string()))?;
-    let chosen: Vec<url::Origin> = current
-        .as_object()
-        .map(endpoints_named)
-        .unwrap_or_default()
+    let config = state.active_config();
+    let chosen: Vec<url::Origin> = config
+        .service_endpoints()
         .into_iter()
-        .filter_map(|(_, url)| reqwest::Url::parse(url).ok())
+        .filter(|(setting, address)| {
+            config.endpoint_chosen_by(setting, address) == swage_config::EndpointChosenBy::Person
+        })
+        .filter_map(|(_, address)| reqwest::Url::parse(address).ok())
         .map(|url| url.origin())
         .collect();
     for (path, url) in named {
@@ -1162,17 +1182,47 @@ pub(crate) async fn change_catalogue_with_keys(
         keys,
         caller,
         entity,
+        &[],
         edit,
         || {},
     ))
     .await
 }
 
+/// [`change_catalogue_on_publish`] for the person's change, which takes the
+/// address each setting in `adopting` holds as their own: an address an
+/// agent set is called wherever it leads once the person has named it
+/// ([`swage_config::agent_set_endpoints`]).
+async fn change_settings_adopting(
+    state: &AppState,
+    caller: ConfigChangeCaller<'_>,
+    adopting: &[String],
+    edit: impl FnOnce(&mut SaveSettingsRequest) -> Result<SettingsEdit, ApiError>,
+) -> Result<SettingsResponse, ApiError> {
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    Box::pin(change_catalogue_on_publish(
+        state,
+        &keys,
+        caller,
+        SettingsEntity::Document,
+        adopting,
+        |document, _| edit(document),
+        || {},
+    ))
+    .await
+}
+
+/// The save every settings change goes through. Beside the document it
+/// keeps the record of the service addresses agents set: an address a
+/// change from an agent sets is recorded as the agent's, one the person
+/// sets or names in `adopting` is theirs, and an entry the saved
+/// configuration no longer bears out is dropped.
 pub(super) async fn change_catalogue_on_publish(
     state: &AppState,
     keys: &crate::provider_keys::ProviderKeys,
     caller: ConfigChangeCaller<'_>,
     entity: SettingsEntity<'_>,
+    adopting: &[String],
     edit: impl FnOnce(
         &mut SaveSettingsRequest,
         &mut swage_config::ModelListings,
@@ -1499,7 +1549,7 @@ pub(super) async fn change_catalogue_on_publish(
         .and_then(|providers| providers.entries.as_ref())
         .expect("settings save always writes provider entries");
     let listings_changed = listings != previous_config.models.listings;
-    let runtime_config = next_runtime_config(
+    let mut runtime_config = next_runtime_config(
         &previous_config,
         NextCatalogue {
             default_provider,
@@ -1512,6 +1562,25 @@ pub(super) async fn change_catalogue_on_publish(
         },
     );
 
+    runtime_config.agent_set_endpoints = agent_set_endpoints_after(
+        &previous_config,
+        &runtime_config,
+        caller.made_by_an_agent(),
+        adopting,
+    );
+    let record_changed = runtime_config.agent_set_endpoints != previous_config.agent_set_endpoints;
+    // Written before the configuration, while it still holds what was
+    // recorded before as well: until the configuration is written every
+    // address it holds is still borne out, and an entry for an address
+    // the configuration never comes to hold says nothing.
+    let record_while_writing = {
+        let mut record = previous_config.agent_set_endpoints.clone();
+        for (setting, address) in &runtime_config.agent_set_endpoints.addresses {
+            record.agent_set(setting.clone(), address.clone());
+        }
+        record
+    };
+    let record_path = swage_config::AgentSetEndpoints::path(&state.config_root);
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     let state = state.clone();
     let keys = keys.clone();
@@ -1521,7 +1590,8 @@ pub(super) async fn change_catalogue_on_publish(
     };
     let write_settings = toml_value(&partial)? != unchanged;
     let voice_route_unchanged = crate::startup::voice_route(&runtime_config)
-        == crate::startup::voice_route(&previous_config);
+        == crate::startup::voice_route(&previous_config)
+        && !record_changed;
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
     use tracing::Instrument;
@@ -1570,8 +1640,18 @@ pub(super) async fn change_catalogue_on_publish(
             // A listing belongs to the endpoint that supplied it. Publish the
             // configuration before discarding the old endpoint's listing, so either
             // configuration can still start if the save is interrupted.
+            if record_changed {
+                write_config_atomically(&record_path, &record_while_writing.to_json()).await?;
+            }
             if write_settings {
                 write_config_atomically(&path, &body).await?;
+            }
+            if record_changed && record_while_writing != runtime_config.agent_set_endpoints {
+                write_config_atomically(
+                    &record_path,
+                    &runtime_config.agent_set_endpoints.to_json(),
+                )
+                .await?;
             }
             let mut listing_write_error = None;
             if listings_changed
@@ -2004,6 +2084,34 @@ struct NextCatalogue {
 }
 
 /// The running configuration a save of `next` over `previous` produces.
+/// The record of the service addresses agents set, once `next` replaces
+/// `previous`: each address the change sets is the agent's where
+/// `by_an_agent`, and the person's otherwise, as is the address of each
+/// setting in `adopting`; an entry `next` no longer bears out is dropped.
+fn agent_set_endpoints_after(
+    previous: &swage_config::ResolvedConfig,
+    next: &swage_config::ResolvedConfig,
+    by_an_agent: bool,
+    adopting: &[String],
+) -> swage_config::AgentSetEndpoints {
+    let mut record = previous.agent_set_endpoints.clone();
+    let before = previous.service_endpoints();
+    for (setting, address) in next.service_endpoints() {
+        let set = !before
+            .iter()
+            .any(|(held, at)| *held == setting && *at == address);
+        if by_an_agent {
+            if set {
+                record.agent_set(setting, address);
+            }
+        } else if set || adopting.contains(&setting) {
+            record.forget(&setting);
+        }
+    }
+    record.retain_current(next);
+    record
+}
+
 fn next_runtime_config(
     previous: &swage_config::ResolvedConfig,
     next: NextCatalogue,
@@ -2168,6 +2276,7 @@ fn settings_response_from_saved_config(
         runtime: active_config.runtime,
         restart_required: true,
         can_restart: state.managed_gateway,
+        agent_set_addresses: Vec::new(),
     }
 }
 

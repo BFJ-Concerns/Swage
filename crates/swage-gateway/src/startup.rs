@@ -834,7 +834,13 @@ pub(crate) async fn create_voice_provider(
         | swage_config::Protocol::OpenRouter => Arc::new(swage_provider::OpenAiVoiceProvider::new(
             provider_config
                 .with_provider_id(&model_endpoint.provider_id)
-                .with_call_wrapper(call_wrapper),
+                .with_call_wrapper(swage_provider::endpoint_reach::around_calls(
+                    config.provider_endpoint_chosen_by(
+                        &model_endpoint.provider_id,
+                        provider_endpoint,
+                    ),
+                    call_wrapper,
+                )),
             swage_provider::VoiceModelRoutes {
                 transcription_model: config.runtime.voice.transcription_model.clone(),
                 speech_model: config.runtime.voice.speech_model.clone(),
@@ -1394,10 +1400,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         workspace_tools(config, crate::tool::shell::ShellEnvironment::Constructed);
     base_tools.extend(gateway_readers(max_output));
     base_tools.extend::<Vec<Arc<dyn Tool>>>(vec![
-        Arc::new(WebSearchTool {
-            max_output_bytes: max_output,
-            provider_config: config.runtime.tools.search.clone(),
-        }),
+        Arc::new(WebSearchTool::for_config(config)),
         Arc::new(swage_tool::delegate::DelegateTool),
         Arc::new(SurfaceReadTool),
         Arc::new(SurfaceWriteTool),
@@ -1760,7 +1763,12 @@ pub(crate) async fn pinned_completion_provider(
     .await;
     let provider = recorded_completion_adapter(
         route,
-        judgement.map(|()| provider_config.with_call_wrapper(state.provider_call_wrapper())),
+        judgement.map(|()| {
+            provider_config.with_call_wrapper(swage_provider::endpoint_reach::around_calls(
+                config.provider_endpoint_chosen_by(route.provider_id, route.endpoint),
+                state.provider_call_wrapper(),
+            ))
+        }),
         &state.secret_manager,
         &state.storage,
         Some((state, false)),
@@ -2081,7 +2089,17 @@ async fn create_provider_with_retry(
                 };
                 recorded_completion_adapter(
                     route,
-                    judgement.map(|()| provider_config.with_call_wrapper(call_wrapper.clone())),
+                    judgement.map(|()| {
+                        provider_config.with_call_wrapper(
+                            swage_provider::endpoint_reach::around_calls(
+                                config.provider_endpoint_chosen_by(
+                                    &model_endpoint.provider_id,
+                                    provider_endpoint,
+                                ),
+                                call_wrapper.clone(),
+                            ),
+                        )
+                    }),
                     keys.secret_manager(),
                     storage,
                     plugin_host,
@@ -4091,6 +4109,98 @@ mod tests {
         assert_eq!(reply.content, "subscription reply");
         assert_eq!(subscription_calls.load(Ordering::SeqCst), 1);
         assert_eq!(key_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A provider whose address an agent set is sent nothing where that
+    /// address leads to a private peer, for a model turn or for speech,
+    /// while the person's provider on this machine answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agents_provider_address_reaches_no_private_peer() {
+        let storage =
+            Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+        let secret_manager = crate::secret::SecretManager::new(
+            Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+        );
+        let agent_calls = Arc::new(AtomicUsize::new(0));
+        let own_calls = Arc::new(AtomicUsize::new(0));
+        let agent_url =
+            spawn_openai_compatible_server(Arc::clone(&agent_calls), StatusCode::OK, "agent reply")
+                .await;
+        let own_url =
+            spawn_openai_compatible_server(Arc::clone(&own_calls), StatusCode::OK, "own reply")
+                .await;
+        let mut config = swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "agent".to_string(),
+                entries: [
+                    (
+                        "agent".to_string(),
+                        endpoint(Protocol::OpenAi, agent_url.clone()),
+                    ),
+                    ("own".to_string(), endpoint(Protocol::OpenAi, own_url)),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: "via-agent".to_string(),
+                entries: [
+                    ("via-agent".to_string(), model("agent", "served-model")),
+                    ("via-own".to_string(), model("own", "served-model")),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.runtime.voice.speech_model = Some("served-model".into());
+        config
+            .agent_set_endpoints
+            .agent_set(swage_config::provider_address_setting("agent"), agent_url);
+        let keys = crate::provider_keys::ProviderKeys::new(&secret_manager);
+        let runtime = create_provider_with_retry(
+            &config,
+            &keys,
+            &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            None,
+            None,
+            no_retry(),
+        )
+        .await;
+        let state = crate::state::AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            runtime,
+            config.clone(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+
+        let refused = catalogue_entry_provider(&state, &config, "via-agent")
+            .await
+            .complete(selected_model_request("served-model"))
+            .await
+            .expect_err("an agent's address leads to this machine");
+        assert!(refused.to_string().contains("set by an agent"), "{refused}");
+        let speech = create_voice_provider(&config, &keys, storage.as_ref(), None)
+            .await
+            .synthesise(swage_provider::SpeechRequest {
+                text: "hello".into(),
+                voice: None,
+                format: None,
+            })
+            .await
+            .expect_err("speech at an agent's address leads to this machine");
+        assert!(speech.to_string().contains("set by an agent"), "{speech}");
+        assert_eq!(agent_calls.load(Ordering::SeqCst), 0);
+
+        let reply = catalogue_entry_provider(&state, &config, "via-own")
+            .await
+            .complete(selected_model_request("served-model"))
+            .await
+            .expect("the person's own provider answers");
+        assert_eq!(reply.content, "own reply");
     }
 
     /// A completion asking for a Codex entry, such as a gate's or a

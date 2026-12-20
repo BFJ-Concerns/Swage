@@ -10647,6 +10647,14 @@
       },
       "SettingsResponse": {
         "properties": {
+          "agent_set_addresses": {
+            "default": [],
+            "description": "The settings holding a service address an agent set, each named by\nits dotted path (`providers.<id>.base_url`, `tools.search.base_url`).\nThe gateway calls such an address only where it leads to a public\naddress; a change from the person that names the address makes it\ntheirs, called wherever it leads.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "attachments": {
             "$ref": "#/components/schemas/AttachmentsConfig"
           },
