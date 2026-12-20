@@ -410,14 +410,6 @@ def check_skill_digests(conn, report):
 
 
 PEM_LINE = re.compile(rb"-----(BEGIN|END) ([A-Z0-9 ]+)-----")
-# The key types OpenSSH writes, plain or as certificates. A line naming one
-# as a word of its own holds an SSH key, after any options, host names or
-# known_hosts marker; `ssh-keygen` judges whether the key is whole.
-SSH_KEY_TYPE = re.compile(
-    rb"(?<![\w.@-])(?:ssh-(?:ed25519|ed448|rsa|dss)|ecdsa-sha2-nistp\d+"
-    rb"|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)"
-    rb"(?:-cert-v01@openssh\.com)?(?![\w.@-])"
-)
 KNOWN_HOSTS_MARKER = re.compile(rb"^\s*@[\w-]+\s+")
 # What DER key material `openssl` is asked to read a file as, in turn.
 DER_FORMS = (
@@ -528,9 +520,13 @@ def ssh_algorithm(key):
 
 def key_material(contents):
     """Each piece of key material in a file's `contents`, in order, as
-    (label, form, bytes). The form is `pem`, `ssh` or `der`, or `unended`
-    for a PEM block begun and never ended and `cut` for DER bytes that end
-    part-way through an element."""
+    (label, form, bytes). The form is `pem`, `der` or `ssh`, or `unended`
+    for a PEM block begun and never ended, `cut` for DER bytes that end
+    part-way through an element, and `line` for a line `ssh-keygen` could
+    not read. Every line outside a PEM block that is neither blank nor a
+    comment is given to `ssh-keygen`, which names the key in it, after any
+    options, host names or known_hosts marker, or does not. A file none of
+    whose lines it reads, and that holds no PEM block, is read as DER."""
     found = []
     opened = None
     for line in contents.splitlines(keepends=True):
@@ -546,13 +542,17 @@ def key_material(contents):
                 found.append((opened[0], "pem", b"".join(opened[1])))
                 opened = None
             continue
-        if not line.lstrip().startswith(b"#") and SSH_KEY_TYPE.search(line):
-            entry = KNOWN_HOSTS_MARKER.sub(b"", line.strip())
-            found.append(("SSH public key", "ssh", entry + b"\n"))
+        text = line.strip()
+        if not text or text.startswith(b"#"):
+            continue
+        entry = KNOWN_HOSTS_MARKER.sub(b"", text) + b"\n"
+        named = ssh_algorithm(entry)
+        found.append(("SSH key", "ssh", named) if named else ("line", "line", b""))
     if opened is not None:
         found.append((opened[0], "unended", b""))
-    if found:
+    if any(form != "line" for _, form, _ in found):
         return found
+    # No line is a key: the file is DER, or holds nothing this check reads.
     return der_elements(contents)
 
 
@@ -644,7 +644,9 @@ def check_operator_key_material(root, report):
                 elif form == "cut":
                     algorithm, why = None, "it ends part-way through"
                 elif form == "ssh":
-                    algorithm, why = ssh_algorithm(data), "ssh-keygen could not read it"
+                    algorithm, why = data, None
+                elif form == "line":
+                    algorithm, why = None, "ssh-keygen read no key in it"
                 elif form == "der":
                     der = der_material(data)
                     if der is not None:
