@@ -148,9 +148,7 @@ fn settings_from_config(
     let agent_set_addresses = config
         .service_endpoints()
         .into_iter()
-        .filter(|(setting, address)| {
-            config.endpoint_chosen_by(setting, address) == swage_config::EndpointChosenBy::Agent
-        })
+        .filter(|(setting, address)| config.endpoint_chosen_by(setting, address).by_an_agent())
         .map(|(setting, _)| setting)
         .collect();
     Ok(SettingsResponse {

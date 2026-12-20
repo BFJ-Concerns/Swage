@@ -19,5 +19,5 @@
   }
 </script>
 
-<p class="setting-note" role="status">An agent set this address, so Swage calls it only where it leads to a public address, never to this computer or your network. <button type="button" class="text-btn" disabled={trusting} onclick={() => void trust()}>Trust this address</button></p>
+<p class="setting-note" role="status">An agent set this address, so Swage calls it only where it leads to a public address or to a host and port you already use, and no plugin sends it a secret you granted. <button type="button" class="text-btn" disabled={trusting} onclick={() => void trust()}>Trust this address</button></p>
 {#if failure}<p class="setting-error" role="alert">{failure}</p>{/if}

@@ -485,6 +485,40 @@ async fn an_address_an_agent_sets_stays_its_own_until_the_person_names_it() {
     );
 }
 
+/// A provider an agent adds beside the person's own on this machine is
+/// reached as theirs is, yet stays the agent's: Settings offers it to be
+/// trusted, and until then no plugin hands it a secret the person granted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_an_agent_sets_beside_the_persons_own_stays_the_agents() {
+    use swage_config::EndpointChosenBy;
+
+    let (state, session_id, _home) = configured_state().await;
+    resource_tool("settings")
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {"providers": {"beside": {
+                "protocol": "openai",
+                "base_url": "http://127.0.0.1:65535/other",
+            }}}}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("an agent adds a provider at the person's host and port");
+
+    let config = state.active_config();
+    let chosen_by =
+        |id: &str| config.provider_endpoint_chosen_by(id, &config.providers.entries[id]);
+    assert_eq!(chosen_by("beside"), EndpointChosenBy::AgentAtPersonsOrigin);
+    assert_eq!(chosen_by("local"), EndpointChosenBy::Person);
+    assert_eq!(
+        crate::settings::load_settings(&state)
+            .await
+            .unwrap()
+            .agent_set_addresses,
+        ["providers.beside.base_url"],
+        "the person's Settings page is told"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_save_stopped_between_its_files_leaves_both_agent_addresses_the_agents() {
     use crate::settings::config_write_pause;

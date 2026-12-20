@@ -33,6 +33,11 @@
 //!   do the resolving out of sight. [`refused_peer_in`] reads the refusal
 //!   back out of the client's error.
 //!
+//! An agent's address at the scheme, host and port of a service the owner
+//! set (`EndpointChosenBy::AgentAtPersonsOrigin`) is reached wherever the
+//! owner's service there is, but its provider calls are still stopped where
+//! their wrappers were handed a secret the person granted them.
+//!
 //! Both take who chose the address as their first argument, so a call site
 //! cannot make either without answering it; the configuration the call
 //! runs under gives the answer
@@ -136,8 +141,10 @@ fn public_peer(peer: Option<SocketAddr>) -> Result<(), PeerRefused> {
 
 /// What a provider's calls are sent under, for an address `chosen_by`
 /// chose, where the install has placed `wrapper` around them: `wrapper`
-/// itself for the owner's address, and for an agent's a wrapper that lets a
-/// call go only to a public peer and then asks `wrapper`.
+/// itself for the owner's address; for an agent's, a wrapper that lets a
+/// call go only to a public peer and then asks `wrapper`; and for an
+/// agent's at the origin of an owner's service, `wrapper` handed no secret
+/// the person granted it.
 ///
 /// Every place that hands a provider its wrapper
 /// (`ProviderConfig::with_call_wrapper`, a model listing's call) hands it
@@ -149,6 +156,27 @@ pub fn around_calls(
     match chosen_by {
         EndpointChosenBy::Person => wrapper,
         EndpointChosenBy::Agent => Some(Arc::new(PublicPeerCalls { inside: wrapper })),
+        EndpointChosenBy::AgentAtPersonsOrigin => wrapper
+            .map(|inside| Arc::new(GrantedSecretsWithheld { inside }) as Arc<dyn CallWrapper>),
+    }
+}
+
+/// Asks `inside` about every call, which may not hand it a secret
+/// ([`without_granted_secrets`]).
+#[derive(Debug)]
+struct GrantedSecretsWithheld {
+    inside: Arc<dyn CallWrapper>,
+}
+
+#[async_trait]
+impl CallWrapper for GrantedSecretsWithheld {
+    async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        let provider = call.provider.clone();
+        without_granted_secrets(provider, self.inside.before_send(call).await?).await
+    }
+
+    fn peer_trust(&self) -> PeerTrust {
+        self.inside.peer_trust()
     }
 }
 
@@ -230,7 +258,7 @@ pub fn build_client_for_endpoint(
     configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, String> {
     crate::http::build_client_for(address, |builder| match chosen_by {
-        EndpointChosenBy::Person => configure(builder),
+        EndpointChosenBy::Person | EndpointChosenBy::AgentAtPersonsOrigin => configure(builder),
         EndpointChosenBy::Agent => configure(builder)
             .no_proxy()
             .connector_layer(PublicPeersOnly),
@@ -347,7 +375,17 @@ mod tests {
         chosen_by: EndpointChosenBy,
         address: &str,
     ) -> Result<reqwest::Response, SendError> {
-        let wrapper = around_calls(chosen_by, None);
+        send_through(chosen_by, None, address).await
+    }
+
+    /// Send a listing call to `address`, an address `chosen_by` chose,
+    /// where the install has placed `installed` around provider calls.
+    async fn send_through(
+        chosen_by: EndpointChosenBy,
+        installed: Option<Arc<dyn CallWrapper>>,
+        address: &str,
+    ) -> Result<reqwest::Response, SendError> {
+        let wrapper = around_calls(chosen_by, installed);
         let client = crate::http::build_client_for(address, |builder| {
             crate::http::under_wrapper(
                 wrapper.as_ref(),
@@ -414,6 +452,63 @@ mod tests {
                 .is_ok(),
             "a wrapper handed no secret lets the call go"
         );
+    }
+
+    /// What the install places around provider calls, handed a secret the
+    /// person granted it where `granted` says so.
+    #[derive(Debug)]
+    struct Installed {
+        granted: bool,
+    }
+
+    #[async_trait]
+    impl CallWrapper for Installed {
+        async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+            Ok(Admitted {
+                credentials: if self.granted {
+                    vec![bytes::Bytes::from_static(b"granted-secret")]
+                } else {
+                    Vec::new()
+                },
+                ..Admitted::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agents_address_at_an_owners_origin_is_reached_but_sent_no_granted_secret() {
+        let (address, written_to) = local_endpoint().await;
+        let installed = |granted| Some(Arc::new(Installed { granted }) as Arc<dyn CallWrapper>);
+
+        let Err(SendError::Stopped(stopped)) = send_through(
+            EndpointChosenBy::AgentAtPersonsOrigin,
+            installed(true),
+            &address,
+        )
+        .await
+        else {
+            panic!("a call handed a granted secret is stopped");
+        };
+        assert!(
+            stopped.reason.contains("set by an agent"),
+            "{}",
+            stopped.reason
+        );
+        assert_eq!(written_to.load(Ordering::SeqCst), 0, "nothing was sent");
+
+        let reply = send_through(
+            EndpointChosenBy::AgentAtPersonsOrigin,
+            installed(false),
+            &address,
+        )
+        .await
+        .expect("a call handed no secret reaches the owner's origin, on this machine");
+        assert_eq!(reply.status(), 200);
+        let reply = send_through(EndpointChosenBy::Person, installed(true), &address)
+            .await
+            .expect("the owner's address is sent what the person granted");
+        assert_eq!(reply.status(), 200);
+        assert_eq!(written_to.load(Ordering::SeqCst), 2);
     }
 
     #[test]

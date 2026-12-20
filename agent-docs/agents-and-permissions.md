@@ -193,7 +193,9 @@ agent-set address go through `swage_provider::endpoint_reach`, which
 judges the connected peer of every connection, redirects included, and
 stops a provider call whose wrappers were handed a secret the person
 granted them (`Admitted::credentials`), so a keyless provider an agent
-adds is never sent one:
+adds is never sent one. An agent's address at the origin of a service the
+person set (`EndpointChosenBy::AgentAtPersonsOrigin`) skips the peer check,
+as the person's service there would, but not the secret check:
 `around_calls` for the provider wrappers built in `startup.rs` and for
 model listings, `build_client_for_endpoint` for `web_search`
 (`WebSearchTool::for_config`). `SettingsResponse::agent_set_addresses`

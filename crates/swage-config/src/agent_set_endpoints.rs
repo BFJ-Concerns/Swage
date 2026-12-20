@@ -67,6 +67,17 @@ pub enum EndpointChosenBy {
     Person,
     /// An agent, through a settings change it was allowed to make.
     Agent,
+    /// An agent, at the scheme, host and port of a service the owner set:
+    /// reached wherever the owner's service there is, but still the agent's
+    /// choice in everything else, a secret the owner granted included.
+    AgentAtPersonsOrigin,
+}
+
+impl EndpointChosenBy {
+    /// Whether an agent chose the address, wherever it may be reached.
+    pub fn by_an_agent(self) -> bool {
+        self != Self::Person
+    }
 }
 
 /// The addresses an agent gave each setting it set, keyed by the setting.
@@ -181,11 +192,14 @@ impl ResolvedConfig {
     /// Who chose `address`, the address `setting` holds or is about to.
     ///
     /// An agent chose it where the record holds it for that setting
-    /// ([`AgentSetEndpoints::holds`]), unless the owner has given some
-    /// service an address of the same origin: where the owner already has
-    /// the gateway call a scheme, host and port, a second service there is
-    /// reached as the first is, so an agent can add a provider beside a
-    /// local one the owner runs.
+    /// ([`AgentSetEndpoints::holds`]). Where the owner has given some
+    /// service an address of the same origin, the gateway already calls
+    /// that scheme, host and port for the owner, so a second service there
+    /// is reached as the first is and an agent can add a provider beside a
+    /// local one the owner runs ([`EndpointChosenBy::AgentAtPersonsOrigin`]).
+    /// The address stays the agent's otherwise: trusting a host and port
+    /// for one service does not trust whatever an agent names there with
+    /// what the owner granted another.
     pub fn endpoint_chosen_by(&self, setting: &str, address: &str) -> EndpointChosenBy {
         if !self.agent_set_endpoints.holds(setting, address) {
             return EndpointChosenBy::Person;
@@ -197,7 +211,7 @@ impl ResolvedConfig {
             !self.agent_set_endpoints.holds(held, at) && origin(at).as_ref() == Some(&named)
         });
         if owner_calls_origin {
-            EndpointChosenBy::Person
+            EndpointChosenBy::AgentAtPersonsOrigin
         } else {
             EndpointChosenBy::Agent
         }
@@ -286,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn an_origin_the_owner_has_a_service_at_is_the_owners_wherever_it_appears() {
+    fn an_agents_address_at_an_origin_the_owner_uses_is_reached_as_the_owners_is() {
         let config = config(
             &[
                 ("own", "http://127.0.0.1:11434/v1"),
@@ -298,7 +312,11 @@ mod tests {
                 ("another-port", "http://127.0.0.1:8080/v1"),
             ],
         );
-        assert_eq!(chosen_by(&config, "beside"), EndpointChosenBy::Person);
+        assert_eq!(
+            chosen_by(&config, "beside"),
+            EndpointChosenBy::AgentAtPersonsOrigin
+        );
+        assert_eq!(chosen_by(&config, "own"), EndpointChosenBy::Person);
         assert_eq!(chosen_by(&config, "another-port"), EndpointChosenBy::Agent);
     }
 
