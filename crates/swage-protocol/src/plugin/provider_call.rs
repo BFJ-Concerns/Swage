@@ -51,6 +51,18 @@ pub enum CallBytes {
     Base64(String),
 }
 
+/// What the gateway is asking the provider to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderCallPurpose {
+    /// Read a page of the provider's model listing.
+    Listing,
+    /// Generate a model response, streamed or whole.
+    Round,
+    /// Transcribe audio or synthesise speech.
+    Speech,
+}
+
 /// A request the gateway is about to send to a provider's endpoint: what
 /// the wrapper's `request` handler receives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -60,6 +72,7 @@ pub struct ProviderCallRequest {
     /// value, so a wrapper that keeps something between the request and its
     /// reply keeps it under this.
     pub call_id: Uuid,
+    pub purpose: ProviderCallPurpose,
     /// The provider the request is for, by its configured id: the key it
     /// has under `providers` in `config.toml`, which Settings shows beside
     /// its name.

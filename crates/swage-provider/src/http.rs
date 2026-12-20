@@ -332,6 +332,7 @@ impl HttpClient {
         let url = format!("{}{}", self.base_url, path);
 
         let response = crate::call_wrapper::send_observed(
+            swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.base_url,
@@ -382,6 +383,7 @@ impl HttpClient {
         let mut headers = self.default_headers.clone();
         headers.extend(extra_headers);
         let response = crate::call_wrapper::send_observed(
+            swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.base_url,
