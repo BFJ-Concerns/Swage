@@ -2,12 +2,28 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::shipped_skills::SHIPPED_SKILLS;
+use crate::shipped_skills::{SHIPPED_SKILLS, ShippedSkill};
 
 const PROJECTION_DIR: &str = "generated/shipped-skills";
 
 pub(crate) fn root(data_root: &Path) -> PathBuf {
     data_root.join(PROJECTION_DIR)
+}
+
+/// The directory the projection is made in when start restores it: the
+/// projection's parent where it is a directory, and otherwise the data root,
+/// in which start makes that parent. A file made beneath it takes the modes
+/// the projection's files take.
+pub(crate) fn made_in(data_root: &Path) -> PathBuf {
+    let parent = root(data_root)
+        .parent()
+        .expect("the projection lies beneath the data root")
+        .to_owned();
+    if std::fs::metadata(&parent).is_ok_and(|metadata| metadata.is_dir()) {
+        parent
+    } else {
+        data_root.to_owned()
+    }
 }
 
 pub(crate) fn skill_dir(data_root: &Path, skill_name: &str) -> PathBuf {
@@ -23,22 +39,44 @@ pub(crate) async fn regenerate(data_root: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     }
 
-    for skill in SHIPPED_SKILLS {
-        for file in skill.files {
-            let relative = file
-                .path
-                .strip_prefix(skill.name)
-                .and_then(|path| path.strip_prefix('/'))
-                .expect("catalogue file belongs to its skill");
-            let path = skill_dir(data_root, skill.name).join(relative);
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::write(&path, file.contents).await?;
-            set_executable_if_script(&path)?;
+    let data_root = data_root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        SHIPPED_SKILLS
+            .iter()
+            .try_for_each(|skill| project(skill, &skill_dir(&data_root, skill.name)))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Write `skill`'s files into `directory` as the projection holds them,
+/// with the same modes.
+pub(crate) fn project(skill: &ShippedSkill, directory: &Path) -> std::io::Result<()> {
+    for file in skill.files {
+        let relative = file
+            .path
+            .strip_prefix(skill.name)
+            .and_then(|path| path.strip_prefix('/'))
+            .expect("catalogue file belongs to its skill");
+        let path = directory.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        std::fs::write(&path, file.contents)?;
+        set_executable_if_script(&path)?;
     }
     Ok(())
+}
+
+/// The name of the shipped skill whose projected directory is `relative`,
+/// a path beneath the data root.
+pub(crate) fn skill_named_by(relative: &Path) -> Option<&str> {
+    let name = relative.strip_prefix(PROJECTION_DIR).ok()?;
+    let mut parts = name.components();
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(name)), None) => name.to_str(),
+        _ => None,
+    }
 }
 
 #[cfg(unix)]

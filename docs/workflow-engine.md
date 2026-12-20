@@ -27,7 +27,7 @@ A run progresses through these states:
 | `failed` | The script threw an error. A handover record preserves diagnostic context. |
 | `cancelled` | An external cancellation stopped the run. |
 | `interrupted` | The gateway shut down mid-run. Relaunched automatically on restart. |
-| `parked` | A long timer tore the engine down. The wake loop relaunches it when the timer is due. |
+| `parked` | The run is waiting with nothing else in it live, so its engine was torn down. It waits on one of three things: a timer of a minute or more, relaunched when due (the run detail's `timer_wake_at` gives when); an event, relaunched when one is posted to the run; or a decision hold, relaunched when the hold is answered (the run page lists open holds). See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
 
 Start a run over HTTP with inline source
 (`POST /api/topics/{id}/workflow-runs`) or a saved script
@@ -35,28 +35,38 @@ Start a run over HTTP with inline source
 configured for the turn graph's succession slot also start runs. These paths
 check the budget, are refused while four runs are already active, and
 record the run before it starts. Composed child runs and resumed runs are
-not held to that limit, and starts that arrive together can briefly exceed
-it.
+not held to that limit, and starts that arrive together can all pass the
+check, so more than four runs can be active. Nothing stops the extra runs:
+the count falls only as runs park or end, and until it is below four again
+new starts are refused.
 
 Interrupted runs replay their journal on resume. A completed run exposes
 its output; a failed run exposes its error and handover.
 
 ### Starting a first run
 
-The shortest route is inline source against a topic. Send
-`POST /api/topics/{id}/workflow-runs`, from the gateway's machine or a paired
-client, with a body like this:
+The shortest route is inline source against a topic. A run belongs to a
+topic, so first find the topic's ID in `GET /api/topics`: General, the
+default scope, is `general.id` in the response, and each other topic is an
+entry under `topics` with its own `id`.
 
-```json
-{ "source": "export const meta = { name: \"hello\" };\nreturn { greeting: `hello ${args.who}` };", "args": { "who": "world" } }
+Then start the run. From the gateway's machine, with the gateway at its
+default address (another machine also sends the gateway's token; see
+[Pairing beyond loopback](interfaces-and-tooling.md#pairing-beyond-loopback)):
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/topics/<topic-id>/workflow-runs \
+  -H 'Content-Type: application/json' \
+  -d '{"source": "export const meta = { name: \"hello\" };\nreturn { greeting: `hello ${args.who}` };", "args": {"who": "world"}}'
 ```
 
 The response is the new run, with its `id`. Read `run.state`,
 `run.final_output` and `run.terminal_account` from the response to
-`GET /api/workflow-runs/{id}`, or open
-`/workflow-runs/{id}` in the web UI. To keep a script, save it with
-`POST /api/topics/{id}/workflow-scripts` (`name`, `description`, `source`) and
-start it with `POST /api/workflow-scripts/{id}/runs` and a body of
+`GET /api/workflow-runs/<run-id>`, or open
+`/workflow-runs/<run-id>` in the web UI. To keep a script, save it with
+`POST /api/topics/<topic-id>/workflow-scripts` (`name`, `description`,
+`source`); the response carries the script's `id`. Start it with
+`POST /api/workflow-scripts/<script-id>/runs` and a body of
 `{ "args": … }`.
 
 ## Scripts
@@ -277,8 +287,8 @@ the recorded kind. Keep those calls in the same positions on replay.
 
 ### Completion-order preservation
 
-Concurrent host calls (agent calls, workflow calls, gate evaluations) can
-complete in any order. Replay hands the results of calls that succeeded to
+Concurrent host calls (agent calls, workflow calls, gate evaluations, waits
+for an event and decision holds) can complete in any order. Replay hands the results of calls that succeeded to
 the script in the order they completed on the original run, so a script
 that branches on which call finished first takes the same branch on replay.
 A call recorded as failed is not held to that order: replay returns its
@@ -392,6 +402,15 @@ key that names no provider entry is accepted and simply never matches a
 call's route.
 
 ### Wind-down
+
+Only a ledger with a closing reserve winds down. A ledger whose
+`reserved_closing_tokens` is omitted or zero has no closing partition: it
+never winds down, never raises `BudgetWindDownError` and never reports
+`winding_down: true`. Once it is spent, each new agent call on it throws an
+error whose `name` is `BudgetExceededError`, so a script working without a
+reserve catches that error to wrap up. With a reserve, the first refusal is
+a `BudgetWindDownError`, and `BudgetExceededError` follows only once the
+closing allowance is spent too.
 
 On the top-level ledger, each new working-partition agent call reserves one
 equal share of the working partition per declared `max_agent_calls`, or per
@@ -637,12 +656,15 @@ When a run fails, a handover record preserves diagnostic context so the next
 handler — a retry, a human operator, or a monitoring system — can understand
 what happened without re-reading the journal.
 
-### How attribution works
+### Finding the failed call
 
-When a spawned agent task fails, it records a `FailedAgentCallRef` linking the
-failure to its journal entry. The host returns that reference structurally; the
-engine preserves it in a structured error variant, and the terminal-state
-handler uses it to reconstruct the handover.
+Fetch `GET /api/workflow-runs/<run-id>`. The handover is `run.handover` in
+the response, and `journal` lists the run's journal entries, each with its
+`id` and `seq`. Where the handover names a `failed_call`, the entry whose
+`id` is `failed_call.journal_entry_id` (and whose `seq` is
+`failed_call.seq`) is the call that failed; its call detail (see
+[Run detail](#run-detail)) gives the worker's dispatch, attempts and
+settlement. The web UI's run page shows the journal but not the handover.
 
 ### The handover record
 
@@ -660,15 +682,17 @@ other cases where full attribution is not possible: `interrupted_unattributed` w
 captured, and `reconstruction_failed` when the reference existed but the
 journal read-back could not find the matching entry.
 
-The handover is persisted in `workflow_runs.handover_json` and exposed on the
-run's wire representation.
+A `reconstruction_failed` handover still gives `failed_call.journal_entry_id`
+and `failed_call.seq`, so the entry can be looked up by hand.
 
 ## Concurrency control
 
 Four mechanisms bound concurrent work:
 
 - **Active-run cap**: `start_run` checks the count of active runs and rejects
-  new runs beyond four. Child runs and resumed runs bypass this check.
+  a new run while four are active. Child runs and resumed runs bypass this
+  check, and starts that arrive together can all pass it; runs above four
+  run to their ending.
 - **Agent-call semaphore**: each run holds a per-run semaphore (default size 4)
   gating concurrent agent dispatches.
 - **In-flight counter**: tracks outstanding agent calls, workflow calls, and
@@ -720,9 +744,11 @@ marks the recorded total as a lower bound. Both the live entry event and
 the run detail carry the recorded spend.
 
 The final budget reading is committed with the terminal run state,
-account and any cut-short journal settlements. A failure to write those
-records leaves the run available to resume, with unfinished journal
-entries still available for replay.
+account and any cut-short journal settlements. Where that write fails, the
+gateway tries it again with the outcome the script reached and, failing
+that, writes the same outcome the next time the run is taken up, so the
+script does not run again. Only a run whose ending was saved by neither
+route is replayed from its journal (see [Cancellation](#cancellation)).
 
 The reason `provider_reported_no_usage` means the turn completed without
 token counts from the provider. The reason `call_did_not_settle` means the
