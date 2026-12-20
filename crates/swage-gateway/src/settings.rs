@@ -2452,7 +2452,10 @@ mod tests {
                             "last_id": "first"
                         }),
                         Some("first") => json!({
-                            "data": [{"id": "second", "display_name": "Second Claude"}],
+                            "data": [{
+                                "id": "second", "display_name": "Second Claude",
+                                "swage": {"context_window": 8192, "supports_tools": false}
+                            }],
                             "has_more": false,
                             "last_id": "second"
                         }),
@@ -2485,7 +2488,8 @@ mod tests {
             response.models[0].listed.name.as_deref(),
             Some("Second Claude")
         );
-        assert_eq!(response.models[0].listed.context_window, None);
+        assert_eq!(response.models[0].listed.context_window, Some(8192));
+        assert_eq!(response.models[0].listed.supports_tools, Some(false));
         let unfiltered = discover_models(
             &state,
             "draft".into(),
