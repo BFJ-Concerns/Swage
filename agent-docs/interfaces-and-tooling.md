@@ -3055,11 +3055,17 @@ Each stop records `provider_call_stopped` (`stopped_at` `request`,
 `dispatch` or `reply`, `reason`). A record made at `request`, and every
 `provider_call_admitted`, `provider_call_rewritten` and
 `provider_call_rewrite_proposed`, also holds `connection`, the
-`PeerConnection` the wrapper was handed (`CallScope::connection`, added by
-`WrappedCall::with_connection`), and for a wrapper that declares evidence,
-`evidence`: each source's `read_event`, `read_at`, `sha384` and `kept`
-(`evidence::ReadRecord`, carried in the cache with each kept answer and
-held per wrapper in `CallRecord::evidence_origins`). `AttemptWatch::over` is told once how
+`PeerConnection` the request leaves on or would have left on
+(`CallScope::connection`, added by `WrappedCall::with_connection`) — a
+stop made before any wrapper's handler ran (placement, variant selection,
+an evidence read, `wrapper_host`) carries it too, so it does not show that
+a wrapper saw the request — and, for a wrapper whose declared evidence was
+gathered, `evidence`: each source's `read_event`, `read_at`, `sha384` and
+`kept` (`evidence::ReadRecord`, carried in the cache with each kept answer
+and held per wrapper in `CallRecord::evidence_origins`, which
+`for_call` fills only once every source is read). A read whose source may
+be kept (`max_age_seconds` above zero) is recorded with no session, since
+decisions in any conversation name it. `AttemptWatch::over` is told once how
 the attempt ended (`EndCause`): a rewrite `send` refused (a protected
 header set, masked bytes changed: `Refused` with its `RewriteTarget`) is
 recorded as a stop against the wrapper that made the refused change — the
@@ -3068,7 +3074,15 @@ the first reader nearest the endpoint to change the refused reply part's
 bytes (`CallRecord::reply_actor`, cleared for each part); a transport
 failure or the caller letting go (`Failed`, `Released`) records
 `provider_call_abandoned` (`stopped_at`, cause `transport_failure` or
-`released`) for each wrapper the call reached. All are against the
+`released`) for each wrapper the call reached: `WrappedCallState::deciding`
+names a wrapper from the start of its evidence gathering, and its
+`entered` id stays zero, so no termination is recorded, until its handler
+runs. The attempt reaches `dispatch` only once the connection is handed
+the request (`Watched::dispatching` reads `Connecting::was_handed`), so a
+call let go while it waits for the connection ends at `admission`. A
+held connection whose request did not leave on it is closed on every way
+out of `send_observed` (`Unsent`, `HeldConnection::close`), whatever the
+wrapper kept of the call. All are against the
 plugin, with `call_id`, `wrapper`, `revision`, `provider`, `url`,
 `turn_id` and the session, and a call's records are written in order on
 a task holding the gateway's drain open (`CallRecord::spawn_write`).
