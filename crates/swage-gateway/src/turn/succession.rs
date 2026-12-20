@@ -775,11 +775,15 @@ impl WallSignal {
 /// `REPEATED_FAILING_CALL_THRESHOLD` times is reported in preference to the
 /// total reaching `WALL_THRESHOLD`.
 pub(super) fn detect_walls(turns: &[TurnWalls]) -> Option<WallSignal> {
-    let mut repeats: HashMap<(&str, String), usize> = HashMap::new();
+    let mut repeats: HashMap<(&str, Vec<u8>), usize> = HashMap::new();
     for call in turns.iter().flat_map(|turn| &turn.failed_calls) {
-        // serde_json's map is ordered, so equal arguments print equally.
+        // Keys sorted at every depth: serde_json keeps an object's keys in
+        // the order they arrived, so equal arguments can print differently.
         *repeats
-            .entry((call.tool.as_str(), call.arguments.to_string()))
+            .entry((
+                call.tool.as_str(),
+                swage_core::canonical_json_bytes(&call.arguments),
+            ))
             .or_default() += 1;
     }
     if let Some(((tool, _), failures)) = repeats
@@ -1751,6 +1755,33 @@ mod tests {
     fn the_same_call_failing_three_times_is_a_wall() {
         let call = || failing("file_read", json!({"path": "a.md"}));
         let turns = vec![turn(vec![call()]), turn(vec![call()]), turn(vec![call()])];
+        assert_eq!(
+            detect_walls(&turns),
+            Some(WallSignal::RepeatedFailingCall {
+                tool: "file_read".to_string(),
+                failures: 3,
+            })
+        );
+    }
+
+    /// A model may send the same arguments with their keys in another
+    /// order, at the top or inside a nested object; that is the same call.
+    #[test]
+    fn arguments_in_another_key_order_are_the_same_attempt() {
+        let turns = vec![
+            turn(vec![failing(
+                "file_read",
+                json!({"path": "a.md", "start_line": 1, "window": {"from": 1, "to": 2}}),
+            )]),
+            turn(vec![failing(
+                "file_read",
+                json!({"window": {"to": 2, "from": 1}, "start_line": 1, "path": "a.md"}),
+            )]),
+            turn(vec![failing(
+                "file_read",
+                json!({"start_line": 1, "path": "a.md", "window": {"from": 1, "to": 2}}),
+            )]),
+        ];
         assert_eq!(
             detect_walls(&turns),
             Some(WallSignal::RepeatedFailingCall {

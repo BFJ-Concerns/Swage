@@ -127,6 +127,13 @@ struct ResponsesTool {
     name: String,
     description: String,
     parameters: Value,
+    /// Always `false`. The Responses API treats a function whose `strict`
+    /// is omitted as strict, and a strict function makes the model fill in
+    /// every property: an optional argument arrives with an invented value,
+    /// and of two arguments that exclude one another both arrive. Swage's
+    /// schemas mark what is optional with `required`, and the tool's own
+    /// validation is the authority on what a call may combine.
+    strict: bool,
 }
 
 /// One item of the request `input` list.
@@ -469,6 +476,7 @@ impl ResponsesProvider {
                     name,
                     description,
                     parameters,
+                    strict: false,
                 })
             })
             .collect()
@@ -1561,6 +1569,40 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], "ping");
         assert!(body["tools"][0].get("function").is_none());
         assert_eq!(body["tool_choice"], "auto");
+    }
+
+    /// A strict function would have the model fill in every property, so
+    /// an optional argument is sent with a value the model made up and two
+    /// arguments that exclude one another arrive together. Each tool is sent
+    /// as not strict, with only its own required properties required.
+    #[test]
+    fn build_request_sends_each_tool_as_not_strict_with_its_own_required_fields() {
+        let provider = ResponsesProvider::from_config(local_provider_config());
+        let request = CompletionRequest {
+            tool_definitions: vec![serde_json::json!({
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer", "minimum": 1 },
+                        "offset_bytes": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            })],
+            ..empty_completion_request()
+        };
+        let body = serde_json::to_value(provider.build_request(&request, false)).unwrap();
+        let tool = &body["tools"][0];
+        assert_eq!(tool["strict"], false);
+        assert_eq!(tool["parameters"]["required"], serde_json::json!(["path"]));
+        assert_eq!(
+            tool["parameters"]["properties"]["start_line"]["type"], "integer",
+            "an optional argument keeps its own type, not one widened to null"
+        );
     }
 
     #[test]

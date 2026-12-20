@@ -1568,6 +1568,15 @@ assistant text shows the notice on its last message.
 Failed shell commands and workflow runs show as failed on their tool
 rows, both live and after reload.
 
+A turn whose agent asks for the same call, with the same arguments, that is
+refused each time without running is **Failed** once that has happened
+three times by default, and its explanation names the tool and the last refusal. A
+call that ran and failed counts the same way only in a turn nobody attends,
+such as a scheduled or delegated one: in a conversation you are in, a
+command that fails, a test run among them, can fairly be run again once the
+work it checks has changed, and you can stop the turn. Set
+`max_identical_failures` under `[tools]` to change the bound, from 1 to 100.
+
 ## Gateway lifecycle
 
 ### Status

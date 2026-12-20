@@ -592,7 +592,7 @@ runtime_settings! {
     /// other fields have no Settings control, and a general save carries them
     /// unchanged.
     section tools in "automation" as ToolConfig / PartialToolConfig {
-        /// Identical failing calls permitted within one unattended turn.
+        /// Times one call, with the same arguments, may fail before its turn ends: a call refused without running counts in every turn, and one that ran and failed only in an unattended turn.
         max_identical_failures: u32 = 3,
         /// Default time limit in seconds for shell commands. A call can override it with timeout_secs.
         #[ts(type = "number")]
