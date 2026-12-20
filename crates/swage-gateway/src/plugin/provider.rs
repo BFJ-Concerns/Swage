@@ -27,6 +27,12 @@
 //! install's otherwise — as for the plugin's tools, slots and hooks. A
 //! plugin not installed, not serving or not enabled there serves nothing
 //! and sends nothing.
+//!
+//! An adapter builds the requests sent to its provider's address, so where
+//! an agent set that address (`swage_config::agent_set_endpoints`) the
+//! adapter is handed no secret the person granted its plugin: reading one
+//! fails, as the wrappers around provider calls are stopped when handed one
+//! (`swage_provider::endpoint_reach`).
 
 use std::sync::Arc;
 
@@ -104,6 +110,8 @@ struct ServingAdapter {
     session_id: Option<uuid::Uuid>,
     invocations: PluginInvocations,
     declares_secrets: bool,
+    /// Who chose the address the adapter's requests go to.
+    address_chosen_by: swage_config::EndpointChosenBy,
     declaration: ProviderDeclaration,
     runtime: Arc<PluginRuntime>,
     label: String,
@@ -118,6 +126,7 @@ impl AdapterRef {
         config: &ExperimentationConfig,
         topic_config: Option<&TopicExperimentation>,
         attribution: Option<swage_provider::attribution::CompletionAttribution>,
+        address_chosen_by: swage_config::EndpointChosenBy,
     ) -> Result<ServingAdapter, ProviderError> {
         let unavailable = || ProviderError::InvalidConfig {
             message: format!(
@@ -200,6 +209,7 @@ impl AdapterRef {
             session_id: attribution.map(|scope| scope.session_id),
             invocations: invocations.clone(),
             declares_secrets,
+            address_chosen_by,
             declaration,
             runtime,
             label: self.label.clone(),
@@ -213,6 +223,8 @@ pub(crate) struct PluginEndpointTranslator {
     adapter: AdapterRef,
     /// The catalogue key of the model the provider is built for.
     model_key: String,
+    /// Who chose the provider's address.
+    address_chosen_by: swage_config::EndpointChosenBy,
     experimentation: ExperimentationConfig,
     topic_config: Option<TopicExperimentation>,
     invocations: PluginInvocations,
@@ -251,11 +263,13 @@ impl TopicExperimentation {
 
 impl PluginEndpointTranslator {
     /// The translator of the provider built for the catalogue model
-    /// `model_key`, whose saved settings its rounds are translated under.
+    /// `model_key`, whose saved settings its rounds are translated under,
+    /// sending to an address `address_chosen_by` chose.
     pub(crate) fn new(
         state: &crate::state::AppState,
         adapter: AdapterRef,
         model_key: &str,
+        address_chosen_by: swage_config::EndpointChosenBy,
         config: &swage_config::ResolvedConfig,
         resolve_topic: bool,
     ) -> Self {
@@ -273,6 +287,7 @@ impl PluginEndpointTranslator {
             storage: Arc::clone(&state.storage),
             adapter,
             model_key: model_key.to_owned(),
+            address_chosen_by,
             experimentation: config.experimentation.clone(),
             topic_config,
             invocations: state.plugin_invocations.clone(),
@@ -313,6 +328,7 @@ impl EndpointTranslator for PluginEndpointTranslator {
                 &self.experimentation,
                 self.topic_config.as_ref(),
                 swage_provider::attribution::current_attribution(),
+                self.address_chosen_by,
             )
             .await?;
         Ok(Arc::new(ServingRound {
@@ -335,6 +351,7 @@ impl ServingAdapter {
             delivered_values: None,
             storage: self.storage.clone(),
             lifetime,
+            granted_secrets_withheld: self.address_chosen_by.by_an_agent(),
         })))
     }
 
@@ -423,14 +440,17 @@ impl EndpointRound for ServingRound {
 /// The models the endpoint lists, read through the plugin's adapter: GET
 /// the declared listing route under `base_url`, with the provider's
 /// credential where it has one and under `wrapper`, what stands around the
-/// provider's calls, and hand the document to the isolate. No model is
+/// provider's calls, and hand the document to the isolate, which is handed
+/// no granted secret where `address_chosen_by` is an agent. No model is
 /// selected while an endpoint is listed, so the adapter reads the listing
 /// under each settings section's shared values.
+#[allow(clippy::too_many_arguments)]
 pub async fn discover_models(
     state: &crate::state::AppState,
     provider_id: &str,
     adapter: &AdapterRef,
     experimentation: &ExperimentationConfig,
+    address_chosen_by: swage_config::EndpointChosenBy,
     base_url: &str,
     api_key: Option<&str>,
     wrapper: Option<std::sync::Arc<dyn swage_provider::CallWrapper>>,
@@ -443,6 +463,7 @@ pub async fn discover_models(
             experimentation,
             None,
             None,
+            address_chosen_by,
         )
         .await?;
     let url = format!(

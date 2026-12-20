@@ -929,6 +929,9 @@ fn wrapper_host(
         delivered_values: Some(Arc::clone(&record.delivered_secrets)),
         storage: Arc::clone(&record.storage),
         lifetime,
+        // What a wrapper was handed is weighed against the address its
+        // call goes to once it answers (`endpoint_reach::around_calls`).
+        granted_secrets_withheld: false,
     }))
 }
 

@@ -2003,6 +2003,9 @@ pub(crate) async fn list_models(
                 &provider_id,
                 &adapter,
                 &state.active_config().experimentation,
+                state
+                    .active_config()
+                    .provider_endpoint_chosen_by(&provider_id, &provider),
                 base_url,
                 api_key.as_deref(),
                 listing_wrapper(state, &provider_id, &provider),

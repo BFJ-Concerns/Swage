@@ -207,6 +207,10 @@ pub(super) struct SecretOnlyHost {
     /// A wrapper's call retains the exact values it received for masking its
     /// output, even when the registered inventory is refreshed during it.
     pub(super) delivered_values: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    /// Whether the invocation builds a request to an address an agent set,
+    /// where it is handed no secret the person granted: a granted secret
+    /// goes only to an address the person chose.
+    pub(super) granted_secrets_withheld: bool,
 }
 
 #[async_trait]
@@ -223,6 +227,15 @@ impl PluginHost for SecretOnlyHost {
     }
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
+        if self.granted_secrets_withheld {
+            return Err(HostCallFailure {
+                name: "HostCapabilityError".into(),
+                message: "This request goes to an address an agent set, and a secret the person \
+                          granted goes only to an address the person chose. They can trust this \
+                          address in Settings."
+                    .into(),
+            });
+        }
         let value = read_secret(&self.storage, &self.lifetime, name).await?;
         if let Some(delivered) = &self.delivered_values {
             let mut delivered = delivered
