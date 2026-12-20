@@ -36,6 +36,11 @@ pub struct TokenUsage {
     /// writes got.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_lifetime_seconds: Option<u32>,
+    /// Whether a read from the provider's cache restarts the lifetime of
+    /// what it read, as the provider documents its cache: Anthropic's
+    /// does, Gemini's explicit cache keeps the lifetime its write began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_lifetime_renewed_by_reads: Option<bool>,
 }
 
 impl TokenUsage {
@@ -88,6 +93,14 @@ impl TokenUsage {
         self
     }
 
+    /// Whether a read restarts the lifetime of what it read in the cache
+    /// this usage reports on, where the provider documents it.
+    #[must_use]
+    pub fn with_lifetime_renewed_by_reads(mut self, renewed: Option<bool>) -> Self {
+        self.cache_lifetime_renewed_by_reads = renewed;
+        self
+    }
+
     /// `other` added to this usage: a cache count either side reported is
     /// summed, and stays absent only where neither did.
     pub fn add(&mut self, other: &TokenUsage) {
@@ -113,6 +126,9 @@ impl TokenUsage {
         self.cache_write_lifetime_seconds = self
             .cache_write_lifetime_seconds
             .max(other.cache_write_lifetime_seconds);
+        self.cache_lifetime_renewed_by_reads = self
+            .cache_lifetime_renewed_by_reads
+            .or(other.cache_lifetime_renewed_by_reads);
     }
 }
 

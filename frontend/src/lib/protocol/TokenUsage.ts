@@ -29,4 +29,10 @@ cache_write_long_input_tokens?: number | null,
  * The longest lifetime, in seconds, the provider says this call's
  * writes got.
  */
-cache_write_lifetime_seconds?: number | null, };
+cache_write_lifetime_seconds?: number | null,
+/**
+ * Whether a read from the provider's cache restarts the lifetime of
+ * what it read, as the provider documents its cache: Anthropic's
+ * does, Gemini's explicit cache keeps the lifetime its write began.
+ */
+cache_lifetime_renewed_by_reads?: boolean | null, };

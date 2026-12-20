@@ -65,6 +65,17 @@ const ANTHROPIC_REQUEST_DIVERGENCES: &[(&str, &str)] = &[
 /// minutes and the hour a breakpoint can ask for.
 const WRITE_LIFETIMES: (u32, u32) = (300, 3600);
 
+/// `usage` with the Messages API's cache terms: the lifetime its writes
+/// got, and a read restarting the lifetime of what it read, as Anthropic
+/// documents its cache refreshed each time cached content is used.
+fn with_cache_terms(usage: TokenUsage) -> TokenUsage {
+    let reported =
+        usage.cache_read_input_tokens.is_some() || usage.cache_write_input_tokens.is_some();
+    usage
+        .with_lifetimes(WRITE_LIFETIMES.0, WRITE_LIFETIMES.1)
+        .with_lifetime_renewed_by_reads(reported.then_some(true))
+}
+
 /// The breakpoint each marked block carries. The Messages API reads from
 /// its prompt cache only what a request marks, and keeps a marked prefix
 /// for the lifetime the marker names: five minutes unless an hour is
@@ -79,6 +90,9 @@ const WRITE_LIFETIMES: (u32, u32) = (300, 3600);
 pub(crate) fn cache_breakpoint() -> serde_json::Value {
     serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
 }
+
+/// The lifetime, in seconds, each breakpoint asks for.
+pub(crate) const BREAKPOINT_LIFETIME_SECONDS: u32 = WRITE_LIFETIMES.1;
 
 /// Mark where a request's prompt cache is read and written, returning the
 /// system prompt as the block that carries its breakpoint. Three
@@ -468,14 +482,14 @@ impl ApiUsage {
     }
 
     fn token_usage(&self) -> TokenUsage {
-        TokenUsage::new(self.read_tokens(), self.output_tokens)
-            .with_cache(
+        with_cache_terms(
+            TokenUsage::new(self.read_tokens(), self.output_tokens).with_cache(
                 self.cache_read_input_tokens,
                 self.cache_creation_input_tokens,
                 self.cache_creation
                     .and_then(|creation| creation.ephemeral_1h_input_tokens),
-            )
-            .with_lifetimes(WRITE_LIFETIMES.0, WRITE_LIFETIMES.1)
+            ),
+        )
     }
 }
 
@@ -600,9 +614,13 @@ impl AnthropicStreamWitness {
     /// The usage the stream has reported so far, with `output_tokens`.
     fn usage(&self, output_tokens: u32) -> TokenUsage {
         let [_, written, read] = self.input_counts;
-        TokenUsage::new(self.input_counts.iter().flatten().sum(), output_tokens)
-            .with_cache(read, written, self.hour_writes)
-            .with_lifetimes(WRITE_LIFETIMES.0, WRITE_LIFETIMES.1)
+        with_cache_terms(
+            TokenUsage::new(self.input_counts.iter().flatten().sum(), output_tokens).with_cache(
+                read,
+                written,
+                self.hour_writes,
+            ),
+        )
     }
 
     fn observe(&mut self, event: &SseEvent) -> Result<(), serde_json::Error> {
@@ -4387,6 +4405,7 @@ mod tests {
             TokenUsage::new(1045, 3)
                 .with_cache(Some(1000), Some(40), Some(40))
                 .with_write_lifetime(Some(3600))
+                .with_lifetime_renewed_by_reads(Some(true))
         );
         let witness = chunks
             .iter()

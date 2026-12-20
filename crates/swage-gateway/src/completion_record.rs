@@ -254,6 +254,9 @@ impl CompletionAccount {
                 usage.cache_write_lifetime_seconds,
                 witnessed.cache_write_lifetime_seconds,
             );
+            usage.cache_lifetime_renewed_by_reads = usage
+                .cache_lifetime_renewed_by_reads
+                .or(witnessed.cache_lifetime_renewed_by_reads);
         }
         usage.input_tokens = input_tokens.unwrap_or(0);
         let provider_id = self.provider_id.clone().unwrap_or_default();

@@ -222,7 +222,8 @@ impl ReportedUsage {
             ),
         )
         // A lifetime is said whole, not in parts.
-        .with_write_lifetime(reported.cache_write_lifetime_seconds);
+        .with_write_lifetime(reported.cache_write_lifetime_seconds)
+        .with_lifetime_renewed_by_reads(reported.cache_lifetime_renewed_by_reads);
         sent.input_tokens = sent.input_tokens.max(reported.input_tokens);
         sent.output_tokens = sent.output_tokens.max(reported.output_tokens);
         let cache_grew = [
