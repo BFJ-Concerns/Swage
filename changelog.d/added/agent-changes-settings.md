@@ -5,7 +5,7 @@
   It names only what it changes, and the change is checked, applied and
   recorded against its conversation as the same change made on the page
   is. It reads a provider's or the search backend's address by its origin
-  alone and a provider's key only as whether there is one. It cannot attach a key the install already
-  holds to a provider, send a provider holding one to another address, or
-  choose the Python interpreter or browser the gateway runs. A wildcard
-  grant does not include it.
+  alone and a provider's key only as whether there is one. It cannot
+  attach a key the install already holds to a provider, change where or
+  how a provider holding one sends it, or choose the Python interpreter or
+  browser the gateway runs. A wildcard grant does not include it.

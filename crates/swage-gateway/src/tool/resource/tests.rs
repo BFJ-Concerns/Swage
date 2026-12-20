@@ -308,6 +308,10 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
             "holds a key",
         ),
         (
+            json!({"providers": {"keyed": {"plaintext_credentials": "allow"}}}),
+            "`plaintext_credentials`",
+        ),
+        (
             json!({"tools": {"python_execute": {"runtime_path": "/workspace/python"}}}),
             "`tools.python_execute.runtime_path`",
         ),

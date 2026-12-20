@@ -23,7 +23,8 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         A provider's key is given as `api_key` in that provider's entry; it is stored as a \
         secret and never read back. A key the install already holds, in an environment variable, \
         a stored secret or a sign-in, is the person's to attach on the Providers page, and a \
-        provider holding one keeps its endpoint unless they move it. The Python interpreter and \
+        provider holding one keeps its endpoint and its `plaintext_credentials` policy unless \
+        they change them. The Python interpreter and \
         the browser executable the gateway runs are the person's to choose. A change is checked as the Settings page checks a save, \
         and one that is refused says which setting and why.\n\n\
         Most changes apply to the next turn. One that needs the gateway restarted says so in \

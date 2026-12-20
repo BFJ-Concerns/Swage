@@ -855,8 +855,10 @@ pub enum ChangeMadeBy {
 const HELD_CREDENTIAL_FIELDS: [&str; 4] =
     ["api_key_env", "api_key_secret_ref", "command", "state_dir"];
 
-/// A provider's fields that say where its requests, and its key, are sent.
-const ENDPOINT_FIELDS: [&str; 3] = ["base_url", "protocol", "adapter"];
+/// A provider's fields that say where and how its requests, and its key,
+/// are sent: its endpoint, and whether a key may travel unencrypted.
+const KEY_TRANSPORT_FIELDS: [&str; 4] =
+    ["base_url", "protocol", "adapter", "plaintext_credentials"];
 
 /// Refuse an agent's change that would reach beyond what the agent holds:
 /// a setting naming a program the gateway runs on its host, outside any
@@ -886,8 +888,9 @@ fn refuse_what_an_agent_may_not_reach(
 
 /// Refuse an agent's change that would send a credential the agent was
 /// never given to wherever the agent chooses: naming an environment
-/// variable, a stored secret or a program as a provider's key, or moving a
-/// provider that holds a key to another endpoint. A key the agent gives
+/// variable, a stored secret or a program as a provider's key, or changing
+/// where or how a provider that holds a key sends it: its endpoint, or
+/// whether the key may travel unencrypted. A key the agent gives
 /// itself, as `api_key`, reaches nothing it did not already have.
 fn refuse_credentials_an_agent_does_not_hold(
     document: &Value,
@@ -920,14 +923,14 @@ fn refuse_credentials_an_agent_does_not_hold(
         if !holds_a_credential {
             continue;
         }
-        if let Some(field) = ENDPOINT_FIELDS.into_iter().find(|field| {
+        if let Some(field) = KEY_TRANSPORT_FIELDS.into_iter().find(|field| {
             entry
                 .get(*field)
                 .is_some_and(|value| *value != held[*field])
         }) {
             return Err(ApiError::validation(format!(
-                "Provider '{id}' holds a key, and changing its `{field}` would send that key \
-                 somewhere else. Ask the person to change it on the Providers page, or add a \
+                "Provider '{id}' holds a key, and changing its `{field}` would change where or \
+                 how that key is sent. Ask the person to change it on the Providers page, or add a \
                  provider of your own with the key it needs as `api_key`."
             )));
         }

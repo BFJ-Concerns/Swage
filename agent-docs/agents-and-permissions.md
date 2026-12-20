@@ -164,7 +164,8 @@ setting keeps the rest of its section. From an agent, the handler refuses a sett
 `x-settings-host-program` (`runtime_settings::host_program_fields`: the
 Python `runtime_path` and the browser `binary_path`, programs the gateway
 runs outside any sandbox), a provider entry naming `api_key_env`, `api_key_secret_ref`, `command` or
-`state_dir`, and a change to `base_url`, `protocol` or `adapter` on a
+`state_dir`, and a change to `base_url`, `protocol`, `adapter` or
+`plaintext_credentials` on a
 provider that holds any of those or a key; draft-provider model discovery is
 not one of its operations. A key reaches an endpoint the agent chooses only
 when the agent gave it as `api_key`. What `get_settings` and
