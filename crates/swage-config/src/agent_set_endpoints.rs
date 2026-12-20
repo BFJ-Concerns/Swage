@@ -18,7 +18,12 @@
 //!
 //! - a setting is named by its dotted path in the Settings document
 //!   ([`provider_address_setting`], [`SEARCH_ADDRESS_SETTING`]);
-//! - an entry speaks only for the address it holds. Once the setting holds
+//! - a setting holds one address once a save is complete. While a save
+//!   that moves an agent's address is being written it holds both, the
+//!   address `config.toml` still names and the one it is about to
+//!   ([`AgentSetEndpoints::including`]), so a save stopped between the two
+//!   files leaves neither called as the owner's;
+//! - an entry speaks only for the addresses it holds. Once the setting holds
 //!   another address, whoever wrote it and by whatever route, a hand edit
 //!   of `config.toml` included, the entry says nothing
 //!   ([`AgentSetEndpoints::retain_current`] drops it at the next save);
@@ -35,7 +40,7 @@
 //! A file that cannot be read fails the configuration load, naming the
 //! file. Taking it for empty would call every address as the owner's own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -64,11 +69,11 @@ pub enum EndpointChosenBy {
     Agent,
 }
 
-/// The address an agent gave each setting it set, keyed by the setting.
+/// The addresses an agent gave each setting it set, keyed by the setting.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentSetEndpoints {
     #[serde(default)]
-    pub addresses: BTreeMap<String, String>,
+    pub addresses: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl AgentSetEndpoints {
@@ -106,9 +111,25 @@ impl AgentSetEndpoints {
         self.addresses.is_empty()
     }
 
-    /// Record that an agent gave `setting` the address `address`.
+    /// Record that an agent gave `setting` the address `address`, in place
+    /// of any it gave the setting before.
     pub fn agent_set(&mut self, setting: impl Into<String>, address: impl Into<String>) {
-        self.addresses.insert(setting.into(), address.into());
+        self.addresses
+            .insert(setting.into(), BTreeSet::from([address.into()]));
+    }
+
+    /// The record holding everything `self` and `other` hold, for the
+    /// moment a configuration is being moved from the one to the other:
+    /// an address either holds stays the agent's until the move is done.
+    pub fn including(&self, other: &Self) -> Self {
+        let mut both = self.clone();
+        for (setting, addresses) in &other.addresses {
+            both.addresses
+                .entry(setting.clone())
+                .or_default()
+                .extend(addresses.iter().cloned());
+        }
+        both
     }
 
     /// Drop what is recorded of `setting`: the owner has taken the address
@@ -121,17 +142,20 @@ impl AgentSetEndpoints {
     pub fn holds(&self, setting: &str, address: &str) -> bool {
         self.addresses
             .get(setting)
-            .is_some_and(|set| set == address)
+            .is_some_and(|set| set.contains(address))
     }
 
     /// Keep only the entries `config` still bears out: a setting removed,
     /// or holding another address, is no longer the agent's.
     pub fn retain_current(&mut self, config: &ResolvedConfig) {
         let current = config.service_endpoints();
-        self.addresses.retain(|setting, address| {
-            current
-                .iter()
-                .any(|(held, at)| held == setting && at == address)
+        self.addresses.retain(|setting, addresses| {
+            addresses.retain(|address| {
+                current
+                    .iter()
+                    .any(|(held, at)| held == setting && at == address)
+            });
+            !addresses.is_empty()
         });
     }
 }
@@ -276,6 +300,30 @@ mod tests {
         );
         assert_eq!(chosen_by(&config, "beside"), EndpointChosenBy::Person);
         assert_eq!(chosen_by(&config, "another-port"), EndpointChosenBy::Agent);
+    }
+
+    #[test]
+    fn a_save_moving_an_agents_address_holds_both_until_it_is_done() {
+        let before = config(
+            &[("probe", "https://first.example/v1")],
+            &[("probe", "https://first.example/v1")],
+        );
+        let after = config(
+            &[("probe", "https://second.example/v1")],
+            &[("probe", "https://second.example/v1")],
+        );
+        let while_writing = before
+            .agent_set_endpoints
+            .including(&after.agent_set_endpoints);
+        for config in [&before, &after] {
+            let mut stopped = config.clone();
+            stopped.agent_set_endpoints = while_writing.clone();
+            assert_eq!(chosen_by(&stopped, "probe"), EndpointChosenBy::Agent);
+        }
+
+        let mut done = while_writing;
+        done.retain_current(&after);
+        assert_eq!(done, after.agent_set_endpoints);
     }
 
     #[test]

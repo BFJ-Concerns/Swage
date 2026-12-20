@@ -444,6 +444,58 @@ async fn an_address_an_agent_sets_stays_its_own_until_the_person_names_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_save_stopped_between_its_files_leaves_both_agent_addresses_the_agents() {
+    use crate::settings::config_write_pause;
+    use swage_config::{AgentSetEndpoints, EndpointChosenBy};
+
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let move_to = |address: &str| {
+        json!({"operation": "change_settings", "body": {"change": {"providers": {"own": {
+            "protocol": "openai",
+            "base_url": address,
+        }}}}})
+    };
+    tool.execute(move_to("https://1.1.1.1/v1"), &context)
+        .await
+        .expect("an agent adds a provider");
+
+    let record_path = AgentSetEndpoints::path(&state.config_root);
+    let (record_reached, record_resume) = config_write_pause::before_write(record_path.clone());
+    let moved = tool.execute(move_to("https://1.0.0.1/v1"), &context);
+    let between = async {
+        record_reached.await.unwrap();
+        let (config_reached, config_resume) =
+            config_write_pause::before_write(state.config_root.join("config.toml"));
+        record_resume.send(()).unwrap();
+        config_reached.await.unwrap();
+        // The record is written and config.toml is not: what a restart
+        // here would load.
+        let stopped = swage_config::resolve::load_running_config_from(&state.config_root)
+            .expect("the data root loads");
+        let own = &stopped.providers.entries["own"];
+        assert_eq!(own.base_url.as_deref(), Some("https://1.1.1.1/v1"));
+        assert_eq!(
+            stopped.provider_endpoint_chosen_by("own", own),
+            EndpointChosenBy::Agent
+        );
+        assert!(
+            stopped
+                .agent_set_endpoints
+                .holds("providers.own.base_url", "https://1.0.0.1/v1")
+        );
+        config_resume.send(()).unwrap();
+    };
+    let (moved, ()) = tokio::join!(moved, between);
+    moved.expect("the agent moves its provider");
+
+    let done = AgentSetEndpoints::load(&state.config_root).unwrap();
+    assert!(done.holds("providers.own.base_url", "https://1.0.0.1/v1"));
+    assert!(!done.holds("providers.own.base_url", "https://1.1.1.1/v1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_agent_reads_an_address_by_its_origin_and_a_key_by_whether_there_is_one() {
     let (state, session_id, _home) = configured_state().await;
     crate::settings::apply_settings_change(

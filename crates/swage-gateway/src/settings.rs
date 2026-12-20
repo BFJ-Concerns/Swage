@@ -1569,17 +1569,14 @@ pub(super) async fn change_catalogue_on_publish(
         adopting,
     );
     let record_changed = runtime_config.agent_set_endpoints != previous_config.agent_set_endpoints;
-    // Written before the configuration, while it still holds what was
-    // recorded before as well: until the configuration is written every
-    // address it holds is still borne out, and an entry for an address
-    // the configuration never comes to hold says nothing.
-    let record_while_writing = {
-        let mut record = previous_config.agent_set_endpoints.clone();
-        for (setting, address) in &runtime_config.agent_set_endpoints.addresses {
-            record.agent_set(setting.clone(), address.clone());
-        }
-        record
-    };
+    // Written before the configuration, holding what was recorded before
+    // as well as after: whichever file a stopped save leaves, every
+    // address an agent gave a setting, the old one and the new, stays the
+    // agent's. An entry for an address the configuration does not hold
+    // says nothing, and the record is trimmed once the file is written.
+    let record_while_writing = previous_config
+        .agent_set_endpoints
+        .including(&runtime_config.agent_set_endpoints);
     let record_path = swage_config::AgentSetEndpoints::path(&state.config_root);
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     let state = state.clone();
