@@ -84,19 +84,6 @@ async fn an_agent_answers_another_conversations_question_once_and_it_is_recorded
         "{listed}"
     );
 
-    let everywhere = tool
-        .execute(
-            json!({"operation": "answer_pending_question", "path": {"id": question},
-                   "body": {"decision": "approved", "scope": "everywhere"}}),
-            &context,
-        )
-        .await
-        .expect_err("an answer remembered everywhere covers the agent's own work");
-    assert!(
-        everywhere.to_string().contains("belongs to your own work"),
-        "{everywhere}"
-    );
-
     tool.execute(
         json!({"operation": "answer_pending_question", "path": {"id": question},
                "body": {"decision": "approved", "scope": "once", "reason": "The person asked."}}),
@@ -116,6 +103,58 @@ async fn an_agent_answers_another_conversations_question_once_and_it_is_recorded
         .expect("the answer is recorded as the agent's");
     assert_eq!(stood_in.entity_id, question.to_string());
     assert_eq!(stood_in.metadata["agent_session_id"], json!(session_id));
+}
+
+/// An answer remembered everywhere answers every conversation's later
+/// question of the same kind but the agent's own work's, which is still
+/// asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_answer_remembered_everywhere_leaves_its_own_work_out() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let other = super::super::tests::started_conversation(&state, session_id).await;
+    let third = super::super::tests::started_conversation(&state, session_id).await;
+    let (question, waiter) = waiting_question(&state, other).await;
+    let tool = resource_tool("pending_question");
+    let context = context(&state, session_id);
+
+    tool.execute(
+        json!({"operation": "answer_pending_question", "path": {"id": question},
+               "body": {"decision": "approved", "scope": "everywhere"}}),
+        &context,
+    )
+    .await
+    .expect("the question is answered for everywhere");
+    assert!(waiter.await.expect("the waiting turn hears").is_approved());
+
+    let shell = QuestionSubject::ToolCall {
+        tool: "shell".into(),
+        action: None,
+    };
+    let covers = async |session: Uuid| {
+        crate::question::SessionAnswers::load(&state, Some(session), None)
+            .await
+            .cover(&shell)
+    };
+    assert!(covers(third).await, "another conversation takes the answer");
+    assert!(
+        !covers(session_id).await,
+        "the agent's own question is still asked"
+    );
+
+    let events = state
+        .storage
+        .list_audit_events_by_session(other)
+        .await
+        .unwrap();
+    let stood_in = events
+        .iter()
+        .find(|event| event.event_kind == crate::stand_in::EVENT_KIND)
+        .expect("the answer is recorded as the agent's");
+    assert_eq!(stood_in.metadata["detail"]["scope"], "everywhere");
+    assert_eq!(
+        stood_in.metadata["detail"]["leaves_out"],
+        json!([session_id])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -3,7 +3,10 @@
   without asking — each with a way to forget it, after which it is asked
   about again. Shown for the install (every remembered answer) or for one
   topic (answers for the topic and its sessions). A session answer shows
-  its opening message when available and its ID otherwise.
+  its opening message when available and its ID otherwise. An answer an
+  agent gave in the person's place says whose work it leaves out: the
+  agent's own conversation and the ones it started or came from, which it
+  never answers.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
@@ -39,8 +42,10 @@
 
   /** The opening message names each session the list can read. */
   async function namesOfSessions(list: RememberedAnswerEntry[]): Promise<Map<string, string>> {
-    const ids = [...new Set(list.flatMap((answer) =>
-      answer.remembered_for.scope === "session" ? [answer.remembered_for.session_id] : []))];
+    const ids = [...new Set(list.flatMap((answer) => [
+      ...(answer.remembered_for.scope === "session" ? [answer.remembered_for.session_id] : []),
+      ...(answer.leaves_out?.length ? [answer.leaves_out[0]] : []),
+    ]))];
     const named = await Promise.all(ids.map(async (id) => {
       try {
         const detail = await getConversation(id);
@@ -80,7 +85,11 @@
         {@const reach = topicId && answer.remembered_for.scope === "topic"
           ? "in this topic"
           : rememberedForWords(answer.remembered_for, (id) => topicNames.get(id), (id) => sessionNames.get(id))}
-        {@const description = `${allowedWords(answer.subject)} ${reach}`}
+        {@const agentsWork = answer.leaves_out?.length ? answer.leaves_out[0] : null}
+        {@const leftOut = agentsWork
+          ? `, except in the work of the agent that answered: ${sessionNames.has(agentsWork) ? `the session “${sessionNames.get(agentsWork)}”` : `session ${agentsWork}`} and the sessions it started or came from`
+          : ""}
+        {@const description = `${allowedWords(answer.subject)} ${reach}${leftOut}`}
         <li>
           <span>{description}</span>
           <button

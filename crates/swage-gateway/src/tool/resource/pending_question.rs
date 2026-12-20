@@ -32,10 +32,10 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         without `scope` is taken as `once`, which a question that does not offer it refuses. \
         A refusal takes no scope; `reason` is kept with either answer.\n\n\
         A question raised by your own work cannot be answered from here: one from this \
-        conversation, from a conversation that started it, or from one it started. Nor can \
-        an answer be remembered so widely that it would cover your own conversation, as \
-        `everywhere` always does and `topic` does in your own topic. Those are for the \
-        person. Every answer given here is recorded as yours, not as the person's.",
+        conversation, from a conversation that started it, or from one it started. An \
+        answer you have remembered never answers your own work's later questions, whatever \
+        its scope: those are still asked, and are the person's. Every answer given here is \
+        recorded as yours, not as the person's.",
     operations: &["list_pending_questions", "answer_pending_question"],
     admits: &["answer_pending_question"],
 };

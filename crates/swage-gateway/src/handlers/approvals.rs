@@ -5,7 +5,6 @@ use axum::extract::{Query, State};
 use uuid::Uuid;
 
 use swage_agent::approval::ApprovalDecisionValue;
-use swage_protocol::client::question::AnswerScope;
 
 use crate::{
     config_change::RouteCaller,
@@ -61,10 +60,10 @@ pub async fn list_approvals(
 /// Returns 200 on success, 404 if the approval doesn't exist, 409 if already decided.
 ///
 /// An agent answering in the person's place ([`crate::stand_in`]) is
-/// answered 409 for a question its own work raised, and for an allowing
-/// answer remembered widely enough to cover its own later questions. Its
-/// answer is recorded as its own, and where it is remembered it is kept
-/// with the agent's own work left out.
+/// answered 409 for a question its own work raised. Its answer is
+/// recorded as its own, and where it is remembered, at any scope the
+/// question offers, it is kept with the agent's own work left out, so it
+/// never answers the agent's own later questions.
 pub async fn decide_approval(
     State(state): State<AppState>,
     caller: RouteCaller,
@@ -82,9 +81,6 @@ pub async fn decide_approval(
     stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
     let leaves_out = stand_in::work_left_out(&state, &caller).await?;
     let allows = req.decision == ApprovalDecisionValue::Approved;
-    if allows {
-        refuse_scope_over_own_work(&state, &caller, &approval, req.scope).await?;
-    }
     let decision = ApprovalDecision {
         decision: req.decision,
         scope: req.scope,
@@ -109,6 +105,7 @@ pub async fn decide_approval(
                 "decision": req.decision,
                 "scope": req.scope,
                 "reason": req.reason,
+                "leaves_out": leaves_out,
             }),
         },
     )
@@ -117,42 +114,4 @@ pub async fn decide_approval(
         approval_id,
         decision: req.decision,
     }))
-}
-
-/// Refuse an agent an allowing answer remembered beyond the session that
-/// asked, where what it is remembered for takes in the agent's own session:
-/// its topic's sessions, or every session. Such an answer would also answer
-/// the agent's own later questions.
-async fn refuse_scope_over_own_work(
-    state: &AppState,
-    caller: &RouteCaller,
-    approval: &swage_storage::ApprovalRequest,
-    scope: AnswerScope,
-) -> Result<(), ApiError> {
-    let Some(own) = caller.session_id() else {
-        return Ok(());
-    };
-    let covers_own = match scope {
-        AnswerScope::Once | AnswerScope::Session => false,
-        AnswerScope::Everywhere => true,
-        AnswerScope::Topic => {
-            let topic_of = async |session_id: Option<Uuid>| -> Result<Option<Uuid>, ApiError> {
-                let Some(session_id) = session_id else {
-                    return Ok(None);
-                };
-                Ok(state
-                    .storage
-                    .get_session(session_id)
-                    .await
-                    .map_err(|error| ApiError::internal(error.to_string()))?
-                    .map(|session| session.topic_id))
-            };
-            let asked_in = topic_of(approval.session_id).await?;
-            asked_in.is_none() || asked_in == topic_of(Some(own)).await?
-        }
-    };
-    if covers_own {
-        return Err(stand_in::not_for_own_work());
-    }
-    Ok(())
 }

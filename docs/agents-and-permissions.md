@@ -179,10 +179,11 @@ change is asked about first, even in a sandboxed turn.
   `conversation`'s branching does what Edit and resend, Ask again and
   Retry do there. It also runs a control a plugin offers on a reply.
 - `pending_question` lists the questions conversations are waiting on you
-  to answer, as Activity shows them, and answers one. An answer it gives
-  may be remembered for the conversation that asked, or for that
-  conversation's topic where that is not the agent's own topic, but never
-  everywhere.
+  to answer, as Activity shows them, and answers one, with any scope the
+  question offers. An answer it remembers never applies to the agent's own
+  work, so the agent's own later questions are still put to you; the
+  remembered answers in Settings say whose work each such answer leaves
+  out.
 
 Neither reaches the agent's own work: the conversation it is running in,
 one that started it, one it started, or one started by the same work.
