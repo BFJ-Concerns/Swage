@@ -262,10 +262,10 @@ impl ToolPermissionConfig {
             held_tools.dedup();
             let mut released: Vec<&str> = before.to_vec();
             released.sort_unstable();
-            if held_tools == released {
-                if let Some(now) = shipped.get(*name) {
-                    held.clone_from(now);
-                }
+            if held_tools == released
+                && let Some(now) = shipped.get(*name)
+            {
+                held.clone_from(now);
             }
         }
     }

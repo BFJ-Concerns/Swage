@@ -608,8 +608,12 @@ async fn turn_with_a_granted_secret(agent_set: bool) -> (TurnState, Vec<Value>, 
         "async request(input) {\n        const granted = (await swage.readSecret('catalogue')).split('').reverse().join('');\n        return {\n            granted,",
         1,
     );
-    assert_ne!(script, SCRIPT, "the adapter reads its secret into the request");
-    let (state, storage, session_id) = gateway_granting_a_secret(&base_url, &script, agent_set).await;
+    assert_ne!(
+        script, SCRIPT,
+        "the adapter reads its secret into the request"
+    );
+    let (state, storage, session_id) =
+        gateway_granting_a_secret(&base_url, &script, agent_set).await;
 
     let (tx, _rx) = mpsc::unbounded_channel();
     let turn = crate::turn::process_turn(
@@ -649,7 +653,11 @@ async fn an_adapter_building_requests_for_an_agents_address_is_handed_no_granted
     );
 
     let (state, bodies, delivered) = turn_with_a_granted_secret(false).await;
-    assert_eq!(state, TurnState::Completed, "the person's address is served");
+    assert_eq!(
+        state,
+        TurnState::Completed,
+        "the person's address is served"
+    );
     assert!(delivered > 0);
     assert!(
         bodies.iter().all(|body| body["granted"] == reversed_key()),
@@ -670,8 +678,7 @@ async fn an_adapter_reading_a_listing_from_an_agents_address_is_handed_no_grante
     for (agent_set, handed) in [(true, false), (false, true)] {
         let (state, storage, _) = gateway_granting_a_secret(&base_url, &script, agent_set).await;
         let listed =
-            crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None)
-                .await;
+            crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None).await;
         assert_eq!(listed.is_ok(), handed, "agent_set: {agent_set}");
         let delivered = delivered_secrets(&storage.list_audit_events().await.unwrap());
         assert_eq!(delivered > 0, handed, "agent_set: {agent_set}");

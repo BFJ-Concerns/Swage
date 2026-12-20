@@ -572,10 +572,7 @@ mod tests {
         }
         // Addresses set aside for documentation, which no machine holds.
         for other in ["203.0.113.7", "2001:db8::7"] {
-            assert!(
-                !is_this_machines_address(other.parse().unwrap()),
-                "{other}"
-            );
+            assert!(!is_this_machines_address(other.parse().unwrap()), "{other}");
         }
     }
 

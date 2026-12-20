@@ -579,7 +579,9 @@ async fn speech_follows_the_person_trusting_an_agents_address() {
         )
         .await
         .expect("an agent moves the provider within its origin");
-    let refused = speak().await.expect_err("speech at an agent's address on this machine");
+    let refused = speak()
+        .await
+        .expect_err("speech at an agent's address on this machine");
     assert!(refused.to_string().contains("set by an agent"), "{refused}");
     assert_eq!(spoken.load(Ordering::SeqCst), 0);
 
