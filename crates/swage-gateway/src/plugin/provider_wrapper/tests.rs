@@ -252,8 +252,17 @@ async fn gateway_telling_ages_by(
     placement: Vec<PlacedWrapper>,
     clock: EvidenceClock,
 ) -> (AppState, Arc<SqliteStorage>) {
+    gateway_configured(config(base_url), packages, placement, clock).await
+}
+
+/// [`gateway_telling_ages_by`], for a gateway configured as `config` says.
+async fn gateway_configured(
+    config: swage_config::ResolvedConfig,
+    packages: &[(&str, &str)],
+    placement: Vec<PlacedWrapper>,
+    clock: EvidenceClock,
+) -> (AppState, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let config = config(base_url);
     let mut state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -1211,6 +1220,7 @@ fn call_record(
         _ticket: invocations.account_ticket(),
         admitted_secrets: Arc::default(),
         delivered_secrets: Arc::default(),
+        granted_secrets_withheld: false,
         reply_actor: Mutex::new(None),
         evidence_origins: Mutex::new(Vec::new()),
         settled: std::sync::atomic::AtomicBool::new(false),
@@ -1856,6 +1866,98 @@ async fn a_granted_secret_reaches_its_header_and_is_masked_in_the_record() {
         recorded[0].metadata["headers"]["x-proof"],
         swage_core::secret_masking::REDACTED_SECRET
     );
+}
+
+/// A wrapper standing around a request to an address an agent set beside
+/// the person's own service is refused the secret the person granted it,
+/// and is handed it around the person's own address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapper_around_an_agents_address_is_handed_no_granted_secret() {
+    let value = "wrapper-secret-fixture";
+    for agent_set in [true, false] {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+        let mut config = config(&base_url);
+        if agent_set {
+            // The person's own service stands at the address, so the agent's
+            // provider there is reached, with what is granted withheld.
+            config.providers.entries.insert(
+                "own".into(),
+                swage_config::ProviderEndpointConfig {
+                    protocol: swage_config::Protocol::OpenAi,
+                    base_url: Some(base_url.clone()),
+                    ..Default::default()
+                },
+            );
+            config.agent_set_endpoints.agent_set(
+                swage_config::provider_address_setting("hosted"),
+                base_url.clone(),
+            );
+        }
+        let manifest = format!(
+            "{}\n[[secrets]]\nname = \"proof\"\ndescription = \"Outbound proof header\"\n",
+            ATTESTED.0
+        );
+        let script = r#"swage.provide.providerWrapper("attested", {
+            async request(call) {
+                return { action: "rewrite", headers: { "x-proof": await swage.readSecret("proof") } };
+            }
+        });"#;
+        let (state, storage) = gateway_configured(
+            config,
+            &[(&manifest, script)],
+            vec![placed("attested-calls", "attested", 1)],
+            EvidenceClock::default(),
+        )
+        .await;
+        let file = state.config_root.join("wrapper-proof");
+        std::fs::write(&file, value).unwrap();
+        let secret = state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: "proof credential".into(),
+                material_kind: "text".into(),
+                owner_kind: "operator".into(),
+                backend_kind: crate::secret::FILE_BACKEND.into(),
+                scope_kind: "global".into(),
+                scope_id: None,
+                metadata: None,
+                value: None,
+                external_reference: Some(file.display().to_string()),
+            })
+            .await
+            .unwrap();
+        state
+            .plugins
+            .set_secret_binding(
+                "attested-calls",
+                swage_protocol::client::plugin::SetPluginSecretBinding::Grant {
+                    revision: 1,
+                    name: "proof".into(),
+                    secret_id: secret.id,
+                },
+            )
+            .await
+            .unwrap();
+
+        let answered = state.active_provider().complete(request("hello")).await;
+
+        let carried = seen
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|(headers, _)| headers.get("x-proof").is_some_and(|header| header == value));
+        let delivered = !events(&storage, "secret_delivered").await.is_empty();
+        if agent_set {
+            assert!(answered.is_err(), "the wrapper's request is stopped");
+            assert!(!carried, "the granted secret left for the agent's address");
+            assert!(!delivered, "the wrapper was handed the granted secret");
+        } else {
+            answered.unwrap();
+            assert!(carried && delivered, "the person's own address is served");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

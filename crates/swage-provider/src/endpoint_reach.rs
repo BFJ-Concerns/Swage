@@ -37,8 +37,14 @@
 //!
 //! An agent's address at the scheme, host and port of a service the owner
 //! set (`EndpointChosenBy::AgentAtPersonsOrigin`) is reached wherever the
-//! owner's service there is, but its provider calls are still stopped where
-//! their wrappers were handed a secret the person granted them.
+//! owner's service there is, but what stands around its provider calls is
+//! still handed no secret the person granted.
+//!
+//! For either agent's address, the call each wrapper is asked about says
+//! so (`OutgoingCall::granted_secrets_withheld`), and a wrapper the install
+//! runs refuses its script every granted secret for that call. A wrapper
+//! that reports a secret in its answer all the same has the call stopped
+//! before it leaves ([`without_granted_secrets`]).
 //!
 //! Both take who chose the address as their first argument, so a call site
 //! cannot make either without answering it; the configuration the call
@@ -190,7 +196,8 @@ struct GrantedSecretsWithheld {
 
 #[async_trait]
 impl CallWrapper for GrantedSecretsWithheld {
-    async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+    async fn before_send(&self, mut call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        call.granted_secrets_withheld = true;
         let provider = call.provider.clone();
         without_granted_secrets(provider, self.inside.before_send(call).await?).await
     }
@@ -210,7 +217,8 @@ struct PublicPeerCalls {
 
 #[async_trait]
 impl CallWrapper for PublicPeerCalls {
-    async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+    async fn before_send(&self, mut call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        call.granted_secrets_withheld = true;
         // The address is the one the transport connected to, written as a
         // socket address (`PeerConnection::address`).
         let peer = call.connection.peer().address.parse::<SocketAddr>().ok();
