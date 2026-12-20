@@ -180,6 +180,7 @@ impl Tool for PythonExecuteTool {
         // its own account under this one.
         let nested_host: Box<dyn swage_python::NestedToolHost> = match gateway_ctx.invocation() {
             Some(ToolInvocation::ReplyAction(action)) => Box::new(ActionPythonHost {
+                stops: Default::default(),
                 action: Arc::clone(action),
                 dispatcher: Arc::clone(&execution.dispatcher),
                 context: gateway_ctx.clone(),

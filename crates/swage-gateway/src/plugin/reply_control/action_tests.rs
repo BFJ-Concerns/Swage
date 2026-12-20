@@ -1305,7 +1305,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         async move {
             let storage = Arc::clone(&state.storage);
             action
-                .call(&storage, None, "file_write", &json!({}), |_, _| async {
+                .call(&storage, None, "file_write", &json!({}), |_, _, _| async {
                     let answer = action
                         .ask(
                             &state,
@@ -1568,7 +1568,7 @@ async fn a_control_call_that_fails_in_execution_keeps_what_it_ran_as() {
             None,
             "file_read",
             &json!({ "path": "a", "unread": true }),
-            |_, admission| async move {
+            |_, admission, _| async move {
                 admission
                     .hand_over("file_read", &json!({ "path": "b" }))
                     .await;
@@ -1844,7 +1844,7 @@ async fn a_failed_call_keeps_the_result_its_tool_returned() {
             None,
             "shell",
             &json!({ "command": "x" }),
-            |_, _| {
+            |_, _, _| {
                 let command = command.clone();
                 async move {
                     Ok(swage_tool::output::ToolOutput {
@@ -1861,4 +1861,90 @@ async fn a_failed_call_keeps_the_result_its_tool_returned() {
         .expect_err("a failed command is a failure");
     assert_eq!(failed.result, Some(command));
     assert_eq!(failed.failure.name, "ToolError");
+}
+
+/// Stopping a reply action waits, within the time a stop allows, for a call
+/// that attends its stop to answer, and keeps the result it answers with:
+/// the output a stopped command had printed. A call that attends nothing is
+/// given up at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_action_keeps_what_its_call_answered() {
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = Arc::new(ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", 1, Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        "Save to notes",
+        place,
+        swage_config::model::HitlConfig::default(),
+    ));
+    let storage = Arc::clone(&fixture.state.storage);
+    let stopper = Arc::clone(&action);
+    let stopping = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        stopper.lifetime.interrupt("the action was stopped".into());
+    });
+    let printed = json!({ "output": "half written", "partial": true });
+    let stopped = action
+        .call_keeping_result(
+            &storage,
+            None,
+            "shell",
+            &json!({ "command": "x" }),
+            |_, _, stop| {
+                let printed = printed.clone();
+                async move {
+                    let mut attended = stop.attend();
+                    attended.raised().await;
+                    // Answer part-way through the window, as a stopped
+                    // command does once it has collected its output.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    Ok(swage_tool::output::ToolOutput {
+                        execution: ToolExecution::cancelled(true),
+                        result: printed,
+                        cost: None,
+                        duration: std::time::Duration::ZERO,
+                        raw: None,
+                    })
+                }
+            },
+        )
+        .await
+        .expect_err("a stopped command is a failure");
+    stopping.await.unwrap();
+    assert_eq!(stopped.result, Some(printed));
+
+    let started = tokio::time::Instant::now();
+    let abandoned = action
+        .call_keeping_result(
+            &storage,
+            None,
+            "shell",
+            &json!({ "command": "y" }),
+            |_, _, _| std::future::pending(),
+        )
+        .await
+        .expect_err("a call after the stop does not finish");
+    assert_eq!(abandoned.failure.name, "InterruptedError");
+    assert_eq!(abandoned.result, None);
+    assert!(started.elapsed() < swage_tool::call_stop::STOP_ANSWER_WAIT);
 }

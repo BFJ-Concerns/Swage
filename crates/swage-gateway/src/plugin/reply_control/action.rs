@@ -18,6 +18,7 @@ use crate::plugin::invocation::{EffectError, InvocationCall, InvocationEffect};
 use crate::websocket::ServerEvent;
 use swage_tool::{
     admission::Admission,
+    call_stop::CallStop,
     output::ToolOutput,
     question::{AskQuestion, QuestionError, ToolQuestion},
 };
@@ -163,7 +164,7 @@ impl ReplyAction {
         parent_call_id: Option<&str>,
         tool: &str,
         arguments: &Value,
-        dispatch: impl FnOnce(String, Admission) -> F,
+        dispatch: impl FnOnce(String, Admission, CallStop) -> F,
     ) -> Result<Value, HostCallFailure>
     where
         F: Future<Output = Result<ToolOutput, DispatchFailure>>,
@@ -175,13 +176,19 @@ impl ReplyAction {
 
     /// As [`Self::call`], and a call that ran and failed keeps the result
     /// its tool returned with the failure: a failed command's output.
+    ///
+    /// `dispatch` is handed the call's stop as well. Stopping the action
+    /// raises the stop of a call it made directly and waits, within the
+    /// time a stop allows, for the call to answer with what it had done. A
+    /// call a Python program made (`parent_call_id` set) is stopped by that
+    /// program's host instead, out of the program's own time to answer.
     pub(crate) async fn call_keeping_result<F>(
         &self,
         storage: &Arc<dyn Storage>,
         parent_call_id: Option<&str>,
         tool: &str,
         arguments: &Value,
-        dispatch: impl FnOnce(String, Admission) -> F,
+        dispatch: impl FnOnce(String, Admission, CallStop) -> F,
     ) -> Result<Value, FailedCall>
     where
         F: Future<Output = Result<ToolOutput, DispatchFailure>>,
@@ -262,21 +269,32 @@ impl ReplyAction {
                 // program is ended with its worker, a waiting question is
                 // settled, and the call is accounted as not finished.
                 let stop = self.lifetime.execution_token();
+                let interrupted = || DispatchFailure {
+                    failure: HostCallFailure {
+                        name: "InterruptedError".into(),
+                        message: format!(
+                            "'{tool}' did not finish: {}",
+                            self.lifetime.interruption().unwrap_or("the action ended")
+                        ),
+                    },
+                    // Cut short where it was: a call handed over keeps
+                    // what it ran as, one that never was has none.
+                    execution: ToolExecution::cancelled(true),
+                };
+                let call_stop = CallStop::default();
+                let dispatch = dispatch(call_id.clone(), admission.clone(), call_stop.clone());
+                tokio::pin!(dispatch);
                 let outcome = tokio::select! {
                     biased;
-                    () = stop.cancelled() => Err(DispatchFailure {
-                        failure: HostCallFailure {
-                            name: "InterruptedError".into(),
-                            message: format!(
-                                "'{tool}' did not finish: {}",
-                                self.lifetime.interruption().unwrap_or("the action ended")
-                            ),
-                        },
-                        // Cut short where it was: a call handed over keeps
-                        // what it ran as, one that never was has none.
-                        execution: ToolExecution::cancelled(true),
-                    }),
-                    outcome = dispatch(call_id.clone(), admission.clone()) => outcome,
+                    outcome = &mut dispatch => outcome,
+                    () = stop.cancelled(), if parent_call_id.is_none() => {
+                        match call_stop.raise() {
+                            Some(answer_by) => tokio::time::timeout_at(answer_by, &mut dispatch)
+                                .await
+                                .unwrap_or_else(|_| Err(interrupted())),
+                            None => Err(interrupted()),
+                        }
+                    }
                 };
                 // Settled below, while the ticket is still held.
                 ticket = unfinished.ticket.take();
@@ -1013,6 +1031,9 @@ impl InvocationEffect for QuestionWait {
 /// the answer already given to that call. A location question belongs to
 /// the reply action.
 pub(crate) struct ActionPythonHost {
+    /// The stops of the program's calls in flight, raised when the program
+    /// is stopped.
+    pub stops: crate::tool::nested_tool_runtime::NestedStops,
     pub action: Arc<ReplyAction>,
     pub dispatcher: Arc<swage_tool::dispatch::ToolDispatcher>,
     pub context: crate::tool_executor::GatewayToolContext,
@@ -1022,18 +1043,36 @@ pub(crate) struct ActionPythonHost {
 
 #[async_trait::async_trait]
 impl swage_python::NestedToolHost for ActionPythonHost {
+    fn stop_dispatch(&self, answer_by: tokio::time::Instant) {
+        self.stops.stop_all(answer_by);
+    }
+
     async fn dispatch_tool(
         &self,
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, swage_python::worker_protocol::WorkerToolError> {
+        let arguments = &arguments;
         self.action
             .call_keeping_result(
                 &self.storage,
                 Some(&self.parent_call_id),
                 tool_name,
-                &arguments,
-                |call_id, admission| async {
+                arguments,
+                |call_id, admission, stop| async move {
+                    // A program stopped before this call could start runs
+                    // none of it.
+                    let Some(_in_flight) = self.stops.register(stop.clone()) else {
+                        return Err(DispatchFailure {
+                            failure: HostCallFailure {
+                                name: "InterruptedError".into(),
+                                message: format!(
+                                    "'{tool_name}' was not run: the program was stopped first"
+                                ),
+                            },
+                            execution: ToolExecution::cancelled(false),
+                        });
+                    };
                     let Some(state) = self.context.app_state() else {
                         return Err(HostCallFailure {
                             name: "HostUnavailableError".into(),
@@ -1050,7 +1089,8 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                             self.context
                                 .clone()
                                 .with_call_id(call_id)
-                                .with_call_admission(admission),
+                                .with_call_admission(admission)
+                                .with_call_stop(stop),
                             tool_name,
                             arguments.clone(),
                             Some(&self.parent_call_id),

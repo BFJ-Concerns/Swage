@@ -218,7 +218,10 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         // The call's own stop, raised when the program is stopped while it
         // waits on this call, so the call answers with what it had done. A
         // program stopped before the call could start runs none of it.
-        let dispatched = match self.stops.register() {
+        let dispatched = match self
+            .stops
+            .register(swage_tool::call_stop::CallStop::default())
+        {
             Some(stop) => {
                 let dispatched = self
                     .dispatch_reviewed(
@@ -361,14 +364,16 @@ impl NestedStops {
         }
     }
 
-    /// A stop for a call about to start, listed while it lives, or `None`
-    /// where the program has already been stopped.
-    pub(crate) fn register(&self) -> Option<InFlightStop<'_>> {
+    /// List `stop`, a call's about to start, while the returned value
+    /// lives, or answer `None` where the program has already been stopped.
+    pub(crate) fn register(
+        &self,
+        stop: swage_tool::call_stop::CallStop,
+    ) -> Option<InFlightStop<'_>> {
         let mut state = self.state();
         if state.stopped_by.is_some() {
             return None;
         }
-        let stop = swage_tool::call_stop::CallStop::default();
         state.in_flight.push(stop.clone());
         Some(InFlightStop { stop, stops: self })
     }
