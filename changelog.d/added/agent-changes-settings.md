@@ -10,5 +10,7 @@
   how a provider holding one sends it, choose the Python interpreter or
   browser the gateway runs, or add hosts its browser may reach. It points a
   provider or web search only at a public address or one the person has
-  already given a provider or web search. A wildcard grant does not
-  include it.
+  already given a provider or web search, and every later call to an
+  address an agent set reaches only a public address, wherever the
+  address comes to lead. Settings marks such an address until the person
+  chooses to trust it. A wildcard grant does not include it.

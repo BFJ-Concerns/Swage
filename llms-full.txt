@@ -180,7 +180,23 @@ agent's change names (a provider's `base_url`, a setting marked
 `x-settings-address`) must pass `url_fetch::ensure_url_target_is_safe` as
 it resolves when the change is made, unless its origin is one the
 person's settings already give a provider or the search backend
-(`settings::refuse_private_endpoints_an_agent_names`). `channel` refuses a
+(`settings::refuse_private_endpoints_an_agent_names`). That check only
+answers the agent at once; what holds every later call is the record of
+agent-set addresses (`swage_config::agent_set_endpoints`,
+`agent-set-endpoints.json` beside `config.toml`). Every save goes through
+`settings::change_catalogue_on_publish`, which records each address a
+change carrying a session (`ConfigChangeCaller::made_by_an_agent`) sets,
+forgets one the person sets or names (`apply_settings_change` passes the
+person's named addresses as `adopting`), installs the record with the
+configuration it describes, and writes it around `config.toml` so an
+interrupted save never leaves an agent's address unrecorded. Calls to an
+agent-set address go through `swage_provider::endpoint_reach`, which
+judges the connected peer of every connection, redirects included:
+`around_calls` for the provider wrappers built in `startup.rs` and for
+model listings, `build_client_for_endpoint` for `web_search`
+(`WebSearchTool::for_config`). `SettingsResponse::agent_set_addresses`
+names them for the Settings page, whose "Trust this address" sends the
+address back as the person's change. `channel` refuses a
 link code an agent asks for with a `home_target` (`handlers::channels`): it
 would send the linked chat's replies to a second destination the person
 redeeming the code never sees, and `list_channel_links` gives an agent a

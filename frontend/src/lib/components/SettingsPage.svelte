@@ -338,6 +338,7 @@
       adoptCatalogue(settings, baseline, live);
       settings.providers = adoptRows(settings.providers, baseline.providers, live.providers);
       settings.listed_model_counts = live.listed_model_counts;
+      settings.agent_set_addresses = live.agent_set_addresses;
       saved = {
         ...baseline,
         providers: live.providers,
@@ -348,6 +349,7 @@
         default_model_automatic: live.default_model_automatic,
         default_provider: live.default_provider,
         listed_model_counts: live.listed_model_counts,
+        agent_set_addresses: live.agent_set_addresses,
       };
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
@@ -400,6 +402,7 @@
       adoptCatalogue(stored, request, answer);
       settings.restart_required = answer.restart_required;
       settings.listed_model_counts = answer.listed_model_counts;
+      settings.agent_set_addresses = answer.agent_set_addresses;
       settings.can_restart = answer.can_restart;
       saved = answer;
       savedRequest = requestKey(stored);

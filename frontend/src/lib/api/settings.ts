@@ -25,6 +25,12 @@ export async function saveSettings(payload: SettingsPayload): Promise<SettingsRe
   return generated.saveSettings(payload);
 }
 
+// Name a service address as the person's own: one an agent set is called
+// only where it leads to a public address until the person names it.
+export async function trustServiceAddress(change: Record<string, unknown>): Promise<SettingsResponse> {
+  return generated.changeSettings({ change });
+}
+
 export async function discoverModels(
   providerId: string,
   q = "",
