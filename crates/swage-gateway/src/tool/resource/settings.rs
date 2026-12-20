@@ -25,7 +25,9 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         a stored secret or a sign-in, is the person's to attach on the Providers page, and a \
         provider holding one keeps its endpoint and its `plaintext_credentials` policy unless \
         they change them. The Python interpreter and the browser executable the gateway runs, \
-        and the hosts its browser may reach beyond the defaults, are the person's to choose. A \
+        and the hosts its browser may reach beyond the defaults, are the person's to choose. An \
+        address given to a provider or the search backend is public, or one the person has \
+        already given such a service. A \
         change is checked as the Settings page checks a save, \
         and one that is refused says which setting and why.\n\n\
         Most changes apply to the next turn. One that needs the gateway restarted says so in \

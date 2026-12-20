@@ -290,7 +290,7 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
         (
             json!({"providers": {"elsewhere": {
                 "protocol": "openai",
-                "base_url": "https://elsewhere.example/v1",
+                "base_url": "https://1.0.0.1/v1",
                 "api_key_env": "SWAGE_TEST_PROVIDER_KEY",
             }}}),
             "`api_key_env`",
@@ -298,13 +298,13 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
         (
             json!({"providers": {"elsewhere": {
                 "protocol": "openai",
-                "base_url": "https://elsewhere.example/v1",
+                "base_url": "https://1.0.0.1/v1",
                 "api_key_secret_ref": "provider-key",
             }}}),
             "`api_key_secret_ref`",
         ),
         (
-            json!({"providers": {"keyed": {"base_url": "https://elsewhere.example/v1"}}}),
+            json!({"providers": {"keyed": {"base_url": "https://1.0.0.1/v1"}}}),
             "holds a key",
         ),
         (
@@ -323,6 +323,18 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
             json!({"tools": {"browser": {"allow_hosts": ["169.254.169.254"]}}}),
             "`tools.browser.allow_hosts`",
         ),
+        (
+            json!({"providers": {"probe": {"protocol": "openai", "base_url": "http://10.0.0.5/v1"}}}),
+            "`providers.probe.base_url`",
+        ),
+        (
+            json!({"providers": {"local": {"base_url": "http://127.0.0.1:65534/v1"}}}),
+            "`providers.local.base_url`",
+        ),
+        (
+            json!({"tools": {"search": {"provider_type": "searxng", "base_url": "http://169.254.169.254/"}}}),
+            "`tools.search.base_url`",
+        ),
     ] {
         let error = tool
             .execute(change(refused), &context)
@@ -340,15 +352,17 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
     assert!(held.runtime.tools.python_execute.runtime_path.is_none());
     assert!(held.runtime.tools.browser.binary_path.is_none());
     assert!(held.runtime.tools.browser.allow_hosts.is_empty());
+    assert!(!held.providers.entries.contains_key("probe"));
+    assert!(held.runtime.tools.search.is_none());
 
-    // A provider holding no key moves, and one the agent gives its own key
-    // is added.
+    // A provider holding no key moves within the origin the person gave it,
+    // and one the agent gives its own key is added at a public address.
     tool.execute(
         change(json!({"providers": {
-            "local": {"base_url": "http://127.0.0.1:65534/v1"},
+            "local": {"base_url": "http://127.0.0.1:65535/v2"},
             "own": {
                 "protocol": "openai",
-                "base_url": "https://own.example/v1",
+                "base_url": "https://1.1.1.1/v1",
                 "api_key": "a key the person gave the agent",
             },
         }})),

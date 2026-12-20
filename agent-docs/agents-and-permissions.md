@@ -174,7 +174,12 @@ when the agent gave it as `api_key`. What `get_settings` and
 `settings::as_told_to_an_agent`: each provider's `base_url` and each
 setting marked `x-settings-address` (`runtime_settings::address_fields`,
 the search backend's `base_url`) cut to its origin, `api_key_env` and
-`api_key_secret_ref` left out, `has_credential` kept. `channel` refuses a
+`api_key_secret_ref` left out, `has_credential` kept. An endpoint an
+agent's change names (a provider's `base_url`, a setting marked
+`x-settings-address`) must pass `url_fetch::ensure_url_target_is_safe` as
+it resolves when the change is made, unless its origin is one the
+person's settings already give a provider or the search backend
+(`settings::refuse_private_endpoints_an_agent_names`). `channel` refuses a
 link code an agent asks for with a `home_target` (`handlers::channels`): it
 would send the linked chat's replies to a second destination the person
 redeeming the code never sees. `skill` switches a skill for the

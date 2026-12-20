@@ -8,5 +8,7 @@
   alone and a provider's key only as whether there is one. It cannot
   attach a key the install already holds to a provider, change where or
   how a provider holding one sends it, choose the Python interpreter or
-  browser the gateway runs, or add hosts its browser may reach. A wildcard
-  grant does not include it.
+  browser the gateway runs, or add hosts its browser may reach. It points a
+  provider or web search only at a public address or one the person has
+  already given a provider or web search. A wildcard grant does not
+  include it.

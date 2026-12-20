@@ -803,6 +803,9 @@ pub async fn apply_settings_change(
                 .to_owned(),
         ));
     }
+    if made_by == ChangeMadeBy::Agent {
+        refuse_private_endpoints_an_agent_names(state, &change).await?;
+    }
     let named: Vec<String> = change.keys().cloned().collect();
     change_settings(state, caller, SettingsEntity::Document, |document| {
         let mut base = serde_json::to_value(&*document)
@@ -934,6 +937,83 @@ fn refuse_credentials_an_agent_does_not_hold(
                 "Provider '{id}' holds a key, and changing its `{field}` would change where or \
                  how that key is sent. Ask the person to change it on the Providers page, or add a \
                  provider of your own with the key it needs as `api_key`."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The endpoints a settings document names: each provider's `base_url` and
+/// each setting marked `x-settings-address`
+/// ([`swage_protocol::client::runtime_settings::address_fields`]), each with
+/// its dotted path.
+fn endpoints_named(document: &serde_json::Map<String, Value>) -> Vec<(String, &str)> {
+    let providers = document
+        .get("providers")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, entry)| {
+            let url = entry.get("base_url")?.as_str()?;
+            Some((format!("providers.{id}.base_url"), url))
+        });
+    let addresses = swage_protocol::client::runtime_settings::address_fields()
+        .iter()
+        .filter_map(|path| {
+            let (field, sections) = path.split_last()?;
+            let section = sections
+                .iter()
+                .try_fold(document, |level, section| level.get(section)?.as_object())?;
+            Some((path.join("."), section.get(field)?.as_str()?))
+        });
+    providers.chain(addresses).collect()
+}
+
+/// Refuse an agent's change that points a service the gateway calls, a
+/// provider or the search backend, at a private, loopback, link-local or
+/// metadata address, as `url_fetch` and the browser refuse to reach one.
+/// An origin the person has already given one of those services is theirs
+/// to have chosen and stays open to the agent, so it can add a model
+/// provider beside a local one the person runs.
+///
+/// The address is judged as it resolves when the change is made.
+async fn refuse_private_endpoints_an_agent_names(
+    state: &AppState,
+    change: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    let named = endpoints_named(change);
+    if named.is_empty() {
+        return Ok(());
+    }
+    let current = serde_json::to_value(load_settings(state).await?)
+        .map_err(|error| ApiError::validation(error.to_string()))?;
+    let chosen: Vec<url::Origin> = current
+        .as_object()
+        .map(endpoints_named)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, url)| reqwest::Url::parse(url).ok())
+        .map(|url| url.origin())
+        .collect();
+    for (path, url) in named {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|error| ApiError::validation(format!("`{path}` is not a URL: {error}.")))?;
+        if chosen.contains(&parsed.origin()) {
+            continue;
+        }
+        if let Err(error) =
+            crate::tool::url_fetch::ensure_url_target_is_safe(&parsed, "settings").await
+        {
+            let reason = match error {
+                swage_core::ToolError::ExecutionFailed { message, .. }
+                | swage_core::ToolError::InvalidParameters { message, .. } => message,
+                other => other.to_string(),
+            };
+            return Err(ApiError::validation(format!(
+                "An agent cannot point `{path}` at {}: {reason}. An agent may point a service \
+                 only at a public address, or at one the person has already given a service. \
+                 Ask the person to set it on the Settings page.",
+                parsed.origin().ascii_serialization()
             )));
         }
     }
