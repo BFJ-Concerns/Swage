@@ -11,6 +11,8 @@
   import type { ReasoningReplay } from "../../protocol/ReasoningReplay";
   import type { Effort } from "../../protocol/Effort";
   import type { ProtocolDefault } from "../../protocol/ProtocolDefault";
+  import type { ModelAnswer as SettledAnswer } from "../../protocol/ModelAnswer";
+  import { statedAnswer } from "../../model-answer-words";
   import type { ModelSettings, SettingsResponse } from "../../types";
 
   interface Props {
@@ -146,8 +148,14 @@
     effort_change_costs_cache: { yes: "Lost", no: "Kept" },
   };
 
-  /** The option that leaves a row to what its provider's listing declares, else its protocol, naming the answer it then takes. */
-  function inheritedLabel(field: ModelAnswer, listed: boolean | null | undefined, answer: ProtocolDefault | null): string {
+  /**
+   * The option that clears a row's own answer, naming the answer it then
+   * takes. `found` is that answer as the gateway settled it, with its source,
+   * and is all a row needs; a row the gateway has not yet settled, one not
+   * saved, falls back to its listing's answer, else its protocol's.
+   */
+  function inheritedLabel(field: ModelAnswer, listed: boolean | null | undefined, answer: ProtocolDefault | null, found?: SettledAnswer | null): string {
+    if (found) return statedAnswer(found, answerWords[field]);
     if (listed != null) return `From listing (${listed ? answerWords[field].yes : answerWords[field].no})`;
     if (!answer) return "Protocol default";
     return `Protocol default (${answer.answer ? answerWords[field].yes : answerWords[field].no})`;
@@ -168,7 +176,7 @@
   }
 </script>
 
-{#snippet answerSetting(modelKey: string, model: ModelSettings, field: ModelAnswer, label: string, help: string, listed: boolean | null | undefined, answer: ProtocolDefault | null)}
+{#snippet answerSetting(modelKey: string, model: ModelSettings, field: ModelAnswer, label: string, help: string, listed: boolean | null | undefined, answer: ProtocolDefault | null, found?: SettledAnswer | null)}
   <div class="detail">
     <label for={`${modelKey}-${field}`}>{label}</label>
     <select
@@ -179,11 +187,11 @@
       value={answerValue(model.capabilities?.[field])}
       onchange={(event) => setModelAnswer(model, field, event.currentTarget.value)}
     >
-      <option value="">{inheritedLabel(field, listed, answer)}</option>
+      <option value="">{inheritedLabel(field, listed, answer, found)}</option>
       <option value="true">{answerWords[field].yes}</option>
       <option value="false">{answerWords[field].no}</option>
     </select>
-    <small id={`${modelKey}-${field}-help`}>{help}{answer ? ` Protocol default: ${answer.grounds}.` : ""}</small>
+    <small id={`${modelKey}-${field}-help`}>{help}{found ? ` ${found.why}` : answer ? ` Protocol default: ${answer.grounds}.` : ""}</small>
   </div>
 {/snippet}
 
@@ -314,7 +322,7 @@
               </div>
             {/if}
             {@render answerSetting(modelKey, model, "accepts_supplied_reasoning", suppliedReasoningLabel, "Whether the model takes reasoning that a plugin's step supplies with a reply.", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning)}
-            {@render answerSetting(modelKey, model, "drops_earlier_reasoning", earlierReasoningLabel, "Whether the provider drops reasoning from replies before your latest message, so the model no longer sees it.", null, dropsEarlierReasoning)}
+            {@render answerSetting(modelKey, model, "drops_earlier_reasoning", earlierReasoningLabel, "Whether the provider drops reasoning from replies before your latest message, so the model no longer sees it.", null, dropsEarlierReasoning, model.found?.drops_earlier_reasoning)}
             {#if carriesImages}
               {@render answerSetting(modelKey, model, "reads_images", readsImagesLabel, "A model that reads no images refuses an attached image before the turn starts, and is told where a tool's images were saved in place of seeing them.", model.listed?.reads_images, readsImages)}
             {/if}

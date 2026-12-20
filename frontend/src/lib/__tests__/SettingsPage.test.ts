@@ -584,6 +584,29 @@ describe("SettingsPage", () => {
     expect(cleared.capabilities?.reasoning_replay).toBeUndefined();
   });
 
+  it("states an answer the gateway found for a model with where it came from", async () => {
+    const settings = configuredProvider("stored");
+    const row = settings.models["proxy:MixedCase-Model"];
+    row.found = { drops_earlier_reasoning: { answer: false, source: "check", why: "A check of the model on its provider found so." } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const earlier = modelSetting("proxy:MixedCase-Model", "Reasoning before the last message");
+    expect(earlier.options[0].textContent).toBe("Found by a check (Kept)");
+    expect(descriptionOf(earlier)).toContain("A check of the model on its provider found so.");
+  });
+
+  it("states an answer a check could not reach as not known, beside what Swage goes by meanwhile", async () => {
+    const settings = configuredProvider("stored");
+    const row = settings.models["proxy:MixedCase-Model"];
+    row.found = { drops_earlier_reasoning: { answer: true, source: "not_known", why: "Not known: a check of the model on its provider could not tell." } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const earlier = modelSetting("proxy:MixedCase-Model", "Reasoning before the last message");
+    expect(earlier.options[0].textContent).toBe("Not known (taken as Dropped)");
+  });
+
   it("shows whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and where each comes from", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy:MixedCase-Model"].capabilities = { drops_earlier_reasoning: false };
