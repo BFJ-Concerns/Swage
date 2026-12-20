@@ -3,6 +3,8 @@
 //! store at test roots (`test_peer::MachineStore`). Registration is made
 //! there too.
 
+#![allow(clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -152,6 +152,7 @@ impl std::fmt::Debug for InstallCallWrapper {
             .debug_struct("InstallCallWrapper")
             .field("placement", &self.placement)
             .field("serving", &self.serving.get().is_some())
+            .field("evidence_clock", &self.evidence_clock)
             .finish()
     }
 }
