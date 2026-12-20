@@ -496,6 +496,59 @@ async fn a_save_stopped_between_its_files_leaves_both_agent_addresses_the_agents
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_change_is_published_and_recorded_when_only_the_record_trim_fails() {
+    use crate::settings::config_write_pause;
+    use swage_config::{AgentSetEndpoints, EndpointChosenBy};
+
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let move_to = |address: &str| {
+        json!({"operation": "change_settings", "body": {"change": {"providers": {"own": {
+            "protocol": "openai",
+            "base_url": address,
+        }}}}})
+    };
+    tool.execute(move_to("https://1.1.1.1/v1"), &context)
+        .await
+        .expect("an agent adds a provider");
+    let recorded_before = changes_by(&state, "settings").await.len();
+
+    let record_path = AgentSetEndpoints::path(&state.config_root);
+    let (record_reached, record_resume) = config_write_pause::before_write(record_path.clone());
+    let moved = tool.execute(move_to("https://1.0.0.1/v1"), &context);
+    let failing_the_trim = async {
+        record_reached.await.unwrap();
+        let (config_reached, config_resume) =
+            config_write_pause::before_write(state.config_root.join("config.toml"));
+        record_resume.send(()).unwrap();
+        config_reached.await.unwrap();
+        let (trim_reached, trim_resume) = config_write_pause::before_write(record_path.clone());
+        config_resume.send(()).unwrap();
+        trim_reached.await.unwrap();
+        // The trim cannot replace a directory.
+        std::fs::remove_file(&record_path).unwrap();
+        std::fs::create_dir(&record_path).unwrap();
+        trim_resume.send(()).unwrap();
+    };
+    let (moved, ()) = tokio::join!(moved, failing_the_trim);
+    let error = moved.expect_err("the failed trim is reported");
+    assert!(error.to_string().contains("brought up to date"), "{error}");
+
+    let running = state.active_config();
+    let own = &running.providers.entries["own"];
+    assert_eq!(own.base_url.as_deref(), Some("https://1.0.0.1/v1"));
+    assert_eq!(
+        running.provider_endpoint_chosen_by("own", own),
+        EndpointChosenBy::Agent
+    );
+    assert!(
+        changes_by(&state, "settings").await.len() > recorded_before,
+        "the published change is recorded"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_agent_reads_an_address_by_its_origin_and_a_key_by_whether_there_is_one() {
     let (state, session_id, _home) = configured_state().await;
     crate::settings::apply_settings_change(

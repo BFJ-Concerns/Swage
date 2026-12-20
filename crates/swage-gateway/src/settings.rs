@@ -1643,12 +1643,23 @@ pub(super) async fn change_catalogue_on_publish(
             if write_settings {
                 write_config_atomically(&path, &body).await?;
             }
-            if record_changed && record_while_writing != runtime_config.agent_set_endpoints {
-                write_config_atomically(
+            // Trimming the record to what the written file holds is
+            // cleanup: what it was written as covers both files. Where the
+            // file was written, the change is published and recorded
+            // whatever the trim does, and a failed trim is reported after.
+            let mut record_trim_error = None;
+            if record_changed
+                && record_while_writing != runtime_config.agent_set_endpoints
+                && let Err(error) = write_config_atomically(
                     &record_path,
                     &runtime_config.agent_set_endpoints.to_json(),
                 )
-                .await?;
+                .await
+            {
+                if !write_settings {
+                    return Err(error);
+                }
+                record_trim_error = Some(error);
             }
             let mut listing_write_error = None;
             if listings_changed
@@ -1798,6 +1809,14 @@ pub(super) async fn change_catalogue_on_publish(
             if let Some(error) = listing_write_error {
                 return Err(ApiError::internal(format!(
                     "Settings saved and applied, but the model listing cache could not be written: {}",
+                    error.message()
+                )));
+            }
+            if let Some(error) = record_trim_error {
+                return Err(ApiError::internal(format!(
+                    "Settings saved and applied, but the record of the service addresses agents \
+                     set could not be brought up to date, so it still holds an address the \
+                     settings no longer name: {}",
                     error.message()
                 )));
             }
