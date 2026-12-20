@@ -61,6 +61,13 @@ pub(crate) struct DispatchFailure {
     pub execution: ToolExecution,
 }
 
+/// A control's call that did not succeed: why, and the result its tool
+/// returned with the failure, where it ran and returned one.
+pub(crate) struct FailedCall {
+    pub failure: HostCallFailure,
+    pub result: Option<Value>,
+}
+
 /// A failure before the call was handed to execution.
 impl From<HostCallFailure> for DispatchFailure {
     fn from(failure: HostCallFailure) -> Self {
@@ -161,6 +168,24 @@ impl ReplyAction {
     where
         F: Future<Output = Result<ToolOutput, DispatchFailure>>,
     {
+        self.call_keeping_result(storage, parent_call_id, tool, arguments, dispatch)
+            .await
+            .map_err(|failed| failed.failure)
+    }
+
+    /// As [`Self::call`], and a call that ran and failed keeps the result
+    /// its tool returned with the failure: a failed command's output.
+    pub(crate) async fn call_keeping_result<F>(
+        &self,
+        storage: &Arc<dyn Storage>,
+        parent_call_id: Option<&str>,
+        tool: &str,
+        arguments: &Value,
+        dispatch: impl FnOnce(String, Admission) -> F,
+    ) -> Result<Value, FailedCall>
+    where
+        F: Future<Output = Result<ToolOutput, DispatchFailure>>,
+    {
         let call_id = format!("{}:{}", self.reference.invocation_id, Uuid::new_v4());
         // The action is not over until this call is on the record, even
         // where the handler awaiting it is terminated first.
@@ -179,9 +204,12 @@ impl ReplyAction {
                     result: Value::String(message.clone()),
                     admitted_as: None,
                 });
-            return Err(HostCallFailure {
-                name: "InterruptedError".into(),
-                message,
+            return Err(FailedCall {
+                failure: HostCallFailure {
+                    name: "InterruptedError".into(),
+                    message,
+                },
+                result: None,
             });
         }
         let admission = Admission::recorded(
@@ -268,17 +296,18 @@ impl ReplyAction {
             .map(|invocation| {
                 swage_tool::admission::masked(invocation, &storage.registered_secret_values())
             });
-        let (result, mut error) = match outcome {
+        let (result, mut error, mut returned) = match outcome {
             Ok(output) => {
                 let error =
                     (output.execution.outcome != ToolOutcome::Succeeded).then(|| HostCallFailure {
                         name: "ToolError".into(),
                         message: output.result.to_string(),
                     });
-                (output.result, error)
+                let returned = error.is_some().then(|| output.result.clone());
+                (output.result, error, returned)
             }
             Err(DispatchFailure { failure, .. }) => {
-                (Value::String(failure.message.clone()), Some(failure))
+                (Value::String(failure.message.clone()), Some(failure), None)
             }
         };
         let status = if error.is_some() { "error" } else { "success" };
@@ -304,6 +333,7 @@ impl ReplyAction {
                     "'{tool}' ran but its outcome could not be recorded ({settlement})"
                 ),
             });
+            returned = None;
         }
         self.calls
             .lock()
@@ -319,7 +349,10 @@ impl ReplyAction {
             });
         drop(ticket);
         match error {
-            Some(error) => Err(error),
+            Some(failure) => Err(FailedCall {
+                failure,
+                result: returned,
+            }),
             None => Ok(result),
         }
     }
@@ -995,7 +1028,7 @@ impl swage_python::NestedToolHost for ActionPythonHost {
         arguments: Value,
     ) -> Result<Value, swage_python::worker_protocol::WorkerToolError> {
         self.action
-            .call(
+            .call_keeping_result(
                 &self.storage,
                 Some(&self.parent_call_id),
                 tool_name,
@@ -1026,9 +1059,9 @@ impl swage_python::NestedToolHost for ActionPythonHost {
                 },
             )
             .await
-            .map_err(|failure| swage_python::worker_protocol::WorkerToolError {
-                message: failure.message,
-                result: None,
+            .map_err(|failed| swage_python::worker_protocol::WorkerToolError {
+                message: failed.failure.message,
+                result: failed.result,
             })
     }
 }

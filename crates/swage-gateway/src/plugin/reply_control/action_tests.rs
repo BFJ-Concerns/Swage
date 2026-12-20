@@ -1802,3 +1802,63 @@ async fn a_control_reads_the_folders_of_the_sessions_active_skills() {
         read.message
     );
 }
+
+/// A call that ran and failed hands back the result its tool returned with
+/// the failure — a failed command's output — as a reply action's Python
+/// program is promised it in `swage.ToolError.result`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_call_keeps_the_result_its_tool_returned() {
+    use swage_protocol::client::conversation::ToolExecution;
+
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", 1, Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        "Save to notes",
+        place,
+        swage_config::model::HitlConfig::default(),
+    );
+    let storage = Arc::clone(&fixture.state.storage);
+    let command = json!({ "output": "half written", "exit_code": 1, "success": false });
+    let failed = action
+        .call_keeping_result(
+            &storage,
+            None,
+            "shell",
+            &json!({ "command": "x" }),
+            |_, _| {
+                let command = command.clone();
+                async move {
+                    Ok(swage_tool::output::ToolOutput {
+                        execution: ToolExecution::failed(),
+                        result: command,
+                        cost: None,
+                        duration: std::time::Duration::ZERO,
+                        raw: None,
+                    })
+                }
+            },
+        )
+        .await
+        .expect_err("a failed command is a failure");
+    assert_eq!(failed.result, Some(command));
+    assert_eq!(failed.failure.name, "ToolError");
+}
