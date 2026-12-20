@@ -106,8 +106,11 @@ deny = []
 require_approval = ["shell"]
 `);
 
-const targetDir = resolve(repoDir, process.env.CARGO_TARGET_DIR ?? "target");
-const gateway = start(join(targetDir, "debug/swage"), [
+// `just test-e2e` names the executable Cargo built; a run started by hand
+// takes the default target directory's debug build.
+const gatewayBinary = process.env.SWAGE_E2E_GATEWAY
+  ?? join(resolve(repoDir, process.env.CARGO_TARGET_DIR ?? "target"), "debug/swage");
+const gateway = start(gatewayBinary, [
   "--server-mode", "gateway", "start", "--host", "127.0.0.1", "--port", String(gatewayPort),
 ], {
   cwd: repoDir,
