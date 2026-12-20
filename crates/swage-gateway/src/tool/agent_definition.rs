@@ -285,8 +285,9 @@ impl Tool for AgentDefinitionTool {
          With `scope` as `topic`, the choice is this session's topic's own, and it takes any \
          agent `list` shows as `selectable`. Clearing a topic's choice returns the topic to \
          the installation's, and clearing the installation's leaves the built-in assistant. \
-         Where the chosen agent has since been deleted or can no longer be selected, new \
-         conversations start with the built-in assistant until another is chosen.\n\n\
+         Where the chosen agent has since been deleted, with no global definition of the \
+         same id left in its place, or can no longer be selected, new conversations start \
+         with the built-in assistant until another is chosen.\n\n\
          A definition is stored for every topic unless `scope` is `topic`, which stores it for \
          this session's topic alone, where it hides a global definition with the same id. \
          Every change this tool makes is written to the audit trail with the state before and \
