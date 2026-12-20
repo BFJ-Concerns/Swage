@@ -22,7 +22,7 @@ and optional output schema. Each definition carries a stable `id` that sessions 
 | `skills` | Skill ids this definition activates |
 | `output_schema` | Optional JSON Schema enforced on every final response |
 | `output_max_retries` | Override for schema-validation retry limit |
-| `light_work` | Marks the agent's delegated work light (default `false`): with no `model_id`, a child turn on the agent runs on the Light work model where one is chosen (`settle_child_model`, `turn/delegated_model.rs`). A session a person opens on the agent is unaffected. |
+| `light_work` | Marks the agent's delegated work light (default `false`): with no `model_id`, a child turn on the agent, or a workflow worker on it that names no model, runs on the Light work model where one is chosen (`settle_child_model`, `turn/delegated_model.rs`; `unnamed_call_model`, `workflow/agent_call.rs`). A session a person opens on the agent is unaffected. |
 
 New chats start with **Assistant**. Under **Settings → Agents**, choose the starting agent for the installation. A topic’s **Agents** tab can override that choice or inherit it again. The new-chat picker lets you choose any selectable agent for one conversation. If the configured agent becomes unavailable, Swage starts new chats with Assistant and shows the unavailable choice in Settings.
 

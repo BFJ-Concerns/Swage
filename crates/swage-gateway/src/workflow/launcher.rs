@@ -178,6 +178,7 @@ impl GatewayWorkflowLauncher {
         wait: bool,
     ) -> Result<Value, String> {
         let bounds = SessionRunBounds::of(&self.state, &session).await?;
+        let models = conversation_run_models(&self.state, &session).await?;
         let run = start_run(
             self.state.clone(),
             session.topic_id,
@@ -195,7 +196,7 @@ impl GatewayWorkflowLauncher {
             bounds.task_definition_ids,
             bounds.workflow_call_tools,
             bounds.worker_placement,
-            None,
+            Some(models),
             None,
         )
         .await
@@ -262,3 +263,40 @@ impl GatewayWorkflowLauncher {
 
 #[cfg(test)]
 mod tests;
+
+/// The models a run a conversation starts works with: that conversation's
+/// catalogue, and the model it is on, which workers that name none run on
+/// as the conversation's delegated agents do. A conversation on a model its
+/// catalogue does not hold (a delegated child on the model it was handed)
+/// passes on its catalogue alone, and such workers run on its default.
+async fn conversation_run_models(
+    state: &AppState,
+    session: &swage_storage::Session,
+) -> Result<swage_storage::WorkflowRunModels, String> {
+    let catalogue_scope = swage_storage::WorkflowCatalogueScope {
+        topic_id: session.topic_id,
+        agent_id: Some(session.agent_id.clone()),
+    };
+    let catalogue = super::staffing::scoped_catalogue_config(state, &catalogue_scope)
+        .await
+        .map_err(|error| error.message().to_owned())?;
+    let inherited = crate::turn::conversation_model(state, session)
+        .await
+        .map_err(|error| error.to_string())?
+        .filter(|conversation| {
+            catalogue
+                .models
+                .entries
+                .get(&conversation.key)
+                .is_some_and(|entry| {
+                    entry.provider_id == conversation.entry.provider_id
+                        && entry.model_id == conversation.entry.model_id
+                })
+        })
+        .map(|conversation| conversation.key);
+    Ok(swage_storage::WorkflowRunModels {
+        catalogue_scope: Some(catalogue_scope),
+        inherited,
+        ..Default::default()
+    })
+}

@@ -84,6 +84,25 @@ pub(super) async fn scoped_catalogue_config(
     .await
 }
 
+/// The configuration a run's own model choices resolve against: the scope
+/// that supplied its catalogue, where one did, else its topic's.
+pub(super) async fn run_catalogue_config(
+    state: &AppState,
+    run: &swage_storage::WorkflowRunRecord,
+) -> Result<swage_config::ResolvedConfig, ApiError> {
+    match &run.models.catalogue_scope {
+        Some(scope) => scoped_catalogue_config(state, scope).await,
+        None => {
+            catalogue_config(
+                state,
+                run.topic_id,
+                swage_config::RESERVED_WORKFLOW_AGENT_ID,
+            )
+            .await
+        }
+    }
+}
+
 async fn catalogue_config(
     state: &AppState,
     topic_id: Uuid,

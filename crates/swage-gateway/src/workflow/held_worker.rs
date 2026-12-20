@@ -120,6 +120,7 @@ pub(super) fn check_held_worker_turn(
 pub(super) async fn resolve_held_worker_open(
     state: &AppState,
     topic_id: Uuid,
+    run_models: &swage_storage::WorkflowRunModels,
     mut open: HeldWorkerOpen,
 ) -> Result<HeldWorkerOpen, String> {
     let agent_id = super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref())
@@ -135,6 +136,34 @@ pub(super) async fn resolve_held_worker_open(
         crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id, None)
             .await
             .map_err(|error| error.to_string())?;
+    // A run that serves a conversation resolves its workers' models against
+    // that conversation's catalogue, as its calls do, unless the worker's
+    // agent names a model of its own.
+    if let Some(scope) = run_models.catalogue_scope.as_ref()
+        && !crate::turn::agent_model_choice(state, &topic.location(), &agent_id, topic_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .names_model
+    {
+        let scoped = super::staffing::scoped_catalogue_config(state, scope)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        crate::turn::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
+    }
+    let pinned = match open.model {
+        Some(_) => None,
+        None => {
+            super::agent_call::unnamed_call_model(
+                state,
+                topic_id,
+                run_models.catalogue_scope.as_ref(),
+                open.agent.as_deref(),
+                open.task.as_deref(),
+                run_models.inherited.clone(),
+            )
+            .await
+        }
+    };
     if let Some(task) = open.task.as_deref() {
         let definition = crate::service::resolve_task_definition(state.storage.as_ref(), task)
             .await
@@ -143,10 +172,12 @@ pub(super) async fn resolve_held_worker_open(
             .map_err(|error| error.to_string())?;
     }
     // An omitted model is resolved here, so the worker keeps the route it was
-    // opened against even if the configured default moves afterwards. A
-    // configuration that names no default has nothing to pin: the worker then
-    // carries no model selection, exactly as a single call would.
-    let model = match open.model.as_deref() {
+    // opened against even if the configured default moves afterwards: the
+    // model a call naming none would be pinned to, else the configured
+    // default. A configuration that names no default has nothing to pin:
+    // the worker then carries no model selection, exactly as a single call
+    // would.
+    let model = match open.model.as_deref().or(pinned.as_deref()) {
         Some(model) => Some(
             crate::turn::resolve_requested_turn_model(&config, model)
                 .map_err(|error| error.to_string())?,

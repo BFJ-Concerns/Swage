@@ -632,21 +632,30 @@ async fn run_host_commands_inner(
                             continue;
                         }
                     };
-                    let pinned = recorded_model.or_else(|| {
-                        if request.session.is_some() {
-                            return None;
+                    let pinned = match (
+                        recorded_model,
+                        request.session.as_ref(),
+                        request.model.as_ref(),
+                    ) {
+                        (Some(recorded), _, _) => Some(recorded),
+                        (None, Some(_), _) => None,
+                        (None, None, Some(key)) => {
+                            (run_models.roles.values().any(|bound| bound == key)
+                                || run_models.inherited.as_ref() == Some(key))
+                            .then(|| key.clone())
                         }
-                        match request.model.as_ref() {
-                            Some(key)
-                                if run_models.roles.values().any(|bound| bound == key)
-                                    || run_models.inherited.as_ref() == Some(key) =>
-                            {
-                                Some(key.clone())
-                            }
-                            Some(_) => None,
-                            None => run_models.inherited,
+                        (None, None, None) => {
+                            super::agent_call::unnamed_call_model(
+                                &state,
+                                topic_id,
+                                run_models.catalogue_scope.as_ref(),
+                                request.agent.as_deref(),
+                                request.task.as_deref(),
+                                run_models.inherited.clone(),
+                            )
+                            .await
                         }
-                    });
+                    };
                     match resolve_agent_admission(
                         &state,
                         topic_id,
@@ -2128,7 +2137,18 @@ async fn run_host_commands_inner(
                             }
                         }
                     }
-                    _ => match resolve_held_worker_open(&state, topic_id, open).await {
+                    _ => match async {
+                        let run_models = state
+                            .storage
+                            .get_workflow_run(run_id)
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .map(|run| run.models)
+                            .unwrap_or_default();
+                        resolve_held_worker_open(&state, topic_id, &run_models, open).await
+                    }
+                    .await
+                    {
                         Ok(open) => open,
                         Err(error) => {
                             let _ = reply.send(Err(format!("HeldWorkerError: {error}")));

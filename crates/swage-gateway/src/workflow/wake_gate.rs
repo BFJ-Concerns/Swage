@@ -37,8 +37,12 @@ pub(super) async fn complete_gate_entry(
 const RUN_GATE_MAX_TOKENS: u32 = 500;
 
 /// Evaluate the wake gate: read the run's pending events and ask the model
-/// the gate names, else the Light work model, whether they are worth waking the lead for. Zero pending events
-/// short-circuits deterministically to "don't wake" without a model call.
+/// the gate names whether they are worth waking the lead for. A gate that
+/// names none is light work: it runs on the Light work model of the run's
+/// own configuration, else on the model the run inherited from the
+/// conversation that started it, else on that configuration's default.
+/// Zero pending events short-circuits deterministically to "don't wake"
+/// without a model call.
 /// Gate spend is bounded per evaluation by `RUN_GATE_MAX_TOKENS` and sits
 /// outside the run's agent-call token ledger.
 async fn evaluate_run_gate(
@@ -72,7 +76,15 @@ async fn evaluate_run_gate(
             "read_up_to_seq": read_up_to_seq,
         }));
     }
-    let config = state.active_config();
+    let run = state
+        .storage
+        .get_workflow_run(run_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("RunEventError: run {run_id} no longer exists"))?;
+    let config = super::staffing::run_catalogue_config(state, &run)
+        .await
+        .map_err(|error| format!("RunEventError: {}", error.message()))?;
     let (entry_key, model_id) = match &request.model {
         Some(model) => crate::turn::resolve_model_catalogue_entry(&config.models, model)
             .map(|(entry_key, model)| (entry_key.to_owned(), model.model_id.clone()))
@@ -81,10 +93,14 @@ async fn evaluate_run_gate(
                     "RunEventError: gate model '{model}' is not in the configured model catalogue"
                 )
             })?,
-        // A gate that names no model is light work. It belongs to no
-        // conversation, so with no Light work model it runs on the Default.
         None => {
-            let key = config.models.light_work_key(&config.models.default);
+            let otherwise = run
+                .models
+                .inherited
+                .as_deref()
+                .filter(|key| config.models.entries.contains_key(*key))
+                .unwrap_or(&config.models.default);
+            let key = config.models.light_work_key(otherwise);
             (
                 key.to_owned(),
                 config

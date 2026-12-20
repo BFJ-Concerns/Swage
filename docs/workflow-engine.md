@@ -123,8 +123,11 @@ them on resume. Each child run captures its own applicable roles. If the
 parent catches a role refusal, replay returns the recorded refusal even if
 the model becomes available later.
 
-A saved graph workflow uses the calling turn's catalogue for role resolution
-and inherits its selected key for calls without a model. The run stays in
+A workflow a conversation starts, and a saved graph workflow, use the
+calling conversation's catalogue for role resolution, and calls without a
+model run on the model that conversation is on. A call whose agent or task
+names a model runs on that model instead, and an agent whose definition
+marks its work light runs on the Light work model where one is chosen. The run stays in
 the saved workflow's execution scope. Read the captured keys under
 `run.models` in the run detail response, or under `metadata.models` in the
 `workflow_run` start event.

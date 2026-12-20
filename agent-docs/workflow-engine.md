@@ -77,10 +77,19 @@ present (it must be a non-blank string, or the start is refused) and
 role that does not resolve refuses the start with
 "model role '<name>': <reason>". Resolved keys are stored in the run's
 `models.roles`, apart from the arguments, and reused on resume; each child
-run captures its own roles. A saved graph workflow resolves against the
-calling turn's catalogue and records the turn's selected key as
-`models.inherited`, used by calls with no model; a start whose inherited key
-is no longer configured is refused.
+run captures its own roles. A run a conversation starts (`workflow_run`,
+through `conversation_run_models` in `workflow/launcher.rs`) and a saved
+graph workflow resolve against the calling conversation's catalogue
+(`models.catalogue_scope`) and record the model it is on as
+`models.inherited`; a start whose inherited key is no longer configured is
+refused. A conversation on a model its catalogue does not hold records none.
+A new call, or held worker opening, that names no model is pinned by
+`unnamed_call_model` (`workflow/agent_call.rs`) as a delegated child is: a
+model its task or its agent names stays with the call's own configuration
+(an agent that names one keeps its own catalogue too); an agent whose
+definition sets `light_work` takes the catalogue's Light work model where one
+is offered; anything else takes `models.inherited`, else the configured
+default.
 
 `workerModel(role)` returns a captured key and is defined before the
 defaults header is evaluated, so the header may call it. A name that is not
@@ -813,8 +822,9 @@ script's criteria:
 1. Loads pending (undelivered) events from storage.
 2. If no events: returns `{wake: false, reasoning: "no pending events"}`.
 3. Builds a prompt with the criteria and a JSON array of pending events.
-4. Calls a model (the gate model override, else the Light work model, else
-   the default model) with
+4. Calls a model (the gate model override; else the Light work model of the
+   run's catalogue, its `catalogue_scope` or else its topic's; else
+   `models.inherited`; else that catalogue's default) with
    `max_tokens: 500`.
 5. Parses a `{wake: bool, reasoning: string}` JSON from the response.
 6. On parse failure, fails open: `wake: true`.

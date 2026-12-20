@@ -416,3 +416,83 @@ async fn a_conversations_inline_start_checks_its_header_schema() {
         .expect("conforming arguments start");
     assert_eq!(result["final_output"], "go");
 }
+
+/// A workflow a conversation starts runs its workers that name no model on
+/// the model the conversation is on, not on the Default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversations_workflow_workers_run_on_the_conversations_model() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(std::collections::VecDeque::from([scripted_text_output(
+            "summarised",
+        )])),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut config = crate::workflow::test_support::workflow_test_config();
+    let provider_id = config.providers.default.clone();
+    for key in ["install-default", "conversation"] {
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: provider_id.clone(),
+                model_id: format!("{key}-wire"),
+                ..Default::default()
+            },
+        );
+    }
+    config.models.default = "install-default".into();
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .expect("session");
+    storage
+        .set_session_selected_model(session.id, Some("conversation".into()))
+        .await
+        .expect("choose the conversation's model");
+
+    let result = GatewayWorkflowLauncher::new(state)
+        .start_inline(
+            session.id,
+            "return await agent('Summarise this');",
+            Value::Null,
+            None,
+            true,
+        )
+        .await
+        .expect("start");
+
+    assert_eq!(result["state"], "completed", "{result}");
+    let run = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .expect("runs")
+        .pop()
+        .expect("the run");
+    assert_eq!(run.models.inherited.as_deref(), Some("conversation"));
+    let call = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal")
+        .into_iter()
+        .find(|entry| entry.kind == "agent_call")
+        .expect("the worker's call");
+    assert_eq!(
+        call.result.as_ref().expect("result")["served_model"],
+        "conversation"
+    );
+    assert_eq!(
+        provider.requests.lock().expect("requests")[0]
+            .model
+            .as_deref(),
+        Some("conversation-wire")
+    );
+}

@@ -139,13 +139,6 @@ async fn event_gate_fixture_with_light_work(light: &str) -> GateFixture {
     };
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
-    let run = storage
-        .create_workflow_run(NewWorkflowRun {
-            source_hash: source_hash("return null"),
-            ..swage_storage::fixtures::new_workflow_run(topic.id)
-        })
-        .await
-        .expect("run");
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -154,6 +147,25 @@ async fn event_gate_fixture_with_light_work(light: &str) -> GateFixture {
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
+    let run = run_with_a_pending_event(&state, topic.id, Default::default()).await;
+    (storage, state, run, default, selected)
+}
+
+/// A run in `topic_id` carrying `models`, with one event pending.
+async fn run_with_a_pending_event(
+    state: &AppState,
+    topic_id: uuid::Uuid,
+    models: swage_storage::WorkflowRunModels,
+) -> swage_storage::WorkflowRunRecord {
+    let run = state
+        .storage
+        .create_workflow_run(NewWorkflowRun {
+            source_hash: source_hash("return null"),
+            models,
+            ..swage_storage::fixtures::new_workflow_run(topic_id)
+        })
+        .await
+        .expect("run");
     let entry = state
         .create_workflow_journal_intent(NewWorkflowJournalIntent {
             run_id: run.id,
@@ -168,7 +180,7 @@ async fn event_gate_fixture_with_light_work(light: &str) -> GateFixture {
         .await
         .expect("event intent");
     complete_event_post(
-        &state,
+        state,
         run.id,
         entry.id,
         RunEventPost {
@@ -178,7 +190,71 @@ async fn event_gate_fixture_with_light_work(light: &str) -> GateFixture {
     )
     .await
     .expect("pending event");
-    (storage, state, run, default, selected)
+    run
+}
+
+async fn gate_without_a_model(state: &AppState, run_id: uuid::Uuid) {
+    evaluate_run_gate(
+        state,
+        run_id,
+        &GateRequest {
+            criteria: "wake on completion".into(),
+            model: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("gate verdict");
+}
+
+/// A run a conversation started inherits its model; with no Light work
+/// model, a gate that names none runs on it rather than on the Default.
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_without_a_model_runs_on_the_model_its_run_inherited() {
+    let (storage, state, _run, default, selected) = configured_event_gate_fixture().await;
+    let topic = storage.general_scope().await.expect("topic");
+    let run = run_with_a_pending_event(
+        &state,
+        topic.id,
+        swage_storage::WorkflowRunModels {
+            inherited: Some("gate-alias".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    gate_without_a_model(&state, run.id).await;
+
+    assert_eq!(default.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(selected.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A topic's own Light work model serves the gates of runs in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_without_a_model_runs_on_its_topics_light_work_model() {
+    let (storage, state, _run, default, selected) = configured_event_gate_fixture().await;
+    let topic_dir = state.config_root.join("topics/research");
+    std::fs::create_dir_all(&topic_dir).expect("topic config directory");
+    std::fs::write(
+        topic_dir.join("config.toml"),
+        "[models]\nlight = \"gate-alias\"\n",
+    )
+    .expect("topic config");
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::NewTopic {
+            name: "research".into(),
+            slug: "research".into(),
+        },
+    )
+    .await
+    .expect("topic");
+    let run = run_with_a_pending_event(&state, topic.id, Default::default()).await;
+
+    gate_without_a_model(&state, run.id).await;
+
+    assert_eq!(default.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(selected.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
