@@ -334,7 +334,7 @@ impl Tool for MemoryReadTool {
 // memory_write
 // ---------------------------------------------------------------------------
 
-mod revision;
+pub(crate) mod revision;
 
 pub struct MemoryWriteTool;
 

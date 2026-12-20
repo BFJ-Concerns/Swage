@@ -773,6 +773,10 @@ struct PassIds {
 /// `memory_write` calls recorded, in call order. A write the curator
 /// attempted and the store refused is a fact lost if the position advances
 /// past it: the pass fails here, and the stretch stays unread for the next.
+/// A refused write that a later write to the same entry in the same turn
+/// replaced is not lost — the curator read the entry again and wrote it
+/// whole, as a refusal over a change it had not seen tells it to — so it
+/// does not fail the pass.
 async fn pass_from_record(
     state: &AppState,
     curator_session_id: Uuid,
@@ -781,26 +785,34 @@ async fn pass_from_record(
     served: CuratorServing,
 ) -> Result<CurationPass, GatewayError> {
     let writes = state.storage.list_tool_calls_by_turn(turn_id).await?;
-    if let Some(failed) = writes
-        .iter()
-        .find(|call| call.tool == "memory_write" && call.status.as_deref() != Some("success"))
-    {
+    let reference_of = |call: &swage_storage::ToolCallRecord| {
+        serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()
+            .and_then(|arguments| arguments["reference"].as_str().map(str::to_owned))
+    };
+    let succeeded = |call: &swage_storage::ToolCallRecord| {
+        call.tool == "memory_write" && call.status.as_deref() == Some("success")
+    };
+    let unrecovered = writes.iter().enumerate().find(|(at, call)| {
+        call.tool == "memory_write"
+            && !succeeded(call)
+            && !writes[at + 1..].iter().any(|later| {
+                succeeded(later)
+                    && reference_of(later).is_some()
+                    && reference_of(later) == reference_of(call)
+            })
+    });
+    if let Some((_, failed)) = unrecovered {
         return Err(GatewayError::ValidationError(format!(
             "a memory write failed during the curation pass ({}); the stretch stays unread",
             failed.result.as_deref().unwrap_or("no result recorded")
         )));
     }
     let entries_written = writes
-        .into_iter()
-        .filter(|call| call.tool == "memory_write")
+        .iter()
+        .filter(|call| succeeded(call))
         .filter_map(|call| {
-            serde_json::from_str::<serde_json::Value>(&call.arguments)
-                .ok()
-                .and_then(|arguments| {
-                    arguments["reference"]
-                        .as_str()
-                        .and_then(|reference| MemoryReference::parse(reference).ok())
-                })
+            reference_of(call).and_then(|reference| MemoryReference::parse(&reference).ok())
         })
         .collect();
     Ok(CurationPass {
@@ -1784,6 +1796,94 @@ mod tests {
             metadata_positions(&attended_now),
             serde_json::Map::new(),
             "the position did not advance past the lost fact"
+        );
+    }
+
+    /// A write refused because the entry changed since the curator's brief
+    /// was composed, followed in the same pass by a read and a write built
+    /// from it, completes the pass: the refused write was replaced, so no
+    /// fact is lost and the position advances.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_that_recovers_a_refused_write_completes() {
+        let root = tempfile::tempdir().unwrap();
+        let reference = MemoryReference::parse("general/people/alice").unwrap();
+        crate::memory::write_entry(
+            root.path(),
+            &swage_core::ScopeLocation::General,
+            &reference,
+            "Alice is the operator's sister.",
+            "Alice keeps bees.",
+        )
+        .await
+        .unwrap();
+        let standing =
+            crate::memory::read_entry(root.path(), &swage_core::ScopeLocation::General, &reference)
+                .await
+                .unwrap()
+                .unwrap();
+        let revision = crate::tool::memory::revision::Revision::of(&standing);
+        let call = |id: &str, name: &str, arguments: serde_json::Value| {
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: id.into(),
+                    name: name.into(),
+                    arguments,
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]
+        };
+        let merged = "Alice keeps bees.\n\nAlice lives in Leeds (conversation ..., message 0).";
+        let (state, storage) = state_with(
+            vec![
+                call(
+                    "write-1",
+                    "memory_write",
+                    json!({ "reference": "general/people/alice", "summary": "Alice is the operator's sister.", "body": "Alice lives in Leeds." }),
+                ),
+                call(
+                    "read-1",
+                    "memory_read",
+                    json!({ "reference": "general/people/alice" }),
+                ),
+                call(
+                    "write-2",
+                    "memory_write",
+                    json!({
+                        "reference": "general/people/alice",
+                        "summary": "Alice is the operator's sister.",
+                        "body": merged,
+                        "revision": revision.as_str(),
+                    }),
+                ),
+                reply_only("Recorded Alice's move."),
+            ],
+            root.path(),
+        )
+        .await;
+        let attended = attended_conversation(
+            &storage,
+            &[(Role::User, "My sister Alice has moved to Leeds.")],
+        )
+        .await;
+
+        let passes = curate_attended_session(&state, &attended)
+            .await
+            .expect("a recovered refusal completes the pass");
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].entries_written, vec![reference.clone()]);
+        let written =
+            crate::memory::read_entry(root.path(), &swage_core::ScopeLocation::General, &reference)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(written.body, merged, "nothing the entry held was lost");
+        let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
+        assert_ne!(
+            metadata_positions(&attended_now),
+            serde_json::Map::new(),
+            "the position advanced"
         );
     }
 
