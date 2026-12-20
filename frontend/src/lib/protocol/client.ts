@@ -12,11 +12,13 @@ import type { ConversationBranchResponse } from "./ConversationBranchResponse";
 import type { ConversationDetail } from "./ConversationDetail";
 import type { ConversationEffortResponse } from "./ConversationEffortResponse";
 import type { ConversationListResponse } from "./ConversationListResponse";
+import type { ConversationModelResponse } from "./ConversationModelResponse";
 import type { ConversationResponse } from "./ConversationResponse";
 import type { ConversationThreadDetail } from "./ConversationThreadDetail";
 import type { CreateChannelLinkCodeRequest } from "./CreateChannelLinkCodeRequest";
 import type { CreateConversationBranchRequest } from "./CreateConversationBranchRequest";
 import type { CreateConversationRequest } from "./CreateConversationRequest";
+import type { CreateMaterialRequest } from "./CreateMaterialRequest";
 import type { CreateSecretRequest } from "./CreateSecretRequest";
 import type { CreateSurfaceAnnotationRequest } from "./CreateSurfaceAnnotationRequest";
 import type { CreateSurfaceRequest } from "./CreateSurfaceRequest";
@@ -75,6 +77,7 @@ import type { SecretResponse } from "./SecretResponse";
 import type { SecretValidationResponse } from "./SecretValidationResponse";
 import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
 import type { SetConversationEffortRequest } from "./SetConversationEffortRequest";
+import type { SetConversationModelRequest } from "./SetConversationModelRequest";
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsResponse } from "./SettingsResponse";
@@ -301,6 +304,11 @@ export async function setConversationEffort(id: string, body: SetConversationEff
   return request<ConversationEffortResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/effort`, body);
 }
 
+/** Choose the model a conversation runs on from its next turn, by a key or an alias its catalogue offers. */
+export async function setConversationModel(id: string, body: SetConversationModelRequest): Promise<ConversationModelResponse> {
+  return request<ConversationModelResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/model`, body);
+}
+
 /** List a conversation's branches: the sibling threads taken from earlier messages. */
 export async function listConversationBranches(id: string): Promise<ConversationBranchListResponse> {
   return request<ConversationBranchListResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/branches`);
@@ -372,6 +380,11 @@ export async function resumeWorkflowRun(id: string): Promise<WorkflowRun> {
 /** List the reference material attached to a conversation, each with its status. */
 export async function listSessionMaterials(id: string): Promise<MaterialListResponse> {
   return request<MaterialListResponse>("GET", `/api/sessions/${encodeURIComponent(id)}/materials`);
+}
+
+/** Attach text as reference material to a conversation or a topic, under a title and a relative path. */
+export async function createMaterial(body: CreateMaterialRequest): Promise<MaterialResponse> {
+  return request<MaterialResponse>("POST", `/api/materials`, body);
 }
 
 /** Remove attached material from the conversation it was attached to. */
@@ -540,7 +553,7 @@ export async function getSurface(surfaceId: string): Promise<SurfaceResponse> {
   return request<SurfaceResponse>("GET", `/api/surfaces/${encodeURIComponent(surfaceId)}`);
 }
 
-/** Rename this session's surface. */
+/** Rename a surface. */
 export async function renameSurface(surfaceId: string, body: RenameSurfaceRequest): Promise<SurfaceResponse> {
   return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}`, body);
 }

@@ -60,6 +60,7 @@ mod catalogue;
 mod conversation;
 mod definition;
 mod route_call;
+mod surface;
 #[cfg(test)]
 mod tests;
 mod topic;

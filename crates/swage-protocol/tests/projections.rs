@@ -98,6 +98,10 @@ fn typescript_bindings_are_regenerated() {
         .expect("export conversation effort request");
     client::conversation::ConversationEffortResponse::export_all(&cfg)
         .expect("export conversation effort");
+    client::conversation::SetConversationModelRequest::export_all(&cfg)
+        .expect("export conversation model request");
+    client::conversation::ConversationModelResponse::export_all(&cfg)
+        .expect("export conversation model");
     client::websocket::ClientEvent::export_all(&cfg).expect("export client events");
     client::websocket::ServerEvent::export_all(&cfg).expect("export server events");
     client::websocket::ConversationSocketQuery::export_all(&cfg)

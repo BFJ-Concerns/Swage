@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use swage_core::GatewayError;
 use swage_protocol::client::conversation::{
-    ConversationEffortResponse, SetConversationEffortRequest,
+    ConversationEffortResponse, ConversationModelResponse, SetConversationEffortRequest,
+    SetConversationModelRequest,
 };
 use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
@@ -155,6 +156,18 @@ pub async fn set_conversation_effort(
         )
         .await?,
     ))
+}
+
+/// `PUT /api/conversations/:id/model` — make a model the conversation's
+/// from its next turn, as the composer's choice does when a message is
+/// sent; a running turn keeps the model it began on.
+pub async fn set_conversation_model(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<SetConversationModelRequest>,
+) -> Result<Json<ConversationModelResponse>, ApiError> {
+    let model = crate::conversation_model::select(&state, id, request.model.trim()).await?;
+    Ok(Json(ConversationModelResponse { model }))
 }
 
 /// `GET /api/topics/:topic_id/sessions` — list sessions for a topic.

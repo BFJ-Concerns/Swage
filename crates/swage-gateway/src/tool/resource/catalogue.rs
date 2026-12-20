@@ -11,6 +11,7 @@ use super::ResourceRoutes;
 /// Every resource whose tool is made from its routes.
 pub(super) const RESOURCES: &[ResourceRoutes] = &[
     super::conversation::CONVERSATION,
+    super::surface::SURFACE,
     super::topic::TOPIC,
     super::turn_graph::TURN_GRAPH,
     super::workflow::WORKFLOW,
@@ -28,7 +29,7 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
 /// Changing routes no resource here calls. A person can make each of these
 /// changes, so each is owed a resource. Some are open to an agent through a
 /// tool written by hand over the route's service (`security_settings`,
-/// `plugin_settings`, `surface_write` and others); the rest no agent
+/// `plugin_settings`, `session_effort` and others); the rest no agent
 /// reaches.
 #[cfg(test)]
 const WITHOUT_A_RESOURCE: &[&str] = &[
@@ -43,19 +44,6 @@ const WITHOUT_A_RESOURCE: &[&str] = &[
     "set_plugin_enablement",
     "set_plugin_secret_binding",
     "save_plugin_settings_section",
-    "invoke_offered_reply_control",
-    "invoke_reply_control",
-    "create_surface",
-    "delete_library_entry",
-    "save_surface_to_library",
-    "rename_surface",
-    "resolve_surface_annotation",
-    "write_surface_module",
-    "delete_surface_module",
-    "move_surface_module",
-    "create_surface_annotation",
-    "update_surface_annotation",
-    "delete_surface_annotation",
     "create_secret",
     "generate_secret",
     "rotate_secret",

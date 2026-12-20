@@ -103,6 +103,8 @@ pub struct ClientSurface {
     channel_link_code_response: channel::ChannelLinkCodeResponse,
     create_conversation_request: conversation::CreateConversationRequest,
     create_conversation_branch_request: conversation::CreateConversationBranchRequest,
+    set_conversation_model_request: conversation::SetConversationModelRequest,
+    conversation_model: conversation::ConversationModelResponse,
     conversation: conversation::ConversationResponse,
     recent_sessions_query: conversation::RecentSessionsQuery,
     turn_list_query: turn::TurnListQuery,

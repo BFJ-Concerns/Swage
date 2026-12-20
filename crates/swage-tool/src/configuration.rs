@@ -46,6 +46,8 @@ pub const MODEL_PROVIDER: ConfigurationResource = resource("model_provider");
 pub const PLUGIN_SETTINGS: ConfigurationResource = resource("plugin_settings");
 /// Standing schedules.
 pub const SCHEDULE: ConfigurationResource = resource("schedule");
+/// Surfaces in any session, and the shared library of saved ones.
+pub const SURFACE: ConfigurationResource = resource("surface");
 /// The security checks of the install and of each topic.
 pub const SECURITY_SETTINGS: ConfigurationResource = resource("security_settings");
 /// The reasoning effort a session's turns ask for.
@@ -71,6 +73,7 @@ pub const RESOURCES: &[ConfigurationResource] = &[
     SECURITY_SETTINGS,
     SESSION_EFFORT,
     SESSION_VALUES,
+    SURFACE,
     TASK_DEFINITION,
     TOPIC,
     TURN_GRAPH,

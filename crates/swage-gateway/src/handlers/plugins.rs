@@ -16,7 +16,7 @@ use swage_protocol::client::plugin::{
 use uuid::Uuid;
 
 use crate::{
-    config_change::ConfigChangeCaller,
+    config_change::{ConfigChangeCaller, RouteCaller},
     error::{ApiError, Json, Path},
     plugin::installation,
     state::AppState,
@@ -138,9 +138,11 @@ pub async fn list_reply_controls(
 
 pub async fn invoke_offered_reply_control(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((session_id, message_id, function)): Path<(Uuid, Uuid, String)>,
     Json(request): Json<InvokeOfferedReplyControlRequest>,
 ) -> Result<Json<ReplyControlOutcome>, ApiError> {
+    refuse_own_conversation(&caller, session_id)?;
     crate::plugin::reply_control::invoke_offered(&state, session_id, message_id, &function, request)
         .await
         .map(Json)
@@ -151,9 +153,11 @@ pub async fn invoke_offered_reply_control(
 /// — run a plugin's control on an assistant reply of the conversation.
 pub async fn invoke_reply_control(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((session_id, message_id, plugin, control)): Path<(Uuid, Uuid, String, String)>,
     Json(request): Json<InvokeReplyControlRequest>,
 ) -> Result<Json<ReplyControlOutcome>, ApiError> {
+    refuse_own_conversation(&caller, session_id)?;
     use crate::plugin::reply_control::{ReplyControlCall, invoke};
     invoke(
         &state,
@@ -168,6 +172,20 @@ pub async fn invoke_reply_control(
     .await
     .map(Json)
     .map_err(reply_control_error)
+}
+
+/// A control can start a reply in the conversation its reply is in, which
+/// the turn of an agent calling from that conversation would be running
+/// beside; an agent therefore runs controls on other conversations only.
+fn refuse_own_conversation(caller: &RouteCaller, session_id: Uuid) -> Result<(), ApiError> {
+    if caller.is_session(session_id) {
+        return Err(ApiError::conflict(
+            "A reply control on this conversation can start a reply in it while you run. \
+             The person can run it from the reply."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn reply_control_error(error: crate::plugin::reply_control::ReplyControlError) -> ApiError {

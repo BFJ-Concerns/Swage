@@ -1498,6 +1498,18 @@
       ],
       "type": "object"
     },
+    "ConversationModelResponse": {
+      "description": "The model a conversation's next turn runs on, by its catalogue key.",
+      "properties": {
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
+    },
     "ConversationResponse": {
       "properties": {
         "agent_display_name": {
@@ -10537,6 +10549,19 @@
       },
       "type": "object"
     },
+    "SetConversationModelRequest": {
+      "additionalProperties": false,
+      "description": "Request body for `PUT /api/conversations/{id}/model`: the model the\nconversation's turns run on from its next turn, by a key or an alias the\nconversation's catalogue offers.",
+      "properties": {
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
+    },
     "SetDefaultAgentRequest": {
       "additionalProperties": false,
       "description": "Set a topic's starting agent, or the installation choice when topic_id is absent.\nA null agent_id clears this scope's choice.",
@@ -16602,6 +16627,9 @@
     "conversation_list": {
       "$ref": "#/$defs/ConversationListResponse"
     },
+    "conversation_model": {
+      "$ref": "#/$defs/ConversationModelResponse"
+    },
     "conversation_socket_query": {
       "$ref": "#/$defs/ConversationSocketQuery"
     },
@@ -16860,6 +16888,9 @@
     "set_conversation_effort": {
       "$ref": "#/$defs/SetConversationEffortRequest"
     },
+    "set_conversation_model_request": {
+      "$ref": "#/$defs/SetConversationModelRequest"
+    },
     "set_default_agent": {
       "$ref": "#/$defs/SetDefaultAgentRequest"
     },
@@ -17077,6 +17108,8 @@
     "channel_link_code_response",
     "create_conversation_request",
     "create_conversation_branch_request",
+    "set_conversation_model_request",
+    "conversation_model",
     "conversation",
     "recent_sessions_query",
     "turn_list_query",

@@ -27,13 +27,14 @@ use super::{
     context::TurnContextResponse,
     conversation::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
-        ConversationEffortResponse, ConversationListResponse, ConversationResponse,
-        ConversationThreadDetail, CreateConversationBranchRequest, CreateConversationRequest,
-        RecentSessionsQuery, RecentSessionsResponse, SetConversationEffortRequest,
+        ConversationEffortResponse, ConversationListResponse, ConversationModelResponse,
+        ConversationResponse, ConversationThreadDetail, CreateConversationBranchRequest,
+        CreateConversationRequest, RecentSessionsQuery, RecentSessionsResponse,
+        SetConversationEffortRequest, SetConversationModelRequest,
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
-    material::{MaterialListResponse, MaterialResponse},
+    material::{CreateMaterialRequest, MaterialListResponse, MaterialResponse},
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
@@ -777,6 +778,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "set_conversation_model",
+            method: Method::Put,
+            path: "/api/conversations/{id}/model",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Choose the model a conversation runs on from its next turn, by a key or an alias its catalogue offers.",
+            request: schema::<SetConversationModelRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<ConversationModelResponse>(),
+            },
+        },
+        Route {
             operation_id: "list_conversation_branches",
             method: Method::Get,
             path: "/api/conversations/{id}/branches",
@@ -1018,6 +1036,20 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<MaterialListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "create_material",
+            method: Method::Post,
+            path: "/api/materials",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Attach text as reference material to a conversation or a topic, under a title and a relative path.",
+            request_optional: false,
+            request: schema::<CreateMaterialRequest>(),
+            response: Response {
+                status: 201,
+                body: schema::<MaterialResponse>(),
             },
         },
         Route {
@@ -1594,7 +1626,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Rename this session's surface.",
+            summary: "Rename a surface.",
             request_optional: false,
             request: schema::<RenameSurfaceRequest>(),
             response: Response {

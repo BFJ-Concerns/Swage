@@ -824,6 +824,7 @@ async fn an_agents_stop_is_recorded_against_its_session() {
     let caller = crate::config_change::AgentCaller {
         tool: "workflow",
         session_id,
+        agent_id: "gateway".into(),
     };
     cancel_run(State(state.clone()), caller.into(), Path(run.id))
         .await

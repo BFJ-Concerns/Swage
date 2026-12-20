@@ -1511,6 +1511,18 @@
         ],
         "type": "object"
       },
+      "ConversationModelResponse": {
+        "description": "The model a conversation's next turn runs on, by its catalogue key.",
+        "properties": {
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
       "ConversationResponse": {
         "properties": {
           "agent_display_name": {
@@ -10550,6 +10562,19 @@
         },
         "type": "object"
       },
+      "SetConversationModelRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `PUT /api/conversations/{id}/model`: the model the\nconversation's turns run on from its next turn, by a key or an alias the\nconversation's catalogue offers.",
+        "properties": {
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
       "SetDefaultAgentRequest": {
         "additionalProperties": false,
         "description": "Set a topic's starting agent, or the installation choice when topic_id is absent.\nA null agent_id clears this scope's choice.",
@@ -17064,6 +17089,48 @@
         "summary": "Run a plugin's control on an assistant reply of the conversation."
       }
     },
+    "/api/conversations/{id}/model": {
+      "put": {
+        "operationId": "set_conversation_model",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetConversationModelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationModelResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Choose the model a conversation runs on from its next turn, by a key or an alias its catalogue offers."
+      }
+    },
     "/api/conversations/{id}/permission-preset": {
       "get": {
         "operationId": "get_permission_preset",
@@ -17329,6 +17396,38 @@
           }
         },
         "summary": "Whether this machine can run the per-turn sandbox, as the gateway found when it started, and whether the install asks for it."
+      }
+    },
+    "/api/materials": {
+      "post": {
+        "operationId": "create_material",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMaterialRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterialResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Attach text as reference material to a conversation or a topic, under a title and a relative path."
       }
     },
     "/api/materials/{id}/archive": {
@@ -18914,7 +19013,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Rename this session's surface."
+        "summary": "Rename a surface."
       }
     },
     "/api/surfaces/{surface_id}/annotations": {

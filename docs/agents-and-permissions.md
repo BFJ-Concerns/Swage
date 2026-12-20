@@ -164,10 +164,18 @@ tools can also be granted individually in **Settings → Tools**.
 `conversation`, outside the bundle, lists and reads conversations, starts
 an empty one in a topic or in the general scope, branches one from a
 message, sets a branch aside, stops a running conversation as Stop does,
-deletes one, and removes reference material attached to one. It changes
-nothing about a conversation already started — its agent, model, effort or
-permissions — and sends no message. An agent cannot stop or delete the
-conversation it is running in.
+deletes one, switches one to another model, attaches reference material to
+one or removes it, and runs a control a plugin offers on a reply. It
+changes no conversation's agent, effort or permissions, and sends no
+message. An agent cannot stop or delete the conversation it is running in,
+or run a reply control on it.
+
+`surface`, outside the bundle, lists and reads any conversation's
+surfaces and the surface library, and makes the changes the surface panel
+and the library make: create and rename a surface, write, move and remove
+its modules, leave, edit, resolve and delete notes, save a surface to the
+library and delete a library entry. A note it leaves or edits is recorded
+as that agent's.
 
 `workflow`, outside the bundle, lists a topic's saved workflows and reads
 one with its script, so that an agent asked to change a workflow can start
@@ -176,7 +184,7 @@ and reads workflow runs as Activity shows them, stops a run, and resumes
 an interrupted one. A Stop an agent asks for is recorded as that agent's,
 in its conversation.
 
-Each of `topic`, `conversation` and `workflow` makes its changes through
+Each of `topic`, `conversation`, `surface` and `workflow` makes its changes through
 the routes the screens call, so a change made by an agent is checked,
 applied and recorded as the same change made on the screen is, and the
 screen opened afterwards shows it.
