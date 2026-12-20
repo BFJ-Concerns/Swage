@@ -111,7 +111,7 @@ override, but `undefined` at the call site falls back to the default.
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
 | `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once an agent holding the `workflow_hold` tool answers; see *Decision holds*. |
-| `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string), `model` (optional override). |
+| `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string), `model` (optional override). `gate()` with no argument, or without `criteria`, is accepted and sends an empty string as the criteria, so the model judges the events against nothing stated; give `criteria` for a meaningful verdict. |
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
@@ -246,9 +246,14 @@ a different route. Script defaults contribute only creation fields when
 opening a worker; per-turn defaults such as `maxAttempts` do not make
 `session()` fail.
 
-Leave `task` unset for repeated sends. The first send can use it. Once a
-send returns a continuation token, the next send forwards the same task
-and the gateway rejects it with `AgentCallError`.
+`task` is a creation option: give it to `session()`, never to `send()`.
+The worker's first turn opens its session with that task definition
+applied. Every later `send()` forwards the creation options again,
+`task` included, together with the continuation token, and the gateway
+refuses any continued turn that names a task (`AgentCallError: task …
+cannot be selected on a continued session`). A worker opened with `task`
+therefore takes one turn; open a worker that will take several turns
+without `task`.
 
 `send()` accepts only `schema`, `maxAttempts`, `timeoutMs`, and `label` for the
 new turn. A worker takes one turn at a time; a concurrent `send()` is refused
@@ -918,29 +923,12 @@ its parent has stopped.
 When a run fails, a handover record preserves diagnostic context for the
 next handler.
 
-### Attribution path
+### Handover shape
 
-1. A spawned agent task observes an error and creates a
-   `FailedAgentCallRef { journal_entry_id, seq }`.
-2. It inserts the ref into `failed_agent_calls` keyed by
-   `journal_entry_id.to_string()`.
-3. The host returns the reference structurally with the failure.
-4. The engine captures the reference inside
-   `WorkflowEngineError::AgentCall { host_reference, message }`.
-5. At terminal state resolution, the `host_reference` looks up
-   `failed_agent_calls` to recover the ref.
-
-### Handover construction
-
-`failed_agent_call_handover` reads the full journal, finds the matching
-failed `agent_call` entry, computes `previous_agent_call_seq`, and
-filters events into a delivery window:
-
-- `"delivered_to_failed_call"` — events delivered between the previous
-  agent call and the failed call.
-- `"pending"` — undelivered events.
-
-Result:
+`WorkflowRunHandover` (`swage-protocol/src/client/workflow.rs`), tagged by
+`classification`, is `run.handover` on `GET /api/workflow-runs/{id}` and on
+every run wire record; it is null for a run that did not fail. The full
+form:
 
 ```json
 {
@@ -960,19 +948,29 @@ Result:
 }
 ```
 
+Each of `events` is `{ id, seq, kind, journal_entry_id, delivery }`, where
+`delivery` is `"delivered_to_failed_call"` (delivered between the previous
+agent call and the failed one) or `"pending"` (not yet delivered).
+`last_journal_seq` is the highest journal `seq` at failure, where replay
+would resume.
+
 ### Classification values
 
-| Classification | Condition |
-|---|---|
-| `interrupted` | Full handover — failed agent call identified, journal reconstructed. |
-| `author_error` | No attributable call, and the terminal error is a pre-spawn author error (`degraded_failed_run_handover`); carries `failure`. |
-| `interrupted_unattributed` | No `host_reference`, or the reference was not in `failed_agent_calls`, and the error is not an author error. |
-| `reconstruction_failed` | Reference existed but journal reconstruction returned `None`. |
+| Classification | Condition | Fields |
+|---|---|---|
+| `interrupted` | The failed agent call was identified and its journal entry read back. | `failure`, `failed_call`, `last_journal_seq`, the event counts, `events` |
+| `author_error` | No call is attributable and the terminal error is a pre-spawn author error. | `failure` |
+| `interrupted_unattributed` | No call is attributable and the error is not an author error. | `failure`, `terminal_error` (nullable) |
+| `reconstruction_failed` | The call was identified but its journal entry could not be read back. | `failure`, `failed_call` as `{ journal_entry_id, seq }` only, `terminal_error` (nullable) |
 
-### Persistence
+### Locating the failed call
 
-The handover is stored via `update_workflow_run_state` in the
-`handover_json` column of `workflow_runs`.
+The run detail's `journal` lists every entry with its `id` and `seq`. The
+entry whose `id` is `failed_call.journal_entry_id` (its `seq` is
+`failed_call.seq`) is the failed `agent_call`; its call detail (see
+[Run detail](#run-detail)) holds the dispatch, attempts and settlement. A
+`reconstruction_failed` handover carries the same two keys, so the entry
+can still be looked up even though the gateway could not read it back.
 
 ## Concurrency control
 

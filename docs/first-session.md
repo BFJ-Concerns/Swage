@@ -17,7 +17,9 @@ start without either.
    [Provider setup](interfaces-and-tooling.md#provider-setup).
 2. Open the web UI. It opens on **Sessions** with a new session ready:
    leave **Topic** at **General (default)** above the page, and keep
-   **Assistant** as the agent in the composer.
+   **Assistant** as the agent in the composer. To run the conversation
+   under another agent, choose it now: see [Choose an
+   agent](#choose-an-agent).
 3. Send “Use the shell to print your working directory.” The first send
    creates the conversation. If Swage asks to run `shell`, review the
    command and approve it. The reply can now tell you which directory the
@@ -42,8 +44,10 @@ active tool and shows its elapsed time even with the results folded.
 
 ## Find earlier sessions
 
-**Sessions**, at the top of the bar on the left, lists every session
-beside the one that is open. See
+**Sessions**, at the top of the bar on the left, lists recent sessions
+beside the one that is open. A session nobody has spoken in for seven days
+(by default) leaves the list: choose **Show archived** to find it. Sessions started by a
+schedule or a workflow are folded under what started them. See
 [Recent sessions](interfaces-and-tooling.md#recent-sessions) for filters,
 grouping and archiving.
 
@@ -78,8 +82,7 @@ canonicalises the path, so a relative path resolves against the gateway
 process's working directory; an absolute path is the safer choice.
 
 **Agents may change files in it** is selected by default. Leave it selected for coding,
-or clear it for a repository the agent should only read. An API attach also
-grants file changes when the request omits `permissions`. Click **Attach
+or clear it for a repository the agent should only read. Click **Attach
 the folder**. The first folder you attach to a topic becomes the working
 folder for conversations without an explicit workspace selection. Until a
 trusted working folder is available, tools work in the session's own
@@ -123,9 +126,12 @@ Choose the installation default under **Settings → Agents**. To override it fo
 definitions visible in the selected scope. In a session without a topic,
 general-scope definitions hide global definitions with the same id.
 
-Choose the agent before you send the first message or attach a text file or
-folder. Either action creates the conversation with the selected agent and
-opens it. The conversation shows which agent it runs under. Images stay
+Choose the agent before you send the first message, or before you attach
+files or a folder in the composer as material for the conversation (which
+is not the same as attaching a workspace folder in Settings). Either action
+creates the conversation with the selected agent and opens it. To use
+another agent once a conversation has started, open a new draft with
+**+ New conversation** and choose the agent there. The conversation shows which agent it runs under. Images stay
 in the draft until you send. **+ New topic** creates a topic before you
 start a session.
 

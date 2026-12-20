@@ -144,8 +144,12 @@ same conversation while the command runs.
 
 A skill name such as `/research` anywhere in the prompt activates that skill,
 as it does in the chat ([Commands and skills](#commands-and-skills)).
-The run is unattended, so a tool call that needs a new approval fails without
-waiting for someone to answer. If the provider cuts a reply short, the command
+The run is unattended, so tool review passes without asking, as it does for
+any turn nobody attends (see [Agents and
+permissions](agents-and-permissions.md)). Where the turn still raises a
+question for a person, the command prints the question and the address of
+the conversation (`<gateway>/conversations/<id>`), and exits non-zero; open
+that address in the web UI to review and answer it. If the provider cuts a reply short, the command
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
 Any ending but a completed reply exits non-zero.
 
@@ -190,7 +194,7 @@ Two kinds of connection keep their own TLS and are not covered:
 
 - The desktop app's connection to its gateway, which its built-in browser
   engine makes.
-- The programs Swage runs: git, the Codex app server, the browser that
+- The programs Swage runs: git, the browser that
   browser tools drive, and any other command an agent runs or plugin
   process Swage starts. Each uses the TLS it was built with.
 
@@ -547,8 +551,10 @@ them one by one. **Read listing** beside the provider's models reads it again
 now. A model the listing does not name can still be entered by its upstream ID
 beside **Add model**. Discovery reads the saved credential, but some
 endpoints list their models without one, so a listing does not prove your key
-works. Choose **Make default** on the row of the model you want (or select it
-under **Default model**), then wait for autosave confirmation. These changes apply to new
+works. Choose **Make default** on the row of the model you want, or
+**Keep as default** on the row of the default Swage chose to keep it (or
+select a model under **Default model**), then wait for autosave
+confirmation. These changes apply to new
 turns without restarting the gateway. A save that changes nothing leaves
 `config.toml` as it is on disk, comments included. A save that changes a
 provider's protocol, or removes a provider or a model, is refused if it
@@ -836,8 +842,11 @@ The models Swage offers are two things combined:
 
 - **What each provider's listing offers.** Every model a listing names is
   offered, under the key `<provider>/<model>` (for example
-  `openrouter/anthropic/claude-sonnet-4`), without anyone adding it. Such a
-  model is marked **From the listing** in Settings.
+  `openrouter/anthropic/claude-sonnet-4`), without anyone adding it, and is
+  marked **From the listing** in Settings. The exception is a model the
+  listing says cannot answer chat, such as an embedding or
+  speech-recognition model: it is offered only where you have added a row
+  for it, or where it is the default.
 - **What you decided about a model.** A row under `[models.entries.<key>]`
   in `config.toml` names a provider and a model and holds what you set on
   it: aliases, overrides of what the listing declares, a generation preset,
@@ -943,8 +952,7 @@ again:
 - when the gateway starts, in the background, and every hour after that,
   for every provider.
 
-A Codex provider's listing is read only from Settings, which starts its App
-Server. A Google provider reads the Gemini API's listing
+A Google provider reads the Gemini API's listing
 (`GET /v1beta/models`) and offers the models that serve `generateContent`,
 with their display name and input and output token limits.
 
@@ -1080,8 +1088,11 @@ when the provider is built and when model discovery sends a credential.
 
 A provider with no credential is never judged. A credential is a key the
 provider is configured with, or one its `base_url` carries: a user name or
-password, a query value, or a path segment holding a run of twenty or more
-letters and digits with no separator, as a generated key is written. A
+password, a query value of eight bytes or more, or a path segment holding a
+run of twenty or more letters and digits, at least one of each, with no
+separator, as a generated key is written. (Which parts of an address are
+masked where it is recorded or shown to a wrapper is a separate, broader
+rule.) A
 route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
 carries none. The voice provider shares
 the default provider's route and follows the same setting.
@@ -1286,7 +1297,7 @@ screen refetches when an entry is saved or removed anywhere.
 
 ## Workspace relinking
 
-In the topic's settings, open **Workspaces**. On a row marked **Missing
+In the topic's settings, open the **Folders** tab. On a row marked **Missing
 folder**, enter the replacement path on the gateway host and click
 **Relink**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
@@ -2362,7 +2373,8 @@ under its `run_turn` grant and answers the pass that turn recorded.
 
 A package lists its shared functions in the top-level `variant_of` array.
 A location is `slot.<slot>`, `tools.<name>`, `providers.<name>`,
-`reply_controls.<name>` or `hooks.<point>.<function>`. Where several
+`reply_controls.<name>`, `hooks.<point>.<function>` or, for a provider
+call wrapper, `provider_wrappers.<name>`. Where several
 installed packages declare the same location, a session sees one tool,
 provider adapter, reply control or hook there, from the package it has
 chosen. This manifest fragment makes the package a candidate for both slots. A
@@ -2547,8 +2559,7 @@ the bytes sent, and reads the reply before the gateway does. A wrapper placed by
 to every provider, one added in **Settings → Providers** included: a turn's
 rounds, a completion a plugin asks for with `swage.complete`, a summary, a
 model listing read for Settings, and speech and transcription. A retried
-request is handed to it again for each attempt. Codex conversations run in
-the Codex app server and pass no wrapper.
+request is handed to it again for each attempt.
 
 The manifest declares the wrapper by name, and the script supplies its
 handlers with `swage.provide.providerWrapper(name, { request, reply })`;
@@ -2872,8 +2883,9 @@ A section has shared values unless it declares `varies_by`. Set
 `varies_by = "model"` in `[[provides.settings_sections]]` to give each model
 in the installation's catalogue its own values. Settings → Plugins shows
 the section default and the key of each offered model with its effective
-values and whether it overrides the default. **Save override** saves that
-model's whole section. **Use default** clears its override. A model
+values and whether it overrides the default. **Save for this one** saves
+that model's whole section as its override. **Follow the default**, shown
+where the model has an override, clears it. A model
 switched off is not shown and its key cannot be set, but its override is
 kept and applies again once the model is switched back on. An override is
 discarded when its key leaves the catalogue for good: its row is removed
@@ -3245,9 +3257,7 @@ workflow:
   message is unmarked. The mark is refused on a
   message under another role, and no provider is sent it.
   A before step runs on every round, the first
-  included, after the steps after `context_program`. On the Codex runtime
-  it runs once a turn, over the context the thread is handed, because
-  Codex makes its own rounds inside the thread. A before step that fails,
+  included, after the steps after `context_program`. A before step that fails,
   or returns messages that break these rules, leaves the messages as it
   received them.
 
@@ -3258,9 +3268,7 @@ workflow:
   the model had raised it. A step may drop, rewrite or add a call. Every
   call needs a tool name and an ID unique in the reply, and
   `finish_reason` may not change. While steps are served, a round's text is
-  held back until they return. On the Codex runtime the calls run inside
-  the round, so the reply arrives and returns with none, and Codex's own
-  thread keeps the model's words. A step that fails, or returns a reply
+  held back until they return. A step that fails, or returns a reply
   that breaks these rules, leaves the reply as it received it. A round's
   text is held back only when a step is served after the model call.
 - **Before and after `curator`.** A before step receives a pass's brief
@@ -3369,8 +3377,7 @@ Omit `model` to use the conversation's model and provider, including a
 delegated agent's. To choose another route, pass a model catalogue key or
 a unique alias. Swage sends the entry's upstream model ID using its
 provider's endpoint and credential. An unrecognised or ambiguous name is
-refused with a reason before any request is sent. Codex App Server entries
-serve turns and cannot serve `swage.complete`. The `plugin_completion` audit
+refused with a reason before any request is sent. The `plugin_completion` audit
 event records the resolved `model_key` and `provider_id`. When the person
 stops a turn, a call a step or hook serving that turn has in flight is
 withdrawn at once, so no request leaves after the Stop is accepted, and it

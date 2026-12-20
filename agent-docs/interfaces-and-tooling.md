@@ -481,7 +481,7 @@ model's answer.
 ### Models that read images
 
 `ModelCapabilitiesConfig.reads_images: Option<bool>`
-(`models.<id>.capabilities.reads_images`), resolved by
+(`models.entries.<id>.capabilities.reads_images`), resolved by
 `ModelEndpointConfig::reads_images(protocol)` (`swage-config/src/model.rs`)
 to a `ModelAnswer` like the supplied-reasoning answers: the model's own
 value, else its listing's (`listed.reads_images`), else
@@ -930,8 +930,12 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 `SettledAnswer { answer, source }` (`source`: `Model`, `Listing` or
 `ProtocolDefault`; `why()` words it, and it converts to the
 `ModelAnswer { answer, source, why }` that `swage.model()` gives): the
-model's own value, else `Protocol::accepts_supplied_reasoning` /
-`::drops_earlier_reasoning`. A model listing declares neither. The
+model's own value, else, for `accepts_supplied_reasoning` alone, `false`
+from the `Listing` where the listing says the model does not reason
+(`listed.reasons == Some(false)`; a listing saying it does reason leaves
+the protocol to answer), else `Protocol::accepts_supplied_reasoning` /
+`::drops_earlier_reasoning`. No listing answers
+`drops_earlier_reasoning`. The
 `model_provider` tool reads its `_source` fields from the same resolution.
 
 | Protocol | `accepts_supplied_reasoning` default | Wire form when accepted | `drops_earlier_reasoning` default |
@@ -1065,8 +1069,9 @@ For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
 A credential is a configured key or one the base URL carries
 (`call_wrapper::address_carries_key`): a user or password, a query value
-of at least eight bytes, or a path segment with a run of twenty or more
-letters and digits and no separator. A route such as
+of at least eight bytes (`SHORTEST_MASKED`), or a path segment with an
+ASCII-alphanumeric run of twenty or more (`SHORTEST_PATH_KEY`) holding at
+least one digit and one letter. A route such as
 `deployments/gpt-4o-mini` carries none, though `address_credentials`
 still masks it where it is recorded.
 The provider form under **Settings → Providers** exposes the policy as
@@ -1626,7 +1631,12 @@ hold on the running gateway's own data root before stopping it, and refuses
 - that PID is not among `Reserved::holders()` for the reserved directory,
   unless it holds no lock, has runtime metadata and has the store's
   database open (a gateway of 0.0.2 or earlier);
-- `startup::check_data_root_store` does not recognise the store.
+- `startup::check_restart_files` refuses: `check_data_root_store` does not
+  recognise the store, or `ProviderCallPlacement::load` cannot read the
+  provider call placement;
+- the data root path no longer names the reserved directory once those
+  checks have run (`Reserved::named_by`): "The data root <path> changed
+  during restart checks."
 
 It then stops the gateway, takes the hold as it is released
 (`hold_once_released`) and starts on that directory with the old gateway's
