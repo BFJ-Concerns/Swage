@@ -79,6 +79,7 @@
 
 mod from_0_0_2;
 mod from_0_0_7;
+mod from_0_0_8;
 
 use rusqlite::Connection;
 use swage_config::ResolvedConfig;
@@ -271,6 +272,11 @@ pub(super) const CARRIED: &[Release] = &[
         version: "0.0.7",
         definitions: include_str!("release_steps/0.0.7.sql"),
         step: &from_0_0_7::STEP,
+    },
+    Release {
+        version: "0.0.8",
+        definitions: include_str!("release_steps/0.0.8.sql"),
+        step: &from_0_0_8::STEP,
     },
 ];
 

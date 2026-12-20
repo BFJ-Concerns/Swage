@@ -12,13 +12,6 @@
 //! trail, so the person is asked again when the skill is next used. Where
 //! the data root cannot say, because a skill's files are there and could
 //! not be read, the step fails and the store is left for the next start.
-//!
-//! 0.0.7 switched every shipped skill on for every install. The next form
-//! ships four of them off (`assembly`, `commission`, `maestro` and
-//! `shakedown`, which run the phases of one way of building a project), and
-//! keeps whether a skill is switched on in `skill_switches`. An install
-//! carried from 0.0.7 keeps those four on, as it had them, by a row for
-//! each that a person can switch off again.
 
 use rusqlite::{Connection, params};
 use swage_protocol::client::question::QuestionSubject;
@@ -27,18 +20,9 @@ use super::super::carry::Failure;
 use super::{DataRoot, Step};
 
 pub(super) const STEP: Step = Step {
-    afterwards: KEEP_SHIPPED_SKILLS_ON,
     from_data_root: Some(take_skill_digests_again),
     ..Step::BY_NAME
 };
-
-/// The shipped skills 0.0.7 had on that the next form ships off, kept on.
-const KEEP_SHIPPED_SKILLS_ON: &str = "
-    INSERT INTO skill_switches (skill_name, switched_on, changed_at)
-    SELECT name, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    FROM (SELECT 'assembly' AS name UNION ALL SELECT 'commission'
-          UNION ALL SELECT 'maestro' UNION ALL SELECT 'shakedown');
-";
 
 /// A remembered answer for a skill, as 0.0.7 stored it.
 struct Remembered {
@@ -272,32 +256,6 @@ mod tests {
                 ("answer-unchanged", "remembered_skill_answer_carried"),
             ]
             .map(|(id, kind)| (id.to_owned(), kind.to_owned()))
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_install_carried_from_0_0_7_keeps_its_shipped_skills_on() {
-        use crate::store::SkillSwitchStore;
-
-        let (_directory, path) = made_by_release::store("0.0.7", "");
-        let carried = SqliteStorage::open_in_data_root(&path, &HoldsSkills)
-            .expect("a 0.0.7 store carries forward and opens");
-        let switched_on: Vec<_> = carried
-            .list_skill_switches()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|switch| (switch.skill_name, switch.switched_on))
-            .collect();
-        assert_eq!(
-            switched_on,
-            ["assembly", "commission", "maestro", "shakedown"].map(|name| (name.to_owned(), true))
-        );
-
-        let fresh = SqliteStorage::in_memory().unwrap();
-        assert!(
-            fresh.list_skill_switches().await.unwrap().is_empty(),
-            "a new install has every skill as it is shipped"
         );
     }
 
