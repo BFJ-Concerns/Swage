@@ -133,6 +133,16 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Whether the tool is offered only in a conversation a person opened:
+    /// never to a delegated child, a workflow worker, a scheduled run or a
+    /// platform agent's session, whatever those are granted. Like a held
+    /// tool it is withheld before permissions are consulted, so a wildcard
+    /// a child inherits from its parent does not carry it. For a tool
+    /// whose work rests on the person's own words reaching the session.
+    fn person_conversation_only(&self) -> bool {
+        false
+    }
+
     /// Classify a structured response whose transport succeeded.
     fn execution_outcome(
         &self,

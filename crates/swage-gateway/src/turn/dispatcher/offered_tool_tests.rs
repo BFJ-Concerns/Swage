@@ -36,7 +36,9 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
         )];
     let no_answers = crate::question::SessionAnswers::default();
     let dispatcher = state.active_tool_dispatcher();
-    let registry = dispatcher.registry().for_agent(&agent_config.agent_id);
+    let registry = dispatcher
+        .registry()
+        .for_agent(&agent_config.agent_id, true);
     assert!(
         turn_offered_tools(&state, &gated, &agent_config, &registry, None, &no_answers)
             .is_offered(MEMORY_READ_TOOL),
@@ -166,6 +168,7 @@ swage.provide.tool("whole_demo", () => null);
         &state,
         &config,
         "gateway",
+        true,
         None,
         Some(topic.id),
         Some(CompletionAttribution {
@@ -186,6 +189,7 @@ swage.provide.tool("whole_demo", () => null);
         &state,
         &agent_config,
         "gateway",
+        true,
         None,
         Some(topic.id),
         Some(CompletionAttribution {
@@ -254,7 +258,9 @@ async fn a_model_that_takes_no_tools_is_offered_none() {
     let config = crate::test_support::with_mock_provider_entries(config);
     let no_answers = crate::question::SessionAnswers::default();
     let dispatcher = state.active_tool_dispatcher();
-    let registry = dispatcher.registry().for_agent(&agent_config.agent_id);
+    let registry = dispatcher
+        .registry()
+        .for_agent(&agent_config.agent_id, true);
 
     let offered = turn_offered_tools(&state, &config, &agent_config, &registry, None, &no_answers);
 

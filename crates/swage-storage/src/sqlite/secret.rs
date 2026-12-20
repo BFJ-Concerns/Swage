@@ -22,7 +22,7 @@ const MANAGED_SECRET_ALGORITHM: &str = "aes256-gcm-siv-v1";
 pub use swage_protocol::hosting::ManagedSecretEncryptionDiagnostics;
 
 #[derive(Clone)]
-struct ManagedSecretEncryptor {
+pub(super) struct ManagedSecretEncryptor {
     cipher: Aes256GcmSiv,
     key_source: String,
 }
@@ -71,6 +71,10 @@ impl ManagedSecretEncryptor {
                 "managed secret encryption key is not configured; set {MANAGED_SECRET_KEY_ENV} to a base64-encoded 32-byte key"
             ))
         })?;
+        Self::from_encoded(&encoded)
+    }
+
+    pub(super) fn from_encoded(encoded: &str) -> Result<Self, StorageError> {
         let bytes = BASE64.decode(encoded.trim()).map_err(|error| {
             StorageError::QueryFailed(format!(
                 "managed secret encryption key in {MANAGED_SECRET_KEY_ENV} is invalid base64: {error}"
@@ -112,7 +116,7 @@ impl ManagedSecretEncryptor {
         })
     }
 
-    fn decrypt_value(
+    pub(super) fn decrypt_value(
         &self,
         algorithm: &str,
         key_source: &str,

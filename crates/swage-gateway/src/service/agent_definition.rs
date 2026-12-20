@@ -30,7 +30,7 @@ pub struct EffectiveAgentDefinition {
     pub is_builtin: bool,
     /// Whether the picker offers it for a new session. Every definition is,
     /// except a platform agent that runs only where the platform runs it —
-    /// the memory curator, the one holder of memory writes.
+    /// the memory curator, which keeps the operator's memory.
     pub selectable: bool,
 }
 
