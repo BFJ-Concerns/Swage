@@ -21,9 +21,11 @@
 //! even if it extends a shorter request whole. Where it parts only at its
 //! own last part it is a branch beside that request, as a fork of a
 //! conversation and the conversation's next turn are beside each other,
-//! and it is held to the longest request it extends whole: its read
-//! against that request's input, its wait from the latest request, of the
-//! conversation or a fork beside it, that read or wrote that opening.
+//! and it is held to the most that the requests it extends whole are
+//! known to have left in the cache: its read against that, its wait from
+//! the latest request, of the conversation or a fork beside it, that left
+//! that much fresh, by writing it or, where the provider's reads restart a
+//! cache's lifetime, by reading it.
 //! A turn whose first request adds more than one message after a fork is
 //! taken as changed at the fork's last message.
 //!
@@ -33,12 +35,16 @@
 //! from which how long a cache lasts as this installation reaches a model
 //! can be timed.
 //!
-//! The ledger holds what it compares in memory: digests of each part of
-//! the latest few requests of each conversation, which a restart forgets,
-//! so a conversation's first call after one finds nothing to compare with.
+//! The ledger holds what it compares in memory, which a restart forgets,
+//! so a conversation's first call after one finds nothing to compare with:
+//! for each of the latest requests of each conversation followed, eight
+//! bytes for each part of its opening, shared with a later request that
+//! extends it whole. A conversation's own request is forgotten only once
+//! [`KEPT_PER_CONVERSATION`] later requests of the conversation and its
+//! forks have been made.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -89,42 +95,50 @@ const NOT_READ: [&str; 15] = [
 /// request: OpenAI caches in blocks of 128.
 const SERVED_SHORTFALL: u32 = 128;
 
-/// How many of a conversation's latest requests are kept to compare with,
-/// enough for a turn's request beside a summary or a fork of it.
-const KEPT_PER_CONVERSATION: usize = 4;
+/// How many of a conversation's latest requests, its forks' included, are
+/// kept to compare with: enough for a fork that makes dozens of calls
+/// between two of the conversation's turns to leave the request the next
+/// turn extends.
+const KEPT_PER_CONVERSATION: usize = 64;
 
 /// How many conversations are followed at once; the one longest quiet is
 /// forgotten first.
-const CONVERSATIONS_FOLLOWED: usize = 256;
+const CONVERSATIONS_FOLLOWED: usize = 128;
 
-/// A part of a request, in the order a cache reads them: a change at one
-/// part loses what the cache holds of it and of every part after it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
-    Tools,
-    System,
-    Settings,
-    Message(usize),
-}
-
-impl Part {
-    fn name(self) -> String {
-        match self {
-            Self::Tools => "tools".into(),
-            Self::System => "system".into(),
-            Self::Settings => "settings".into(),
-            Self::Message(position) => format!("message {position}"),
-        }
+/// The name of the part at `position` of an opening, in the order a cache
+/// reads them: the tools, the system prompt, the settings, then each
+/// message. A change at one part loses what the cache holds of it and of
+/// every part after it.
+fn part_name(position: usize) -> String {
+    match position {
+        0 => "tools".into(),
+        1 => "system".into(),
+        2 => "settings".into(),
+        message => format!("message {}", message - 3),
     }
 }
 
-/// A request's opening: a digest of each of its parts, in cache order, with
-/// the cache markers and the forms a protocol takes for the same content
-/// set aside, so that moving a breakpoint changes nothing here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A request's opening: for each of its parts, in cache order, a digest of
+/// that part and every part before it, with the cache markers and the
+/// forms a protocol takes for the same content set aside, so that moving a
+/// breakpoint changes nothing here. Two openings share a part exactly when
+/// they share it and every part before it, which is what a cache reads.
+#[derive(Clone, Debug)]
 pub(crate) struct RequestOpening {
-    parts: Vec<(Part, [u8; 16])>,
+    /// The digests, possibly of a longer request this one is the opening
+    /// of: one that extends it whole lends it its digests.
+    chain: Arc<[u64]>,
+    /// How many of `chain`'s leading digests are this opening's parts.
+    parts: usize,
 }
+
+impl PartialEq for RequestOpening {
+    fn eq(&self, other: &Self) -> bool {
+        self.digests() == other.digests()
+    }
+}
+
+impl Eq for RequestOpening {}
 
 impl RequestOpening {
     /// The opening of a request whose body, as the adapter sent it, is
@@ -133,16 +147,13 @@ impl RequestOpening {
         let body = body.as_object()?;
         let mut parts = Vec::new();
         let tools: Vec<&Value> = TOOL_KEYS.iter().filter_map(|key| body.get(*key)).collect();
-        parts.push((
-            Part::Tools,
-            digest(&Value::Array(tools.into_iter().cloned().collect())),
-        ));
+        parts.push(Value::Array(tools.into_iter().cloned().collect()));
         let system: Vec<Value> = SYSTEM_KEYS
             .iter()
             .filter_map(|key| body.get(*key))
             .map(as_blocks)
             .collect();
-        parts.push((Part::System, digest(&Value::Array(system))));
+        parts.push(Value::Array(system));
         let settings: serde_json::Map<String, Value> = body
             .iter()
             .filter(|(key, _)| {
@@ -154,23 +165,52 @@ impl RequestOpening {
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        parts.push((Part::Settings, digest(&Value::Object(settings))));
+        parts.push(Value::Object(settings));
         let messages = MESSAGE_KEYS
             .iter()
             .find_map(|key| body.get(*key).and_then(Value::as_array));
-        for (position, message) in messages.into_iter().flatten().enumerate() {
-            parts.push((Part::Message(position), digest(&normalised(message))));
-        }
-        Some(Self { parts })
+        parts.extend(messages.into_iter().flatten().map(normalised));
+        let chain: Arc<[u64]> = parts
+            .iter()
+            .scan(0, |before, part| {
+                *before = chained(*before, part);
+                Some(*before)
+            })
+            .collect();
+        Some(Self {
+            parts: chain.len(),
+            chain,
+        })
     }
 
-    /// How many leading parts this opening shares with `other`.
+    fn digests(&self) -> &[u64] {
+        &self.chain[..self.parts]
+    }
+
+    /// How many leading parts this opening shares with `other`. Sharing a
+    /// part means sharing every part before it, so the count is found by
+    /// halving.
     fn shared_with(&self, other: &Self) -> usize {
-        self.parts
-            .iter()
-            .zip(&other.parts)
-            .take_while(|(mine, theirs)| mine == theirs)
-            .count()
+        let (mine, theirs) = (self.digests(), other.digests());
+        let (mut shared, mut differing) = (0, mine.len().min(theirs.len()));
+        while shared < differing {
+            let middle = shared + (differing - shared) / 2;
+            if mine[middle] == theirs[middle] {
+                shared = middle + 1;
+            } else {
+                differing = middle;
+            }
+        }
+        shared
+    }
+
+    /// Whether this opening holds the whole of `shorter`.
+    fn extends(&self, shorter: &Self) -> bool {
+        shorter.parts <= self.parts
+            && shorter
+                .parts
+                .checked_sub(1)
+                .is_none_or(|last| self.chain[last] == shorter.chain[last])
     }
 }
 
@@ -204,12 +244,15 @@ fn normalised(value: &Value) -> Value {
     }
 }
 
-fn digest(value: &Value) -> [u8; 16] {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    let full = Sha384::digest(&bytes);
-    let mut short = [0; 16];
-    short.copy_from_slice(&full[..16]);
-    short
+/// The digest of `part` after the parts whose digest is `before`.
+fn chained(before: u64, part: &Value) -> u64 {
+    let mut hasher = Sha384::new();
+    hasher.update(before.to_le_bytes());
+    hasher.update(serde_json::to_vec(part).unwrap_or_default());
+    let full = hasher.finalize();
+    let mut short = [0; 8];
+    short.copy_from_slice(&full[..8]);
+    u64::from_le_bytes(short)
 }
 
 /// Whose cache a call could read: the earlier requests of one conversation
@@ -294,10 +337,8 @@ struct Earlier {
     opening: RequestOpening,
     input_tokens: Option<u32>,
     cached: Cached,
-    /// How much of its prompt it is known to have left fresh in the cache:
-    /// what it read and wrote, where the provider reports its writes, or
-    /// its whole input, where the provider reports only reads and read
-    /// some, and so caches what it is sent by itself.
+    /// How much of its prompt it is known to have left fresh in the cache,
+    /// its lifetime restarted at this request's time: see [`kept_fresh`].
     kept_fresh: Option<u32>,
     /// The lifetime the cache it touched has from its time, where the
     /// provider said: what it wrote got, or what the cache it read had.
@@ -325,7 +366,11 @@ impl PromptCacheLedger {
             opening,
             input_tokens: call.input_tokens,
             cached: cached(&call.usage),
-            kept_fresh: kept_fresh(&call.usage, call.input_tokens),
+            kept_fresh: kept_fresh(
+                &call.usage,
+                call.input_tokens,
+                judgement.verdict == PromptCacheVerdict::Served,
+            ),
             stated_lifetime_seconds: judgement.stated_lifetime_seconds,
         };
         if !scopes.contains_key(&scope) && scopes.len() >= CONVERSATIONS_FOLLOWED {
@@ -338,6 +383,14 @@ impl PromptCacheLedger {
             }
         }
         let conversation = scopes.entry(scope).or_default();
+        // An earlier request this one extends whole keeps its opening in
+        // this one's digests, so a conversation and its forks hold each
+        // shared part once.
+        for shorter in conversation.iter_mut() {
+            if kept.opening.extends(&shorter.opening) {
+                shorter.opening.chain = Arc::clone(&kept.opening.chain);
+            }
+        }
         conversation.push_back(kept);
         while conversation.len() > KEPT_PER_CONVERSATION {
             conversation.pop_front();
@@ -358,11 +411,26 @@ fn cached(usage: &TokenUsage) -> Cached {
     }
 }
 
-fn kept_fresh(usage: &TokenUsage, input_tokens: Option<u32>) -> Option<u32> {
+/// How much of a call's prompt it is known to have left fresh in the
+/// cache, its lifetime restarted at the call's time:
+///
+/// - where the provider reports its writes, what the call wrote, and what
+///   it read too unless the provider's cache keeps the lifetime a write
+///   began whatever reads it;
+/// - where the provider reports only reads, its whole input where it
+///   `served` what the call was held to, so caching what it is sent by
+///   itself, and what it read where it read less;
+/// - nothing, where it said nothing of its cache or read none.
+fn kept_fresh(usage: &TokenUsage, input_tokens: Option<u32>, served: bool) -> Option<u32> {
     let read = usage.cache_read_input_tokens;
     match usage.cache_write_input_tokens {
+        Some(written) if usage.cache_lifetime_renewed_by_reads == Some(false) => Some(written),
         Some(written) => Some(read.unwrap_or(0).saturating_add(written)),
-        None => input_tokens.filter(|_| read.is_some_and(|read| read > 0)),
+        None => match read {
+            Some(read) if read > 0 && served => input_tokens.or(Some(read)),
+            Some(read) if read > 0 => Some(read),
+            _ => None,
+        },
     }
 }
 
@@ -391,8 +459,7 @@ fn judged_against(
     let read = usage.cache_read_input_tokens;
     let wait =
         |since: DateTime<Utc>| u64::try_from((sent_at - since).num_milliseconds()).unwrap_or(0);
-    let extends =
-        |earlier: &Earlier| opening.shared_with(&earlier.opening) == earlier.opening.parts.len();
+    let extends = |earlier: &Earlier| opening.extends(&earlier.opening);
     // The earlier request the provider may hold that this one shares most
     // with; of those sharing as much, the longest, so that a request this
     // one parts from right where a shorter one ends is not hidden behind
@@ -404,7 +471,7 @@ fn judged_against(
         .max_by_key(|(position, earlier)| {
             (
                 opening.shared_with(&earlier.opening),
-                earlier.opening.parts.len(),
+                earlier.opening.parts,
                 std::cmp::Reverse(*position),
             )
         })
@@ -416,14 +483,10 @@ fn judged_against(
     // is held to the longest request it extends whole.
     if let Some(closest) = closest.filter(|closest| !extends(closest)) {
         let shared = opening.shared_with(&closest.opening);
-        if shared + 1 < opening.parts.len() {
+        if shared + 1 < opening.parts {
             return Judgement {
                 verdict: PromptCacheVerdict::Changed,
-                changed_at: closest
-                    .opening
-                    .parts
-                    .get(shared)
-                    .map(|(part, _)| part.name()),
+                changed_at: Some(part_name(shared)),
                 wait_ms: Some(wait(closest.sent_at)),
                 expected_tokens: None,
                 stated_lifetime_seconds: stated_lifetime(usage),
@@ -442,7 +505,8 @@ fn judged_against(
         .enumerate()
         .filter(|(_, earlier)| earlier.cached == Cached::Yes)
         .filter_map(|(position, earlier)| {
-            Some((earlier.kept_fresh?, std::cmp::Reverse(position), *earlier))
+            let fresh = earlier.kept_fresh.filter(|fresh| *fresh > 0)?;
+            Some((fresh, std::cmp::Reverse(position), *earlier))
         })
         .max_by_key(|(fresh, position, _)| (*fresh, *position))
         .map(|(_, _, earlier)| earlier);
@@ -476,12 +540,13 @@ fn judged_against(
     // The cache was last kept alive by the latest request, of the
     // conversation or a fork beside it, that opened as the holder did and
     // left at least as much of it fresh; one that read only part of it
-    // kept only that part alive.
+    // kept only that part alive, and one that only read a cache whose
+    // reads leave its lifetime alone kept nothing alive.
     let refreshed = earlier
         .iter()
         .copied()
         .filter(|later| {
-            later.opening.shared_with(&holder.opening) == holder.opening.parts.len()
+            later.opening.extends(&holder.opening)
                 && later
                     .kept_fresh
                     .zip(holder.kept_fresh)
@@ -493,8 +558,8 @@ fn judged_against(
     let held_for = refreshed
         .stated_lifetime_seconds
         .or(holder.stated_lifetime_seconds);
-    // A read restarts the life of what it read, so a call that only read
-    // keeps the lifetime the cache it read was written for.
+    // A call that only read states the lifetime the cache it read was
+    // written for.
     let lifetime = stated_lifetime(usage).or(held_for);
     let verdict = match read {
         None => PromptCacheVerdict::Unreported,
