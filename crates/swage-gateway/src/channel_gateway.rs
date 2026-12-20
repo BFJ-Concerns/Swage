@@ -33,10 +33,11 @@ use crate::thread_selection::resolve_thread_for_session;
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Webhook delivery is a frequent path, so retain its connection pool instead
-/// of constructing a fresh client for every POST.
-static WEBHOOK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    webhook_client(WEBHOOK_REQUEST_TIMEOUT).expect("webhook HTTP client should build")
-});
+/// of constructing a fresh client for every POST. A machine whose certificate
+/// store cannot be read, as in a slim container, has no client, and each
+/// delivery fails saying why.
+static WEBHOOK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| webhook_client(WEBHOOK_REQUEST_TIMEOUT));
 
 /// A client for webhooks at any address, so it verifies a peer against the
 /// machine's certificate store whichever scheme the address names.
@@ -878,7 +879,12 @@ async fn deliver_to_target(
             let parsed = reqwest::Url::parse(url).map_err(|error| {
                 GatewayError::ValidationError(format!("invalid webhook target URL: {error}"))
             })?;
-            let response = WEBHOOK_CLIENT
+            let client = WEBHOOK_CLIENT.as_ref().map_err(|reason| {
+                GatewayError::DeliveryFailed(format!(
+                    "webhook delivery failed: no client to send it could be built: {reason}"
+                ))
+            })?;
+            let response = client
                 .post(parsed)
                 .json(&serde_json::json!({
                     "session_id": session_id,
