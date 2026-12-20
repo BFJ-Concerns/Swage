@@ -277,6 +277,10 @@ fn api_routes() -> Router<AppState> {
                 .put(handlers::conversations::set_conversation_effort),
         )
         .route(
+            "/api/conversations/{id}/model",
+            put(handlers::conversations::set_conversation_model),
+        )
+        .route(
             "/api/conversations/{id}/branches",
             get(handlers::conversations::list_conversation_branches)
                 .post(handlers::conversations::create_conversation_branch),

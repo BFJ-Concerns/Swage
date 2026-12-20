@@ -87,3 +87,22 @@ it("identifies each grant before its session name loads", async () => {
   );
   expect(targets).toEqual(lines().map(line => `Forget “${line}”`));
 });
+
+it("says whose work an agent's answer leaves out", async () => {
+  vi.mocked(generated.listRememberedAnswers).mockResolvedValue({ answers: [
+    { id: "a", subject: { kind: "tool_call", tool: "shell" }, remembered_for: { scope: "everywhere" },
+      leaves_out: ["s1", "s0"], remembered_at: "2026-12-20T10:00:00Z" },
+    { id: "b", subject: { kind: "tool_call", tool: "shell" }, remembered_for: { scope: "everywhere" },
+      leaves_out: ["s2"], remembered_at: "2026-12-20T10:01:00Z" },
+  ] } as never);
+  vi.mocked(generated.getConversation).mockImplementation(async (id: string) => {
+    if (id === "s2") throw new Error("gone");
+    return { messages: [{ role: "user", content: "Review the queue" }] } as never;
+  });
+  component = mount(RememberedAnswers, { target: document.body, props: {} });
+  await settle();
+  expect(lines()).toEqual([
+    "Run shell everywhere, except in the work of the agent that answered: the session “Review the queue” and the sessions it started or came from",
+    "Run shell everywhere, except in the work of the agent that answered: session s2 and the sessions it started or came from",
+  ]);
+});

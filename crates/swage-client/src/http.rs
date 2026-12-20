@@ -817,6 +817,7 @@ impl GatewayClient {
             output_schema,
             compaction_focus,
             model: None,
+            retry_of: None,
         };
 
         let response = self

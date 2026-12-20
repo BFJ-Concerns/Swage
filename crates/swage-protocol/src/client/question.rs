@@ -9,7 +9,15 @@
 //!   ([`QuestionSubject::offered_scopes`]);
 //! - what a remembered answer allows afterwards
 //!   ([`QuestionSubject::covers`]);
-//! - where a remembered answer applies ([`RememberedFor::includes`]).
+//! - which sessions a remembered answer is remembered for
+//!   ([`RememberedFor::includes`]).
+//!
+//! One thing about an answer is not the subject's to decide: who gave it.
+//! An answer an agent gave in the person's place leaves that agent's own
+//! work out of the sessions it is remembered for
+//! ([`RememberedAnswer::leaves_out`]). Whether a remembered answer applies
+//! to a question is [`RememberedAnswer::applies`], the one rule that weighs
+//! both the sessions and the work left out.
 //!
 //! The gates that raise a question, the route that takes its answer, the
 //! turn configuration that applies remembered answers, the wire events and
@@ -247,8 +255,10 @@ impl RememberedFor {
         }
     }
 
-    /// Whether an answer remembered for `self` applies to a question asked
-    /// at `place`.
+    /// Whether `place` is among the sessions `self` names. This is the
+    /// place alone: whether a remembered answer applies to a question asked
+    /// there also turns on the work it leaves out
+    /// ([`RememberedAnswer::applies`]).
     pub fn includes(&self, place: &QuestionPlace) -> bool {
         match self {
             Self::Session { session_id } => *session_id == place.session_id,
@@ -258,17 +268,43 @@ impl RememberedFor {
     }
 }
 
-/// An allowing answer the person asked to be remembered: what it allows and
-/// the sessions it allows it in.
+/// The work a question is asked in, as an answer that leaves some work out
+/// needs it named ([`RememberedAnswer::leaves_out`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskingWork<'a> {
+    /// The asking session and each session whose work started it, nearest
+    /// first.
+    Lineage(&'a [Uuid]),
+    /// Work whose sessions cannot be named: it has no session of its own
+    /// yet, or its lineage could not be read to its end. An answer that
+    /// leaves any work out does not apply to it, since nothing shows that
+    /// it is not the work left out.
+    Unread,
+}
+
+/// An allowing answer that was asked to be remembered: what it allows, the
+/// sessions it allows it in, and the work among them it leaves out.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
 pub struct RememberedAnswer {
     pub subject: QuestionSubject,
     pub remembered_for: RememberedFor,
+    /// The work this answer does not apply to, though `remembered_for`
+    /// takes it in: the lineage of the agent that gave the answer in the
+    /// person's place, which is that agent's session and each session
+    /// whose work started it, nearest first. A question asked in a session
+    /// that shares any of these in its own lineage is that agent's own
+    /// work, or work started by the same work, and is still put to the
+    /// person. Empty for an answer the person gave, which leaves nothing
+    /// out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub leaves_out: Vec<Uuid>,
 }
 
 impl RememberedAnswer {
-    /// The answer to remember when the person allows `subject` with `scope`
-    /// at `place`; `None` where that scope remembers nothing there.
+    /// The answer to remember when `subject` is allowed with `scope` at
+    /// `place`, leaving nothing out; `None` where that scope remembers
+    /// nothing there.
     pub fn given(
         subject: QuestionSubject,
         scope: AnswerScope,
@@ -277,13 +313,50 @@ impl RememberedAnswer {
         place.remembered_for(scope).map(|remembered_for| Self {
             subject,
             remembered_for,
+            leaves_out: Vec::new(),
         })
     }
 
-    /// Whether this answer already allows `asked` at `place`, so that the
-    /// question is not put to the person again.
-    pub fn covers(&self, asked: &QuestionSubject, place: &QuestionPlace) -> bool {
-        self.remembered_for.includes(place) && self.subject.covers(asked)
+    /// This answer as given by an agent whose lineage is `lineage`: the
+    /// same answer, applying to no question asked in that agent's work.
+    pub fn leaving_out(self, lineage: Vec<Uuid>) -> Self {
+        Self {
+            leaves_out: lineage,
+            ..self
+        }
+    }
+
+    /// Whether this answer applies to a question asked at `place` in
+    /// `work`: the place is among the sessions it was remembered for, and
+    /// the work is none it leaves out.
+    pub fn applies(&self, place: &QuestionPlace, work: AskingWork<'_>) -> bool {
+        self.remembered_for.includes(place) && !self.leaves_out_work(work)
+    }
+
+    /// Whether `work` is work this answer leaves out: it shares a session
+    /// with the lineage the answer names. An answer that leaves nothing
+    /// out leaves out no work, read or unread.
+    fn leaves_out_work(&self, work: AskingWork<'_>) -> bool {
+        if self.leaves_out.is_empty() {
+            return false;
+        }
+        match work {
+            AskingWork::Lineage(sessions) => sessions
+                .iter()
+                .any(|session| self.leaves_out.contains(session)),
+            AskingWork::Unread => true,
+        }
+    }
+
+    /// Whether this answer already allows `asked` at `place` in `work`, so
+    /// that the question is not put to the person again.
+    pub fn covers(
+        &self,
+        asked: &QuestionSubject,
+        place: &QuestionPlace,
+        work: AskingWork<'_>,
+    ) -> bool {
+        self.applies(place, work) && self.subject.covers(asked)
     }
 }
 
@@ -296,6 +369,14 @@ pub struct RememberedAnswerEntry {
     pub subject: QuestionSubject,
     /// The sessions it allows it in.
     pub remembered_for: RememberedFor,
+    /// The work among those sessions it does not apply to: the lineage of
+    /// the agent that gave the answer in the person's place, that agent's
+    /// own session first. A question asked in a session that shares any of
+    /// them is still put to the person. Absent where the answer leaves
+    /// nothing out, as one the person gave does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub leaves_out: Vec<Uuid>,
     /// When it was given, ISO 8601.
     pub remembered_at: String,
 }
@@ -526,13 +607,16 @@ mod tests {
             AnswerScope::Everywhere,
         ] {
             let remembered = RememberedAnswer::given(click.clone(), scope, &in_topic()).unwrap();
-            assert!(remembered.covers(&click, &in_topic()), "{scope:?}");
             assert!(
-                !remembered.covers(&action("page_act", "type"), &in_topic()),
+                remembered.covers(&click, &in_topic(), AskingWork::Unread),
                 "{scope:?}"
             );
             assert!(
-                !remembered.covers(&tool("page_act"), &in_topic()),
+                !remembered.covers(&action("page_act", "type"), &in_topic(), AskingWork::Unread),
+                "{scope:?}"
+            );
+            assert!(
+                !remembered.covers(&tool("page_act"), &in_topic(), AskingWork::Unread),
                 "{scope:?}"
             );
         }
@@ -553,18 +637,76 @@ mod tests {
 
         let for_session =
             RememberedAnswer::given(asked.clone(), AnswerScope::Session, &place).unwrap();
-        assert!(for_session.covers(&asked, &place));
-        assert!(!for_session.covers(&asked, &same_topic));
+        assert!(for_session.covers(&asked, &place, AskingWork::Unread));
+        assert!(!for_session.covers(&asked, &same_topic, AskingWork::Unread));
 
         let for_topic = RememberedAnswer::given(asked.clone(), AnswerScope::Topic, &place).unwrap();
-        assert!(for_topic.covers(&asked, &same_topic));
-        assert!(!for_topic.covers(&asked, &elsewhere));
-        assert!(!for_topic.covers(&asked, &without_topic()));
+        assert!(for_topic.covers(&asked, &same_topic, AskingWork::Unread));
+        assert!(!for_topic.covers(&asked, &elsewhere, AskingWork::Unread));
+        assert!(!for_topic.covers(&asked, &without_topic(), AskingWork::Unread));
 
         let everywhere =
             RememberedAnswer::given(asked.clone(), AnswerScope::Everywhere, &place).unwrap();
-        assert!(everywhere.covers(&asked, &elsewhere));
-        assert!(everywhere.covers(&asked, &without_topic()));
+        assert!(everywhere.covers(&asked, &elsewhere, AskingWork::Unread));
+        assert!(everywhere.covers(&asked, &without_topic(), AskingWork::Unread));
+    }
+
+    #[test]
+    fn an_answer_that_leaves_work_out_applies_to_other_work_alone() {
+        let asked = tool("shell");
+        let (agent, started_agent) = (Uuid::from_u128(20), Uuid::from_u128(21));
+        let everywhere =
+            RememberedAnswer::given(asked.clone(), AnswerScope::Everywhere, &in_topic())
+                .unwrap()
+                .leaving_out(vec![agent, started_agent]);
+        let applies = |lineage: &[u128]| {
+            let lineage: Vec<Uuid> = lineage.iter().copied().map(Uuid::from_u128).collect();
+            everywhere.covers(&asked, &without_topic(), AskingWork::Lineage(&lineage))
+        };
+
+        // The agent's own session, the one that started it, one the agent
+        // started, and another that the same session started.
+        assert!(!applies(&[20, 21]));
+        assert!(!applies(&[21]));
+        assert!(!applies(&[30, 20, 21]));
+        assert!(!applies(&[31, 21]));
+        // Work nothing shows to be the agent's is not shown to be another's.
+        assert!(!everywhere.covers(&asked, &without_topic(), AskingWork::Unread));
+        // A conversation that shares nothing with the agent's, and what it
+        // started.
+        assert!(applies(&[40]));
+        assert!(applies(&[41, 40]));
+    }
+
+    #[test]
+    fn an_answer_that_leaves_work_out_still_applies_only_where_it_was_remembered_for() {
+        let asked = tool("shell");
+        let stranger = [Uuid::from_u128(40)];
+        let for_topic = RememberedAnswer::given(asked.clone(), AnswerScope::Topic, &in_topic())
+            .unwrap()
+            .leaving_out(vec![Uuid::from_u128(20)]);
+
+        assert!(for_topic.covers(&asked, &in_topic(), AskingWork::Lineage(&stranger)));
+        assert!(!for_topic.covers(&asked, &without_topic(), AskingWork::Lineage(&stranger)));
+    }
+
+    #[test]
+    fn an_answer_says_what_it_leaves_out_only_where_it_leaves_something_out() {
+        let given =
+            RememberedAnswer::given(tool("shell"), AnswerScope::Everywhere, &in_topic()).unwrap();
+        let whole = serde_json::json!({
+            "subject": {"kind": "tool_call", "tool": "shell"},
+            "remembered_for": {"scope": "everywhere"},
+        });
+        assert_eq!(serde_json::to_value(&given).unwrap(), whole);
+        assert_eq!(
+            serde_json::from_value::<RememberedAnswer>(whole).unwrap(),
+            given
+        );
+
+        let agent = Uuid::from_u128(20);
+        let json = serde_json::to_value(given.leaving_out(vec![agent])).unwrap();
+        assert_eq!(json["leaves_out"], serde_json::json!([agent]));
     }
 
     #[test]

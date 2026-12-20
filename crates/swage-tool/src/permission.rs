@@ -88,10 +88,9 @@ pub struct PermissionConfig {
 // check_permission
 // ---------------------------------------------------------------------------
 
-/// Tools a wildcard never grants: each can loosen what holds every agent
-/// back, so a person grants it by name or through a bundle. Both the live
-/// check and intersections of worker grants use this list so narrowing
-/// cannot add authority.
+/// The tools a wildcard never grants: each takes a deliberate grant, by its
+/// name or by a bundle that holds it. Both the live check and intersections
+/// of worker grants use this list so narrowing cannot add authority.
 ///
 /// - `security_settings` changes the security checks themselves.
 /// - `turn_graph` can remove a plugin's veto hook, or replace the step that
@@ -100,11 +99,15 @@ pub struct PermissionConfig {
 ///   chooses the model that judges such a request.
 /// - `channel` issues the code that links a messaging account, which can
 ///   then talk to an agent as the person does.
+/// - Each tool through which an agent stands in for the person in another
+///   session ([`crate::configuration::STAND_INS`]).
 pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[
     crate::configuration::SECURITY_SETTINGS.kind(),
     crate::configuration::TURN_GRAPH.kind(),
     crate::configuration::SETTINGS.kind(),
     crate::configuration::CHANNEL.kind(),
+    crate::configuration::CONVERSATION_TURN.kind(),
+    crate::configuration::PENDING_QUESTION.kind(),
 ];
 
 pub fn allows_name(
@@ -287,6 +290,21 @@ mod tests {
         assert!(check_permission(&permissions, name).is_ok());
         permissions.deny.push(name.into());
         assert!(check_permission(&permissions, name).is_err());
+    }
+
+    #[test]
+    fn standing_in_for_the_person_takes_a_grant_made_by_name() {
+        for resource in crate::configuration::STAND_INS {
+            let name = resource.kind();
+            assert!(super::EXPLICIT_GRANT_TOOLS.contains(&name), "{name}");
+            let mut permissions = PermissionConfig {
+                allow: vec!["*".into()],
+                ..Default::default()
+            };
+            assert!(check_permission(&permissions, name).is_err(), "{name}");
+            permissions.allow.push(name.into());
+            assert!(check_permission(&permissions, name).is_ok(), "{name}");
+        }
     }
 
     #[test]

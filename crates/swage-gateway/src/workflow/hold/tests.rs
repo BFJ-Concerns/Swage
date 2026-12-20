@@ -755,9 +755,13 @@ async fn cancelling_a_run_waiting_on_a_hold_closes_the_unanswered_decision() {
     .expect("start held run");
     wait_for_run_state(&storage, started.id, "parked").await;
 
-    let Json(cancelled) = cancel_run(State(state.clone()), Path(started.id))
-        .await
-        .expect("cancel the waiting run");
+    let Json(cancelled) = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(started.id),
+    )
+    .await
+    .expect("cancel the waiting run");
     assert_eq!(cancelled.state, WorkflowRunState::Cancelled);
 
     let Json(detail) = get_run(State(state.clone()), Path(started.id))
@@ -997,9 +1001,13 @@ async fn an_answer_that_loses_to_a_cancellation_launches_no_engine() {
         "the verdict and the run's wake land together: nothing observes an answered hold on a run still sleeping"
     );
 
-    let Json(cancelled) = cancel_run(State(state.clone()), Path(started.id))
-        .await
-        .expect("the cancellation claims the still-parked run");
+    let Json(cancelled) = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(started.id),
+    )
+    .await
+    .expect("the cancellation claims the still-parked run");
     assert_eq!(cancelled.state, WorkflowRunState::Cancelled);
 
     pause.release.add_permits(1);

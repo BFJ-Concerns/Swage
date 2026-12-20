@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use schemars::JsonSchema;
 
 use crate::hosting::{
+    ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery, ApprovalListResponse,
     CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
     SecretResponse, SecretValidationResponse,
 };
@@ -31,12 +32,14 @@ use super::{
     context::TurnContextResponse,
     conversation::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
-        ConversationEffortResponse, ConversationListResponse, ConversationResponse,
-        ConversationThreadDetail, CreateConversationBranchRequest, CreateConversationRequest,
-        RecentSessionsQuery, RecentSessionsResponse, SetConversationEffortRequest,
+        ConversationEffortResponse, ConversationListResponse, ConversationModelResponse,
+        ConversationResponse, ConversationThreadDetail, CreateConversationBranchRequest,
+        CreateConversationRequest, RecentSessionsQuery, RecentSessionsResponse,
+        SetConversationEffortRequest, SetConversationModelRequest,
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
+    material::{CreateMaterialRequest, MaterialListResponse, MaterialResponse},
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
@@ -68,15 +71,19 @@ use super::{
         UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
     },
     topic::{
-        CreateTopicRequest, DirectoryListing, DirectoryQuery, RelinkWorkspaceAttachmentRequest,
-        SetDefaultAgentRequest, TopicListResponse, TopicResponse, UpdateTopicRequest,
+        CreateTopicRequest, CreateWorkspaceAttachmentRequest, DirectoryListing, DirectoryQuery,
+        RelinkWorkspaceAttachmentRequest, SetDefaultAgentRequest, TopicListResponse, TopicResponse,
+        UpdateTopicRequest, UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse,
         WorkspaceAttachmentResponse,
     },
-    turn::{TurnListQuery, TurnListResponse},
+    turn::{
+        SubmitTurnRequest, SubmitTurnResponse, TurnListQuery, TurnListResponse, TurnPollResponse,
+    },
     turn_graph::{ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse, TurnGraphRevision},
     workflow::{
         PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRun,
         WorkflowRunDetailResponse, WorkflowRunListQuery, WorkflowRunListResponse,
+        WorkflowScriptDetail, WorkflowScriptListResponse,
     },
 };
 
@@ -555,6 +562,86 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "list_topic_workspaces",
+            method: Method::Get,
+            path: "/api/topics/{id}/workspaces",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the folders attached to a topic, with each one's access and trust.",
+            request: None,
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<WorkspaceAttachmentListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "attach_topic_workspace",
+            method: Method::Post,
+            path: "/api/topics/{id}/workspaces",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Attach a folder on the gateway's machine to a topic, so its sessions can work in it.",
+            request: schema::<CreateWorkspaceAttachmentRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 201,
+                body: schema::<WorkspaceAttachmentResponse>(),
+            },
+        },
+        Route {
+            operation_id: "update_topic_workspace_trust",
+            method: Method::Put,
+            path: "/api/topics/{topic_id}/workspaces/{workspace_id}/trust",
+            path_parameters: vec![
+                Parameter {
+                    name: "topic_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "workspace_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Trust or stop trusting a folder attached to a topic.",
+            request: schema::<UpdateWorkspaceTrustRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<WorkspaceAttachmentResponse>(),
+            },
+        },
+        Route {
+            operation_id: "detach_topic_workspace",
+            method: Method::Delete,
+            path: "/api/topics/{topic_id}/workspaces/{workspace_id}",
+            path_parameters: vec![
+                Parameter {
+                    name: "topic_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "workspace_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Detach a folder from a topic. The folder itself is left as it is.",
+            request: None,
+            request_optional: false,
+            response: Response {
+                status: 204,
+                body: None,
+            },
+        },
+        Route {
             operation_id: "list_conversations",
             method: Method::Get,
             path: "/api/conversations",
@@ -749,6 +836,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "set_conversation_model",
+            method: Method::Put,
+            path: "/api/conversations/{id}/model",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Choose the model a conversation runs on from its next turn, by a key or an alias its catalogue offers.",
+            request: schema::<SetConversationModelRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<ConversationModelResponse>(),
+            },
+        },
+        Route {
             operation_id: "list_conversation_branches",
             method: Method::Get,
             path: "/api/conversations/{id}/branches",
@@ -857,6 +961,40 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "list_workflow_scripts",
+            method: Method::Get,
+            path: "/api/topics/{id}/workflow-scripts",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the workflows a topic's sessions can start by name, without their scripts.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowScriptListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_workflow_script",
+            method: Method::Get,
+            path: "/api/workflow-scripts/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read a saved workflow with the script it runs.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowScriptDetail>(),
+            },
+        },
+        Route {
             operation_id: "list_workflow_runs",
             method: Method::Get,
             path: WORKFLOW_RUN_LIST_PATH,
@@ -939,6 +1077,89 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<WorkflowRun>(),
+            },
+        },
+        Route {
+            operation_id: "list_session_materials",
+            method: Method::Get,
+            path: "/api/sessions/{id}/materials",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the reference material attached to a conversation, each with its status.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<MaterialListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "create_material",
+            method: Method::Post,
+            path: "/api/materials",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Attach text as reference material to a conversation or a topic, under a title and a relative path.",
+            request_optional: false,
+            request: schema::<CreateMaterialRequest>(),
+            response: Response {
+                status: 201,
+                body: schema::<MaterialResponse>(),
+            },
+        },
+        Route {
+            operation_id: "archive_material",
+            method: Method::Post,
+            path: "/api/materials/{id}/archive",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Remove attached material from the conversation it was attached to.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<MaterialResponse>(),
+            },
+        },
+        Route {
+            operation_id: "submit_turn",
+            method: Method::Post,
+            path: "/api/turns",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Send a message to a conversation, on its branch `thread_id` or, without one, \
+                      the first branch it began on, starting a reply or waiting behind the one \
+                      running. `retry_of` names a failed turn whose request this sends again, \
+                      and counts only with that request's exact text and attachments; otherwise \
+                      the message is a new request.",
+            request_optional: false,
+            request: schema::<SubmitTurnRequest>(),
+            response: Response {
+                status: 202,
+                body: schema::<SubmitTurnResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_turn",
+            method: Method::Get,
+            path: "/api/turns/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read what became of a sent message: waiting, running, or ended with its reply.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<TurnPollResponse>(),
             },
         },
         Route {
@@ -1498,7 +1719,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Rename this session's surface.",
+            summary: "Rename a surface.",
             request_optional: false,
             request: schema::<RenameSurfaceRequest>(),
             response: Response {
@@ -2041,6 +2262,39 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 204,
                 body: None,
+            },
+        },
+        Route {
+            operation_id: "list_pending_questions",
+            method: Method::Get,
+            path: "/api/approvals",
+            path_parameters: vec![],
+            query_parameters: query_parameters::<ApprovalListQuery>(),
+            summary: "List the questions sessions are waiting on the person to answer, optionally \
+                      those one agent asked.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<ApprovalListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "answer_pending_question",
+            method: Method::Post,
+            path: "/api/approvals/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Answer a waiting question: allow what it asks, with one of the scopes it \
+                      offers, or refuse it.",
+            request_optional: false,
+            request: schema::<ApprovalDecisionRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ApprovalDecisionResponse>(),
             },
         },
         Route {

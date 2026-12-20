@@ -13,9 +13,15 @@ use super::ResourceRoutes;
 /// Every resource whose tool is made from its routes.
 pub(super) const RESOURCES: &[ResourceRoutes] = &[
     super::channel::CHANNEL,
+    super::conversation::CONVERSATION,
+    super::conversation_turn::CONVERSATION_TURN,
+    super::pending_question::PENDING_QUESTION,
     super::settings::SETTINGS,
     super::skill::SKILL,
+    super::surface::SURFACE,
+    super::topic::TOPIC,
     super::turn_graph::TURN_GRAPH,
+    super::workflow::WORKFLOW,
 ];
 
 /// Routes whose change an agent makes through a sibling route, each with
@@ -36,48 +42,21 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
 
 /// Changing routes no resource here calls. A person can make each of these
 /// changes, so each is owed a resource. Some are open to an agent through a
-/// tool written by hand over the route's service (`topic`,
-/// `security_settings`, `plugin_settings` and others); the rest no agent
+/// tool written by hand over the route's service (`security_settings`,
+/// `plugin_settings`, `session_effort` and others); the rest no agent
 /// reaches.
 #[cfg(test)]
 const WITHOUT_A_RESOURCE: &[&str] = &[
-    "create_topic",
     "set_default_agent",
-    "update_topic",
-    "delete_topic",
-    "relink_topic_workspace",
-    "create_conversation",
-    "create_topic_session",
     "switch_permission_preset",
     "set_conversation_effort",
-    "create_conversation_branch",
-    "abandon_thread",
-    "delete_conversation",
-    "cancel_conversation_turn",
     "post_workflow_run_event",
-    "cancel_workflow_run",
-    "resume_workflow_run",
     "apply_memory_instruction",
     "install_plugin",
     "remove_plugin",
     "set_plugin_enablement",
     "set_plugin_secret_binding",
     "save_plugin_settings_section",
-    "invoke_offered_reply_control",
-    "invoke_reply_control",
-    "create_surface",
-    "delete_library_entry",
-    "save_surface_to_library",
-    "add_topic_default_surface",
-    "remove_topic_default_surface",
-    "rename_surface",
-    "resolve_surface_annotation",
-    "write_surface_module",
-    "delete_surface_module",
-    "move_surface_module",
-    "create_surface_annotation",
-    "update_surface_annotation",
-    "delete_surface_annotation",
     "create_secret",
     "generate_secret",
     "rotate_secret",
@@ -176,6 +155,48 @@ mod tests {
                  screen calls it, or say in NOT_A_PERSONS_CHANGE why no person makes this change",
                 route.operation_id
             );
+        }
+    }
+
+    /// What [`crate::stand_in`] asks of a resource before any handler
+    /// runs: no wildcard and no shipped bundle grants it, and a session
+    /// that reviews calls asks before every change it makes.
+    #[test]
+    fn a_resource_that_stands_in_for_the_person_is_granted_by_name_and_asked_about_each_change() {
+        let manifest = routes();
+        let bundles = swage_config::ResolvedConfig::default()
+            .runtime
+            .tools
+            .permissions
+            .bundles;
+        assert!(
+            bundles.contains_key("configuration"),
+            "the shipped bundles were not read"
+        );
+        for resource in RESOURCES {
+            let kind = resource.resource.kind();
+            if !swage_tool::configuration::STAND_INS.contains(&resource.resource) {
+                continue;
+            }
+            assert!(
+                swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(&kind),
+                "{kind} would be granted by a wildcard"
+            );
+            for (bundle, tools) in &bundles {
+                assert!(
+                    !tools.iter().any(|tool| tool == kind),
+                    "{kind} is in the shipped bundle {bundle}"
+                );
+            }
+            let tool = ResourceTool::new(resource, &manifest);
+            for route in tool.operations.iter().filter(|route| !reads(route)) {
+                assert_eq!(
+                    tool.effect(&serde_json::json!({ "operation": route.operation_id })),
+                    swage_tool::session_policy::CallEffect::Admit,
+                    "{kind}: {} changes something and is not in `admits`",
+                    route.operation_id
+                );
+            }
         }
     }
 

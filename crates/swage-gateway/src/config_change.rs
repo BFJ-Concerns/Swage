@@ -48,6 +48,7 @@ use swage_tool::context::ToolContext;
 use crate::state::AppState;
 
 /// Audit attribution supplied by the surface calling a configuration service.
+#[derive(Clone, Copy)]
 pub struct ConfigChangeCaller<'a> {
     source: &'a str,
     session_id: Option<Uuid>,
@@ -105,12 +106,15 @@ fn calling_session(name: &str, context: &dyn ToolContext) -> Result<Uuid, ToolEr
 /// The agent whose granted tool made the request a route is serving
 /// ([`crate::tool::resource`]). The tool puts it on the request it makes
 /// inside the process; nothing arriving from the network can carry one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCaller {
     /// The tool the agent called, which is its resource's kind.
     pub tool: &'static str,
     /// The session the call was made in.
     pub session_id: Uuid,
+    /// The agent that made the call, which a record naming its author by
+    /// agent, as a surface's does, names.
+    pub agent_id: std::sync::Arc<str>,
 }
 
 impl AgentCaller {
@@ -119,6 +123,7 @@ impl AgentCaller {
         Ok(Self {
             tool,
             session_id: calling_session(tool, context)?,
+            agent_id: context.agent_id().into(),
         })
     }
 }
@@ -143,13 +148,13 @@ impl AgentCaller {
 /// A route that must answer an agent differently from a person, as a
 /// session switching its own preset must, decides that from the caller
 /// here, in the handler both reach, and never in the tool.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteCaller(Option<AgentCaller>);
 
 impl RouteCaller {
     /// The attribution a configuration service records the change under.
     pub fn config_change(&self) -> ConfigChangeCaller<'static> {
-        match self.0 {
+        match &self.0 {
             Some(agent) => ConfigChangeCaller {
                 source: agent.tool,
                 session_id: Some(agent.session_id),
@@ -160,12 +165,31 @@ impl RouteCaller {
 
     /// The session that made the change, where an agent did.
     pub fn session_id(&self) -> Option<Uuid> {
-        self.0.map(|agent| agent.session_id)
+        self.0.as_ref().map(|agent| agent.session_id)
     }
 
     /// The agent the route is serving; `None` for the person at a client.
-    pub fn agent(&self) -> Option<AgentCaller> {
-        self.0
+    pub fn agent(&self) -> Option<&AgentCaller> {
+        self.0.as_ref()
+    }
+
+    /// Who a record that names its author by agent says made the change:
+    /// the calling agent, or `user` for the person at a client.
+    pub fn author(&self) -> &str {
+        self.0.as_ref().map_or("user", |agent| &agent.agent_id)
+    }
+
+    /// Whether the route is serving an agent calling from `session_id`
+    /// itself, which a route that would end or remove a session refuses:
+    /// a turn cannot outlive the session it runs in.
+    pub fn is_session(&self, session_id: Uuid) -> bool {
+        self.session_id() == Some(session_id)
+    }
+}
+
+impl From<AgentCaller> for RouteCaller {
+    fn from(agent: AgentCaller) -> Self {
+        Self(Some(agent))
     }
 }
 
@@ -176,7 +200,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for RouteCaller {
         parts: &mut axum::http::request::Parts,
         _state: &S,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
-        std::future::ready(Ok(Self(parts.extensions.get::<AgentCaller>().copied())))
+        std::future::ready(Ok(Self(parts.extensions.get::<AgentCaller>().cloned())))
     }
 }
 

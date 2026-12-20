@@ -6,7 +6,7 @@ use axum::extract::State;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
     CreateWorkflowScriptRequest, UpdateWorkflowScriptRequest, WorkflowArgumentContract,
-    WorkflowScript, WorkflowScriptListResponse,
+    WorkflowScript, WorkflowScriptDetail, WorkflowScriptListResponse,
 };
 use uuid::Uuid;
 
@@ -68,7 +68,7 @@ pub async fn create_script(
     )
     .await
     .map_err(ApiError::from)?;
-    get_script(State(state), Path(change.script_id)).await
+    changed_script(&state, change.script_id).await
 }
 
 pub async fn list_scripts(
@@ -112,15 +112,34 @@ pub(crate) async fn list_scripts_for_session(
     Ok(WorkflowScriptListResponse { scripts })
 }
 
+/// The workflow `id` resolves to now, as a session starting it would run it.
+async fn resolve_script(state: &AppState, id: Uuid) -> Result<EffectiveWorkflow, ApiError> {
+    resolve_workflow_by_id(state, id, None)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow script", id))
+}
+
+/// `GET /api/workflow-scripts/:id` — a saved workflow with the script it
+/// runs, so that whoever changes it can start from what is saved.
 pub async fn get_script(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<Json<WorkflowScript>, ApiError> {
-    let workflow = resolve_workflow_by_id(&state, id, None)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ApiError::not_found("workflow script", id))?;
-    Ok(Json(effective_script_wire(workflow)))
+) -> Result<Json<WorkflowScriptDetail>, ApiError> {
+    let mut workflow = resolve_script(&state, id).await?;
+    let source = std::mem::take(&mut workflow.source);
+    Ok(Json(WorkflowScriptDetail {
+        script: effective_script_wire(workflow),
+        source,
+    }))
+}
+
+/// The workflow as a change to it answers: without its script, which the
+/// caller has just sent.
+async fn changed_script(state: &AppState, id: Uuid) -> Result<Json<WorkflowScript>, ApiError> {
+    Ok(Json(effective_script_wire(
+        resolve_script(state, id).await?,
+    )))
 }
 
 pub async fn update_script(
@@ -128,10 +147,7 @@ pub async fn update_script(
     Path(id): Path<Uuid>,
     Json(request): Json<UpdateWorkflowScriptRequest>,
 ) -> Result<Json<WorkflowScript>, ApiError> {
-    let workflow = resolve_workflow_by_id(&state, id, None)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ApiError::not_found("workflow script", id))?;
+    let workflow = resolve_script(&state, id).await?;
     if workflow.immutable {
         return Err(ApiError::conflict(
             "carried and built-in workflow scripts are immutable; create a same-named workflow in the topic to customise it".into(),
@@ -152,7 +168,7 @@ pub async fn update_script(
     )
     .await
     .map_err(ApiError::from)?;
-    get_script(State(state), Path(id)).await
+    changed_script(&state, id).await
 }
 
 /// The surface name an operator's own change is recorded under.

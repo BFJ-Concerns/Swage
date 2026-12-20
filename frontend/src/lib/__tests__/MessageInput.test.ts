@@ -1079,6 +1079,32 @@ describe("MessageInput", () => {
     });
   });
 
+  it("gives an unsent model choice up when the conversation is switched to another model elsewhere", () => {
+    const store = makeStreamingStore();
+    const input = createClassComponent({
+      component: MessageInput, target: document.body, props: {
+        store, modelOptions: ["a", "b", "c"], selectedModelId: "c",
+        modelCatalogueReady: true, sessionId: "conversation",
+      },
+    });
+    try {
+      flushSync();
+      const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!;
+      flushSync(() => {
+        picker.value = "a";
+        picker.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      input.$set({ selectedModelId: "b" });
+      flushSync();
+      setTextareaValue("Carry on");
+      flushSync(() => button("Send")!.click());
+      expect(store.startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+      expect(picker.value).toBe("b");
+    } finally {
+      input.$destroy();
+    }
+  });
+
   it("holds a draft when its explicitly chosen model leaves the catalogue", () => {
     const store = makeStreamingStore();
     const input = createClassComponent({

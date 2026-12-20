@@ -229,6 +229,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
             } else {
                 match crate::handlers::approvals::decide_approval(
                     State(state),
+                    crate::config_change::RouteCaller::default(),
                     Path(approval_id),
                     Json(crate::handlers::approvals::ApprovalDecisionRequest {
                         decision: ApprovalDecisionValue::Approved,
@@ -401,6 +402,7 @@ async fn approval_scope_deadline_race(websocket: bool, scope: swage_agent::appro
         } else {
             match crate::handlers::approvals::decide_approval(
                 State(decision_state),
+                crate::config_change::RouteCaller::default(),
                 Path(approval.id),
                 Json(crate::handlers::approvals::ApprovalDecisionRequest {
                     decision: ApprovalDecisionValue::Approved,
@@ -509,6 +511,7 @@ async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays
 
     let Err(refused) = crate::handlers::approvals::decide_approval(
         State(state.clone()),
+        crate::config_change::RouteCaller::default(),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
@@ -538,6 +541,7 @@ async fn an_answer_the_question_does_not_offer_is_refused_and_the_question_stays
 
     crate::handlers::approvals::decide_approval(
         State(state),
+        crate::config_change::RouteCaller::default(),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
@@ -563,6 +567,7 @@ async fn a_location_allowed_for_reading_is_remembered_with_that_access_alone() {
 
     crate::handlers::approvals::decide_approval(
         State(state.clone()),
+        crate::config_change::RouteCaller::default(),
         Path(approval.id),
         Json(crate::handlers::approvals::ApprovalDecisionRequest {
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
@@ -581,6 +586,7 @@ async fn a_location_allowed_for_reading_is_remembered_with_that_access_alone() {
         RememberedAnswer {
             subject: location_question(location, LocationAccess::Read),
             remembered_for: RememberedFor::Session { session_id },
+            leaves_out: Vec::new(),
         }
     );
 
@@ -718,6 +724,7 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
     } else {
         crate::handlers::approvals::decide_approval(
             State(state),
+            crate::config_change::RouteCaller::default(),
             Path(approval_id),
             Json(crate::handlers::approvals::ApprovalDecisionRequest {
                 decision: swage_agent::approval::ApprovalDecisionValue::Approved,
@@ -779,6 +786,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
         } else {
             crate::handlers::approvals::decide_approval(
                 State(state),
+                crate::config_change::RouteCaller::default(),
                 Path(approval_id),
                 Json(crate::handlers::approvals::ApprovalDecisionRequest {
                     decision: ApprovalDecisionValue::Approved,

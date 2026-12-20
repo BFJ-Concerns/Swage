@@ -16,6 +16,10 @@
 //! as the person's is. A domain whose tool was written by hand makes its
 //! mutations through a service shared with the settings surface, which
 //! records the change under the kind.
+//!
+//! A domain through which an agent acts with the person's authority in a
+//! session that is not its own is also listed in [`STAND_INS`], which is
+//! what holds it to a grant made by name.
 
 /// One configurable domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +43,23 @@ const fn resource(kind: &'static str) -> ConfigurationResource {
 pub const AGENT_DEFINITION: ConfigurationResource = resource("agent_definition");
 /// The chat links that let a messaging account reach an agent.
 pub const CHANNEL: ConfigurationResource = resource("channel");
+/// Conversations: starting, branching, stopping and deleting them, and the
+/// material attached to one.
+pub const CONVERSATION: ConfigurationResource = resource("conversation");
+/// The turns an agent starts in a conversation that is not its own: a
+/// message sent to it, or an earlier request of it sent again.
+pub const CONVERSATION_TURN: ConfigurationResource = resource("conversation_turn");
 /// The model providers Settings configures, each with the models it serves.
 pub const MODEL_PROVIDER: ConfigurationResource = resource("model_provider");
+/// The questions sessions are waiting on the person to answer, as Activity
+/// lists and answers them.
+pub const PENDING_QUESTION: ConfigurationResource = resource("pending_question");
 /// The settings sections installed plugins declare.
 pub const PLUGIN_SETTINGS: ConfigurationResource = resource("plugin_settings");
 /// Standing schedules.
 pub const SCHEDULE: ConfigurationResource = resource("schedule");
+/// Surfaces in any session, and the shared library of saved ones.
+pub const SURFACE: ConfigurationResource = resource("surface");
 /// The security checks of the install and of each topic.
 pub const SECURITY_SETTINGS: ConfigurationResource = resource("security_settings");
 /// The reasoning effort a session's turns ask for.
@@ -62,12 +77,17 @@ pub const TASK_DEFINITION: ConfigurationResource = resource("task_definition");
 pub const TOPIC: ConfigurationResource = resource("topic");
 /// The turn graph: which implementation serves each step of a turn.
 pub const TURN_GRAPH: ConfigurationResource = resource("turn_graph");
+/// Saved workflows as a topic holds them, and the runs Activity shows.
+pub const WORKFLOW: ConfigurationResource = resource("workflow");
 
 /// Every registered configuration resource.
 pub const RESOURCES: &[ConfigurationResource] = &[
     AGENT_DEFINITION,
     CHANNEL,
+    CONVERSATION,
+    CONVERSATION_TURN,
     MODEL_PROVIDER,
+    PENDING_QUESTION,
     PLUGIN_SETTINGS,
     SCHEDULE,
     SECURITY_SETTINGS,
@@ -75,10 +95,22 @@ pub const RESOURCES: &[ConfigurationResource] = &[
     SESSION_VALUES,
     SETTINGS,
     SKILL,
+    SURFACE,
     TASK_DEFINITION,
     TOPIC,
     TURN_GRAPH,
+    WORKFLOW,
 ];
+
+/// The resources through which an agent stands in for the person in a
+/// session that is not its own. What the agent does there runs on that
+/// session's authority and not on the agent's: a turn it starts has the
+/// other conversation's agent and grants, and a question it answers lets
+/// through a call the other session's checks held back. No wildcard grants
+/// one ([`crate::permission::EXPLICIT_GRANT_TOOLS`]) and no shipped bundle
+/// holds one, so an agent has one only where a person named it. What else
+/// each is held to, and where, is `swage_gateway::stand_in`'s to say.
+pub const STAND_INS: &[ConfigurationResource] = &[CONVERSATION_TURN, PENDING_QUESTION];
 
 #[cfg(test)]
 mod tests {

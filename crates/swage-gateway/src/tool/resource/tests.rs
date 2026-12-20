@@ -1,11 +1,12 @@
-//! The worked resource, called as an agent calls it.
+//! The worked resource, called as an agent calls it, and what every
+//! resource's tests call it with.
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::turn_graph::{StepFiller, TurnGraph};
-use swage_storage::store::Storage;
+use swage_storage::store::{SessionStore, Storage, TopicStore};
 use swage_tool::{context::MockToolContext, session_policy::CallEffect, tool::Tool};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -15,18 +16,66 @@ use crate::state::AppState;
 use crate::test_support::make_state_with_session;
 use crate::tool_executor::GatewayToolContext;
 
-fn turn_graph_tool() -> Arc<dyn Tool> {
+/// The tool of the resource of kind `kind`.
+pub(super) fn resource_tool(kind: &str) -> Arc<dyn Tool> {
     resource_tools()
         .into_iter()
-        .find(|tool| tool.name() == "turn_graph")
-        .expect("the turn graph has a tool")
+        .find(|tool| tool.name() == kind)
+        .unwrap_or_else(|| panic!("{kind} has a tool"))
 }
 
-fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext {
+fn turn_graph_tool() -> Arc<dyn Tool> {
+    resource_tool("turn_graph")
+}
+
+/// The context of a call an agent makes from `session_id`.
+pub(super) fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext {
     let base = MockToolContext::new("gateway", session_id.to_string());
     let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
     GatewayToolContext::new(&base, ws_tx, Arc::clone(&state.storage) as Arc<dyn Storage>)
         .with_app_state(Some(state.clone()))
+}
+
+/// A gateway on a SQLite store, for a resource whose routes reach what the
+/// mock store leaves to SQLite, with a session in the general scope.
+pub(super) async fn sqlite_state_with_session() -> (AppState, Uuid) {
+    sqlite_state_replying(vec![]).await
+}
+
+/// [`sqlite_state_with_session`], on a provider that streams `reply` to
+/// every turn.
+pub(super) async fn sqlite_state_replying(reply: Vec<swage_core::StreamChunk>) -> (AppState, Uuid) {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("the general scope");
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .expect("a session");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        storage as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(reply)),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    (state, session.id)
+}
+
+/// A conversation started as the sidebar starts one, with its first
+/// thread, by an agent calling from `from`.
+pub(super) async fn started_conversation(state: &AppState, from: Uuid) -> Uuid {
+    resource_tool("conversation")
+        .execute(
+            serde_json::json!({"operation": "create_conversation"}),
+            &context(state, from),
+        )
+        .await
+        .expect("a conversation is started")["id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .expect("a uuid")
 }
 
 /// A graph that is valid with no plugin installed.
@@ -156,13 +205,6 @@ async fn a_refusal_from_the_route_is_a_refused_call() {
         "{error:?}"
     );
     assert!(error.to_string().contains("4096"), "{error}");
-}
-
-fn resource_tool(name: &str) -> Arc<dyn Tool> {
-    resource_tools()
-        .into_iter()
-        .find(|tool| tool.name() == name)
-        .unwrap_or_else(|| panic!("{name} has a tool"))
 }
 
 /// A gateway whose Settings hold one provider serving one model, with its

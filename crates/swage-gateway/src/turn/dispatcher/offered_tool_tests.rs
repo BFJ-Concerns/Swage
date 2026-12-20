@@ -153,9 +153,11 @@ swage.provide.tool("whole_demo", () => null);
                 remembered_for: RememberedFor::Session {
                     session_id: session.id,
                 },
+                leaves_out: Vec::new(),
             }
         }),
         &place,
+        swage_protocol::client::question::AskingWork::Unread,
     );
     let mut config = codex_turn_config();
     config.runtime.tools.permissions.allow = vec!["*".into()];

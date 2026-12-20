@@ -550,20 +550,29 @@ CREATE INDEX idx_turns_parent_turn_id
 -- every session (neither set); the row goes with its session or its topic.
 -- A skill's answer covers its bundle while the bundle's SHA-384, in 96 hex
 -- digits, is the subject's `digest`.
+-- `leaves_out` is the work among those sessions the answer does not apply
+-- to: a JSON array of session ids, the lineage of the agent that gave the
+-- answer in the person's place, that agent's own session first. It is `[]`
+-- for an answer the person gave. The ids are kept as given and outlive
+-- their sessions, so that what a deleted session started is still left
+-- out. The same answer leaving different work out is a different answer,
+-- and each is kept.
 CREATE TABLE remembered_answers (
     id           TEXT NOT NULL PRIMARY KEY,
     subject      TEXT NOT NULL,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
     topic_id     TEXT REFERENCES topics(id) ON DELETE CASCADE,
+    leaves_out   TEXT NOT NULL DEFAULT '[]',
     approval_id  TEXT REFERENCES approval_requests(id) ON DELETE SET NULL,
     created_at   TEXT NOT NULL,
     CHECK (session_id IS NULL OR topic_id IS NULL),
+    CHECK (json_type(leaves_out) IS 'array'),
     CHECK (json_extract(subject, '$.kind') IS NOT 'skill'
            OR length(json_extract(subject, '$.digest')) = 96)
 );
 
 CREATE UNIQUE INDEX idx_remembered_answers_identity
-        ON remembered_answers(subject, COALESCE(session_id, ''), COALESCE(topic_id, ''));
+        ON remembered_answers(subject, COALESCE(session_id, ''), COALESCE(topic_id, ''), leaves_out);
 
 CREATE INDEX idx_remembered_answers_session_id ON remembered_answers(session_id);
 
@@ -731,12 +740,16 @@ CREATE TRIGGER trg_remembered_answer_audit
                 WHEN NEW.session_id IS NOT NULL THEN 'this session'
                 WHEN NEW.topic_id IS NOT NULL THEN 'this topic'
                 ELSE 'every session'
+            END || CASE
+                WHEN NEW.leaves_out = '[]' THEN ''
+                ELSE ', leaving out the work of the agent that gave it'
             END,
             json_object(
                 'kind', json_extract(NEW.subject, '$.kind'),
                 'subject', json(NEW.subject),
                 'session_id', NEW.session_id,
                 'topic_id', NEW.topic_id,
+                'leaves_out', json(NEW.leaves_out),
                 'remembered_for', json(CASE
                     WHEN NEW.session_id IS NOT NULL THEN json_object('scope', 'session', 'session_id', NEW.session_id)
                     WHEN NEW.topic_id IS NOT NULL THEN json_object('scope', 'topic', 'topic_id', NEW.topic_id)

@@ -738,9 +738,13 @@ async fn a_parked_child_is_waited_for_and_ends_with_its_stopped_parent() {
         parent_run.error_message
     );
 
-    crate::workflow::cancellation::cancel_run(State(state.clone()), Path(started.id))
-        .await
-        .expect("stop the parent");
+    crate::workflow::cancellation::cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(started.id),
+    )
+    .await
+    .expect("stop the parent");
     wait_for_terminal(&state, started.id).await;
     let child = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -911,9 +915,13 @@ async fn a_child_whose_stop_fails_to_write_is_stopped_before_its_parent_ends() {
         .await
         .expect("make the child's ending write fail");
 
-    crate::workflow::cancellation::cancel_run(State(state.clone()), Path(started.id))
-        .await
-        .expect("stop the parent");
+    crate::workflow::cancellation::cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(started.id),
+    )
+    .await
+    .expect("stop the parent");
     // Long enough for several of the child's failed endings.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let parent_run = storage.get_workflow_run(started.id).await.unwrap().unwrap();
@@ -1214,9 +1222,13 @@ async fn a_running_child_whose_stop_cannot_be_recorded_ends_in_its_parent_s_name
         .await
         .expect("make the child's Stop record fail");
 
-    crate::workflow::cancellation::cancel_run(State(state.clone()), Path(started.id))
-        .await
-        .expect("stop the parent");
+    crate::workflow::cancellation::cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(started.id),
+    )
+    .await
+    .expect("stop the parent");
     // Long enough for the child to halt and its ending to fail to write.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let settling = storage.get_workflow_run(child.id).await.unwrap().unwrap();

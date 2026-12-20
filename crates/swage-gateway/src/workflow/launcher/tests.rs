@@ -105,9 +105,13 @@ async fn a_wait_that_ends_before_its_run_returns_the_run_still_running() {
         .expect("run query")
         .expect("run");
     assert_eq!(run.state, "running", "the run goes on after the wait ends");
-    cancel_run(State(state.clone()), Path(run_id))
-        .await
-        .expect("stop the run");
+    cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run_id),
+    )
+    .await
+    .expect("stop the run");
     wait_for_terminal(&state, run_id).await;
 }
 

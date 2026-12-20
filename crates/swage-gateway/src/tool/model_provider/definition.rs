@@ -53,8 +53,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      `list` also names, as `default_model`, the installation's default model: the one a session \
      uses unless the person or its agent definition picks another. A topic whose own \
      configuration names a model overrides this default for its sessions; this tool neither \
-     shows nor changes a topic's own model, and `topic` lists the model each topic's sessions \
-     use by default. No provider is a default in its own right: a session on the installation's \
+     shows nor changes a topic's own model, and `topic`'s `list_topics` gives the model each \
+     topic's sessions use by default. No provider is a default in its own right: a session on the installation's \
      default model is served by the provider that model belongs to.\n\n\
      `update` changes one model's default effort, changes how far its earlier reasoning is sent \
      back, sets any of the five answers or clears the model's own, makes the model the \

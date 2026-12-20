@@ -555,9 +555,13 @@ mod run_page_tests {
                 .expect("detail")
                 .0;
         let wire = serde_json::to_value(&detail).expect("wire");
-        crate::workflow::cancel_run(axum::extract::State(state), crate::error::Path(id))
-            .await
-            .expect("cancel");
+        crate::workflow::cancel_run(
+            axum::extract::State(state),
+            crate::config_change::RouteCaller::default(),
+            crate::error::Path(id),
+        )
+        .await
+        .expect("cancel");
         assert_eq!(result["view_url"], format!("/workflow-runs/{id}"));
         assert_eq!(wire["run"]["script_name"], "three-whys");
         assert_eq!(

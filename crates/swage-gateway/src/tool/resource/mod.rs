@@ -30,6 +30,11 @@
 //!   file here holding its [`ResourceRoutes`] (`turn_graph` is the one to
 //!   copy), and a line in [`catalogue::RESOURCES`]. It is granted,
 //!   refused and asked about by that kind, like any tool.
+//! - **A resource through which an agent stands in for the person** in a
+//!   session that is not its own, as by answering a question that session
+//!   is waiting on, is added as any resource is and held to more besides:
+//!   [`crate::stand_in`] says what, and `pending_question` is the one to
+//!   copy.
 //! - **A change no route makes**, as of a preference a browser keeps for
 //!   itself, is given a route first, with its body in `swage-protocol`
 //!   like any other, and then joins a resource. Whatever carries the
@@ -69,13 +74,19 @@
 
 mod catalogue;
 mod channel;
+mod conversation;
+mod conversation_turn;
 mod definition;
+mod pending_question;
 mod route_call;
 mod settings;
 mod skill;
+mod surface;
 #[cfg(test)]
 mod tests;
+mod topic;
 mod turn_graph;
+mod workflow;
 
 use std::sync::Arc;
 
@@ -105,6 +116,11 @@ pub(crate) struct ResourceRoutes {
     /// The `operation_id` of each manifest route the resource's screen
     /// calls, readings included.
     pub(crate) operations: &'static [&'static str],
+    /// The operations among them whose change widens what a later turn may
+    /// reach outside its sandbox, as attaching a folder to a topic does. A
+    /// session that asks reviews each such call whether or not this turn is
+    /// sandboxed ([`CallEffect::Admit`]).
+    pub(crate) admits: &'static [&'static str],
 }
 
 /// The tool for one resource.
@@ -113,6 +129,7 @@ pub struct ResourceTool {
     description: String,
     parameters: Value,
     operations: Vec<Route>,
+    admits: &'static [&'static str],
 }
 
 /// The argument naming which operation a call runs.
@@ -159,6 +176,7 @@ impl ResourceTool {
             description: definition::description(resource.about, &operations),
             parameters: definition::parameters(&operations),
             operations,
+            admits: resource.admits,
         }
     }
 
@@ -194,12 +212,14 @@ impl Tool for ResourceTool {
     }
 
     fn effect(&self, params: &Value) -> CallEffect {
-        let reading = params[OPERATION]
-            .as_str()
+        let operation = params[OPERATION].as_str();
+        let reading = operation
             .and_then(|id| self.operation(id))
             .is_some_and(reads);
         if reading || params["explain"] == true {
             CallEffect::Observe
+        } else if operation.is_some_and(|id| self.admits.contains(&id)) {
+            CallEffect::Admit
         } else {
             CallEffect::Act
         }

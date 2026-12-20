@@ -46,4 +46,5 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         "get_restart_status",
         "restart_gateway",
     ],
+    admits: &[],
 };

@@ -38,7 +38,6 @@ pub mod skill_activate;
 pub mod surface;
 pub mod task_definition;
 pub mod tool_result_read;
-pub mod topic;
 pub mod url_fetch;
 pub mod web_search;
 pub mod workflow_list;
@@ -203,7 +202,6 @@ mod action_validation_tests {
             .find(|tool| tool.name() == "browser_act")
             .expect("browser_act is registered");
         let cases: &[(&dyn Tool, Value, &str)] = &[
-            (&topic::TopicTool, json!({"action": "update"}), "topic_id"),
             (
                 &plugin_package::PluginPackageTool,
                 json!({"action": "install"}),

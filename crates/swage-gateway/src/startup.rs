@@ -1427,7 +1427,6 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         // runs under. Both host-only, both audited through their service.
         Arc::new(AgentDefinitionTool),
         Arc::new(crate::tool::model_provider::ModelProviderTool),
-        Arc::new(crate::tool::topic::TopicTool),
         Arc::new(crate::tool::security_settings::SecuritySettingsTool),
         Arc::new(crate::tool::plugin_package::PluginPackageTool),
         Arc::new(crate::tool::plugin_settings::PluginSettingsTool),

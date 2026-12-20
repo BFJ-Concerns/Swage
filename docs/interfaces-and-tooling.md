@@ -1992,7 +1992,8 @@ definitions](agents-and-permissions.md#creating-and-editing-definitions) for
 the conversational route and its grant.
 
 **Configuration** — `model_provider`, `topic`, `security_settings`, `plugin_settings`, `settings`, `skill`, `channel` and `turn_graph` read and change the
-install's settings from a conversation; see
+install's settings from a conversation, and `conversation` and `workflow`
+the conversations and workflow runs; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 **Plugins** — `plugin_package` lists the installed plugins with where each
