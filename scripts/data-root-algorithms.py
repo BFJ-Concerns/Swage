@@ -40,6 +40,8 @@ from pathlib import Path
 STORE_FILE = "swage.db"
 MANAGED_KEY_ENV = "SWAGE_MANAGED_SECRET_KEY"
 MANAGED_KEY_FILE = Path("secrets") / "managed-secret.key"
+# The gateway refuses to start on a managed secret key of any other size.
+MANAGED_KEY_BYTES = 32
 UNCONFIRMED_PREFIX = "unconfirmed:"
 
 # Candidate algorithms, strongest first, so a digest's algorithm is the first
@@ -146,15 +148,24 @@ def managed_key(root):
         try:
             encoded = path.read_bytes().decode()
         except OSError as error:
-            if absent(error):
+            # A link to nothing is there to be read and cannot be, as the
+            # gateway finds it at start.
+            if absent(error) and not os.path.lexists(path):
                 return None, None, None
             return None, where, error.strerror
         except UnicodeDecodeError:
             return None, where, "not base64 text"
     try:
-        return base64.b64decode(encoded.strip(), validate=True), where, None
+        key = base64.b64decode(encoded.strip(), validate=True)
     except ValueError:
         return None, where, "not base64 text"
+    if len(key) != MANAGED_KEY_BYTES:
+        return (
+            None,
+            where,
+            f"decodes to {len(key)} bytes where the gateway takes only {MANAGED_KEY_BYTES}",
+        )
+    return key, where, None
 
 
 def check_managed_secrets(conn, root, report):
@@ -399,7 +410,9 @@ PEM_BLOCK = re.compile(
 PEM_BEGIN = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
 # An SSH public key as an `authorized_keys`, `known_hosts` or `.pub` line
 # holds it, after any options or host names: its type and its base64 blob.
-SSH_PUBLIC_KEY = re.compile(rb"(?:^|\s)((?:ssh-|ecdsa-|sk-)[\w@.-]+)\s+([A-Za-z0-9+/]+={0,2})(?=\s|$)")
+# The blob is whatever follows the type; `ssh-keygen` judges whether it is
+# one.
+SSH_PUBLIC_KEY = re.compile(rb"(?:^|\s)((?:ssh-|ecdsa-|sk-)[\w@.-]+)\s+(\S+)")
 # What DER key material `openssl` is asked to read a file as, in turn.
 DER_FORMS = (
     ("certificate", ["openssl", "x509", "-inform", "DER", "-noout", "-text"]),
@@ -519,6 +532,7 @@ def key_material(contents):
     blocks += [
         ("SSH PUBLIC KEY", match.group(1) + b" " + match.group(2) + b"\n")
         for line in contents.splitlines()
+        if not line.lstrip().startswith(b"#")
         for match in [SSH_PUBLIC_KEY.search(line)]
         if match
     ]
@@ -526,11 +540,35 @@ def key_material(contents):
     return blocks, unended
 
 
-def der_material(contents):
-    """What `openssl` reads `contents` as when it is DER: (kind, algorithm),
-    or None."""
+def der_elements(contents):
+    """`contents` split into the DER elements it holds one after another, as
+    a chain of certificates is, or None where it is not such a run."""
+    elements = []
+    offset = 0
+    while offset < len(contents):
+        if contents[offset] != 0x30 or offset + 2 > len(contents):
+            return None
+        first = contents[offset + 1]
+        if first < 0x80:
+            header, length = 2, first
+        else:
+            count = first & 0x7F
+            if count == 0 or count > 4 or offset + 2 + count > len(contents):
+                return None
+            header = 2 + count
+            length = int.from_bytes(contents[offset + 2 : offset + header], "big")
+        end = offset + header + length
+        if end > len(contents):
+            return None
+        elements.append(contents[offset:end])
+        offset = end
+    return elements or None
+
+
+def der_material(element):
+    """What `openssl` reads one DER element as: (kind, algorithm), or None."""
     for kind, command in DER_FORMS:
-        named = openssl_named(run_shown(command, contents))
+        named = openssl_named(run_shown(command, element))
         if named is not None:
             return kind, named
     return None
@@ -573,19 +611,30 @@ def check_operator_key_material(root, report):
                     "it begins and never ends",
                 )
             if not blocks and not unended:
-                der = der_material(contents)
-                if der is None:
+                elements = der_elements(contents)
+                if elements is None:
                     report.line(
                         "unread",
                         f"file {path}",
                         "unknown",
                         "no key or certificate openssl or ssh-keygen can read",
                     )
-                else:
+                    continue
+                for index, element in enumerate(elements, start=1):
+                    der = der_material(element)
+                    place = f"{index} of {len(elements)} " if len(elements) > 1 else ""
+                    if der is None:
+                        report.line(
+                            "unread",
+                            f"DER element {place}in {path}",
+                            "unknown",
+                            "openssl could not read it",
+                        )
+                        continue
                     kind, algorithm = der
                     report.line(
                         "operator",
-                        f"{kind} in {path}",
+                        f"{kind} {place}in {path}",
                         algorithm,
                         "the operator's own, kept as the operator chose it",
                     )
