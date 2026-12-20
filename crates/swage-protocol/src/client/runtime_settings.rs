@@ -213,6 +213,9 @@ pub fn host_program_fields() -> &'static [Vec<String>] {
             .to_value();
         let mut fields = Vec::new();
         marked_host_programs(&schema, &mut Vec::new(), &mut fields);
+        // The schema's property order depends on how serde_json was built,
+        // so the order found means nothing.
+        fields.sort();
         fields
     });
     &FIELDS

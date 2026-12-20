@@ -18668,18 +18668,18 @@
         "parameters": [
           {
             "in": "query",
-            "name": "agent_id",
+            "name": "topic_id",
             "required": false,
             "schema": {
+              "format": "uuid",
               "type": "string"
             }
           },
           {
             "in": "query",
-            "name": "topic_id",
+            "name": "agent_id",
             "required": false,
             "schema": {
-              "format": "uuid",
               "type": "string"
             }
           }
