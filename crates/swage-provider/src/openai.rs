@@ -476,11 +476,42 @@ struct ResponseMessage {
     reasoning_details: Option<serde_json::Value>,
 }
 
-/// Token usage from the API response.
-#[derive(Deserialize, Debug)]
+/// Token usage from the API response. `prompt_tokens` counts the whole
+/// prompt; the cache counts are parts of it, under the names the servers
+/// that report them use.
+#[derive(Deserialize, Debug, Default)]
 struct Usage {
     prompt_tokens: u32,
     completion_tokens: u32,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    /// DeepSeek's count of the prompt its cache served.
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u32>,
+}
+
+#[derive(Deserialize, Debug)]
+struct PromptTokensDetails {
+    /// Read from the cache: OpenAI, OpenRouter, llama.cpp and others.
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+    /// Written to the cache, where a router reports a write it is charged
+    /// for (OpenRouter, for the providers that charge one).
+    #[serde(default)]
+    cache_write_tokens: Option<u32>,
+}
+
+impl Usage {
+    fn token_usage(&self) -> swage_core::TokenUsage {
+        let details = self.prompt_tokens_details.as_ref();
+        swage_core::TokenUsage::new(self.prompt_tokens, self.completion_tokens).with_cache(
+            details
+                .and_then(|details| details.cached_tokens)
+                .or(self.prompt_cache_hit_tokens),
+            details.and_then(|details| details.cache_write_tokens),
+            None,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -512,10 +543,7 @@ struct ErrorFrame {
 }
 
 fn stream_usage(usage: &Usage) -> StreamChunk {
-    StreamChunk::Usage(swage_core::TokenUsage {
-        input_tokens: usage.prompt_tokens,
-        output_tokens: usage.completion_tokens,
-    })
+    StreamChunk::Usage(usage.token_usage())
 }
 
 /// What an error frame ends the stream with: its usage where the frame
@@ -635,10 +663,7 @@ impl OpenAiProvider {
             report(CallObservation::ResponseModel(model.clone()));
         }
         if let Some(usage) = &response.usage {
-            report(CallObservation::Usage(swage_core::TokenUsage {
-                input_tokens: usage.prompt_tokens,
-                output_tokens: usage.completion_tokens,
-            }));
+            report(CallObservation::Usage(usage.token_usage()));
         }
         Ok(response)
     }
@@ -1598,10 +1623,7 @@ impl LlmProvider for OpenAiProvider {
             })?;
 
         let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or(Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        });
+        let usage = response.usage.unwrap_or_default();
 
         let (content, finish_reason) = Self::message_outcome(&choice, report);
         Ok(CompletionResponse {
@@ -1637,10 +1659,7 @@ impl LlmProvider for OpenAiProvider {
             })?;
 
         let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or(Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        });
+        let usage = response.usage.unwrap_or_default();
 
         let tool_calls = choice
             .message
@@ -2100,6 +2119,34 @@ mod tests {
     /// the held prefix is let go before the reasoning the tag opens. Before
     /// then, what it keeps is the text received, as nothing yet says it is
     /// a tag.
+    /// The part of the prompt a cache served is kept with the usage, under
+    /// OpenAI's and OpenRouter's name and under DeepSeek's, with a write
+    /// where a router reports one.
+    #[test]
+    fn usage_says_how_much_of_the_prompt_the_cache_served() {
+        let usage = |json: &str| serde_json::from_str::<Usage>(json).unwrap().token_usage();
+        assert_eq!(
+            usage(
+                r#"{"prompt_tokens":2006,"completion_tokens":300,"prompt_tokens_details":{"cached_tokens":1920}}"#
+            ),
+            swage_core::TokenUsage::new(2006, 300).with_cache(Some(1920), None, None)
+        );
+        assert_eq!(
+            usage(
+                r#"{"prompt_tokens":900,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":880}}"#
+            ),
+            swage_core::TokenUsage::new(900, 10).with_cache(Some(0), Some(880), None)
+        );
+        assert_eq!(
+            usage(r#"{"prompt_tokens":64,"completion_tokens":5,"prompt_cache_hit_tokens":60}"#),
+            swage_core::TokenUsage::new(64, 5).with_cache(Some(60), None, None)
+        );
+        assert_eq!(
+            usage(r#"{"prompt_tokens":64,"completion_tokens":5}"#),
+            swage_core::TokenUsage::new(64, 5)
+        );
+    }
+
     #[test]
     fn a_reader_stopping_anywhere_keeps_no_part_of_a_recognised_tag() {
         let reply = "<think>Plan</think>\nAnswer";
@@ -4118,9 +4165,9 @@ mod tests {
             matches!(
                 chunks.as_slice(),
                 [
-                    StreamChunk::Usage(swage_core::TokenUsage { input_tokens: 12, output_tokens: 3 }),
+                    StreamChunk::Usage(usage),
                     StreamChunk::Error { message },
-                ] if message == "model crashed"
+                ] if message == "model crashed" && *usage == swage_core::TokenUsage::new(12, 3)
             ),
             "{chunks:?}"
         );

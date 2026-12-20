@@ -190,10 +190,7 @@ async fn a_turn_round_sends_the_prepared_body_and_streams_the_translated_reply()
     assert_eq!(witness.stop_reason.as_deref(), Some("await_action"));
     assert!(matches!(
         &chunks[5],
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 12,
-            output_tokens: 5
-        })
+        StreamChunk::Usage(usage) if *usage == TokenUsage::new(12, 5)
     ));
     assert!(matches!(
         &chunks[6],

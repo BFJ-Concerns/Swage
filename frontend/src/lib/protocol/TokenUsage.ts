@@ -2,5 +2,24 @@
 
 /**
  * Token usage statistics.
+ *
+ * `input_tokens` counts everything the model read, whether or not a prompt
+ * cache served it; the cache counts say how much of that the provider read
+ * from or wrote to its prompt cache, and are absent where it did not say.
+ * Reported usage arrives in parts that are summed, so each count is the
+ * part's own.
  */
-export type TokenUsage = { input_tokens: number, output_tokens: number, };
+export type TokenUsage = { input_tokens: number, output_tokens: number,
+/**
+ * Of `input_tokens`, how many the provider read from its prompt cache.
+ */
+cache_read_input_tokens?: number | null,
+/**
+ * Of `input_tokens`, how many the provider wrote to its prompt cache.
+ */
+cache_write_input_tokens?: number | null,
+/**
+ * Of the writes, how many the provider keeps for an hour, where it
+ * offers an hour beside a shorter lifetime and says which a write got.
+ */
+cache_write_hour_input_tokens?: number | null, };

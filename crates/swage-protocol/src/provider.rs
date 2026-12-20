@@ -9,10 +9,78 @@ use ts_rs::TS;
 use crate::client::settings::Effort;
 
 /// Token usage statistics.
+///
+/// `input_tokens` counts everything the model read, whether or not a prompt
+/// cache served it; the cache counts say how much of that the provider read
+/// from or wrote to its prompt cache, and are absent where it did not say.
+/// Reported usage arrives in parts that are summed, so each count is the
+/// part's own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 pub struct TokenUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// Of `input_tokens`, how many the provider read from its prompt cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u32>,
+    /// Of `input_tokens`, how many the provider wrote to its prompt cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_tokens: Option<u32>,
+    /// Of the writes, how many the provider keeps for an hour, where it
+    /// offers an hour beside a shorter lifetime and says which a write got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_hour_input_tokens: Option<u32>,
+}
+
+impl TokenUsage {
+    /// Usage with no account of a prompt cache.
+    #[must_use]
+    pub fn new(input_tokens: u32, output_tokens: u32) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            ..Self::default()
+        }
+    }
+
+    /// The cache counts a provider reported, `read` and `written` of the
+    /// input, and of the writes, `hour` kept for an hour.
+    #[must_use]
+    pub fn with_cache(
+        mut self,
+        read: Option<u32>,
+        written: Option<u32>,
+        hour: Option<u32>,
+    ) -> Self {
+        self.cache_read_input_tokens = read;
+        self.cache_write_input_tokens = written;
+        self.cache_write_hour_input_tokens = hour;
+        self
+    }
+
+    /// `other` added to this usage: a cache count either side reported is
+    /// summed, and stays absent only where neither did.
+    pub fn add(&mut self, other: &TokenUsage) {
+        fn sum(mine: &mut Option<u32>, theirs: Option<u32>) {
+            if let Some(theirs) = theirs {
+                *mine = Some(mine.unwrap_or(0).saturating_add(theirs));
+            }
+        }
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        sum(
+            &mut self.cache_read_input_tokens,
+            other.cache_read_input_tokens,
+        );
+        sum(
+            &mut self.cache_write_input_tokens,
+            other.cache_write_input_tokens,
+        );
+        sum(
+            &mut self.cache_write_hour_input_tokens,
+            other.cache_write_hour_input_tokens,
+        );
+    }
 }
 
 /// Reason the model stopped generating tokens.

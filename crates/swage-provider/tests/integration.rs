@@ -137,10 +137,7 @@ impl LlmProvider for CountingMockProvider {
                 StreamChunk::Delta {
                     content: format!("from {}", self.model),
                 },
-                StreamChunk::Usage(TokenUsage {
-                    input_tokens: 10,
-                    output_tokens: 5,
-                }),
+                StreamChunk::Usage(TokenUsage::new(10, 5)),
                 StreamChunk::Done {
                     finish_reason: Some(FinishReason::Stop),
                 },

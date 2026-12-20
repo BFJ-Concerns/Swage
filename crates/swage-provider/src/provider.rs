@@ -195,15 +195,43 @@ impl ReportedUsage {
         &mut self,
         reported: swage_core::TokenUsage,
     ) -> Option<swage_core::TokenUsage> {
+        fn grown(reported: Option<u32>, sent: &mut Option<u32>) -> Option<u32> {
+            let reported = reported?;
+            let before = sent.unwrap_or(0);
+            *sent = Some(before.max(reported));
+            Some(reported.saturating_sub(before))
+        }
         let first = self.sent.is_none();
         let sent = self.sent.get_or_insert_with(Default::default);
-        let growth = swage_core::TokenUsage {
-            input_tokens: reported.input_tokens.saturating_sub(sent.input_tokens),
-            output_tokens: reported.output_tokens.saturating_sub(sent.output_tokens),
-        };
+        let growth = swage_core::TokenUsage::new(
+            reported.input_tokens.saturating_sub(sent.input_tokens),
+            reported.output_tokens.saturating_sub(sent.output_tokens),
+        )
+        .with_cache(
+            grown(
+                reported.cache_read_input_tokens,
+                &mut sent.cache_read_input_tokens,
+            ),
+            grown(
+                reported.cache_write_input_tokens,
+                &mut sent.cache_write_input_tokens,
+            ),
+            grown(
+                reported.cache_write_hour_input_tokens,
+                &mut sent.cache_write_hour_input_tokens,
+            ),
+        );
         sent.input_tokens = sent.input_tokens.max(reported.input_tokens);
         sent.output_tokens = sent.output_tokens.max(reported.output_tokens);
-        (first || growth.input_tokens > 0 || growth.output_tokens > 0).then_some(growth)
+        let cache_grew = [
+            growth.cache_read_input_tokens,
+            growth.cache_write_input_tokens,
+            growth.cache_write_hour_input_tokens,
+        ]
+        .into_iter()
+        .any(|count| count.is_some_and(|count| count > 0));
+        (first || growth.input_tokens > 0 || growth.output_tokens > 0 || cache_grew)
+            .then_some(growth)
     }
 }
 

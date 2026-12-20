@@ -660,10 +660,7 @@ async fn streaming_turn_persists_completed_response_and_raw_input() {
         StreamChunk::Delta {
             content: "world".into(),
         },
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 11,
-            output_tokens: 7,
-        }),
+        StreamChunk::Usage(TokenUsage::new(11, 7)),
         StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),
         },
@@ -804,17 +801,11 @@ async fn streaming_turn_coalesces_plain_reasoning_deltas_and_batches_usage_per_r
             content: "step two.".into(),
             details: None,
         },
-        StreamChunk::Usage(swage_core::TokenUsage {
-            input_tokens: 10,
-            output_tokens: 3,
-        }),
+        StreamChunk::Usage(swage_core::TokenUsage::new(10, 3)),
         StreamChunk::Delta {
             content: "answer".into(),
         },
-        StreamChunk::Usage(swage_core::TokenUsage {
-            input_tokens: 0,
-            output_tokens: 5,
-        }),
+        StreamChunk::Usage(swage_core::TokenUsage::new(0, 5)),
         StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),
         },
@@ -1245,10 +1236,7 @@ async fn streaming_turn_reuses_existing_pending_turn() {
         StreamChunk::Delta {
             content: "reused turn".into(),
         },
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 3,
-            output_tokens: 2,
-        }),
+        StreamChunk::Usage(TokenUsage::new(3, 2)),
         StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),
         },
@@ -1352,10 +1340,7 @@ async fn output_schema_retry_reuses_streaming_runtime() {
             StreamChunk::Delta {
                 content: "not json".into(),
             },
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 2,
-                output_tokens: 1,
-            }),
+            StreamChunk::Usage(TokenUsage::new(2, 1)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },
@@ -1364,10 +1349,7 @@ async fn output_schema_retry_reuses_streaming_runtime() {
             StreamChunk::Delta {
                 content: "{\"answer\":\"ok\"}".into(),
             },
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 3,
-                output_tokens: 4,
-            }),
+            StreamChunk::Usage(TokenUsage::new(3, 4)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },
@@ -1601,10 +1583,7 @@ async fn provider_anomaly_fails_before_output_schema_retry() {
             request_id: Some("req-empty".into()),
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
-            usage: Some(TokenUsage {
-                input_tokens: 11,
-                output_tokens: 0,
-            }),
+            usage: Some(TokenUsage::new(11, 0)),
             content_blocks: vec![],
         }),
         StreamChunk::ProviderAnomaly {
@@ -1788,10 +1767,7 @@ async fn a_stopped_turn_keeps_the_usage_already_reported() {
                 StreamChunk::Delta {
                     content: "Partial".into(),
                 },
-                StreamChunk::Usage(TokenUsage {
-                    input_tokens: 200,
-                    output_tokens: 20,
-                }),
+                StreamChunk::Usage(TokenUsage::new(200, 20)),
             ],
         }))
         .storage(storage.clone())
@@ -1934,10 +1910,7 @@ async fn a_stopped_turn_keeps_the_reply_text_its_stream_held_back() {
                 StreamChunk::HeldReplyText {
                     content: "<thi".into(),
                 },
-                StreamChunk::Usage(TokenUsage {
-                    input_tokens: 10,
-                    output_tokens: 3,
-                }),
+                StreamChunk::Usage(TokenUsage::new(10, 3)),
             ],
         }))
         .storage(storage.clone())
@@ -2151,10 +2124,7 @@ async fn a_failed_round_keeps_the_usage_already_reported() {
                 StreamChunk::Delta {
                     content: "Partial".into(),
                 },
-                StreamChunk::Usage(TokenUsage {
-                    input_tokens: 300,
-                    output_tokens: 30,
-                }),
+                StreamChunk::Usage(TokenUsage::new(300, 30)),
                 failure.clone(),
             ]])))
             .storage(storage.clone())

@@ -808,10 +808,7 @@ mod tests {
                 StreamChunk::Delta {
                     content: "answer".into(),
                 },
-                StreamChunk::Usage(swage_core::TokenUsage {
-                    input_tokens: 12,
-                    output_tokens: 4,
-                }),
+                StreamChunk::Usage(swage_core::TokenUsage::new(12, 4)),
                 StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
                     stop_reason: Some("max_tokens".into()),
                     ..Default::default()
@@ -1377,15 +1374,9 @@ mod tests {
 
     #[test]
     fn completion_audit_reconciles_usage_in_either_chunk_order() {
-        let usage = StreamChunk::Usage(swage_core::TokenUsage {
-            input_tokens: 12,
-            output_tokens: 4,
-        });
+        let usage = StreamChunk::Usage(swage_core::TokenUsage::new(12, 4));
         let witness = StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
-            usage: Some(swage_core::TokenUsage {
-                input_tokens: 12,
-                output_tokens: 4,
-            }),
+            usage: Some(swage_core::TokenUsage::new(12, 4)),
             ..Default::default()
         });
         for chunks in [[&witness, &usage], [&usage, &witness]] {
@@ -1426,16 +1417,10 @@ mod tests {
     #[test]
     fn a_streams_token_counts_take_the_witness_where_its_usage_chunks_fall_short() {
         let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
-        account.take_chunk(&StreamChunk::Usage(swage_core::TokenUsage {
-            input_tokens: 0,
-            output_tokens: 5,
-        }));
+        account.take_chunk(&StreamChunk::Usage(swage_core::TokenUsage::new(0, 5)));
         account.take_chunk(&StreamChunk::ProviderResponseWitness(
             swage_core::ProviderResponseWitness {
-                usage: Some(swage_core::TokenUsage {
-                    input_tokens: 40,
-                    output_tokens: 5,
-                }),
+                usage: Some(swage_core::TokenUsage::new(40, 5)),
                 ..Default::default()
             },
         ));

@@ -601,10 +601,7 @@ mod tests {
 
     #[test]
     fn token_usage_serde_round_trip() {
-        let usage = TokenUsage {
-            input_tokens: 10,
-            output_tokens: 20,
-        };
+        let usage = TokenUsage::new(10, 20);
         let json = serde_json::to_string(&usage).unwrap();
         let decoded: TokenUsage = serde_json::from_str(&json).unwrap();
         assert_eq!(usage, decoded);
@@ -623,10 +620,7 @@ mod tests {
             StreamChunk::HeldReplyText {
                 content: "<thi".into(),
             },
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 5,
-                output_tokens: 3,
-            }),
+            StreamChunk::Usage(TokenUsage::new(5, 3)),
             StreamChunk::Done {
                 finish_reason: None,
             },

@@ -192,10 +192,7 @@ async fn process_turn_logs_token_usage_at_completion() {
                 StreamChunk::Delta {
                     content: "ok".to_string(),
                 },
-                StreamChunk::Usage(TokenUsage {
-                    input_tokens: 100,
-                    output_tokens: 50,
-                }),
+                StreamChunk::Usage(TokenUsage::new(100, 50)),
                 StreamChunk::Done {
                     finish_reason: None,
                 },
@@ -347,10 +344,7 @@ async fn token_usage_persisted_to_turn_record() {
         StreamChunk::Delta {
             content: "Hello".to_string(),
         },
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 42,
-            output_tokens: 17,
-        }),
+        StreamChunk::Usage(TokenUsage::new(42, 17)),
         StreamChunk::Done {
             finish_reason: None,
         },
@@ -525,10 +519,7 @@ async fn turn_complete_includes_usage_when_context_subscribed() {
         StreamChunk::Delta {
             content: "Hi".to_string(),
         },
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 100,
-            output_tokens: 50,
-        }),
+        StreamChunk::Usage(TokenUsage::new(100, 50)),
         StreamChunk::Done {
             finish_reason: None,
         },
@@ -792,10 +783,7 @@ async fn turn_complete_omits_usage_when_not_subscribed() {
         StreamChunk::Delta {
             content: "Hi".to_string(),
         },
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 100,
-            output_tokens: 50,
-        }),
+        StreamChunk::Usage(TokenUsage::new(100, 50)),
         StreamChunk::Done {
             finish_reason: None,
         },

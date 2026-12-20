@@ -31,10 +31,7 @@ fn provider_response_witness_is_appended_without_content_fields() {
             request_id: Some("req-123".into()),
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
-            usage: Some(swage_core::TokenUsage {
-                input_tokens: 9,
-                output_tokens: 0,
-            }),
+            usage: Some(swage_core::TokenUsage::new(9, 0)),
             content_blocks: vec![swage_core::ProviderContentBlockWitness {
                 block_type: "thinking".into(),
                 count: 1,
@@ -65,10 +62,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
         request_id: Some("request-3".into()),
         terminal_event: Some("message_stop".into()),
         stop_reason: Some("end_turn".into()),
-        usage: Some(swage_core::TokenUsage {
-            input_tokens: 11,
-            output_tokens: 7,
-        }),
+        usage: Some(swage_core::TokenUsage::new(11, 7)),
         content_blocks: vec![swage_core::ProviderContentBlockWitness {
             block_type: "text".into(),
             count: 1,
@@ -856,10 +850,10 @@ async fn streaming_reasoning_and_usage_deltas_do_not_rewrite_snapshot_or_tokens_
             content: format!("w{i} "),
             details: None,
         });
-        chunks.push(StreamChunk::Usage(swage_core::TokenUsage {
-            input_tokens: if i == 0 { 100 } else { 0 },
-            output_tokens: 1,
-        }));
+        chunks.push(StreamChunk::Usage(swage_core::TokenUsage::new(
+            if i == 0 { 100 } else { 0 },
+            1,
+        )));
     }
     chunks.push(StreamChunk::Delta {
         content: "Final answer".into(),

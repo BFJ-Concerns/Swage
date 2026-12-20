@@ -76,10 +76,7 @@ impl swage_provider::LlmProvider for ReleasableProvider {
         Box::pin(futures::StreamExt::chain(
             first,
             futures::stream::iter([
-                swage_core::StreamChunk::Usage(swage_core::TokenUsage {
-                    input_tokens: 1,
-                    output_tokens: 1,
-                }),
+                swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(1, 1)),
                 swage_core::StreamChunk::Done {
                     finish_reason: None,
                 },

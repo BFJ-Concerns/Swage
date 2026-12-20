@@ -11596,8 +11596,35 @@
         "type": "object"
       },
       "TokenUsage": {
-        "description": "Token usage statistics.",
+        "description": "Token usage statistics.\n\n`input_tokens` counts everything the model read, whether or not a prompt\ncache served it; the cache counts say how much of that the provider read\nfrom or wrote to its prompt cache, and are absent where it did not say.\nReported usage arrives in parts that are summed, so each count is the\npart's own.",
         "properties": {
+          "cache_read_input_tokens": {
+            "description": "Of `input_tokens`, how many the provider read from its prompt cache.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cache_write_hour_input_tokens": {
+            "description": "Of the writes, how many the provider keeps for an hour, where it\noffers an hour beside a shorter lifetime and says which a write got.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cache_write_input_tokens": {
+            "description": "Of `input_tokens`, how many the provider wrote to its prompt cache.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "input_tokens": {
             "format": "uint32",
             "minimum": 0,

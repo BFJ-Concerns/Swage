@@ -144,10 +144,7 @@ impl swage_provider::LlmProvider for SettlementProvider {
                 swage_core::StreamChunk::Delta {
                     content: "settled".into(),
                 },
-                swage_core::StreamChunk::Usage(swage_core::TokenUsage {
-                    input_tokens: 300_000,
-                    output_tokens: 100_000,
-                }),
+                swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(300_000, 100_000)),
                 swage_core::StreamChunk::Done {
                     finish_reason: None,
                 },
@@ -5091,10 +5088,7 @@ async fn reported_failure_spend_leaves_the_route_usable_on_run_and_replay() {
         outputs: StdMutex::new(
             [
                 vec![
-                    swage_core::StreamChunk::Usage(swage_core::TokenUsage {
-                        input_tokens: 3,
-                        output_tokens: 1,
-                    }),
+                    swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(3, 1)),
                     swage_core::StreamChunk::Error {
                         message: "pinned failed".into(),
                     },
