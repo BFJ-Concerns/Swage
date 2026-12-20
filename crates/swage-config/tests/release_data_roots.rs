@@ -53,12 +53,6 @@ fn assert_release_configuration_loads(version: &str) {
     assert_eq!(config.generation.presets["short"].max_tokens, Some(1024));
     assert_eq!(config.runtime.memory.curator_idle_minutes, 25);
     assert_eq!(config.runtime.tools.shell_timeout_secs, 45);
-    assert!(
-        config.runtime.tools.permissions.bundles["configuration"]
-            .iter()
-            .any(|tool| tool == "settings"),
-        "the configuration bundle as the release shipped it grants what a new install's does"
-    );
     assert_eq!(
         listings.providers["local"].models["local-chat"]
             .listed

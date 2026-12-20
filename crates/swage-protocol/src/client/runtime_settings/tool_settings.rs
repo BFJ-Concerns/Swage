@@ -163,11 +163,6 @@ crate::settings_section! {
 }
 
 /// The bundles every install starts with: tool groups granted or denied as one.
-///
-/// A Settings save writes every bundle into `config.toml`, the shipped ones
-/// included, so a bundle changed here would stay as a release shipped it on
-/// an install upgraded from that release. Changing a bundle a release has
-/// shipped adds what it shipped it as to [`SHIPPED_EARLIER_IN_THIS_LINE`].
 fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
     let bundle = |name: &str, tools: &[&str]| {
         (
@@ -230,60 +225,6 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
     ])
 }
 
-/// Each form a release of this line (0.0.x) shipped a bundle in that this
-/// build ships otherwise: the bundle's name and the tools it held.
-const SHIPPED_EARLIER_IN_THIS_LINE: &[(&str, &[&str])] = &[
-    // 0.0.2 to 0.0.5.
-    (
-        "configuration",
-        &[
-            "agent_definition",
-            "model_provider",
-            "topic",
-            "security_settings",
-            "session_permission_preset",
-        ],
-    ),
-    // 0.0.6 to 0.0.8.
-    (
-        "configuration",
-        &[
-            "agent_definition",
-            "model_provider",
-            "topic",
-            "security_settings",
-        ],
-    ),
-    // 0.0.2 to 0.0.7.
-    ("session-authoring", &["session_values"]),
-];
-
-impl ToolPermissionConfig {
-    /// Give each bundle a configuration holds exactly as a release of this
-    /// line shipped it the tools this build ships it with. A bundle saved that
-    /// way was left as shipped, a Settings save having written it, so an
-    /// upgraded install grants through it what a fresh one does. A bundle
-    /// the person changed holds other tools and is kept as they set it.
-    pub fn carry_shipped_bundles(&mut self) {
-        let shipped = default_tool_bundles();
-        for (name, before) in SHIPPED_EARLIER_IN_THIS_LINE {
-            let Some(held) = self.bundles.get_mut(*name) else {
-                continue;
-            };
-            let mut held_tools: Vec<&str> = held.iter().map(String::as_str).collect();
-            held_tools.sort_unstable();
-            held_tools.dedup();
-            let mut released: Vec<&str> = before.to_vec();
-            released.sort_unstable();
-            if held_tools == released
-                && let Some(now) = shipped.get(*name)
-            {
-                held.clone_from(now);
-            }
-        }
-    }
-}
-
 declare_section! {
     /// Which tools an agent may call and which granted tools ask for review.
     /// The session's preset decides what asks at the workspace boundary.
@@ -325,61 +266,4 @@ declare_section! {
         #[ts(optional, as = "Option<_>")]
         require_approval: Vec<RequireApprovalEntry> = Vec::new(),
     } update ToolPermissionUpdate / PartialToolPermissionUpdate
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn bundles_of(saved: &[(&str, &[&str])]) -> ToolPermissionConfig {
-        ToolPermissionConfig {
-            bundles: saved
-                .iter()
-                .map(|(name, tools)| {
-                    (
-                        (*name).to_owned(),
-                        tools.iter().map(|tool| (*tool).to_owned()).collect(),
-                    )
-                })
-                .collect(),
-            ..ToolPermissionConfig::default()
-        }
-    }
-
-    #[test]
-    fn a_bundle_saved_as_a_release_shipped_it_takes_what_this_build_ships() {
-        let shipped = default_tool_bundles();
-        for form in SHIPPED_EARLIER_IN_THIS_LINE {
-            let mut saved = bundles_of(std::slice::from_ref(form));
-            saved.carry_shipped_bundles();
-            assert_eq!(saved.bundles[form.0], shipped[form.0], "{form:?}");
-        }
-        assert!(
-            shipped["configuration"]
-                .iter()
-                .any(|tool| tool == "settings")
-        );
-    }
-
-    #[test]
-    fn a_bundle_the_person_changed_is_kept_as_they_set_it() {
-        let mut saved = bundles_of(&[
-            ("configuration", &["topic", "security_settings"]),
-            ("session-authoring", &["session_values", "schedule"]),
-        ]);
-        let before = saved.bundles.clone();
-        saved.carry_shipped_bundles();
-        assert_eq!(saved.bundles, before);
-    }
-
-    #[test]
-    fn each_earlier_form_is_of_a_bundle_still_shipped_and_shipped_otherwise() {
-        let shipped = default_tool_bundles();
-        for (name, before) in SHIPPED_EARLIER_IN_THIS_LINE {
-            let now = shipped
-                .get(*name)
-                .unwrap_or_else(|| panic!("{name} is still shipped"));
-            assert_ne!(now.as_slice(), *before, "{name} is shipped otherwise");
-        }
-    }
 }
