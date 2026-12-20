@@ -140,31 +140,3 @@ async fn a_model_the_conversation_is_not_offered_is_refused() {
         .unwrap();
     assert_eq!(session.selected_model_id, None);
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_agent_cannot_run_a_reply_control_on_its_own_conversation() {
-    let (state, session_id) = make_state_with_session(vec![]).await;
-    let tool = resource_tool("conversation");
-    let context = context(&state, session_id);
-    let message_id = uuid::Uuid::new_v4();
-
-    for call in [
-        json!({"operation": "invoke_offered_reply_control", "path": {
-            "id": session_id, "message_id": message_id, "control_id": "any",
-        }, "body": {"binding": uuid::Uuid::new_v4()}}),
-        json!({"operation": "invoke_reply_control", "path": {
-            "id": session_id, "message_id": message_id, "plugin": "any", "control": "any",
-        }, "body": {"revision": 0}}),
-    ] {
-        let error = tool
-            .execute(call.clone(), &context)
-            .await
-            .expect_err("its own conversation is refused");
-        assert!(
-            error
-                .to_string()
-                .contains("start a reply in it while you run"),
-            "{call}: {error}"
-        );
-    }
-}

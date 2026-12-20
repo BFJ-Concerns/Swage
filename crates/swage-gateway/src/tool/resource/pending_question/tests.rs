@@ -1,0 +1,144 @@
+//! A question another conversation is waiting on, answered by an agent
+//! standing in for the person.
+
+use serde_json::json;
+use swage_core::ApprovalTimeoutPolicy;
+use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
+use swage_storage::{NewApprovalRequest, NewTurn, TurnState};
+use uuid::Uuid;
+
+use super::super::tests::{context, resource_tool, sqlite_state_with_session};
+use crate::state::AppState;
+
+/// A question a turn in `session_id` is waiting on, with its waiter.
+async fn waiting_question(
+    state: &AppState,
+    session_id: Uuid,
+) -> (
+    Uuid,
+    tokio::sync::oneshot::Receiver<swage_agent::ApprovalDecision>,
+) {
+    let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::AwaitingApproval,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let approval = state
+        .storage
+        .create_approval(NewApprovalRequest {
+            owner: QuestionOwner::Turn(turn.id),
+            agent_id: "gateway".into(),
+            subject: QuestionSubject::ToolCall {
+                tool: "shell".into(),
+                action: None,
+            },
+            offered: vec![
+                AnswerScope::Once,
+                AnswerScope::Session,
+                AnswerScope::Everywhere,
+            ],
+            tool_name: Some("shell".into()),
+            tool_arguments: Some(json!({"command": "ls"})),
+            hook_name: None,
+            prompt: "Run ls?".into(),
+            context: None,
+            timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
+            timeout_policy: ApprovalTimeoutPolicy::Reject,
+        })
+        .await
+        .unwrap();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    state
+        .approval_channels
+        .lock()
+        .unwrap()
+        .insert(approval.id, sender.into());
+    (approval.id, receiver)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_answers_another_conversations_question_once_and_it_is_recorded() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let other = super::super::tests::started_conversation(&state, session_id).await;
+    let (question, waiter) = waiting_question(&state, other).await;
+    let tool = resource_tool("pending_question");
+    let context = context(&state, session_id);
+
+    let listed = tool
+        .execute(json!({"operation": "list_pending_questions"}), &context)
+        .await
+        .expect("the waiting questions");
+    assert!(
+        listed["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|approval| approval["id"] == json!(question)),
+        "{listed}"
+    );
+
+    let everywhere = tool
+        .execute(
+            json!({"operation": "answer_pending_question", "path": {"id": question},
+                   "body": {"decision": "approved", "scope": "everywhere"}}),
+            &context,
+        )
+        .await
+        .expect_err("an answer remembered everywhere covers the agent's own work");
+    assert!(
+        everywhere.to_string().contains("belongs to your own work"),
+        "{everywhere}"
+    );
+
+    tool.execute(
+        json!({"operation": "answer_pending_question", "path": {"id": question},
+               "body": {"decision": "approved", "scope": "once", "reason": "The person asked."}}),
+        &context,
+    )
+    .await
+    .expect("the question is answered once");
+    assert!(waiter.await.expect("the waiting turn hears").is_approved());
+    let events = state
+        .storage
+        .list_audit_events_by_session(other)
+        .await
+        .unwrap();
+    let stood_in = events
+        .iter()
+        .find(|event| event.event_kind == crate::stand_in::EVENT_KIND)
+        .expect("the answer is recorded as the agent's");
+    assert_eq!(stood_in.entity_id, question.to_string());
+    assert_eq!(stood_in.metadata["agent_session_id"], json!(session_id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_answer_its_own_conversations_question() {
+    let (state, first) = sqlite_state_with_session().await;
+    // The agent calls from a conversation with a thread its question waits in.
+    let session_id = super::super::tests::started_conversation(&state, first).await;
+    let (question, _waiter) = waiting_question(&state, session_id).await;
+    let tool = resource_tool("pending_question");
+    let context = context(&state, session_id);
+
+    let error = tool
+        .execute(
+            json!({"operation": "answer_pending_question", "path": {"id": question},
+                   "body": {"decision": "rejected"}}),
+            &context,
+        )
+        .await
+        .expect_err("its own question is the person's");
+    assert!(
+        error.to_string().contains("belongs to your own work"),
+        "{error}"
+    );
+    let approval = state.storage.get_approval(question).await.unwrap().unwrap();
+    assert_eq!(approval.state, swage_storage::ApprovalState::Pending);
+}

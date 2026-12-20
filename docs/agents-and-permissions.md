@@ -164,11 +164,30 @@ tools can also be granted individually in **Settings → Tools**.
 `conversation`, outside the bundle, lists and reads conversations, starts
 an empty one in a topic or in the general scope, branches one from a
 message, sets a branch aside, stops a running conversation as Stop does,
-deletes one, switches one to another model, attaches reference material to
-one or removes it, and runs a control a plugin offers on a reply. It
-changes no conversation's agent, effort or permissions, and sends no
-message. An agent cannot stop or delete the conversation it is running in,
-or run a reply control on it.
+deletes one, switches one to another model, and attaches reference
+material to one or removes it. It changes no conversation's agent, effort
+or permissions, and sends no message. An agent cannot stop or delete the
+conversation it is running in.
+
+Two tools let an agent act in your place in another conversation, where
+what it does runs with that conversation's agent and permissions rather
+than its own. Neither is in any bundle, and a wildcard grant never gives
+them: you grant each by name. In a session that reviews actions, each
+change is asked about first, even in a sandboxed turn.
+
+- `conversation_turn` sends a message to another conversation, and with
+  `conversation`'s branching does what Edit and resend, Ask again and
+  Retry do there. It also runs a control a plugin offers on a reply.
+- `pending_question` lists the questions conversations are waiting on you
+  to answer, as Activity shows them, and answers one. An answer it gives
+  may be remembered for the conversation that asked, or for that
+  conversation's topic where that is not the agent's own topic, but never
+  everywhere.
+
+Neither reaches the agent's own work: the conversation it is running in,
+one that started it, one it started, or one started by the same work.
+Everything either does is recorded in the other conversation's record as
+the agent's, not yours.
 
 `surface`, outside the bundle, lists and reads any conversation's
 surfaces and the surface library, and makes the changes the surface panel
@@ -184,7 +203,8 @@ and reads workflow runs as Activity shows them, stops a run, and resumes
 an interrupted one. A Stop an agent asks for is recorded as that agent's,
 in its conversation.
 
-Each of `topic`, `conversation`, `surface` and `workflow` makes its changes through
+Each of `topic`, `conversation`, `conversation_turn`, `pending_question`,
+`surface` and `workflow` makes its changes through
 the routes the screens call, so a change made by an agent is checked,
 applied and recorded as the same change made on the screen is, and the
 screen opened afterwards shows it.

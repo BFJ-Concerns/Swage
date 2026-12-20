@@ -151,6 +151,7 @@ async fn run_with_pairings(args: &RunArgs, pairings: &Path) -> Result<(), Client
             output_schema: None,
             compaction_focus: None,
             model: args.model.clone(),
+            retry_of: None,
         })
         .await;
 

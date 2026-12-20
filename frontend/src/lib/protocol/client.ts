@@ -86,6 +86,8 @@ import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
 import type { StartProviderSignInResponse } from "./StartProviderSignInResponse";
+import type { SubmitTurnRequest } from "./SubmitTurnRequest";
+import type { SubmitTurnResponse } from "./SubmitTurnResponse";
 import type { SurfaceAnnotationView } from "./SurfaceAnnotationView";
 import type { SurfaceListResponse } from "./SurfaceListResponse";
 import type { SurfaceResponse } from "./SurfaceResponse";
@@ -98,6 +100,7 @@ import type { TurnGraphDiff } from "./TurnGraphDiff";
 import type { TurnGraphResponse } from "./TurnGraphResponse";
 import type { TurnGraphRevision } from "./TurnGraphRevision";
 import type { TurnListResponse } from "./TurnListResponse";
+import type { TurnPollResponse } from "./TurnPollResponse";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { UpdateWorkspaceTrustRequest } from "./UpdateWorkspaceTrustRequest";
@@ -393,6 +396,16 @@ export async function createMaterial(body: CreateMaterialRequest): Promise<Mater
 /** Remove attached material from the conversation it was attached to. */
 export async function archiveMaterial(id: string): Promise<MaterialResponse> {
   return request<MaterialResponse>("POST", `/api/materials/${encodeURIComponent(id)}/archive`);
+}
+
+/** Send a message to a conversation, on its branch `thread_id` or its current one, starting a reply or waiting behind the one running. `retry_of` names a failed turn whose request this sends again. */
+export async function submitTurn(body: SubmitTurnRequest): Promise<SubmitTurnResponse> {
+  return request<SubmitTurnResponse>("POST", `/api/turns`, body);
+}
+
+/** Read what became of a sent message: waiting, running, or ended with its reply. */
+export async function getTurn(id: string): Promise<TurnPollResponse> {
+  return request<TurnPollResponse>("GET", `/api/turns/${encodeURIComponent(id)}`);
 }
 
 /** Read a turn context report. */

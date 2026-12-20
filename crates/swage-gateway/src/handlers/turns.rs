@@ -108,14 +108,41 @@ pub async fn get_turn_context(
 /// Returns 202 Accepted with a turn ID, even when the request must wait in
 /// the queue. GET /api/turns/:id answers with its status and result without
 /// requiring a WebSocket connection.
+///
+/// A message an agent sends runs with the conversation's own agent and
+/// grants, so the agent stands in for the person ([`crate::stand_in`]): it
+/// is refused its own work, and what it sent is recorded as its own.
 pub async fn submit_turn(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Json(req): Json<SubmitTurnRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    crate::stand_in::refuse_own_work(&state, &caller, Some(req.conversation_id)).await?;
     let storage = state.storage.clone();
-    let (response, _) = tokio::spawn(accept_submission(state, req, Uuid::new_v4(), false))
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))??;
+    let conversation_id = req.conversation_id;
+    let detail = serde_json::json!({
+        "message": req.message,
+        "thread_id": req.thread_id,
+        "retry_of": req.retry_of,
+        "attachments": req.attachments.len(),
+    });
+    let (response, thread_id) =
+        tokio::spawn(accept_submission(state.clone(), req, Uuid::new_v4(), false))
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))??;
+    crate::stand_in::record(
+        &state,
+        &caller,
+        crate::stand_in::Act {
+            session_id: Some(conversation_id),
+            entity_kind: "turn",
+            entity_id: response.turn_id.to_string(),
+            action: "submit_turn",
+            summary: format!("{} sent a message to the conversation", caller.author()),
+            detail: serde_json::json!({ "thread_id": thread_id, "sent": detail }),
+        },
+    )
+    .await?;
     Ok((
         StatusCode::ACCEPTED,
         typed_response(storage.as_ref(), response, mask_turn_submission),
@@ -219,12 +246,14 @@ pub(crate) async fn accept_submission(
     let (turn, claim) = match created {
         Ok(Some(created)) => created,
         Ok(None) | Err(swage_core::StorageError::ConstraintViolation(_)) => {
-            let turn_options = (req.output_schema.is_some() || req.compaction_focus.is_some())
-                .then_some(swage_storage::QueuedTurnOptions {
-                    retry_of: None,
-                    output_schema: req.output_schema,
-                    compaction_focus: req.compaction_focus,
-                });
+            let turn_options = (req.output_schema.is_some()
+                || req.compaction_focus.is_some()
+                || req.retry_of.is_some())
+            .then_some(swage_storage::QueuedTurnOptions {
+                retry_of: req.retry_of,
+                output_schema: req.output_schema,
+                compaction_focus: req.compaction_focus,
+            });
             let queued = crate::turn_queue::queue_arrival(
                 &state,
                 req.conversation_id,
@@ -277,7 +306,8 @@ pub(crate) async fn accept_submission(
     // Run in the background so the submitter can poll and live views can
     // follow the turn without owning it.
     let input = crate::turn::TurnInput::with_attachments(req.message, req.attachments)
-        .with_skill_names(skill_names);
+        .with_skill_names(skill_names)
+        .with_retry_of(req.retry_of);
     let output_schema = req.output_schema;
     let compaction_focus = req.compaction_focus;
     let session_id = req.conversation_id;

@@ -11,6 +11,7 @@ use super::ResourceRoutes;
 /// Every resource whose tool is made from its routes.
 pub(super) const RESOURCES: &[ResourceRoutes] = &[
     super::conversation::CONVERSATION,
+    super::conversation_turn::CONVERSATION_TURN,
     super::pending_question::PENDING_QUESTION,
     super::surface::SURFACE,
     super::topic::TOPIC,

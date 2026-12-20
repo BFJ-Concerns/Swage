@@ -11192,6 +11192,14 @@
           ]
         },
         "output_schema": true,
+        "retry_of": {
+          "description": "The failed turn whose request this sends again, as Retry does. A\nmatching unanswered attempt then stays in the transcript only.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "thread_id": {
           "format": "uuid",
           "type": [

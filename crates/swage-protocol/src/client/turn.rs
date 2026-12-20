@@ -38,6 +38,11 @@ pub struct SubmitTurnRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub model: Option<String>,
+    /// The failed turn whose request this sends again, as Retry does. A
+    /// matching unanswered attempt then stays in the transcript only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub retry_of: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -286,6 +291,7 @@ mod tests {
             output_schema: None,
             compaction_focus: None,
             model: Some("fast".to_string()),
+            retry_of: None,
         };
 
         let serialised = serde_json::to_value(request).expect("serialise request");

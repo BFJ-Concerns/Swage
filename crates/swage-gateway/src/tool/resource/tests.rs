@@ -39,6 +39,12 @@ pub(super) fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext 
 /// A gateway on a SQLite store, for a resource whose routes reach what the
 /// mock store leaves to SQLite, with a session in the general scope.
 pub(super) async fn sqlite_state_with_session() -> (AppState, Uuid) {
+    sqlite_state_replying(vec![]).await
+}
+
+/// [`sqlite_state_with_session`], on a provider that streams `reply` to
+/// every turn.
+pub(super) async fn sqlite_state_replying(reply: Vec<swage_core::StreamChunk>) -> (AppState, Uuid) {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("the general scope");
     let session = storage
@@ -48,12 +54,28 @@ pub(super) async fn sqlite_state_with_session() -> (AppState, Uuid) {
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         storage as Arc<dyn TopicStore>,
-        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        Arc::new(crate::test_support::MockProvider::new(reply)),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
     (state, session.id)
+}
+
+/// A conversation started as the sidebar starts one, with its first
+/// thread, by an agent calling from `from`.
+pub(super) async fn started_conversation(state: &AppState, from: Uuid) -> Uuid {
+    resource_tool("conversation")
+        .execute(
+            serde_json::json!({"operation": "create_conversation"}),
+            &context(state, from),
+        )
+        .await
+        .expect("a conversation is started")["id"]
+        .as_str()
+        .expect("an id")
+        .parse()
+        .expect("a uuid")
 }
 
 /// A graph that is valid with no plugin installed.

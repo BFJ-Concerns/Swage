@@ -36,3 +36,6 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
     operations: &["list_pending_questions", "answer_pending_question"],
     admits: &["answer_pending_question"],
 };
+
+#[cfg(test)]
+mod tests;

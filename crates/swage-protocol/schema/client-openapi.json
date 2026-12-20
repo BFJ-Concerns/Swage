@@ -11205,6 +11205,14 @@
             ]
           },
           "output_schema": true,
+          "retry_of": {
+            "description": "The failed turn whose request this sends again, as Retry does. A\nmatching unanswered attempt then stays in the transcript only.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "thread_id": {
             "format": "uuid",
             "type": [
@@ -20326,6 +20334,70 @@
           }
         },
         "summary": "Make a recorded revision the one that serves, re-validated against what is installed now."
+      }
+    },
+    "/api/turns": {
+      "post": {
+        "operationId": "submit_turn",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitTurnRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmitTurnResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Send a message to a conversation, on its branch `thread_id` or its current one, starting a reply or waiting behind the one running. `retry_of` names a failed turn whose request this sends again."
+      }
+    },
+    "/api/turns/{id}": {
+      "get": {
+        "operationId": "get_turn",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TurnPollResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read what became of a sent message: waiting, running, or ended with its reply."
       }
     },
     "/api/turns/{id}/context": {

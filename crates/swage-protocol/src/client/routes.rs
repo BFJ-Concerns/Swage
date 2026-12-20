@@ -71,7 +71,9 @@ use super::{
         UpdateTopicRequest, UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse,
         WorkspaceAttachmentResponse,
     },
-    turn::{TurnListQuery, TurnListResponse},
+    turn::{
+        SubmitTurnRequest, SubmitTurnResponse, TurnListQuery, TurnListResponse, TurnPollResponse,
+    },
     turn_graph::{ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse, TurnGraphRevision},
     workflow::{
         PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRun,
@@ -1068,6 +1070,39 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<MaterialResponse>(),
+            },
+        },
+        Route {
+            operation_id: "submit_turn",
+            method: Method::Post,
+            path: "/api/turns",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Send a message to a conversation, on its branch `thread_id` or its current \
+                      one, starting a reply or waiting behind the one running. `retry_of` names \
+                      a failed turn whose request this sends again.",
+            request_optional: false,
+            request: schema::<SubmitTurnRequest>(),
+            response: Response {
+                status: 202,
+                body: schema::<SubmitTurnResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_turn",
+            method: Method::Get,
+            path: "/api/turns/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read what became of a sent message: waiting, running, or ended with its reply.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<TurnPollResponse>(),
             },
         },
         Route {
