@@ -123,6 +123,7 @@ crate::settings_section! {
             levels: [Global, Topic, Agent],
         },
         /// The backend's endpoint, such as http://localhost:8080.
+        #[schemars(extend("x-settings-address" = true))]
         base_url: String = String::new(),
     }
     problems(section) {

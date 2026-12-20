@@ -179,9 +179,11 @@ pub(crate) fn provider_overview(provider: &ProviderSettings) -> ProviderOverview
     }
 }
 
-/// The Settings document as an agent reads it: each provider's Base URL by
-/// its origin alone and its key by `has_credential` alone, as records and
-/// tool listings tell them, so no key reaches a model's context from a
+/// The Settings document as an agent reads it: each provider's Base URL,
+/// and every other setting holding an address
+/// ([`swage_protocol::client::runtime_settings::address_fields`]), by its
+/// origin alone, and a provider's key by `has_credential` alone, as records
+/// and tool listings tell them. So no key reaches a model's context from a
 /// URL's path, user, password or query, or by where the key is kept.
 pub(crate) fn as_told_to_an_agent(mut settings: SettingsResponse) -> SettingsResponse {
     for provider in settings.providers.values_mut() {
@@ -189,6 +191,19 @@ pub(crate) fn as_told_to_an_agent(mut settings: SettingsResponse) -> SettingsRes
         provider.api_key_env = None;
         provider.api_key_secret_ref = None;
     }
+    let mut runtime =
+        serde_json::to_value(&settings.runtime).expect("the runtime settings serialise");
+    for path in swage_protocol::client::runtime_settings::address_fields() {
+        let address = path
+            .iter()
+            .try_fold(&mut runtime, |level, part| level.get_mut(part.as_str()));
+        if let Some(address) = address.filter(|address| address.is_string()) {
+            let told = address.as_str().and_then(told_base_url).unwrap_or_default();
+            *address = Value::String(told);
+        }
+    }
+    settings.runtime = serde_json::from_value(runtime)
+        .expect("the runtime settings read back with an address cut to its origin");
     settings
 }
 

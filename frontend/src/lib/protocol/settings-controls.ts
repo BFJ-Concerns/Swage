@@ -912,7 +912,8 @@ export const settingsControls = [
         "properties": {
           "base_url": {
             "description": "The backend's endpoint, such as http://localhost:8080.",
-            "type": "string"
+            "type": "string",
+            "x-settings-address": true
           },
           "provider_type": {
             "default": "searxng",

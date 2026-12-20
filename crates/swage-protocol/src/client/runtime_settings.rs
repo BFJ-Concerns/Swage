@@ -205,35 +205,50 @@ pub fn general_save_fields()
 /// `x-settings-host-program` in its section, such as the Python
 /// interpreter or the browser executable.
 pub fn host_program_fields() -> &'static [Vec<String>] {
-    static FIELDS: std::sync::LazyLock<Vec<Vec<String>>> = std::sync::LazyLock::new(|| {
-        let schema = schemars::generate::SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<RuntimeSettings>()
-            .to_value();
-        let mut fields = Vec::new();
-        marked_host_programs(&schema, &mut Vec::new(), &mut fields);
-        // The schema's property order depends on how serde_json was built,
-        // so the order found means nothing.
-        fields.sort();
-        fields
-    });
+    static FIELDS: std::sync::LazyLock<Vec<Vec<String>>> =
+        std::sync::LazyLock::new(|| fields_marked("x-settings-host-program"));
     &FIELDS
 }
 
-fn marked_host_programs(
-    schema: &serde_json::Value,
-    path: &mut Vec<String>,
-    found: &mut Vec<Vec<String>>,
-) {
-    if schema.get("x-settings-host-program") == Some(&serde_json::Value::Bool(true)) {
-        found.push(path.clone());
+/// The path, section by section, of each setting that holds a network
+/// address, marked `x-settings-address` in its section, such as the web
+/// search backend's endpoint. An address can carry a key in its user,
+/// password, path or query.
+pub fn address_fields() -> &'static [Vec<String>] {
+    static FIELDS: std::sync::LazyLock<Vec<Vec<String>>> =
+        std::sync::LazyLock::new(|| fields_marked("x-settings-address"));
+    &FIELDS
+}
+
+/// The path of each runtime setting whose schema carries `marker`, in
+/// path order.
+fn fields_marked(marker: &str) -> Vec<Vec<String>> {
+    fn walk(
+        schema: &serde_json::Value,
+        marker: &str,
+        path: &mut Vec<String>,
+        found: &mut Vec<Vec<String>>,
+    ) {
+        if schema.get(marker) == Some(&serde_json::Value::Bool(true)) {
+            found.push(path.clone());
+        }
+        for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+            path.push(name.clone());
+            walk(property, marker, path, found);
+            path.pop();
+        }
     }
-    for (name, property) in schema["properties"].as_object().into_iter().flatten() {
-        path.push(name.clone());
-        marked_host_programs(property, path, found);
-        path.pop();
-    }
+    let schema = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<RuntimeSettings>()
+        .to_value();
+    let mut found = Vec::new();
+    walk(&schema, marker, &mut Vec::new(), &mut found);
+    // The schema's property order depends on how serde_json was built, so
+    // the order found means nothing.
+    found.sort();
+    found
 }
 
 /// The longest idle wait before a memory curation pass, in minutes: a week.
@@ -779,6 +794,18 @@ mod tests {
                 path(&["tools", "browser", "binary_path"]),
                 path(&["tools", "python_execute", "runtime_path"]),
             ]
+        );
+    }
+
+    #[test]
+    fn the_setting_holding_an_address_is_the_search_endpoint() {
+        assert_eq!(
+            super::address_fields(),
+            [vec![
+                "tools".to_owned(),
+                "search".to_owned(),
+                "base_url".to_owned()
+            ]]
         );
     }
 

@@ -350,17 +350,23 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_reads_a_provider_by_its_origin_and_whether_it_holds_a_key() {
+async fn an_agent_reads_an_address_by_its_origin_and_a_key_by_whether_there_is_one() {
     let (state, session_id, _home) = configured_state().await;
     crate::settings::apply_settings_change(
         &state,
         crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         crate::settings::ChangeMadeBy::Person,
-        json!({"providers": {"keyed": {
-            "protocol": "openai",
-            "base_url": "https://fixture-user:fixture-password@provider.example/v1?token=fixture-token",
-            "api_key_env": "SWAGE_TEST_PROVIDER_KEY",
-        }}})
+        json!({
+            "providers": {"keyed": {
+                "protocol": "openai",
+                "base_url": "https://fixture-user:fixture-password@provider.example/v1?token=fixture-token",
+                "api_key_env": "SWAGE_TEST_PROVIDER_KEY",
+            }},
+            "tools": {"search": {
+                "provider_type": "searxng",
+                "base_url": "https://search-user:search-password@search.example/searx?key=search-token",
+            }},
+        })
         .as_object()
         .unwrap()
         .clone(),
@@ -385,17 +391,34 @@ async fn an_agent_reads_a_provider_by_its_origin_and_whether_it_holds_a_key() {
         let keyed = &told["providers"]["keyed"];
         assert_eq!(keyed["base_url"], "https://provider.example", "{keyed}");
         assert_eq!(keyed["has_credential"], true, "{keyed}");
+        assert_eq!(
+            told["tools"]["search"]["base_url"],
+            "https://search.example"
+        );
         let told = told.to_string();
         for held in [
             "fixture-password",
             "fixture-token",
             "/v1",
             "SWAGE_TEST_PROVIDER_KEY",
+            "search-password",
+            "search-token",
+            "/searx",
         ] {
             assert!(!told.contains(held), "{held} reached the agent");
         }
     }
-    // The address itself is kept whole.
+    // The addresses themselves are kept whole.
+    assert_eq!(
+        state
+            .active_config()
+            .runtime
+            .tools
+            .search
+            .as_ref()
+            .map(|search| search.base_url.as_str()),
+        Some("https://search-user:search-password@search.example/searx?key=search-token")
+    );
     assert_eq!(
         state.active_config().providers.entries["keyed"]
             .base_url

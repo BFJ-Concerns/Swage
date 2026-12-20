@@ -13,9 +13,10 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         search, which tools agents are offered, how long a question waits for an answer, and \
         after how many days a session is archived.\n\n\
         `get_settings` returns every setting under the section and name that `change_settings` \
-        takes, except that a provider's `base_url` reads as its origin alone and its key only as \
-        `has_credential`, so name a provider's `base_url` only to change it. `change_settings` changes only what its body names and keeps everything else as \
-        it stands: the body is `{\"change\": {...}}`, where a setting given a value takes it, an \
+        takes, except that an address, such as a provider's or the search backend's `base_url`, \
+        reads as its origin alone and a provider's key only as `has_credential`, so name an \
+        address only to change it. `change_settings` changes only what its body names and keeps \
+        everything else as it stands: the body is `{\"change\": {...}}`, where a setting given a value takes it, an \
         object is merged into the object it names, `null` removes an entry such as a preset or \
         a provider or clears a setting that can be unset, and a list replaces the list. So \
         `{\"change\": {\"sessions\": {\"archive_after_days\": 30}}}` changes that one setting. \
