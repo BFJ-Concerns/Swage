@@ -938,11 +938,24 @@ impl WorkerTransport {
                         ));
                     }
 
+                    // A request that arrived together with a stop is not
+                    // begun: the call would start with no stop raised.
+                    tokio::select! {
+                        biased;
+                        by = stop.as_mut() => {
+                            let _ = stopped_by.set(by);
+                            return Err(PythonWorkerError::Stopped);
+                        }
+                        () = std::future::ready(()) => {}
+                    }
                     let dispatch = tool_host.dispatch_tool(&tool_name, arguments);
                     tokio::pin!(dispatch);
+                    // The stop is looked at before the call is polled, so
+                    // the call is never polled on past a stop it has not
+                    // been given, even where what it waited on became ready
+                    // together with the stop.
                     let dispatched = tokio::select! {
                         biased;
-                        dispatched = &mut dispatch => dispatched,
                         by = stop.as_mut() => {
                             // The call keeps what it had done on its own
                             // record: it is stopped, and given the first
@@ -953,6 +966,7 @@ impl WorkerTransport {
                             let _ = tokio::time::timeout_at(call_by, dispatch).await;
                             return Err(PythonWorkerError::Stopped);
                         }
+                        dispatched = &mut dispatch => dispatched,
                     };
                     let reply = match dispatched {
                         Ok(result) => HostToWorkerMessage::DispatchToolResult {
@@ -1488,6 +1502,125 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             Some(PythonWorkerError::Stopped)
         ));
         assert_eq!(result.output_incomplete, None);
+    }
+
+    /// A host whose call waits on a handover and then runs, unless it was
+    /// told to stop first, as a gateway call that attends its stop does.
+    #[derive(Default)]
+    struct HandoverToolHost {
+        asked: std::sync::atomic::AtomicBool,
+        handover: tokio::sync::Notify,
+        stopped: std::sync::atomic::AtomicBool,
+        ran: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl NestedToolHost for HandoverToolHost {
+        async fn dispatch_tool(
+            &self,
+            _name: &str,
+            _arguments: Value,
+        ) -> Result<Value, WorkerToolError> {
+            use std::sync::atomic::Ordering;
+            self.asked.store(true, Ordering::SeqCst);
+            self.handover.notified().await;
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(WorkerToolError {
+                    message: "not run: the program was stopped".into(),
+                    result: None,
+                });
+            }
+            self.ran.store(true, Ordering::SeqCst);
+            Ok(Value::Null)
+        }
+
+        fn stop_dispatch(&self, _answer_by: Instant) {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Poll `future` once, saying whether it is still pending.
+    async fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> bool {
+        let mut future = Some(future);
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(future.take().unwrap().poll(cx).is_pending())
+        })
+        .await
+    }
+
+    /// A call whose handover, or whose very request, is ready together
+    /// with the stop is given the stop before it is polled, or never
+    /// begun: nothing a stopped program's call had not begun is started.
+    #[tokio::test]
+    async fn a_call_ready_together_with_the_stop_does_not_run() {
+        use std::sync::atomic::Ordering;
+        let directory = TempDir::new().unwrap();
+        let marker = directory.path().join("asking");
+        let code = format!(
+            "open({:?}, 'w').close()\nswage.shell('w')\n",
+            marker.display().to_string()
+        );
+        for request_with_the_stop in [false, true] {
+            let _ = fs::remove_file(&marker);
+            let runtime = unsandboxed_test_runtime(10);
+            let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+            let host = HandoverToolHost::default();
+            let (raise, raised) = tokio::sync::oneshot::channel::<()>();
+            let mut stdout = Vec::new();
+            let mut run = std::pin::pin!(runtime.execute_python_with_timeout(
+                &mut worker,
+                &code,
+                directory.path(),
+                &host,
+                Duration::from_secs(10),
+                async {
+                    raised.await.unwrap();
+                    Instant::now() + Duration::from_millis(200)
+                },
+                &mut stdout,
+            ));
+            if request_with_the_stop {
+                // Sent the program, then left unpolled until its request
+                // is waiting together with the stop.
+                assert!(poll_once(run.as_mut()).await);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !marker.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the program runs");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                host.handover.notify_one();
+                raise.send(()).unwrap();
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while poll_once(run.as_mut()).await && !host.asked.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the call is asked for");
+                // The stop is raised and the handover released before the
+                // call is next polled.
+                raise.send(()).unwrap();
+                host.handover.notify_one();
+            }
+            let result = run.await.unwrap();
+            assert!(
+                matches!(result.interruption, Some(PythonWorkerError::Stopped)),
+                "{:?}",
+                result.interruption
+            );
+            assert!(
+                !host.ran.load(Ordering::SeqCst),
+                "the call ran after the stop (request with the stop: {request_with_the_stop})"
+            );
+            if request_with_the_stop {
+                assert!(!host.asked.load(Ordering::SeqCst), "the call was begun");
+            }
+        }
     }
 
     /// Wait for `pid` to be gone, as far as `/proc` shows.
