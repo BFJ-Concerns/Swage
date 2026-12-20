@@ -648,7 +648,6 @@ async fn run_host_commands_inner(
                             super::agent_call::unnamed_call_model(
                                 &state,
                                 topic_id,
-                                run_models.catalogue_scope.as_ref(),
                                 request.agent.as_deref(),
                                 request.task.as_deref(),
                                 run_models.inherited.clone(),

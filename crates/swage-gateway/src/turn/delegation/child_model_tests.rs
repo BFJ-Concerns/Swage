@@ -326,6 +326,7 @@ fn conversation_on(key: &str) -> crate::turn::delegated_model::ConversationModel
             agent_id: "root".into(),
         },
         effort: Some(swage_core::Effort::Medium),
+        standing: crate::turn::ModelStanding::Offered,
     }
 }
 
@@ -452,6 +453,44 @@ async fn a_child_on_its_conversations_own_model_is_served_by_the_conversations_e
         assert_eq!(bodies[0]["model"], "own-wire");
     }
     run_named_child_twice_on_own_model(&fixture, &bodies).await;
+    // The person switches the handed model off where it came from: the
+    // named child is refused, reaching no endpoint, rather than run on it.
+    layer(
+        "root",
+        format!(
+            "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n\
+             offered = false\n"
+        ),
+    );
+    let Err(refused) = continue_named_child(&fixture).await else {
+        panic!("a switched-off handed model is refused");
+    };
+    assert!(
+        refused.to_string().contains("own-model"),
+        "the refusal names the model: {refused}"
+    );
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        3,
+        "no request after the switch-off"
+    );
+    let handed_on = crate::turn::conversation_model(&fixture.state, &child)
+        .await
+        .unwrap()
+        .expect("the child's model");
+    assert_eq!(
+        handed_on.standing,
+        crate::turn::ModelStanding::SwitchedOff,
+        "the child's own delegations are refused it too"
+    );
+    layer(
+        "root",
+        format!(
+            "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n"
+        ),
+    );
     let handed_on = crate::turn::conversation_model(&fixture.state, &child)
         .await
         .unwrap()
@@ -472,26 +511,7 @@ async fn run_named_child_twice_on_own_model(
     bodies: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 ) {
     for round in 1..=2 {
-        let result = GatewayDelegationHandler::new(fixture.state.clone())
-            .handle_delegation(
-                "a",
-                "again",
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some("held"),
-                DispatchContextComposition::default(),
-                "again",
-                "root",
-                fixture.parent_turn,
-                fixture.topic,
-                CancellationToken::new(),
-                DelegateCompletionMode::Wait,
-                false,
-            )
-            .await;
+        let result = continue_named_child(fixture).await;
         if let Err(error) = &result {
             assert!(
                 !error.to_string().contains("named child's model"),
@@ -503,4 +523,30 @@ async fn run_named_child_twice_on_own_model(
         assert_eq!(bodies.len(), 1 + round, "round {round}");
         assert!(bodies.iter().all(|body| body["model"] == "own-wire"));
     }
+}
+
+/// Delegate to the named child `held` of agent `a`.
+async fn continue_named_child(
+    fixture: &DelegationBoundsFixture,
+) -> Result<swage_agent::DelegationOutcome, swage_agent::AgentError> {
+    GatewayDelegationHandler::new(fixture.state.clone())
+        .handle_delegation(
+            "a",
+            "again",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("held"),
+            DispatchContextComposition::default(),
+            "again",
+            "root",
+            fixture.parent_turn,
+            fixture.topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+            false,
+        )
+        .await
 }

@@ -79,17 +79,22 @@ role that does not resolve refuses the start with
 `models.roles`, apart from the arguments, and reused on resume; each child
 run captures its own roles. A run a conversation starts (`workflow_run`,
 through `conversation_run_models` in `workflow/launcher.rs`) and a saved
-graph workflow resolve against the calling conversation's catalogue
-(`models.catalogue_scope`) and record the model it is on as
-`models.inherited`; a start whose inherited key is no longer configured is
-refused. A conversation on a model its catalogue does not hold records none.
+graph workflow resolve against the catalogue the calling conversation's
+model comes from (`models.catalogue_scope`: the conversation's own, or for
+a delegated child on a handed model, the topic and agent that model came
+from) and record that model as `models.inherited`; a start whose inherited
+key is no longer configured is refused. A conversation whose model its
+origin no longer offers records none.
 A new call, or held worker opening, that names no model is pinned by
 `unnamed_call_model` (`workflow/agent_call.rs`) as a delegated child is: a
 model its task or its agent names stays with the call's own configuration
 (an agent that names one keeps its own catalogue too); an agent whose
-definition sets `light_work` takes the catalogue's Light work model where one
-is offered; anything else takes `models.inherited`, else the configured
-default.
+definition sets `light_work` takes the Light work model of its own
+configuration where one is offered, and keeps its own catalogue; anything
+else takes `models.inherited`, else the configured default. A worker created
+on the run's catalogue records that scope in its session metadata
+(`model_catalogue_scope`), so its own delegations and workflows read its
+model, and that model's endpoint, from there.
 
 `workerModel(role)` returns a captured key and is defined before the
 defaults header is evaluated, so the header may call it. A name that is not

@@ -441,6 +441,7 @@ async fn run_ephemeral_agent_call_with_admission(
         primary_model,
         refusal,
         continuation_selected_model,
+        catalogue_scope: model_catalogue_scope,
         ..
     } = match admission {
         Some(admitted) => admitted,
@@ -655,6 +656,12 @@ async fn run_ephemeral_agent_call_with_admission(
             }
             if request.worker.is_some() || request.effort.is_some() {
                 metadata["effort"] = serde_json::json!(request.effort);
+            }
+            // The worker's own delegations and workflows run on its model
+            // as this catalogue serves it.
+            if let Some(scope) = model_catalogue_scope.as_ref() {
+                metadata[crate::turn::MODEL_CATALOGUE_SCOPE_METADATA_KEY] =
+                    serde_json::json!(scope);
             }
             if let Some(skills) = request.skills.as_ref() {
                 let topic = state
@@ -1086,6 +1093,8 @@ pub(super) struct AgentCallAdmission {
     refusal: Option<GatewayError>,
     pub(super) route: Option<String>,
     continuation_selected_model: bool,
+    /// The run's catalogue scope, where the call's models came from it.
+    catalogue_scope: Option<swage_storage::ModelProviderScope>,
 }
 
 /// Held workers resolve their primary and fallback names when opened.
@@ -1113,7 +1122,7 @@ pub(super) async fn resolve_agent_admission(
     request: &AgentCallRequest,
     pinned_model: Option<&str>,
 ) -> Result<AgentCallAdmission, AgentCallRouteError> {
-    let (agent_id, mut config, selected_model) =
+    let (agent_id, mut config, selected_model, applied_scope) =
         resolve_agent_call_config(state, topic_id, catalogue_scope, request).await?;
     let selected_model = selected_model
         .as_deref()
@@ -1188,25 +1197,58 @@ pub(super) async fn resolve_agent_admission(
         refusal,
         route,
         continuation_selected_model,
+        catalogue_scope: applied_scope,
     })
 }
 
-/// The agent a new workflow worker runs as. A script that names one names
-/// an agent as any caller does, admitted before its files are read; one that
-/// names none runs the workflow's own bare worker.
+/// What a call's agent says, from its own settings, of the model work
+/// that names none runs on: whether it names a model itself, and, where its
+/// definition marks its work light, the Light work model its own
+/// configuration offers.
+pub(super) struct OwnModelChoice {
+    names_model: bool,
+    light: Option<String>,
+}
+
+impl OwnModelChoice {
+    /// The agent's work runs on a model from its own catalogue rather than
+    /// a run's.
+    pub(super) fn keeps_own_catalogue(&self) -> bool {
+        self.names_model || self.light.is_some()
+    }
+}
+
+pub(super) async fn own_model_choice(
+    state: &AppState,
+    scope: &swage_core::ScopeLocation,
+    agent_id: &str,
+    topic_id: Uuid,
+) -> Result<OwnModelChoice, GatewayError> {
+    let choice = crate::turn::agent_model_choice(state, scope, agent_id, topic_id).await?;
+    let light = if choice.light_work && !choice.names_model {
+        let config = crate::turn::load_session_config(state, scope, agent_id)?;
+        Some(config.models.light_work_key("").to_owned()).filter(|key| !key.is_empty())
+    } else {
+        None
+    };
+    Ok(OwnModelChoice {
+        names_model: choice.names_model,
+        light,
+    })
+}
+
 /// The model a new workflow call that names none is pinned to, as a
 /// delegated agent's is chosen: a model named for the work (by its task or
 /// by its agent's definition or agent configuration) is left to the call's
 /// own configuration, so `None`; work the agent's definition marks light
-/// takes the Light work model of the run's catalogue, where one is offered;
-/// anything else takes the model the run inherited from the conversation
-/// that started it, if any. A task or agent that cannot be read here is
-/// refused when the call is admitted, in the call's own words, so it pins
-/// nothing beyond the inherited model.
+/// takes the Light work model of the agent's own configuration, where one
+/// is offered; anything else takes the model the run inherited from the
+/// conversation that started it, if any. A task or agent that cannot be
+/// read here is refused when the call is admitted, in the call's own words,
+/// so it pins nothing beyond the inherited model.
 pub(super) async fn unnamed_call_model(
     state: &AppState,
     topic_id: Uuid,
-    catalogue_scope: Option<&swage_storage::WorkflowCatalogueScope>,
     agent: Option<&str>,
     task: Option<&str>,
     inherited: Option<String>,
@@ -1230,35 +1272,18 @@ pub(super) async fn unnamed_call_model(
     let Ok(Some(topic)) = state.topic_store.get(topic_id).await else {
         return inherited;
     };
-    let Ok(choice) =
-        crate::turn::agent_model_choice(state, &topic.location(), &agent_id, topic_id).await
-    else {
+    let Ok(own) = own_model_choice(state, &topic.location(), &agent_id, topic_id).await else {
         return inherited;
     };
-    if choice.names_model {
+    if own.names_model {
         return None;
     }
-    if choice.light_work {
-        let config = match catalogue_scope {
-            Some(scope) => super::staffing::scoped_catalogue_config(state, scope)
-                .await
-                .ok(),
-            None => crate::turn::load_session_config(state, &topic.location(), &agent_id).ok(),
-        };
-        if let Some(light) = config
-            .as_ref()
-            .map(|config| config.models.light_work_key(""))
-            .filter(|light| !light.is_empty())
-        {
-            return Some(light.to_owned());
-        }
-    }
-    inherited
+    own.light.or(inherited)
 }
 
 /// Whether a call's agent keeps its own catalogue under a run's scoped
-/// one: it names its own model, and the call runs on it rather than on a
-/// model a single call names.
+/// one: its own settings choose the model, and the call runs on it rather
+/// than on a model a single call names.
 async fn keeps_own_catalogue(
     state: &AppState,
     scope: &swage_core::ScopeLocation,
@@ -1269,14 +1294,15 @@ async fn keeps_own_catalogue(
     if request.model.is_some() && request.worker.is_none() && request.session.is_none() {
         return Ok(false);
     }
-    Ok(
-        crate::turn::agent_model_choice(state, scope, agent_id, topic_id)
-            .await
-            .map_err(|error| error.to_string())?
-            .names_model,
-    )
+    Ok(own_model_choice(state, scope, agent_id, topic_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .keeps_own_catalogue())
 }
 
+/// The agent a new workflow worker runs as. A script that names one names
+/// an agent as any caller does, admitted before its files are read; one that
+/// names none runs the workflow's own bare worker.
 pub(super) async fn admitted_call_agent(
     state: &AppState,
     topic_id: Uuid,
@@ -1295,7 +1321,15 @@ async fn resolve_agent_call_config(
     topic_id: Uuid,
     catalogue_scope: Option<&swage_storage::WorkflowCatalogueScope>,
     request: &AgentCallRequest,
-) -> Result<(String, swage_config::ResolvedConfig, Option<String>), AgentCallRouteError> {
+) -> Result<
+    (
+        String,
+        swage_config::ResolvedConfig,
+        Option<String>,
+        Option<swage_storage::ModelProviderScope>,
+    ),
+    AgentCallRouteError,
+> {
     let (agent_id, selected_model, task_id, unmatched_refusal) = match request.session.as_ref() {
         Some(session_ref) => {
             let session = state
@@ -1337,6 +1371,7 @@ async fn resolve_agent_call_config(
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
     let mut config = crate::turn::load_session_config(state, &topic.location(), &agent_id)
         .map_err(|error| error.to_string())?;
+    let mut applied_scope = None;
     if let Some(scope) = catalogue_scope
         && !keeps_own_catalogue(state, &topic.location(), &agent_id, topic_id, request).await?
     {
@@ -1344,6 +1379,13 @@ async fn resolve_agent_call_config(
             .await
             .map_err(|error| error.message().to_owned())?;
         crate::turn::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
+        applied_scope = Some(swage_storage::ModelProviderScope {
+            topic_id: scope.topic_id,
+            agent_id: scope
+                .agent_id
+                .clone()
+                .unwrap_or_else(|| swage_config::RESERVED_WORKFLOW_AGENT_ID.to_owned()),
+        });
     }
     config = crate::turn::apply_stored_agent_definition(state, config, &agent_id, topic_id, None)
         .await?;
@@ -1366,7 +1408,7 @@ async fn resolve_agent_call_config(
             "AgentCallError: {refusal}"
         )));
     }
-    Ok((agent_id, config, selected_model))
+    Ok((agent_id, config, selected_model, applied_scope))
 }
 
 /// Check whether the resolved model can serve the call's minimum effort.

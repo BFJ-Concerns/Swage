@@ -27,6 +27,34 @@ pub(crate) struct ConversationModel {
     pub(crate) provider: Option<ProviderEndpointConfig>,
     pub(crate) provider_scope: ModelProviderScope,
     pub(crate) effort: Option<Effort>,
+    /// Whether the configuration the model came from still offers it.
+    pub(crate) standing: ModelStanding,
+}
+
+/// Whether the configuration a model came from still offers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelStanding {
+    Offered,
+    /// Switched off, or now naming a different model under the same key.
+    SwitchedOff,
+    /// No longer in the configuration at all.
+    Gone,
+}
+
+/// The session metadata key under which a workflow worker records the
+/// configuration whose catalogue its model came from, where that is its
+/// run's rather than its own.
+pub(crate) const MODEL_CATALOGUE_SCOPE_METADATA_KEY: &str = "model_catalogue_scope";
+
+/// The configuration whose catalogue `session`'s model came from, where a
+/// workflow worker recorded one.
+fn recorded_catalogue_scope(session: &Session) -> Option<ModelProviderScope> {
+    session
+        .metadata
+        .as_ref()?
+        .get(MODEL_CATALOGUE_SCOPE_METADATA_KEY)
+        .cloned()
+        .and_then(|scope| serde_json::from_value(scope).ok())
 }
 
 /// The model a delegated child settled on, and where it came from.
@@ -48,21 +76,41 @@ pub(crate) fn own_provider_scope(session: &Session) -> ModelProviderScope {
     }
 }
 
-/// The endpoint `provider_id` names in `scope`'s configuration, read now.
-/// `None` where the topic or the provider is gone, or the configuration
-/// cannot be read; the child then runs on whatever its own configuration
-/// names under that id, as before it carried the conversation's.
-async fn provider_in_scope(
-    state: &AppState,
-    scope: &ModelProviderScope,
-    provider_id: &str,
-) -> Option<ProviderEndpointConfig> {
+/// `scope`'s configuration, read now. `None` where its topic is gone or the
+/// configuration cannot be read.
+async fn scope_config(state: &AppState, scope: &ModelProviderScope) -> Option<ResolvedConfig> {
     let topic = state.topic_store.get(scope.topic_id).await.ok().flatten()?;
-    super::load_session_config(state, &topic.location(), &scope.agent_id)
-        .ok()?
-        .providers
-        .entries
-        .remove(provider_id)
+    super::load_session_config(state, &topic.location(), &scope.agent_id).ok()
+}
+
+/// What `scope`'s configuration, read now, says of catalogue key `key`.
+enum OriginModel {
+    Offered {
+        entry: ModelEndpointConfig,
+        provider: Option<ProviderEndpointConfig>,
+    },
+    SwitchedOff(ModelEndpointConfig),
+    Gone,
+}
+
+async fn origin_model(state: &AppState, scope: &ModelProviderScope, key: &str) -> OriginModel {
+    let Some(config) = scope_config(state, scope).await else {
+        return OriginModel::Gone;
+    };
+    if let Some(entry) = config.models.entries.get(key) {
+        return OriginModel::Offered {
+            provider: config.providers.entries.get(&entry.provider_id).cloned(),
+            entry: entry.clone(),
+        };
+    }
+    match config.models.withheld.get(key) {
+        Some(entry) => OriginModel::SwitchedOff(entry.clone()),
+        None => OriginModel::Gone,
+    }
+}
+
+fn same_model(a: &ModelEndpointConfig, b: &ModelEndpointConfig) -> bool {
+    a.provider_id == b.provider_id && a.model_id == b.model_id
 }
 
 /// What decides a delegated child's model, beside the conversation's.
@@ -93,10 +141,24 @@ pub(crate) async fn conversation_model(
             .provider_scope
             .clone()
             .unwrap_or_else(|| own_provider_scope(session));
+        // The model a child was handed stands only while the configuration
+        // it came from still offers it, as the same model.
+        let (provider, standing) =
+            match origin_model(state, &provider_scope, &selection.model_key).await {
+                OriginModel::Offered {
+                    entry: current,
+                    provider,
+                } if same_model(&current, entry) => (provider, ModelStanding::Offered),
+                OriginModel::Offered { .. } | OriginModel::SwitchedOff(_) => {
+                    (None, ModelStanding::SwitchedOff)
+                }
+                OriginModel::Gone => (None, ModelStanding::Gone),
+            };
         return Ok(Some(ConversationModel {
             key: selection.model_key.clone(),
-            provider: provider_in_scope(state, &provider_scope, &entry.provider_id).await,
+            provider,
             provider_scope,
+            standing,
             entry: entry.clone(),
             effort: chosen_effort
                 .or_else(|| selection.effort.as_ref().map(|effort| effort.requested)),
@@ -109,9 +171,18 @@ pub(crate) async fn conversation_model(
         .ok_or_else(|| {
             GatewayError::ConfigError(format!("topic {} was not found", session.topic_id))
         })?;
-    let config = super::effective_session_config(
+    let mut config =
         super::load_agent_config(state, &topic.location(), &session.agent_id, topic.id, None)
-            .await?,
+            .await?;
+    // A workflow worker on its run's catalogue chose its model from that.
+    let catalogue_scope = recorded_catalogue_scope(session);
+    if let Some(scope) = catalogue_scope.as_ref()
+        && let Some(scoped) = scope_config(state, scope).await
+    {
+        super::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
+    }
+    let config = super::effective_session_config(
+        config,
         session
             .selected_model_id
             .as_deref()
@@ -126,7 +197,8 @@ pub(crate) async fn conversation_model(
         .map(|entry| ConversationModel {
             key,
             provider: config.providers.entries.get(&entry.provider_id).cloned(),
-            provider_scope: own_provider_scope(session),
+            provider_scope: catalogue_scope.unwrap_or_else(|| own_provider_scope(session)),
+            standing: ModelStanding::Offered,
             entry,
             effort: chosen_effort,
         }))
@@ -229,6 +301,7 @@ pub(crate) fn settle_child_model(
         &conversation.key,
         conversation.entry,
         conversation.provider,
+        conversation.standing,
     );
     SettledChildModel {
         source: DelegatedModelSource::Conversation,
@@ -237,27 +310,44 @@ pub(crate) fn settle_child_model(
     }
 }
 
-/// Make `key` the default of `config`, served by `entry` on `provider`.
+/// Make `key` the default of `config`, served by `entry` on `provider`. A
+/// model its configuration no longer offers is put in place as such, so the
+/// check every child's model passes refuses it, saying why.
 fn put_model_in_place(
     config: &mut ResolvedConfig,
     key: &str,
     entry: ModelEndpointConfig,
     provider: Option<ProviderEndpointConfig>,
+    standing: ModelStanding,
 ) {
-    if let Some(provider) = provider {
-        config
-            .providers
-            .entries
-            .insert(entry.provider_id.clone(), provider);
+    match standing {
+        ModelStanding::Offered => {
+            if let Some(provider) = provider {
+                config
+                    .providers
+                    .entries
+                    .insert(entry.provider_id.clone(), provider);
+            }
+            config.models.entries.insert(key.to_owned(), entry);
+            config.models.withheld.remove(key);
+        }
+        ModelStanding::SwitchedOff => {
+            config.models.entries.remove(key);
+            config.models.withheld.insert(key.to_owned(), entry);
+        }
+        ModelStanding::Gone => {
+            config.models.entries.remove(key);
+            config.models.withheld.remove(key);
+        }
     }
-    config.models.entries.insert(key.to_owned(), entry);
-    config.models.withheld.remove(key);
     key.clone_into(&mut config.models.default);
 }
 
 /// Put a continued child's model back in `config` where it came from its
-/// conversation rather than the child's own configuration, so the child is
-/// checked against, and runs on, the model and endpoint it started on.
+/// conversation rather than the child's own configuration, as that
+/// configuration offers it now: so the child is checked against the model
+/// and endpoint it started on, and refused where the person has since
+/// switched that model off, removed it or pointed its key at another model.
 /// Selections on the child's own models are left to be checked against its
 /// configuration as it stands.
 pub(crate) async fn restore_conversation_model(
@@ -272,8 +362,32 @@ pub(crate) async fn restore_conversation_model(
     ) else {
         return;
     };
-    let provider = provider_in_scope(state, scope, &entry.provider_id).await;
-    put_model_in_place(config, &selection.model_key, entry.clone(), provider);
+    match origin_model(state, scope, &selection.model_key).await {
+        OriginModel::Offered {
+            entry: current,
+            provider,
+        } => put_model_in_place(
+            config,
+            &selection.model_key,
+            current,
+            provider,
+            ModelStanding::Offered,
+        ),
+        OriginModel::SwitchedOff(current) => put_model_in_place(
+            config,
+            &selection.model_key,
+            current,
+            None,
+            ModelStanding::SwitchedOff,
+        ),
+        OriginModel::Gone => put_model_in_place(
+            config,
+            &selection.model_key,
+            entry.clone(),
+            None,
+            ModelStanding::Gone,
+        ),
+    }
 }
 
 /// The selection record of a delegated child settled on `config`'s default.

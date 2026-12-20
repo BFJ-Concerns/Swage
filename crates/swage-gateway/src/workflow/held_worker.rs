@@ -140,10 +140,10 @@ pub(super) async fn resolve_held_worker_open(
     // that conversation's catalogue, as its calls do, unless the worker's
     // agent names a model of its own.
     if let Some(scope) = run_models.catalogue_scope.as_ref()
-        && !crate::turn::agent_model_choice(state, &topic.location(), &agent_id, topic_id)
+        && !super::agent_call::own_model_choice(state, &topic.location(), &agent_id, topic_id)
             .await
             .map_err(|error| error.to_string())?
-            .names_model
+            .keeps_own_catalogue()
     {
         let scoped = super::staffing::scoped_catalogue_config(state, scope)
             .await
@@ -156,7 +156,6 @@ pub(super) async fn resolve_held_worker_open(
             super::agent_call::unnamed_call_model(
                 state,
                 topic_id,
-                run_models.catalogue_scope.as_ref(),
                 open.agent.as_deref(),
                 open.task.as_deref(),
                 run_models.inherited.clone(),

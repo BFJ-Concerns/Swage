@@ -496,3 +496,214 @@ async fn a_conversations_workflow_workers_run_on_the_conversations_model() {
         Some("conversation-wire")
     );
 }
+
+/// A delegated child on a model it was handed from another agent's own
+/// catalogue starts a workflow: the run works from that catalogue, its
+/// unnamed worker reaches that model's endpoint, and the worker's own
+/// delegations would run on the same model and endpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_childs_workflow_runs_on_the_model_it_was_handed() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let mut config = crate::workflow::test_support::workflow_test_config();
+    config.models.entries.insert(
+        "install-default".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: config.providers.default.clone(),
+            model_id: "install-default-wire".into(),
+            ..Default::default()
+        },
+    );
+    config.models.default = "install-default".into();
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let (url, bodies) =
+        crate::test_support::spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let root_dir = swage_core::ScopeLocation::General.agent_dir(&state.config_root, "root");
+    std::fs::create_dir_all(&root_dir).expect("root agent directory");
+    std::fs::write(
+        root_dir.join("config.toml"),
+        format!(
+            "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n"
+        ),
+    )
+    .expect("root agent configuration");
+    let child = storage
+        .create_session_with_runtime(
+            swage_storage::fixtures::new_session(topic.id),
+            swage_storage::SessionRuntime {
+                delegated_selection: Some(swage_storage::DelegatedSelection {
+                    model_key: "own-model".into(),
+                    model_id: "own-wire".into(),
+                    model: Some(Box::new(swage_config::ModelEndpointConfig {
+                        provider_id: "own".into(),
+                        model_id: "own-wire".into(),
+                        ..Default::default()
+                    })),
+                    preset: None,
+                    effort: None,
+                    prompt: None,
+                    model_source: Some(swage_storage::DelegatedModelSource::Conversation),
+                    provider_scope: Some(swage_storage::ModelProviderScope {
+                        topic_id: topic.id,
+                        agent_id: "root".into(),
+                    }),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("child session");
+
+    GatewayWorkflowLauncher::new(state.clone())
+        .start_inline(
+            child.id,
+            "return await agent('Summarise this');",
+            Value::Null,
+            None,
+            true,
+        )
+        .await
+        .expect("start");
+
+    let run = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .expect("runs")
+        .pop()
+        .expect("the run");
+    assert_eq!(run.models.inherited.as_deref(), Some("own-model"));
+    assert_eq!(
+        run.models
+            .catalogue_scope
+            .as_ref()
+            .and_then(|scope| scope.agent_id.as_deref()),
+        Some("root")
+    );
+    {
+        let bodies = bodies.lock().expect("bodies");
+        assert_eq!(
+            bodies.len(),
+            1,
+            "the handed model's endpoint serves the worker"
+        );
+        assert_eq!(bodies[0]["model"], "own-wire");
+    }
+    let worker = storage
+        .list_sessions_by_agent_id(swage_config::RESERVED_WORKFLOW_AGENT_ID)
+        .await
+        .expect("sessions")
+        .pop()
+        .expect("the worker's session");
+    let handed_on = crate::turn::conversation_model(&state, &worker)
+        .await
+        .expect("the worker's model")
+        .expect("a model");
+    assert_eq!(handed_on.key, "own-model");
+    assert_eq!(
+        handed_on.provider.and_then(|provider| provider.base_url),
+        Some(url),
+        "the worker's own delegations reach the same endpoint"
+    );
+}
+
+/// A worker whose agent's definition marks its work light runs on the Light
+/// work model of that agent's own configuration, not the installation's
+/// and not the conversation's, in a workflow a conversation starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_light_marked_workers_own_light_work_model_serves_it() {
+    use swage_storage::store::AgentDefinitionStore;
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(std::collections::VecDeque::from([scripted_text_output(
+            "counted",
+        )])),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut config = crate::workflow::test_support::workflow_test_config();
+    let provider_id = config.providers.default.clone();
+    for key in [
+        "install-default",
+        "conversation",
+        "install-light",
+        "agent-light",
+    ] {
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: provider_id.clone(),
+                model_id: format!("{key}-wire"),
+                ..Default::default()
+            },
+        );
+    }
+    config.models.default = "install-default".into();
+    config.models.light = "install-light".into();
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let agent_dir = swage_core::ScopeLocation::General.agent_dir(&state.config_root, "counter");
+    std::fs::create_dir_all(&agent_dir).expect("agent directory");
+    std::fs::write(
+        agent_dir.join("config.toml"),
+        "[models]\nlight = \"agent-light\"\n",
+    )
+    .expect("agent configuration");
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: true,
+            id: "counter".into(),
+            topic_id: None,
+            display_name: "Counter".into(),
+            description: "Counts things.".into(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("definition");
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .expect("session");
+    storage
+        .set_session_selected_model(session.id, Some("conversation".into()))
+        .await
+        .expect("choose the conversation's model");
+
+    let result = GatewayWorkflowLauncher::new(state)
+        .start_inline(
+            session.id,
+            "return await agent('Count the files', {agent: 'counter'});",
+            Value::Null,
+            None,
+            true,
+        )
+        .await
+        .expect("start");
+
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(
+        provider.requests.lock().expect("requests")[0]
+            .model
+            .as_deref(),
+        Some("agent-light-wire")
+    );
+}
