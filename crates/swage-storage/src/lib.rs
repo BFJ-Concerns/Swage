@@ -12,7 +12,7 @@ pub mod fixtures;
 pub mod model;
 mod session_selection;
 pub use session_selection::{
-    DelegatedModelSource, DelegatedSelection, SelectionReason, VariantDecision,
+    DelegatedModelSource, DelegatedSelection, ModelProviderScope, SelectionReason, VariantDecision,
 };
 pub mod sqlite;
 pub mod store;

@@ -316,6 +316,15 @@ fn conversation_on(key: &str) -> crate::turn::delegated_model::ConversationModel
             model_id: format!("{key}-wire"),
             ..Default::default()
         },
+        provider: Some(swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            base_url: Some("http://127.0.0.1:7/conversation/v1".into()),
+            ..Default::default()
+        }),
+        provider_scope: swage_storage::ModelProviderScope {
+            topic_id: uuid::Uuid::nil(),
+            agent_id: "root".into(),
+        },
         effort: Some(swage_core::Effort::Medium),
     }
 }
@@ -330,7 +339,10 @@ fn light_work_runs_on_the_light_work_model_else_where_unmarked_work_would() {
     let mut config = catalogue_with(&["default", "small"], "default", "small");
     let settled =
         super::super::settle_child_model(&mut config, light, false, Some(conversation_on("big")));
-    assert_eq!(settled, (DelegatedModelSource::LightWork, None));
+    assert_eq!(
+        (settled.source, settled.effort),
+        (DelegatedModelSource::LightWork, None)
+    );
     assert_eq!(config.models.default, "small");
 
     // No Light work model: the conversation's model, at its effort.
@@ -338,7 +350,7 @@ fn light_work_runs_on_the_light_work_model_else_where_unmarked_work_would() {
     let settled =
         super::super::settle_child_model(&mut config, light, false, Some(conversation_on("big")));
     assert_eq!(
-        settled,
+        (settled.source, settled.effort),
         (
             DelegatedModelSource::Conversation,
             Some(swage_core::Effort::Medium)
@@ -346,11 +358,23 @@ fn light_work_runs_on_the_light_work_model_else_where_unmarked_work_would() {
     );
     assert_eq!(config.models.default, "big");
     assert_eq!(config.models.entries["big"].model_id, "big-wire");
+    assert_eq!(
+        config.providers.entries["local"].base_url.as_deref(),
+        Some("http://127.0.0.1:7/conversation/v1"),
+        "the child is served by the conversation's endpoint for its model"
+    );
+    assert_eq!(
+        settled.provider_scope.map(|scope| scope.agent_id),
+        Some("root".to_owned())
+    );
 
     // No Light work model and no conversation: the Default.
     let mut config = catalogue_with(&["default"], "default", "");
     let settled = super::super::settle_child_model(&mut config, light, false, None);
-    assert_eq!(settled, (DelegatedModelSource::Default, None));
+    assert_eq!(
+        (settled.source, settled.effort),
+        (DelegatedModelSource::Default, None)
+    );
     assert_eq!(config.models.default, "default");
 
     // A model named for the work wins over light.
@@ -364,6 +388,119 @@ fn light_work_runs_on_the_light_work_model_else_where_unmarked_work_would() {
         false,
         Some(conversation_on("big")),
     );
-    assert_eq!(settled, (DelegatedModelSource::Named, None));
+    assert_eq!(
+        (settled.source, settled.effort),
+        (DelegatedModelSource::Named, None)
+    );
     assert_eq!(config.models.default, "default");
+}
+
+/// A conversation on a model its own agent configuration adds, served by a
+/// provider the child's configuration lacks or names another endpoint
+/// under, hands the child that model on that very endpoint, and the child
+/// hands it on to its own delegations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_on_its_conversations_own_model_is_served_by_the_conversations_endpoint() {
+    let (url, bodies) =
+        crate::test_support::spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let config = two_model_config();
+    let fixture = delegation_bounds_state(vec![delegation_answer()], config.clone()).await;
+    write_installation_config(&fixture, config);
+    let layer = |agent: &str, text: String| {
+        let dir = swage_core::ScopeLocation::General.agent_dir(&fixture.state.config_root, agent);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), text).unwrap();
+    };
+    layer(
+        "root",
+        format!(
+            "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n"
+        ),
+    );
+    layer(
+        "a",
+        "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:9/elsewhere/v1\"\n"
+            .to_owned(),
+    );
+    let parent = parent_session(&fixture).await;
+    fixture
+        .storage
+        .set_session_selected_model(parent, Some("own-model".into()))
+        .await
+        .unwrap();
+
+    let child = delegate_to_a(&fixture).await;
+
+    let selection = child.delegated_selection.clone().expect("selection");
+    assert_eq!(selection.model_key, "own-model");
+    assert_eq!(
+        selection.model_source,
+        Some(DelegatedModelSource::Conversation)
+    );
+    assert_eq!(
+        selection.provider_scope.map(|scope| scope.agent_id),
+        Some("root".to_owned())
+    );
+    {
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            1,
+            "the conversation's endpoint serves the child"
+        );
+        assert_eq!(bodies[0]["model"], "own-wire");
+    }
+    run_named_child_twice_on_own_model(&fixture, &bodies).await;
+    let handed_on = crate::turn::conversation_model(&fixture.state, &child)
+        .await
+        .unwrap()
+        .expect("the child's model");
+    assert_eq!(handed_on.key, "own-model");
+    assert_eq!(
+        handed_on.provider.and_then(|provider| provider.base_url),
+        Some(url),
+        "the child's own delegations reach the conversation's endpoint"
+    );
+}
+
+/// A named child on its conversation's model, delegated to twice: the
+/// second time it continues on that model and endpoint rather than being
+/// checked against its own configuration, which lacks them.
+async fn run_named_child_twice_on_own_model(
+    fixture: &DelegationBoundsFixture,
+    bodies: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    for round in 1..=2 {
+        let result = GatewayDelegationHandler::new(fixture.state.clone())
+            .handle_delegation(
+                "a",
+                "again",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("held"),
+                DispatchContextComposition::default(),
+                "again",
+                "root",
+                fixture.parent_turn,
+                fixture.topic,
+                CancellationToken::new(),
+                DelegateCompletionMode::Wait,
+                false,
+            )
+            .await;
+        if let Err(error) = &result {
+            assert!(
+                !error.to_string().contains("named child's model"),
+                "round {round}: {error}"
+            );
+        }
+        // One request from the unnamed child, then one for each round here.
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1 + round, "round {round}");
+        assert!(bodies.iter().all(|body| body["model"] == "own-wire"));
+    }
 }

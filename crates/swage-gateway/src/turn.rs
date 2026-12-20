@@ -79,7 +79,8 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
 pub(crate) use delegated_model::{
-    ChildModelRequest, agent_model_choice, conversation_model, settle_child_model,
+    ChildModelRequest, agent_model_choice, conversation_model, delegated_selection,
+    restore_conversation_model, settle_child_model,
 };
 pub(crate) use delegation::*;
 pub(crate) use detached_delivery::ThreadDeliveries;

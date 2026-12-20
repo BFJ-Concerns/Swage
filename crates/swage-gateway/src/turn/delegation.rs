@@ -23,7 +23,7 @@ use swage_agent::{
 use swage_core::DelegateCompletionMode;
 use swage_protocol::client::turn_graph::{HookPoint, TurnGraphAccount, TurnHookAccount};
 use swage_provider::attribution::CompletionAttribution;
-use swage_storage::{DelegatedSelection, SessionRuntime};
+use swage_storage::SessionRuntime;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
@@ -1511,6 +1511,8 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut conversation_effort = None;
         let mut selection = match fixed_selection {
             Some(selection) => {
+                super::restore_conversation_model(&self.state, &mut target_resolved, &selection)
+                    .await;
                 if !selection.model_key.is_empty() {
                     super::ensure_model_offered(
                         &target_resolved.models,
@@ -1550,7 +1552,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 let conversation = super::conversation_model(&self.state, &sender_session)
                     .await
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                let (model_source, effort) = super::settle_child_model(
+                let settled = super::settle_child_model(
                     &mut target_resolved,
                     super::ChildModelRequest {
                         task_names_model,
@@ -1559,7 +1561,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     agent_choice.names_model,
                     conversation,
                 );
-                conversation_effort = effort;
+                conversation_effort = settled.effort;
                 super::ensure_some_model_offered(
                     &target_resolved.models,
                     &format!("delegated agent '{target_agent_id}'"),
@@ -1575,28 +1577,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     )
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 }
-                let model = target_resolved
-                    .models
-                    .default_model()
-                    .cloned()
-                    .map(Box::new);
-                DelegatedSelection {
-                    model_key: target_resolved.models.default.clone(),
-                    model_id: if target_resolved.default_model_id().is_empty() {
-                        self.state.active_provider().model_id().to_owned()
-                    } else {
-                        target_resolved.default_model_id().to_owned()
-                    },
-                    preset: model
-                        .as_ref()
-                        .and_then(|model| model.generation_preset.as_ref())
-                        .and_then(|id| target_resolved.generation.presets.get(id))
-                        .cloned(),
-                    model,
-                    effort: None,
-                    prompt: prompt_decision,
-                    model_source: Some(model_source),
-                }
+                super::delegated_selection(&self.state, &target_resolved, &settled, prompt_decision)
             }
         };
         target_resolved.models.default = selection.model_key.clone();

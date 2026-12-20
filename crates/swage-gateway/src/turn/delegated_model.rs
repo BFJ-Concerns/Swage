@@ -8,20 +8,61 @@
 //! to no conversation, such as a message sent through the messages API with
 //! no sender turn, falls to the Default.
 
-use swage_config::{ModelEndpointConfig, ResolvedConfig};
+use swage_config::{ModelEndpointConfig, ProviderEndpointConfig, ResolvedConfig};
 use swage_core::{Effort, GatewayError, ScopeLocation};
-use swage_storage::{DelegatedModelSource, model::Session};
+use swage_storage::{DelegatedModelSource, DelegatedSelection, ModelProviderScope, model::Session};
 use uuid::Uuid;
 
 use crate::state::AppState;
 
 /// The model a conversation is on: its catalogue key, the entry that
-/// serves it, and the effort the conversation chose for it, if any.
+/// serves it, the provider endpoint the entry names, the configuration that
+/// endpoint was read from, and the effort the conversation chose for it, if
+/// any.
 #[derive(Debug, Clone)]
 pub(crate) struct ConversationModel {
     pub(crate) key: String,
     pub(crate) entry: ModelEndpointConfig,
+    /// `None` where the configuration no longer names the entry's provider.
+    pub(crate) provider: Option<ProviderEndpointConfig>,
+    pub(crate) provider_scope: ModelProviderScope,
     pub(crate) effort: Option<Effort>,
+}
+
+/// The model a delegated child settled on, and where it came from.
+#[derive(Debug, Clone)]
+pub(crate) struct SettledChildModel {
+    pub(crate) source: DelegatedModelSource,
+    /// The conversation's chosen effort, for a child on its model.
+    pub(crate) effort: Option<Effort>,
+    /// The configuration whose provider serves the child's model, where it
+    /// is not the child's own.
+    pub(crate) provider_scope: Option<ModelProviderScope>,
+}
+
+/// The scope of `session`'s own configuration.
+pub(crate) fn own_provider_scope(session: &Session) -> ModelProviderScope {
+    ModelProviderScope {
+        topic_id: session.topic_id,
+        agent_id: session.agent_id.clone(),
+    }
+}
+
+/// The endpoint `provider_id` names in `scope`'s configuration, read now.
+/// `None` where the topic or the provider is gone, or the configuration
+/// cannot be read; the child then runs on whatever its own configuration
+/// names under that id, as before it carried the conversation's.
+async fn provider_in_scope(
+    state: &AppState,
+    scope: &ModelProviderScope,
+    provider_id: &str,
+) -> Option<ProviderEndpointConfig> {
+    let topic = state.topic_store.get(scope.topic_id).await.ok().flatten()?;
+    super::load_session_config(state, &topic.location(), &scope.agent_id)
+        .ok()?
+        .providers
+        .entries
+        .remove(provider_id)
 }
 
 /// What decides a delegated child's model, beside the conversation's.
@@ -48,8 +89,14 @@ pub(crate) async fn conversation_model(
         .filter(|selection| !selection.model_key.is_empty())
         && let Some(entry) = selection.model.as_deref()
     {
+        let provider_scope = selection
+            .provider_scope
+            .clone()
+            .unwrap_or_else(|| own_provider_scope(session));
         return Ok(Some(ConversationModel {
             key: selection.model_key.clone(),
+            provider: provider_in_scope(state, &provider_scope, &entry.provider_id).await,
+            provider_scope,
             entry: entry.clone(),
             effort: chosen_effort
                 .or_else(|| selection.effort.as_ref().map(|effort| effort.requested)),
@@ -78,6 +125,8 @@ pub(crate) async fn conversation_model(
         .cloned()
         .map(|entry| ConversationModel {
             key,
+            provider: config.providers.entries.get(&entry.provider_id).cloned(),
+            provider_scope: own_provider_scope(session),
             entry,
             effort: chosen_effort,
         }))
@@ -149,7 +198,9 @@ pub(crate) async fn agent_model_choice(
 /// the child runs on, and say where it came from. A model the person named
 /// is left in place. Light work takes the Light work model where `config`
 /// offers one. Otherwise the conversation's model is put in place, with
-/// its entry, so the child runs on the very model the conversation does;
+/// its entry and the provider endpoint that entry names, so the child runs
+/// on the very model and endpoint the conversation does, even where its own
+/// configuration lacks that provider or names another under the same id;
 /// the conversation's chosen effort is returned with it, for the child to
 /// start at. With no conversation, the configuration's default stands.
 pub(crate) fn settle_child_model(
@@ -157,22 +208,98 @@ pub(crate) fn settle_child_model(
     request: ChildModelRequest,
     agent_names_model: bool,
     conversation: Option<ConversationModel>,
-) -> (DelegatedModelSource, Option<Effort>) {
+) -> SettledChildModel {
+    let own = |source| SettledChildModel {
+        source,
+        effort: None,
+        provider_scope: None,
+    };
     if request.task_names_model || agent_names_model {
-        return (DelegatedModelSource::Named, None);
+        return own(DelegatedModelSource::Named);
     }
     if request.light && config.models.entries.contains_key(&config.models.light) {
         config.models.default.clone_from(&config.models.light);
-        return (DelegatedModelSource::LightWork, None);
+        return own(DelegatedModelSource::LightWork);
     }
     let Some(conversation) = conversation else {
-        return (DelegatedModelSource::Default, None);
+        return own(DelegatedModelSource::Default);
     };
-    config
-        .models
-        .entries
-        .insert(conversation.key.clone(), conversation.entry);
-    config.models.withheld.remove(&conversation.key);
-    config.models.default = conversation.key;
-    (DelegatedModelSource::Conversation, conversation.effort)
+    put_model_in_place(
+        config,
+        &conversation.key,
+        conversation.entry,
+        conversation.provider,
+    );
+    SettledChildModel {
+        source: DelegatedModelSource::Conversation,
+        effort: conversation.effort,
+        provider_scope: Some(conversation.provider_scope),
+    }
+}
+
+/// Make `key` the default of `config`, served by `entry` on `provider`.
+fn put_model_in_place(
+    config: &mut ResolvedConfig,
+    key: &str,
+    entry: ModelEndpointConfig,
+    provider: Option<ProviderEndpointConfig>,
+) {
+    if let Some(provider) = provider {
+        config
+            .providers
+            .entries
+            .insert(entry.provider_id.clone(), provider);
+    }
+    config.models.entries.insert(key.to_owned(), entry);
+    config.models.withheld.remove(key);
+    key.clone_into(&mut config.models.default);
+}
+
+/// Put a continued child's model back in `config` where it came from its
+/// conversation rather than the child's own configuration, so the child is
+/// checked against, and runs on, the model and endpoint it started on.
+/// Selections on the child's own models are left to be checked against its
+/// configuration as it stands.
+pub(crate) async fn restore_conversation_model(
+    state: &AppState,
+    config: &mut ResolvedConfig,
+    selection: &DelegatedSelection,
+) {
+    let (Some(DelegatedModelSource::Conversation), Some(entry), Some(scope)) = (
+        selection.model_source,
+        selection.model.as_deref(),
+        selection.provider_scope.as_ref(),
+    ) else {
+        return;
+    };
+    let provider = provider_in_scope(state, scope, &entry.provider_id).await;
+    put_model_in_place(config, &selection.model_key, entry.clone(), provider);
+}
+
+/// The selection record of a delegated child settled on `config`'s default.
+pub(crate) fn delegated_selection(
+    state: &AppState,
+    config: &ResolvedConfig,
+    settled: &SettledChildModel,
+    prompt: Option<swage_storage::VariantDecision>,
+) -> DelegatedSelection {
+    let model = config.models.default_model().cloned().map(Box::new);
+    DelegatedSelection {
+        model_key: config.models.default.clone(),
+        model_id: if config.default_model_id().is_empty() {
+            state.active_provider().model_id().to_owned()
+        } else {
+            config.default_model_id().to_owned()
+        },
+        preset: model
+            .as_ref()
+            .and_then(|model| model.generation_preset.as_ref())
+            .and_then(|id| config.generation.presets.get(id))
+            .cloned(),
+        model,
+        effort: None,
+        prompt,
+        model_source: Some(settled.source),
+        provider_scope: settled.provider_scope.clone(),
+    }
 }

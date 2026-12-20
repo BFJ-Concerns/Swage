@@ -202,7 +202,7 @@ async fn execute_external_delegate_message(
     )
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
-    let (target_resolved, browser, conversation_effort) = {
+    let (target_resolved, browser, settled) = {
         let _settings = state.config_updates.lock().await;
         let mut target_resolved = crate::turn::load_agent_config(
             &state,
@@ -213,7 +213,7 @@ async fn execute_external_delegate_message(
         )
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
-        let (_, conversation_effort) = crate::turn::settle_child_model(
+        let settled = crate::turn::settle_child_model(
             &mut target_resolved,
             crate::turn::ChildModelRequest {
                 task_names_model: false,
@@ -239,7 +239,7 @@ async fn execute_external_delegate_message(
             .for_turn(String::new(), &target_resolved)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        (target_resolved, browser, conversation_effort)
+        (target_resolved, browser, settled)
     };
     let bounds = match sender_turn_id {
         Some(turn_id) => crate::turn::dispatch_bounds_for_turn(&state, turn_id)
@@ -340,7 +340,7 @@ async fn execute_external_delegate_message(
     // delegation from a conversation is: two entries may share an upstream
     // model id on two providers.
     let provider = crate::startup::selected_model_provider(&state, &target_resolved).await;
-    let effort = match conversation_effort {
+    let effort = match settled.effort {
         Some(requested) => Some(crate::turn::resolve_turn_effort(
             &target_resolved,
             &target_resolved.models.default,
@@ -348,6 +348,12 @@ async fn execute_external_delegate_message(
             requested,
         )),
         None => crate::turn::default_delegated_effort(&target_resolved, provider.as_ref()),
+    };
+    // The delegate's session keeps the model it settled on, so its own
+    // delegations run on that model, as a conversation's do.
+    let selection = swage_storage::DelegatedSelection {
+        effort: effort.clone(),
+        ..crate::turn::delegated_selection(&state, &target_resolved, &settled, None)
     };
     let output_limit = crate::turn::settle_output_limit(
         &target_resolved,
@@ -409,7 +415,7 @@ async fn execute_external_delegate_message(
             session_metadata,
             swage_storage::SessionRuntime {
                 dispatch_bounds: bounds,
-                ..Default::default()
+                delegated_selection: Some(selection),
             },
             cancel.clone(),
             Some(started_tx),

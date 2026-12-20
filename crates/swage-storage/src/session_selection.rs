@@ -21,6 +21,20 @@ pub struct DelegatedSelection {
     /// the record said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_source: Option<DelegatedModelSource>,
+    /// The configuration whose provider serves `model`: the conversation's
+    /// for a child on its conversation's model, else the child's own.
+    /// Absent where the record said nothing, which reads as the child's own.
+    /// The provider's endpoint itself is not kept here, since its address
+    /// can carry credentials; it is read from this configuration when used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_scope: Option<ModelProviderScope>,
+}
+
+/// A topic and agent whose resolved configuration names a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProviderScope {
+    pub topic_id: uuid::Uuid,
+    pub agent_id: String,
 }
 
 /// Where a delegated child's model came from.
@@ -142,6 +156,7 @@ mod tests {
     #[test]
     fn a_snapshot_keeps_what_the_model_s_listing_declared() {
         let selection = DelegatedSelection {
+            provider_scope: None,
             model_source: None,
             model_key: "local/vision".into(),
             model_id: "vision".into(),
