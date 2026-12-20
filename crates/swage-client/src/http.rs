@@ -1215,6 +1215,46 @@ mod tests {
         assert_eq!(record.certificate, "ML-DSA-87");
     }
 
+    /// A gateway's redirect is handed back, never followed: the client
+    /// carries the pairing token in a header, which a redirect would take
+    /// to wherever it led.
+    #[tokio::test]
+    async fn the_gateway_client_follows_no_redirect() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let landed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&landed);
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let counted = std::sync::Arc::clone(&counted);
+                tokio::spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let mut request_line = String::new();
+                    socket.read_line(&mut request_line).await.unwrap();
+                    let mut line = String::new();
+                    while socket.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    let reply = if request_line.starts_with("GET /landed ") {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        "HTTP/1.1 200 OK\r\ncontent-length: 15\r\nconnection: close\r\n\r\n{\"status\":\"ok\"}"
+                    } else {
+                        "HTTP/1.1 307 Temporary Redirect\r\nlocation: /landed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    };
+                    socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let client = GatewayClient::new(&format!("http://{address}"));
+        assert!(
+            client.health().await.is_err(),
+            "the redirect is not a health answer"
+        );
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.abort();
+    }
+
     #[test]
     fn new_preserves_address_without_slash() {
         let client = GatewayClient::new("http://127.0.0.1:3000");

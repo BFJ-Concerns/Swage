@@ -36,7 +36,7 @@ pub use process::{
     ProcessSpec, ServingProcess, SilentObserver,
 };
 pub use runtime::{
-    AdapterRound, HandedRequest, HookInvocation, HostCallFailure, InvocationContext, PluginError,
-    PluginHost, PluginRuntime, PluginRuntimeState, ProgramId,
+    AdapterRound, EvidenceClock, HandedRequest, HookInvocation, HostCallFailure, InvocationContext,
+    PluginError, PluginHost, PluginRuntime, PluginRuntimeState, ProgramId,
 };
 pub use swage_isolate::Termination;

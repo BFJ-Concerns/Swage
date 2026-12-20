@@ -131,6 +131,8 @@ pub(crate) const ABANDONED_EVENT: &str = "provider_call_abandoned";
 pub(crate) struct InstallCallWrapper {
     placement: Vec<PlacedWrapper>,
     serving: OnceLock<WrapperServing>,
+    /// The clock the ages of the evidence handed to wrappers are told by.
+    evidence_clock: swage_plugin::EvidenceClock,
 }
 
 /// What the placed wrappers are served from.
@@ -150,6 +152,7 @@ impl std::fmt::Debug for InstallCallWrapper {
             .debug_struct("InstallCallWrapper")
             .field("placement", &self.placement)
             .field("serving", &self.serving.get().is_some())
+            .field("evidence_clock", &self.evidence_clock)
             .finish()
     }
 }
@@ -162,6 +165,7 @@ impl InstallCallWrapper {
             Arc::new(Self {
                 placement: placement.wrappers,
                 serving: OnceLock::new(),
+                evidence_clock: swage_plugin::EvidenceClock::default(),
             })
         })
     }
@@ -177,8 +181,20 @@ impl InstallCallWrapper {
             config: Arc::clone(&state.runtime_config),
             root: state.config_root.clone(),
             topics: Arc::clone(&state.topic_store),
-            evidence: evidence::KeptEvidence::default(),
+            evidence: evidence::KeptEvidence::told_by(self.evidence_clock.clone()),
         });
+    }
+
+    /// This wrapper, not yet served, with evidence ages told by `clock`.
+    #[cfg(test)]
+    pub(crate) fn telling_ages_by(
+        self: Arc<Self>,
+        clock: swage_plugin::EvidenceClock,
+    ) -> Arc<Self> {
+        let mut unserved = Arc::into_inner(self).expect("a wrapper nothing else holds yet");
+        assert!(unserved.serving.get().is_none(), "a wrapper not yet served");
+        unserved.evidence_clock = clock;
+        Arc::new(unserved)
     }
 
     /// The wrappers placed, in the order a request passes them.
@@ -312,6 +328,17 @@ impl PluginService {
     /// Whether `placed` can be met now, and why not where it cannot.
     pub(crate) fn placement_problem(&self, placed: &PlacedWrapper) -> Option<String> {
         Self::placed_wrapper(&self.read(), placed).err()
+    }
+
+    /// What `placed` declares it is to be handed of each provider's
+    /// endpoint; nothing where the placement cannot be met.
+    pub(crate) fn placed_evidence(
+        &self,
+        placed: &PlacedWrapper,
+    ) -> Vec<swage_plugin::EvidenceDeclaration> {
+        Self::placed_wrapper(&self.read(), placed)
+            .map(|wrapper| wrapper.evidence)
+            .unwrap_or_default()
     }
 }
 
@@ -706,6 +733,11 @@ impl CallWrapper for InstallCallWrapper {
                 Err(reason) => return Err(wrapped.stop_request(&fallback, reason).await),
             };
             let placed = &wrapper.placed;
+            // The wrapper is reached once its evidence is read: a call
+            // dropped from here leaves it an abandonment, and no
+            // termination until its handler is entered.
+            let entered = Arc::new(AtomicU64::new(0));
+            wrapped.deciding = Some((placed.clone(), Arc::clone(&entered)));
             // Each wrapper is handed what it declared and no other's.
             let gathered = match serving
                 .evidence
@@ -723,8 +755,6 @@ impl CallWrapper for InstallCallWrapper {
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((placed.clone(), gathered.origins));
             }
-            let entered = Arc::new(AtomicU64::new(0));
-            wrapped.deciding = Some((placed.clone(), Arc::clone(&entered)));
             let host = match wrapper_host(&record, &wrapper) {
                 Ok(host) => host,
                 Err(reason) => return Err(wrapped.stop_request(placed, reason).await),
@@ -744,6 +774,7 @@ impl CallWrapper for InstallCallWrapper {
                     &swage_plugin::HandedRequest {
                         request: &request,
                         evidence_read: gathered.read,
+                        clock: gathered.clock,
                     },
                     Some(host),
                     entered,
@@ -1873,4 +1904,4 @@ impl WrappedCall<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
