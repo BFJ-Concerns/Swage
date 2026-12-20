@@ -255,34 +255,47 @@ impl Tool for AgentDefinitionTool {
     }
 
     fn description(&self) -> &str {
-        "Create, update, delete or list agent definitions: the durable, named agents a \
-         person can choose when starting a session, each with its own instructions, \
-         preferred model, tool grants, skills and output contract. `action` says which. \
+        "Create, update, delete or list agent definitions, and choose which agent new \
+         conversations start with. An agent definition is a durable, named agent a person \
+         can choose when starting a session, with its own instructions, preferred model, tool \
+         grants, skills and output contract. It applies when the person asks for an agent to \
+         be made, changed or removed for later sessions, asks which agents exist, or asks \
+         which agent new conversations should open with. Nothing here changes the session \
+         you are in: a definition governs sessions started under it, a change reaches a \
+         session already running under that definition from its next turn, and the starting \
+         agent matters only when a new conversation is opened. `action` says which of six \
+         things the call does.\n\n\
          `create` adds a definition and needs `id`, `display_name`, `description` and \
          `instructions`; `model_id`, `tool_permissions`, `skills`, `output_schema` and \
          `output_max_retries` are optional. `update` changes the fields it is given on an \
          existing definition: a field left out keeps its stored value, and an optional field \
-         given as null is cleared. `delete` removes one. `list` returns every definition \
-         this session's topic can see, the shipped ones included, and `is_default` marks the one new chats start with. Each row's \
-         `selectable` says whether the new-session picker offers it.\n\n\
-         Use `set_default` with the chosen id or `clear_default` to inherit the starting agent for `scope`. \
-         It applies when the person asks for an agent they can choose for later sessions to \
-         be made or changed, or asks which agents exist. It does not change the session you \
-         are in: a definition governs sessions started under it, and a change reaches a \
-         session already running under that definition from its next turn. A definition \
-         carries no reasoning effort of its own: a model's default effort is changed with \
-         `model_provider`, for every session on that model.\n\n\
+         given as null is cleared. `delete` removes one. Deleting is permanent, though the \
+         definition can be created again, and a session already running under a deleted \
+         definition falls back to the configuration's defaults. `list` returns every \
+         definition this session's topic can see, the shipped ones included. Each row's \
+         `selectable` says whether the new-session picker offers it, and `is_default` marks \
+         the one new conversations in this topic start with.\n\n\
+         `set_default` makes the agent named by `id` the one new conversations start with, \
+         and `clear_default` removes that choice. Neither changes a definition. With `scope` \
+         left out or `global`, the choice is the installation's: every topic without a choice \
+         of its own follows it, and it takes a global definition or the built-in assistant. \
+         With `scope` as `topic`, the choice is this session's topic's own, and it takes any \
+         agent `list` shows as `selectable`. Clearing a topic's choice returns the topic to \
+         the installation's, and clearing the installation's leaves the built-in assistant. \
+         Where the chosen agent has since been deleted or can no longer be selected, new \
+         conversations start with the built-in assistant until another is chosen.\n\n\
          A definition is stored for every topic unless `scope` is `topic`, which stores it for \
-         this session's topic alone, where it hides a global definition with the same id. Every \
-         create, update and delete is written to the audit trail with the definition's whole \
-         state before and after. The stored definition is the one the agent settings list \
-         and, when it is selectable, the one the new-session picker offers. Deleting is \
-         permanent, though the definition can be created again, and a session already running \
-         under a deleted definition falls back to the configuration's defaults. The built-in assistant \
-         agent and the memory curator cannot be changed or deleted. `tool_permissions` can only \
-         narrow what the configuration already grants, never widen it, and approval requirements \
-         are set in configuration, not here. A `model_id` must be one the gateway's model \
-         catalogue configures; a refusal names the configured ids."
+         this session's topic alone, where it hides a global definition with the same id. \
+         Every change this tool makes is written to the audit trail with the state before and \
+         after: the whole definition for a create, update or delete, and the starting agent \
+         for a change of default. The stored definition is the one the agent settings list \
+         and, when it is selectable, the one the new-session picker offers. The built-in \
+         assistant agent and the memory curator cannot be changed or deleted. \
+         `tool_permissions` can only narrow what the configuration already grants, never widen \
+         it, and approval requirements are set in configuration, not here. A `model_id` must \
+         be one the gateway's model catalogue configures; a refusal names the configured ids. \
+         A definition carries no reasoning effort of its own: a model's default effort is \
+         changed with `model_provider`, for every session on that model."
     }
 
     fn display_hints(&self) -> ToolDisplayHints {
@@ -299,16 +312,16 @@ impl Tool for AgentDefinitionTool {
                 "action": {
                     "type": "string",
                     "enum": ACTIONS,
-                    "description": "What to do: `create` a definition that does not yet exist at the scope (refused if one does), `update` fields of one that does (refused if none does; to change part of a text, `list` first and give the whole revised text, since a text given replaces all of the stored one), `delete` one, or `list` the definitions this session's topic sees."
+                    "description": "What the call does. `create` adds a definition that does not yet exist at the scope, and is refused if one does. `update` changes fields of one that does, and is refused if none does; to change part of a text, `list` first and give the whole revised text, since a text given replaces all of the stored one. `delete` removes one. `list` returns the definitions this session's topic sees, and reads no other argument. `set_default` makes the agent named by `id` the one new conversations start with, for the installation or for this session's topic as `scope` says. `clear_default` removes that choice at `scope`, so that a topic follows the installation's choice and the installation uses the built-in assistant."
                 },
                 "id": {
                     "type": "string",
-                    "description": "The definition's stable identifier — lowercase ASCII letters, digits and hyphens — used when a session is started under it and in the audit trail. Required for create, update and delete. People read `display_name`, not this; when the person names an agent and you do not know its id, `list` shows each id beside its display name."
+                    "description": "The definition's stable identifier — lowercase ASCII letters, digits and hyphens — used when a session is started under it and in the audit trail. Required for `create`, `update`, `delete` and `set_default`; `list` and `clear_default` do not read it. For `set_default` it is the id as `list` shows it, the built-in assistant's included. People read `display_name`, not this; when the person names an agent and you do not know its id, `list` shows each id beside its display name."
                 },
                 "scope": {
                     "type": "string",
                     "enum": SCOPES,
-                    "description": "Where the definition lives. `global` (the default when omitted): every topic sees it. `topic`: only this session's topic sees it, and it hides a global definition with the same id there. On update and delete, names which of the two rows to act on."
+                    "description": "Where the definition lives. `global` (the default when omitted): every topic sees it. `topic`: only this session's topic sees it, and it hides a global definition with the same id there. On update and delete, names which of the two rows to act on. For `set_default` and `clear_default`, says whose starting agent the call sets: the installation's (`global`) or this session's topic's own (`topic`)."
                 },
                 "display_name": {
                     "type": "string",
@@ -1011,7 +1024,14 @@ mod tests {
         let tool = AgentDefinitionTool;
         let description = tool.description();
         let schema = tool.parameters();
+        let action_description = schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap();
         for action in ACTIONS {
+            assert!(
+                names_as_a_word(action_description, action),
+                "the action parameter names {action}"
+            );
             assert!(
                 names_as_a_word(description, action),
                 "the description names the action {action}"

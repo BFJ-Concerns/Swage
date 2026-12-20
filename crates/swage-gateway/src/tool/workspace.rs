@@ -769,6 +769,31 @@ pub fn binary_size_description(len: Option<u64>) -> String {
         .unwrap_or_else(|| "unknown byte length".into())
 }
 
+/// Track the same prefix file_read inspects, including enough bytes to
+/// complete a split UTF-8 character. A NUL anywhere makes a saved stream
+/// unsuitable for a text follow-up, even outside the initial sample.
+#[derive(Default)]
+pub(super) struct OutputSample {
+    prefix: Vec<u8>,
+    has_nul: bool,
+}
+
+impl OutputSample {
+    pub(super) fn record(&mut self, bytes: &[u8]) {
+        self.has_nul |= bytes.contains(&0);
+        let space = BINARY_SAMPLE_BYTES + 3 - self.prefix.len();
+        self.prefix
+            .extend_from_slice(&bytes[..bytes.len().min(space)]);
+    }
+
+    pub(super) fn is_text(&self) -> bool {
+        !self.has_nul
+            && read_text_sample(&mut self.prefix.as_slice())
+                .expect("reading a byte slice cannot fail")
+                .is_some()
+    }
+}
+
 /// Reads the classification sample from the start of `source`, returning it
 /// for text and `None` for binary content. A NUL in the sample marks binary
 /// content. Valid UTF-8 is text. For malformed UTF-8, the rounded-down
