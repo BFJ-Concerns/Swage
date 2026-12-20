@@ -416,6 +416,59 @@ mod tests {
         server.abort();
     }
 
+    /// The Anthropic and Google listings, unwrapped, follow no redirect:
+    /// one would carry the provider's credential header to wherever it led.
+    #[tokio::test]
+    async fn the_anthropic_and_google_listings_follow_no_redirect() {
+        let landed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&landed);
+        let endpoint = axum::Router::new()
+            .route(
+                "/elsewhere",
+                axum::routing::get(move || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { "{\"data\":[],\"models\":[]}" }
+                }),
+            )
+            .fallback(|| async {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, "/elsewhere")],
+                )
+            });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        for protocol in [
+            swage_config::Protocol::Anthropic,
+            swage_config::Protocol::Google,
+        ] {
+            let provider = swage_config::ProviderEndpointConfig {
+                protocol: protocol.clone(),
+                base_url: Some(base_url.clone()),
+                ..swage_config::ProviderEndpointConfig::default()
+            };
+            let call = ListingCall::for_provider("hosted", &provider, None).unwrap();
+            let error = match protocol {
+                swage_config::Protocol::Anthropic => {
+                    super::super::anthropic_discovery::discover_models(&provider, Some("key"), call)
+                        .await
+                }
+                _ => {
+                    super::super::google_discovery::discover_models(&provider, Some("key"), call)
+                        .await
+                }
+            }
+            .expect_err("a redirect is not followed")
+            .to_string();
+            assert!(error.contains("307"), "{protocol:?}: {error}");
+        }
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.abort();
+    }
+
     /// A placed plugin wrapper declaring one source the provider is slow to
     /// publish.
     const SLOW_EVIDENCE: (&str, &str) = (
