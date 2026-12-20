@@ -20,10 +20,8 @@ pub(super) const DESCRIPTION: &str = "Read or change the current session’s per
      whose preset has since been switched asks and is confined as its own preset says.\n\n\
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation. \
-     To see every topic's checks in one call, use `topic`, whose `list` gives each topic \
-     this tool's reading of it wherever a `read` here would not wait for the person's \
-     approval; where it would, `list` leaves the checks out and a `read` here asks for \
-     them. With `scope: session`, read returns the current `permission_preset`. Save a named \
+     A topic's checks are read here, one topic at a time; `topic` lists the topics with \
+     their ids. With `scope: session`, read returns the current `permission_preset`. Save a named \
      `permission_preset` to change this session. The result gives its previous preset, current preset and \
      status (changed or unchanged). A stricter preset stops other work in the session and prevents further \
      tool calls in this turn. A looser preset applies from the next turn. Which tools an agent may call is not a check and is not \

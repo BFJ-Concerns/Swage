@@ -1835,9 +1835,13 @@ async fn parent_cancellation_wins_over_a_configured_agent_call_timeout() {
         .await
         .expect("launch cancellable workflow run");
     wait_for_provider_requests(&provider, 1).await;
-    let Json(cancel_requested) = cancel_run(State(state.clone()), Path(run.id))
-        .await
-        .expect("cancel running workflow");
+    let Json(cancel_requested) = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    )
+    .await
+    .expect("cancel running workflow");
     assert_eq!(cancel_requested.id, run.id);
     wait_for_terminal(&state, run.id).await;
 

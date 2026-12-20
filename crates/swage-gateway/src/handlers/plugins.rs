@@ -16,7 +16,7 @@ use swage_protocol::client::plugin::{
 use uuid::Uuid;
 
 use crate::{
-    config_change::ConfigChangeCaller,
+    config_change::{ConfigChangeCaller, RouteCaller},
     error::{ApiError, Json, Path},
     plugin::installation,
     state::AppState,
@@ -138,24 +138,31 @@ pub async fn list_reply_controls(
 
 pub async fn invoke_offered_reply_control(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((session_id, message_id, function)): Path<(Uuid, Uuid, String)>,
     Json(request): Json<InvokeOfferedReplyControlRequest>,
 ) -> Result<Json<ReplyControlOutcome>, ApiError> {
-    crate::plugin::reply_control::invoke_offered(&state, session_id, message_id, &function, request)
-        .await
-        .map(Json)
-        .map_err(reply_control_error)
+    crate::stand_in::refuse_own_work(&state, &caller, Some(session_id)).await?;
+    let outcome = crate::plugin::reply_control::invoke_offered(
+        &state, session_id, message_id, &function, request,
+    )
+    .await
+    .map_err(reply_control_error)?;
+    record_reply_control(&state, &caller, session_id, message_id, &function, &outcome).await?;
+    Ok(Json(outcome))
 }
 
 /// `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}`
 /// — run a plugin's control on an assistant reply of the conversation.
 pub async fn invoke_reply_control(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((session_id, message_id, plugin, control)): Path<(Uuid, Uuid, String, String)>,
     Json(request): Json<InvokeReplyControlRequest>,
 ) -> Result<Json<ReplyControlOutcome>, ApiError> {
+    crate::stand_in::refuse_own_work(&state, &caller, Some(session_id)).await?;
     use crate::plugin::reply_control::{ReplyControlCall, invoke};
-    invoke(
+    let outcome = invoke(
         &state,
         ReplyControlCall {
             session_id,
@@ -166,8 +173,39 @@ pub async fn invoke_reply_control(
         },
     )
     .await
-    .map(Json)
-    .map_err(reply_control_error)
+    .map_err(reply_control_error)?;
+    let named = format!("{plugin}/{control}");
+    record_reply_control(&state, &caller, session_id, message_id, &named, &outcome).await?;
+    Ok(Json(outcome))
+}
+
+/// A control can start a reply that runs with the conversation's own agent
+/// and grants, so an agent running one stands in for the person
+/// ([`crate::stand_in`]): refused its own work before, recorded after.
+async fn record_reply_control(
+    state: &AppState,
+    caller: &RouteCaller,
+    session_id: Uuid,
+    message_id: Uuid,
+    control: &str,
+    outcome: &ReplyControlOutcome,
+) -> Result<(), ApiError> {
+    crate::stand_in::record(
+        state,
+        caller,
+        crate::stand_in::Act {
+            session_id: Some(session_id),
+            entity_kind: "message",
+            entity_id: message_id.to_string(),
+            action: "invoke_reply_control",
+            summary: format!("{} ran the reply control {control}", caller.author()),
+            detail: serde_json::json!({
+                "control": control,
+                "started_turn_id": outcome.started_reply.as_ref().map(|reply| reply.turn_id),
+            }),
+        },
+    )
+    .await
 }
 
 fn reply_control_error(error: crate::plugin::reply_control::ReplyControlError) -> ApiError {

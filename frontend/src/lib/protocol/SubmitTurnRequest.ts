@@ -6,4 +6,9 @@ export type SubmitTurnRequest = { conversation_id: string, thread_id?: string | 
  * Content parts submitted beside the text, in order. Absent means
  * text only.
  */
-attachments?: Array<MessageAttachment>, output_schema?: unknown, compaction_focus?: string | null, model?: string | null, };
+attachments?: Array<MessageAttachment>, output_schema?: unknown, compaction_focus?: string | null, model?: string | null,
+/**
+ * The failed turn whose request this sends again, as Retry does. A
+ * matching unanswered attempt then stays in the transcript only.
+ */
+retry_of?: string | null, };

@@ -1,22 +1,22 @@
 //! Approval requests (`/api/approvals`): listing the pending ones and
 //! deciding one.
 
-use axum::{
-    extract::{Query, State},
-    http::StatusCode,
-    response::IntoResponse,
-};
+use axum::extract::{Query, State};
 use uuid::Uuid;
 
 use swage_agent::approval::ApprovalDecisionValue;
+use swage_protocol::client::question::AnswerScope;
 
 use crate::{
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
+    stand_in,
     state::AppState,
 };
 
 pub use swage_protocol::hosting::{
-    ApprovalDecisionRequest, ApprovalListQuery, ApprovalListResponse, ApprovalSummary,
+    ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery, ApprovalListResponse,
+    ApprovalSummary,
 };
 
 /// `GET /api/approvals` — list pending approval requests.
@@ -55,50 +55,22 @@ pub async fn list_approvals(
     }))
 }
 
-/// The two valid approval outcomes.
-///
-/// Used for both REST and WebSocket decision paths. Parsed from the request
-/// string early so invalid values surface as 422 before any side-effects.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ApprovalOutcome {
-    Approved,
-    Rejected,
-}
-
-impl ApprovalOutcome {
-    /// Parse a decision string, returning `None` for unrecognised values.
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "approved" => Some(Self::Approved),
-            "rejected" => Some(Self::Rejected),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Approved => "approved",
-            Self::Rejected => "rejected",
-        }
-    }
-}
-
 /// `POST /api/approvals/:id` — decide on a pending approval.
 ///
 /// Routes through the same approval channel mechanism as WebSocket decisions.
 /// Returns 200 on success, 404 if the approval doesn't exist, 409 if already decided.
+///
+/// An agent answering in the person's place ([`crate::stand_in`]) is
+/// answered 409 for a question its own work raised, and for an allowing
+/// answer remembered widely enough to cover its own later questions. Its
+/// answer is recorded as its own.
 pub async fn decide_approval(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(approval_id): Path<Uuid>,
     Json(req): Json<ApprovalDecisionRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
     use swage_agent::ApprovalDecision;
-
-    // Validate the decision string early — before any side effects.
-    let outcome = match req.decision {
-        ApprovalDecisionValue::Approved => ApprovalOutcome::Approved,
-        ApprovalDecisionValue::Rejected => ApprovalOutcome::Rejected,
-    };
 
     let approval = state
         .storage
@@ -106,16 +78,79 @@ pub async fn decide_approval(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("approval", approval_id))?;
+    stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
+    let allows = req.decision == ApprovalDecisionValue::Approved;
+    if allows {
+        refuse_scope_over_own_work(&state, &caller, &approval, req.scope).await?;
+    }
     let decision = ApprovalDecision {
         decision: req.decision,
         scope: req.scope,
         reason: req.reason.clone(),
     };
     crate::approval_scope::decide_approval(&state, &approval, decision).await?;
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "approval_id": approval_id, "decision": outcome.as_str(),
-        })),
-    ))
+    stand_in::record(
+        &state,
+        &caller,
+        stand_in::Act {
+            session_id: approval.session_id,
+            entity_kind: "approval",
+            entity_id: approval_id.to_string(),
+            action: "answer_pending_question",
+            summary: format!(
+                "{} {} a question {} asked",
+                caller.author(),
+                if allows { "allowed" } else { "refused" },
+                approval.agent_id
+            ),
+            detail: serde_json::json!({
+                "decision": req.decision,
+                "scope": req.scope,
+                "reason": req.reason,
+            }),
+        },
+    )
+    .await?;
+    Ok(Json(ApprovalDecisionResponse {
+        approval_id,
+        decision: req.decision,
+    }))
+}
+
+/// Refuse an agent an allowing answer remembered beyond the session that
+/// asked, where what it is remembered for takes in the agent's own session:
+/// its topic's sessions, or every session. Such an answer would also answer
+/// the agent's own later questions.
+async fn refuse_scope_over_own_work(
+    state: &AppState,
+    caller: &RouteCaller,
+    approval: &swage_storage::ApprovalRequest,
+    scope: AnswerScope,
+) -> Result<(), ApiError> {
+    let Some(own) = caller.session_id() else {
+        return Ok(());
+    };
+    let covers_own = match scope {
+        AnswerScope::Once | AnswerScope::Session => false,
+        AnswerScope::Everywhere => true,
+        AnswerScope::Topic => {
+            let topic_of = async |session_id: Option<Uuid>| -> Result<Option<Uuid>, ApiError> {
+                let Some(session_id) = session_id else {
+                    return Ok(None);
+                };
+                Ok(state
+                    .storage
+                    .get_session(session_id)
+                    .await
+                    .map_err(|error| ApiError::internal(error.to_string()))?
+                    .map(|session| session.topic_id))
+            };
+            let asked_in = topic_of(approval.session_id).await?;
+            asked_in.is_none() || asked_in == topic_of(Some(own)).await?
+        }
+    };
+    if covers_own {
+        return Err(stand_in::not_for_own_work());
+    }
+    Ok(())
 }

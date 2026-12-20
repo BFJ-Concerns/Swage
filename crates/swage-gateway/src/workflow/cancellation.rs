@@ -16,6 +16,7 @@ use super::engine_supervision::announce_ending;
 use super::internal;
 use super::run_projection::{budget_wire, run_wire};
 
+use crate::config_change::RouteCaller;
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
 
@@ -125,12 +126,17 @@ pub(super) async fn record_cancellation_request(
 
 pub async fn cancel_run(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<WorkflowRun>, ApiError> {
+    let (source, actor) = match caller.agent() {
+        Some(agent) => ("agent request", Some(agent.tool.to_owned())),
+        None => ("API request", None),
+    };
     let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {
-        source: "API request".into(),
-        session_id: None,
-        actor: None,
+        source: source.into(),
+        session_id: caller.session_id(),
+        actor,
         requested_at: chrono::Utc::now(),
     };
     cancel_workflow_run(&state, id, cancellation)

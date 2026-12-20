@@ -3,6 +3,9 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
+import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
+import type { ApprovalListResponse } from "./ApprovalListResponse";
 import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse";
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
@@ -12,15 +15,18 @@ import type { ConversationBranchResponse } from "./ConversationBranchResponse";
 import type { ConversationDetail } from "./ConversationDetail";
 import type { ConversationEffortResponse } from "./ConversationEffortResponse";
 import type { ConversationListResponse } from "./ConversationListResponse";
+import type { ConversationModelResponse } from "./ConversationModelResponse";
 import type { ConversationResponse } from "./ConversationResponse";
 import type { ConversationThreadDetail } from "./ConversationThreadDetail";
 import type { CreateChannelLinkCodeRequest } from "./CreateChannelLinkCodeRequest";
 import type { CreateConversationBranchRequest } from "./CreateConversationBranchRequest";
 import type { CreateConversationRequest } from "./CreateConversationRequest";
+import type { CreateMaterialRequest } from "./CreateMaterialRequest";
 import type { CreateSecretRequest } from "./CreateSecretRequest";
 import type { CreateSurfaceAnnotationRequest } from "./CreateSurfaceAnnotationRequest";
 import type { CreateSurfaceRequest } from "./CreateSurfaceRequest";
 import type { CreateTopicRequest } from "./CreateTopicRequest";
+import type { CreateWorkspaceAttachmentRequest } from "./CreateWorkspaceAttachmentRequest";
 import type { DeleteSurfaceAnnotationResponse } from "./DeleteSurfaceAnnotationResponse";
 import type { DeleteSurfaceModuleResponse } from "./DeleteSurfaceModuleResponse";
 import type { DirectoryListing } from "./DirectoryListing";
@@ -33,6 +39,8 @@ import type { InvokeOfferedReplyControlRequest } from "./InvokeOfferedReplyContr
 import type { InvokeReplyControlRequest } from "./InvokeReplyControlRequest";
 import type { LibraryEntryResponse } from "./LibraryEntryResponse";
 import type { LibraryListResponse } from "./LibraryListResponse";
+import type { MaterialListResponse } from "./MaterialListResponse";
+import type { MaterialResponse } from "./MaterialResponse";
 import type { MemoryInstructionRequest } from "./MemoryInstructionRequest";
 import type { MemoryInstructionResponse } from "./MemoryInstructionResponse";
 import type { MemoryPageListResponse } from "./MemoryPageListResponse";
@@ -72,11 +80,14 @@ import type { SecretResponse } from "./SecretResponse";
 import type { SecretValidationResponse } from "./SecretValidationResponse";
 import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
 import type { SetConversationEffortRequest } from "./SetConversationEffortRequest";
+import type { SetConversationModelRequest } from "./SetConversationModelRequest";
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
 import type { StartProviderSignInResponse } from "./StartProviderSignInResponse";
+import type { SubmitTurnRequest } from "./SubmitTurnRequest";
+import type { SubmitTurnResponse } from "./SubmitTurnResponse";
 import type { SurfaceAnnotationView } from "./SurfaceAnnotationView";
 import type { SurfaceListResponse } from "./SurfaceListResponse";
 import type { SurfaceResponse } from "./SurfaceResponse";
@@ -89,12 +100,17 @@ import type { TurnGraphDiff } from "./TurnGraphDiff";
 import type { TurnGraphResponse } from "./TurnGraphResponse";
 import type { TurnGraphRevision } from "./TurnGraphRevision";
 import type { TurnListResponse } from "./TurnListResponse";
+import type { TurnPollResponse } from "./TurnPollResponse";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
+import type { UpdateWorkspaceTrustRequest } from "./UpdateWorkspaceTrustRequest";
 import type { WorkflowCapabilitiesResponse } from "./WorkflowCapabilitiesResponse";
 import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./WorkflowRunDetailResponse";
 import type { WorkflowRunListResponse } from "./WorkflowRunListResponse";
+import type { WorkflowScriptDetail } from "./WorkflowScriptDetail";
+import type { WorkflowScriptListResponse } from "./WorkflowScriptListResponse";
+import type { WorkspaceAttachmentListResponse } from "./WorkspaceAttachmentListResponse";
 import type { WorkspaceAttachmentResponse } from "./WorkspaceAttachmentResponse";
 import type { WriteSurfaceModuleRequest } from "./WriteSurfaceModuleRequest";
 import type { WriteSurfaceModuleResponse } from "./WriteSurfaceModuleResponse";
@@ -210,6 +226,26 @@ export async function relinkTopicWorkspace(topicId: string, workspaceId: string,
   return request<WorkspaceAttachmentResponse>("PUT", `/api/topics/${encodeURIComponent(topicId)}/workspaces/${encodeURIComponent(workspaceId)}/relink`, body);
 }
 
+/** List the folders attached to a topic, with each one's access and trust. */
+export async function listTopicWorkspaces(id: string): Promise<WorkspaceAttachmentListResponse> {
+  return request<WorkspaceAttachmentListResponse>("GET", `/api/topics/${encodeURIComponent(id)}/workspaces`);
+}
+
+/** Attach a folder on the gateway's machine to a topic, so its sessions can work in it. */
+export async function attachTopicWorkspace(id: string, body: CreateWorkspaceAttachmentRequest): Promise<WorkspaceAttachmentResponse> {
+  return request<WorkspaceAttachmentResponse>("POST", `/api/topics/${encodeURIComponent(id)}/workspaces`, body);
+}
+
+/** Trust or stop trusting a folder attached to a topic. */
+export async function updateTopicWorkspaceTrust(topicId: string, workspaceId: string, body: UpdateWorkspaceTrustRequest): Promise<WorkspaceAttachmentResponse> {
+  return request<WorkspaceAttachmentResponse>("PUT", `/api/topics/${encodeURIComponent(topicId)}/workspaces/${encodeURIComponent(workspaceId)}/trust`, body);
+}
+
+/** Detach a folder from a topic. The folder itself is left as it is. */
+export async function detachTopicWorkspace(topicId: string, workspaceId: string): Promise<void> {
+  return request<void>("DELETE", `/api/topics/${encodeURIComponent(topicId)}/workspaces/${encodeURIComponent(workspaceId)}`);
+}
+
 /** List the conversations that run in the general scope — started without a topic. */
 export async function listConversations(): Promise<ConversationListResponse> {
   return request<ConversationListResponse>("GET", `/api/conversations`);
@@ -274,6 +310,11 @@ export async function setConversationEffort(id: string, body: SetConversationEff
   return request<ConversationEffortResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/effort`, body);
 }
 
+/** Choose the model a conversation runs on from its next turn, by a key or an alias its catalogue offers. */
+export async function setConversationModel(id: string, body: SetConversationModelRequest): Promise<ConversationModelResponse> {
+  return request<ConversationModelResponse>("PUT", `/api/conversations/${encodeURIComponent(id)}/model`, body);
+}
+
 /** List a conversation's branches: the sibling threads taken from earlier messages. */
 export async function listConversationBranches(id: string): Promise<ConversationBranchListResponse> {
   return request<ConversationBranchListResponse>("GET", `/api/conversations/${encodeURIComponent(id)}/branches`);
@@ -304,6 +345,16 @@ export async function cancelConversationTurn(id: string): Promise<void> {
   return request<void>("POST", `/api/conversations/${encodeURIComponent(id)}/cancel`);
 }
 
+/** List the workflows a topic's sessions can start by name, without their scripts. */
+export async function listWorkflowScripts(id: string): Promise<WorkflowScriptListResponse> {
+  return request<WorkflowScriptListResponse>("GET", `/api/topics/${encodeURIComponent(id)}/workflow-scripts`);
+}
+
+/** Read a saved workflow with the script it runs. */
+export async function getWorkflowScript(id: string): Promise<WorkflowScriptDetail> {
+  return request<WorkflowScriptDetail>("GET", `/api/workflow-scripts/${encodeURIComponent(id)}`);
+}
+
 /** List workflow runs for a topic, optionally filtered by task. */
 export async function listWorkflowRuns(id: string, task?: string | null): Promise<WorkflowRunListResponse> {
   const query = new URLSearchParams();
@@ -330,6 +381,31 @@ export async function cancelWorkflowRun(id: string): Promise<WorkflowRun> {
 /** Resume an interrupted workflow run. */
 export async function resumeWorkflowRun(id: string): Promise<WorkflowRun> {
   return request<WorkflowRun>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/resume`);
+}
+
+/** List the reference material attached to a conversation, each with its status. */
+export async function listSessionMaterials(id: string): Promise<MaterialListResponse> {
+  return request<MaterialListResponse>("GET", `/api/sessions/${encodeURIComponent(id)}/materials`);
+}
+
+/** Attach text as reference material to a conversation or a topic, under a title and a relative path. */
+export async function createMaterial(body: CreateMaterialRequest): Promise<MaterialResponse> {
+  return request<MaterialResponse>("POST", `/api/materials`, body);
+}
+
+/** Remove attached material from the conversation it was attached to. */
+export async function archiveMaterial(id: string): Promise<MaterialResponse> {
+  return request<MaterialResponse>("POST", `/api/materials/${encodeURIComponent(id)}/archive`);
+}
+
+/** Send a message to a conversation, on its branch `thread_id` or its current one, starting a reply or waiting behind the one running. `retry_of` names a failed turn whose request this sends again. */
+export async function submitTurn(body: SubmitTurnRequest): Promise<SubmitTurnResponse> {
+  return request<SubmitTurnResponse>("POST", `/api/turns`, body);
+}
+
+/** Read what became of a sent message: waiting, running, or ended with its reply. */
+export async function getTurn(id: string): Promise<TurnPollResponse> {
+  return request<TurnPollResponse>("GET", `/api/turns/${encodeURIComponent(id)}`);
 }
 
 /** Read a turn context report. */
@@ -493,7 +569,7 @@ export async function getSurface(surfaceId: string): Promise<SurfaceResponse> {
   return request<SurfaceResponse>("GET", `/api/surfaces/${encodeURIComponent(surfaceId)}`);
 }
 
-/** Rename this session's surface. */
+/** Rename a surface. */
 export async function renameSurface(surfaceId: string, body: RenameSurfaceRequest): Promise<SurfaceResponse> {
   return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}`, body);
 }
@@ -641,6 +717,19 @@ export async function listTopicRememberedAnswers(id: string): Promise<Remembered
 /** Forget a remembered answer, so that what it allowed is asked about again. */
 export async function forgetRememberedAnswer(id: string): Promise<void> {
   return request<void>("DELETE", `/api/remembered-answers/${encodeURIComponent(id)}`);
+}
+
+/** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */
+export async function listPendingQuestions(agentId?: string | null): Promise<ApprovalListResponse> {
+  const query = new URLSearchParams();
+  if (agentId != null) query.set("agent_id", agentId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<ApprovalListResponse>("GET", `/api/approvals${suffix}`);
+}
+
+/** Answer a waiting question: allow what it asks, with one of the scopes it offers, or refuse it. */
+export async function answerPendingQuestion(id: string, body: ApprovalDecisionRequest): Promise<ApprovalDecisionResponse> {
+  return request<ApprovalDecisionResponse>("POST", `/api/approvals/${encodeURIComponent(id)}`, body);
 }
 
 /** List the platform's own documentation, hosted by the gateway. */
