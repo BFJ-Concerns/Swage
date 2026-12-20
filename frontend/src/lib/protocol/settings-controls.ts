@@ -708,18 +708,20 @@ export const settingsControls = [
         "description": "The gateway-hosted browser.",
         "properties": {
           "allow_hosts": {
-            "description": "Hosts the browser may reach beyond the defaults.",
+            "description": "Hosts the browser may reach beyond the defaults, private and\nloopback addresses included.",
             "items": {
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "x-settings-host-reach": true
           },
           "binary_path": {
             "description": "The browser executable. Unset, the gateway looks for one.",
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "x-settings-host-reach": true
           },
           "max_snapshot_bytes": {
             "description": "Most bytes of a page snapshot returned to the model.",
@@ -812,7 +814,8 @@ export const settingsControls = [
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "x-settings-host-reach": true
           },
           "runtime_policy": {
             "description": "Where the interpreter is found.",
@@ -910,7 +913,8 @@ export const settingsControls = [
         "properties": {
           "base_url": {
             "description": "The backend's endpoint, such as http://localhost:8080.",
-            "type": "string"
+            "type": "string",
+            "x-settings-address": true
           },
           "provider_type": {
             "default": "searxng",

@@ -160,6 +160,99 @@ macro_rules! runtime_settings {
     };
 }
 
+/// The fields of each runtime section that a general Settings save
+/// carries, by section: what [`RuntimeSettingsUpdate`] accepts of the
+/// running section. A section saved only through Security has none, and a
+/// field Security saves is left out of its section. The browser's Settings
+/// page reads the same declaration (`settings-controls.ts`).
+pub fn general_save_fields()
+-> &'static std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    static FIELDS: std::sync::LazyLock<
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    > = std::sync::LazyLock::new(|| {
+        let schema = schemars::generate::SchemaSettings::draft2020_12()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<RuntimeSettings>()
+            .to_value();
+        let general = |definition: &serde_json::Value| {
+            definition
+                .get("x-settings-save-route")
+                .is_none_or(|route| route == "general")
+        };
+        schema["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, section)| general(section))
+            .map(|(name, section)| {
+                let fields = section["properties"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, field)| general(field))
+                    .map(|(field, _)| field.clone())
+                    .collect();
+                (name.clone(), fields)
+            })
+            .collect()
+    });
+    &FIELDS
+}
+
+/// The path, section by section, of each setting that lets the gateway act
+/// on its own host past what holds a turn back: a field marked
+/// `x-settings-host-reach` in its section, such as a program the gateway
+/// runs outside any turn's sandbox (the Python interpreter, the browser
+/// executable) or the hosts its browser may reach past the checks that
+/// keep it off private and loopback addresses.
+pub fn host_reach_fields() -> &'static [Vec<String>] {
+    static FIELDS: std::sync::LazyLock<Vec<Vec<String>>> =
+        std::sync::LazyLock::new(|| fields_marked("x-settings-host-reach"));
+    &FIELDS
+}
+
+/// The path, section by section, of each setting that holds a network
+/// address, marked `x-settings-address` in its section, such as the web
+/// search backend's endpoint. An address can carry a key in its user,
+/// password, path or query.
+pub fn address_fields() -> &'static [Vec<String>] {
+    static FIELDS: std::sync::LazyLock<Vec<Vec<String>>> =
+        std::sync::LazyLock::new(|| fields_marked("x-settings-address"));
+    &FIELDS
+}
+
+/// The path of each runtime setting whose schema carries `marker`, in
+/// path order.
+fn fields_marked(marker: &str) -> Vec<Vec<String>> {
+    fn walk(
+        schema: &serde_json::Value,
+        marker: &str,
+        path: &mut Vec<String>,
+        found: &mut Vec<Vec<String>>,
+    ) {
+        if schema.get(marker) == Some(&serde_json::Value::Bool(true)) {
+            found.push(path.clone());
+        }
+        for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+            path.push(name.clone());
+            walk(property, marker, path, found);
+            path.pop();
+        }
+    }
+    let schema = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<RuntimeSettings>()
+        .to_value();
+    let mut found = Vec::new();
+    walk(&schema, marker, &mut Vec::new(), &mut found);
+    // The schema's property order depends on how serde_json was built, so
+    // the order found means nothing.
+    found.sort();
+    found
+}
+
 /// The longest idle wait before a memory curation pass, in minutes: a week.
 pub const MAX_CURATOR_IDLE_MINUTES: u64 = 10_080;
 
@@ -665,6 +758,59 @@ runtime_settings! {
 mod tests {
     use super::super::settings::SaveSettingsRequest;
     use serde_json::json;
+
+    #[test]
+    fn the_general_save_fields_are_what_a_general_save_accepts() {
+        let fields = super::general_save_fields();
+        let running = serde_json::to_value(super::RuntimeSettings::default()).unwrap();
+        let mut body = json!({
+            "providers": {}, "default_provider": "", "models": {}, "default_model": "",
+        });
+        for (section, names) in fields {
+            let values: serde_json::Map<_, _> = names
+                .iter()
+                .map(|name| (name.clone(), running[section][name].clone()))
+                .collect();
+            body[section] = values.into();
+        }
+        serde_json::from_value::<SaveSettingsRequest>(body)
+            .expect("every general field of every general section is accepted");
+        assert!(fields["sessions"].contains("archive_after_days"));
+        assert!(fields["tools"].contains("deny"));
+        assert!(
+            !fields["tools"].contains("require_approval"),
+            "approvals are Security's"
+        );
+    }
+
+    #[test]
+    fn the_settings_reaching_the_host_are_the_browser_and_the_interpreter() {
+        let path = |path: &[&str]| {
+            path.iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            super::host_reach_fields(),
+            [
+                path(&["tools", "browser", "allow_hosts"]),
+                path(&["tools", "browser", "binary_path"]),
+                path(&["tools", "python_execute", "runtime_path"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_setting_holding_an_address_is_the_search_endpoint() {
+        assert_eq!(
+            super::address_fields(),
+            [vec![
+                "tools".to_owned(),
+                "search".to_owned(),
+                "base_url".to_owned()
+            ]]
+        );
+    }
 
     #[test]
     fn collecting_runtime_sections_keeps_the_save_envelope_closed() {

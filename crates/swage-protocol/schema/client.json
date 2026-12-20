@@ -598,18 +598,20 @@
       "description": "The gateway-hosted browser.",
       "properties": {
         "allow_hosts": {
-          "description": "Hosts the browser may reach beyond the defaults.",
+          "description": "Hosts the browser may reach beyond the defaults, private and\nloopback addresses included.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-settings-host-reach": true
         },
         "binary_path": {
           "description": "The browser executable. Unset, the gateway looks for one.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-settings-host-reach": true
         },
         "max_snapshot_bytes": {
           "description": "Most bytes of a page snapshot returned to the model.",
@@ -6892,7 +6894,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-settings-host-reach": true
         },
         "runtime_policy": {
           "$ref": "#/$defs/PythonRuntimePolicy",
@@ -8657,7 +8660,8 @@
       "properties": {
         "base_url": {
           "description": "The backend's endpoint, such as http://localhost:8080.",
-          "type": "string"
+          "type": "string",
+          "x-settings-address": true
         },
         "provider_type": {
           "default": "searxng",
@@ -10730,8 +10734,31 @@
         }
       ]
     },
+    "SettingsChangeRequest": {
+      "additionalProperties": false,
+      "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `listed_model_counts`,\n`model_effort_choices`, `sandbox`, `restart_required`, `can_restart`, a\nprovider's `has_credential`, and the security checks, which are changed\nthrough their own routes. A field given a value\ntakes it; an object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. A list is replaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.",
+      "properties": {
+        "change": {
+          "additionalProperties": true,
+          "description": "The settings to change, as a merge patch over the saved document.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "change"
+      ],
+      "type": "object"
+    },
     "SettingsResponse": {
       "properties": {
+        "agent_set_addresses": {
+          "default": [],
+          "description": "The settings holding a service address an agent set, each named by\nits dotted path (`providers.<id>.base_url`, `tools.search.base_url`).\nThe gateway calls such an address only where it leads to a public\naddress; a change from the person that names the address makes it\ntheirs, called wherever it leads.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "attachments": {
           "$ref": "#/$defs/AttachmentsConfig"
         },
@@ -10945,6 +10972,10 @@
           "description": "True when the definition is compiled into Swage rather than authored.",
           "type": "boolean"
         },
+        "switched_on": {
+          "description": "Whether the skill is switched on for the install. A skill switched\noff is listed here and nowhere else: no turn is offered it, and it\nhas no slash command.",
+          "type": "boolean"
+        },
         "tools": {
           "items": {
             "type": "string"
@@ -10958,8 +10989,30 @@
         "level",
         "tools",
         "always_active",
-        "shipped"
+        "shipped",
+        "switched_on"
       ],
+      "type": "object"
+    },
+    "SkillListQuery": {
+      "description": "Which scope's skills to list.",
+      "properties": {
+        "agent_id": {
+          "description": "An agent whose own skills to include, from its directory's `skills/`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "topic_id": {
+          "description": "The topic whose hierarchy to resolve skills against; absent resolves\nthe general scope.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "SkillListResponse": {
@@ -10973,6 +11026,36 @@
       },
       "required": [
         "skills"
+      ],
+      "type": "object"
+    },
+    "SkillSwitchRequest": {
+      "additionalProperties": false,
+      "description": "Switch a skill on or off for the install.",
+      "properties": {
+        "switched_on": {
+          "description": "True switches the skill on, false off.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "switched_on"
+      ],
+      "type": "object"
+    },
+    "SkillSwitchResponse": {
+      "description": "A skill's switch as it now stands.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "switched_on": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "switched_on"
       ],
       "type": "object"
     },
@@ -17009,6 +17092,18 @@
     "settings": {
       "$ref": "#/$defs/SettingsResponse"
     },
+    "settings_change": {
+      "$ref": "#/$defs/SettingsChangeRequest"
+    },
+    "skill_list_query": {
+      "$ref": "#/$defs/SkillListQuery"
+    },
+    "skill_switch": {
+      "$ref": "#/$defs/SkillSwitchResponse"
+    },
+    "skill_switch_request": {
+      "$ref": "#/$defs/SkillSwitchRequest"
+    },
     "skills": {
       "$ref": "#/$defs/SkillListResponse"
     },
@@ -17244,6 +17339,9 @@
     "settings",
     "effort_capability",
     "skills",
+    "skill_list_query",
+    "skill_switch_request",
+    "skill_switch",
     "plugin_list",
     "install_plugin_request",
     "plugin_enablement_request",
@@ -17259,6 +17357,7 @@
     "propose_turn_graph_request",
     "turn_graph_diff",
     "save_settings",
+    "settings_change",
     "security_settings",
     "remembered_answers",
     "pending_questions",

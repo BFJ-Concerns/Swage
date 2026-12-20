@@ -422,10 +422,10 @@ impl EndpointRound for ServingRound {
 
 /// The models the endpoint lists, read through the plugin's adapter: GET
 /// the declared listing route under `base_url`, with the provider's
-/// credential where it has one and through what stands around the
-/// install's provider calls, and hand the document to the isolate. No
-/// model is selected while an endpoint is listed, so the adapter reads the
-/// listing under each settings section's shared values.
+/// credential where it has one and under `wrapper`, what stands around the
+/// provider's calls, and hand the document to the isolate. No model is
+/// selected while an endpoint is listed, so the adapter reads the listing
+/// under each settings section's shared values.
 pub async fn discover_models(
     state: &crate::state::AppState,
     provider_id: &str,
@@ -433,6 +433,7 @@ pub async fn discover_models(
     experimentation: &ExperimentationConfig,
     base_url: &str,
     api_key: Option<&str>,
+    wrapper: Option<std::sync::Arc<dyn swage_provider::CallWrapper>>,
 ) -> Result<Vec<DiscoveredModel>, ProviderError> {
     let serving = adapter
         .resolve(
@@ -449,7 +450,6 @@ pub async fn discover_models(
         base_url.trim_end_matches('/'),
         serving.declaration.models_path
     );
-    let wrapper = state.provider_call_wrapper();
     let client = swage_provider::http::build_client_for(&url, |builder| {
         swage_provider::http::under_wrapper(
             wrapper.as_ref(),

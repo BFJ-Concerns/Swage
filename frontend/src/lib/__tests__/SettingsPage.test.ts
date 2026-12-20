@@ -55,6 +55,7 @@ vi.mock("../api/settings", () => ({
   fetchSettings: vi.fn(),
   restartGateway: vi.fn(),
   saveSettings: vi.fn(),
+  trustServiceAddress: vi.fn(),
 }));
 
 vi.mock("../api/agent-definitions", () => ({
@@ -428,6 +429,21 @@ describe("SettingsPage", () => {
     const input = document.querySelector<HTMLInputElement>('input[aria-label="API key for Homelab proxy"]')!;
     expect(input.placeholder).toBe(source === "environment" ? "Read from PROXY_KEY" : source === "stored" ? "•••••••• stored" : "Paste the key");
     if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
+  });
+
+  it("says which address an agent set and lets the person trust it", async () => {
+    const settings = configuredProvider();
+    settings.agent_set_addresses = ["providers.proxy.base_url"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.trustServiceAddress).mockResolvedValue({ ...configuredProvider(), agent_set_addresses: [] });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("An agent set this address");
+
+    buttonNamed("Trust this address").click();
+    await flushUi();
+    expect(settingsApi.trustServiceAddress).toHaveBeenCalledWith({ providers: { proxy: { base_url: "https://Proxy.Example/v1" } } });
+    expect(document.body.textContent).not.toContain("An agent set this address");
   });
 
   it("promises the start-up and hourly listing read only to a provider that gets it", async () => {

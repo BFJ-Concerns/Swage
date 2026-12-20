@@ -640,6 +640,8 @@ pub(crate) struct InMemoryDb {
     history_compacted: HashSet<Uuid>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
+    pub(crate) skill_switches:
+        std::collections::BTreeMap<String, swage_storage::model::SkillSwitchRecord>,
     pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
     pub(crate) schedules: HashMap<Uuid, Schedule>,
     pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
@@ -4217,7 +4219,11 @@ impl TurnGraphStore for MockStorage {
     async fn record_turn_graph_revision(
         &self,
         revision: swage_storage::model::NewTurnGraphRevision,
+        event: Option<NewAuditEvent>,
     ) -> Result<swage_storage::model::TurnGraphRevisionRecord, StorageError> {
+        if let Some(event) = event {
+            swage_storage::AuditStore::create_audit_event(self, event).await?;
+        }
         Ok(swage_storage::model::TurnGraphRevisionRecord {
             revision: revision.revision,
             graph: revision.graph,
@@ -4231,8 +4237,49 @@ impl TurnGraphStore for MockStorage {
     ) -> Result<Vec<swage_storage::model::TurnGraphRevisionRecord>, StorageError> {
         Ok(Vec::new())
     }
-    async fn activate_turn_graph_revision(&self, _: u32) -> Result<(), StorageError> {
-        Ok(())
+    async fn activate_turn_graph_revision(
+        &self,
+        _: u32,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError> {
+        swage_storage::AuditStore::create_audit_event(self, event)
+            .await
+            .map(|_| ())
+    }
+}
+
+#[async_trait]
+impl swage_storage::store::SkillSwitchStore for MockStorage {
+    async fn list_skill_switches(
+        &self,
+    ) -> Result<Vec<swage_storage::model::SkillSwitchRecord>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .skill_switches
+            .values()
+            .cloned()
+            .collect())
+    }
+    async fn set_skill_switch(
+        &self,
+        skill_name: &str,
+        switched_on: bool,
+        event: NewAuditEvent,
+    ) -> Result<swage_storage::model::SkillSwitchRecord, StorageError> {
+        swage_storage::AuditStore::create_audit_event(self, event).await?;
+        let record = swage_storage::model::SkillSwitchRecord {
+            skill_name: skill_name.to_owned(),
+            switched_on,
+            changed_at: chrono::Utc::now(),
+        };
+        self.db
+            .lock()
+            .await
+            .skill_switches
+            .insert(skill_name.to_owned(), record.clone());
+        Ok(record)
     }
 }
 

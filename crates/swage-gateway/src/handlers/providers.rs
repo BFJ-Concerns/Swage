@@ -7,18 +7,28 @@ use swage_core::GatewayError;
 use swage_protocol::client::settings::ModelDiscoveryQuery;
 
 use crate::{
+    config_change::{ConfigChangeCaller, RouteCaller},
     error::{ApiError, Json, Path},
     settings::SaveProviderSettings,
     state::AppState,
 };
 
+/// The saved provider's models. A listing that changes the catalogue is
+/// recorded against the agent that asked, or, for a person at the
+/// Providers page, as the gateway following the listing.
 pub async fn discover_provider_models(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(provider_id): Path<String>,
     Query(query): Query<ModelDiscoveryQuery>,
 ) -> Result<Json<crate::settings::ModelDiscoveryResponse>, ApiError> {
+    let recorded_as = match caller.agent() {
+        Some(_) => caller.config_change(),
+        None => ConfigChangeCaller::MODEL_LISTING,
+    };
     Ok(Json(
-        crate::settings::discover_models(&state, provider_id, query.q, None).await?,
+        crate::settings::discover_models_for(&state, provider_id, query.q, None, recorded_as)
+            .await?,
     ))
 }
 

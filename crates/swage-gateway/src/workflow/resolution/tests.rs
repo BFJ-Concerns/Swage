@@ -40,6 +40,27 @@ async fn empty_topic_lists_every_shipped_carried_workflow_and_nothing_else() {
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
 
+    // A skill switched off carries no workflow.
+    let Json(fresh) = list_scripts(State(state.clone()), Path(topic.id))
+        .await
+        .expect("workflow list");
+    assert!(
+        fresh
+            .scripts
+            .iter()
+            .any(|script| script.name == "research-sweep")
+    );
+    assert!(
+        fresh
+            .scripts
+            .iter()
+            .all(|script| script.carrying_skill.as_deref() != Some("assembly")),
+        "a fresh install leaves assembly off, and its workflows with it"
+    );
+
+    state
+        .skill_switches
+        .switch_on_unrecorded(&["assembly", "maestro"]);
     let Json(list) = list_scripts(State(state), Path(topic.id))
         .await
         .expect("workflow list");

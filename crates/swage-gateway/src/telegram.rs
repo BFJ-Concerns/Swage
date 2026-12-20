@@ -1023,6 +1023,7 @@ mod tests {
                 agent_id: None,
                 home_target: None,
             },
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await
         .unwrap()
@@ -1245,6 +1246,7 @@ mod tests {
                 agent_id: None,
                 home_target: None,
             },
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await
         .unwrap()

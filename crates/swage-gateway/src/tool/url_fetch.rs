@@ -4,7 +4,7 @@
 //! returned as-is. Binary content types are rejected. Output is truncated
 //! to the configured byte limit.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use super::call_limits;
@@ -674,7 +674,7 @@ fn is_blocked_hostname(host: &str) -> bool {
 }
 
 fn ensure_public_ip(ip: IpAddr, tool_name: &str) -> Result<(), ToolError> {
-    if is_private_or_metadata_ip(ip) {
+    if swage_provider::endpoint_reach::is_private_or_metadata_address(ip) {
         return Err(ToolError::ExecutionFailed {
             name: tool_name.to_owned(),
             message: format!("Blocked private or metadata destination: {ip}"),
@@ -697,44 +697,6 @@ fn ensure_connected_peer_is_safe(
     ensure_public_ip(remote_addr.ip(), tool_name)
 }
 
-fn is_private_or_metadata_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_private_or_metadata_ipv4(ip),
-        // An IPv4-mapped address (`::ffff:a.b.c.d`) reaches the IPv4 host it
-        // carries, so it is judged as that host.
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(ip) => is_private_or_metadata_ipv4(ip),
-            None => is_private_or_metadata_ipv6(ip),
-        },
-    }
-}
-
-fn is_private_or_metadata_ipv4(ip: Ipv4Addr) -> bool {
-    if ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-    {
-        return true;
-    }
-
-    let octets = ip.octets();
-    matches!(octets, [100, second, ..] if (64..=127).contains(&second))
-        || matches!(octets, [198, second, ..] if second == 18 || second == 19)
-        || matches!(octets, [192, 0, 0, ..])
-}
-
-fn is_private_or_metadata_ipv6(ip: Ipv6Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
-}
-
 /// Convert HTML bytes to readable plain text using html2text.
 ///
 /// We use a wide render width to avoid forced line breaks that would fragment
@@ -753,6 +715,7 @@ pub(crate) fn html_to_text(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use swage_tool::context::MockToolContext;
 
     fn tool() -> UrlFetchTool {
@@ -962,22 +925,6 @@ mod tests {
         let text = html_to_text(b"");
         // Should not panic — empty or whitespace output is fine.
         let _ = text;
-    }
-
-    #[test]
-    fn private_or_metadata_ip_detection_covers_reserved_ranges() {
-        assert!(is_private_or_metadata_ip(IpAddr::V4(Ipv4Addr::new(
-            10, 0, 0, 1
-        ))));
-        assert!(is_private_or_metadata_ip(IpAddr::V4(Ipv4Addr::new(
-            169, 254, 169, 254
-        ))));
-        assert!(is_private_or_metadata_ip(IpAddr::V4(Ipv4Addr::new(
-            198, 19, 0, 1
-        ))));
-        assert!(!is_private_or_metadata_ip(IpAddr::V4(Ipv4Addr::new(
-            93, 184, 216, 34
-        ))));
     }
 
     #[test]

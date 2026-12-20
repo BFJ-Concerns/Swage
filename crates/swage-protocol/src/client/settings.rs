@@ -953,6 +953,14 @@ pub struct SettingsResponse {
     pub runtime: RuntimeSettings,
     pub restart_required: bool,
     pub can_restart: bool,
+    /// The settings holding a service address an agent set, each named by
+    /// its dotted path (`providers.<id>.base_url`, `tools.search.base_url`).
+    /// The gateway calls such an address only where it leads to a public
+    /// address; a change from the person that names the address makes it
+    /// theirs, called wherever it leads.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub agent_set_addresses: Vec<String>,
 }
 
 /// Providers, models, generation presets and defaults the Settings page
@@ -1001,6 +1009,31 @@ pub struct SaveSettingsRequest {
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
+}
+
+/// A change to the install's Settings, naming only what it changes.
+///
+/// `change` is a JSON merge patch (RFC 7396) over the document as a save
+/// takes it. That reads as `get_settings` answers, but for what the reading
+/// reports and a save cannot set: `listed_model_counts`,
+/// `model_effort_choices`, `sandbox`, `restart_required`, `can_restart`, a
+/// provider's `has_credential`, and the security checks, which are changed
+/// through their own routes. A field given a value
+/// takes it; an object is merged into the object it names, so
+/// `{"sessions": {"archive_after_days": 30}}` changes that one setting and
+/// keeps the rest of its section, and `{"generation_presets": {"careful":
+/// {"temperature": 0.2}}}` adds or changes one preset; `null` removes an
+/// entry from a map, such as a preset or a provider, or clears a setting
+/// that can be unset. A list is replaced whole. Everything the change does
+/// not name stays as it stands, read when the change is applied, so a
+/// change made meanwhile by someone else is kept. The changed document is
+/// checked, saved and applied as a save of the whole is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsChangeRequest {
+    /// The settings to change, as a merge patch over the saved document.
+    #[ts(type = "Record<string, unknown>")]
+    pub change: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Optional search text for a saved or draft provider's model listing.

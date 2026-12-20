@@ -1653,7 +1653,12 @@ async fn coordinate_turn(
         build_session_environment(&topic, &tool_root, &session, &workspace_policy);
     environment.sandboxed_ssh =
         SandboxedSsh::status_for(dispatcher_build.ssh.as_ref(), &offered_tools).await;
-    let available_skills = available_skills_for_agent(&scope, &session.agent_id, Some(swage_root));
+    let available_skills = available_skills_for_agent(
+        &scope,
+        &session.agent_id,
+        Some(swage_root),
+        &state.skill_switches.current(),
+    );
 
     let operator_guidance = operator_guidance_rules(Some(swage_root), &workspace_policy);
     let hierarchy = configuration_hierarchy(swage_root, &scope, Some(&session.agent_id));

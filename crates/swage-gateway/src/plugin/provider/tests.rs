@@ -486,6 +486,35 @@ async fn settings_list_the_models_the_plugin_reads_from_the_endpoint() {
     );
 }
 
+/// A plugin provider whose address an agent set has its models listed
+/// only from a public peer, as every other listing is, so an address
+/// leading to this machine is sent nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_listing_at_an_agents_address_reaches_no_private_peer() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_catalogue_endpoint(Arc::clone(&seen)).await;
+    let agents_address = base_url.clone();
+    let (state, _, _) = gateway_with_package_config(&base_url, MANIFEST, SCRIPT, move |config| {
+        config.agent_set_endpoints.agent_set(
+            swage_config::provider_address_setting("catalogue-endpoint"),
+            agents_address,
+        );
+    })
+    .await;
+
+    let refused =
+        crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None).await;
+
+    let Err(error) = refused else {
+        panic!("a listing at an agent's address on this machine is refused");
+    };
+    assert!(error.to_string().contains("set by an agent"), "{error}");
+    assert!(
+        seen.lock().unwrap().authorizations.is_empty(),
+        "the endpoint is sent nothing"
+    );
+}
+
 /// What a plugin declares of a model is held to what Swage can honour, as
 /// a listing Swage reads itself is: a request field that would overwrite
 /// one the request carries for itself is dropped, and the rest kept.
