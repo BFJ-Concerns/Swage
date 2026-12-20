@@ -144,8 +144,12 @@ same conversation while the command runs.
 
 A skill name such as `/research` anywhere in the prompt activates that skill,
 as it does in the chat ([Commands and skills](#commands-and-skills)).
-The run is unattended, so a tool call that needs a new approval fails without
-waiting for someone to answer. If the provider cuts a reply short, the command
+The run is unattended, so tool review passes without asking, as it does for
+any turn nobody attends (see [Agents and
+permissions](agents-and-permissions.md)). Where the turn still raises a
+question for a person, the command prints the question and the address of
+the conversation (`<gateway>/conversations/<id>`), and exits non-zero; open
+that address in the web UI to review and answer it. If the provider cuts a reply short, the command
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
 Any ending but a completed reply exits non-zero.
 
@@ -190,20 +194,32 @@ Two kinds of connection keep their own TLS and are not covered:
 
 - The desktop app's connection to its gateway, which its built-in browser
   engine makes.
-- The programs Swage runs: git, the Codex app server, the browser that
+- The programs Swage runs: git, the browser that
   browser tools drive, and any other command an agent runs or plugin
   process Swage starts. Each uses the TLS it was built with.
 
-To see which key exchange and certificate these connections use against
-servers of each kind, `just secured-connection-peers` starts four local
-servers with OpenSSL — one offering only post-quantum cryptography, one
-offering post-quantum and classical together, one offering classical with
-P-384, one classical with neither P-384 nor P-521 — points a gateway on a
-fresh data root at each, and prints what each server recorded.
+Build the `swage` binary first (`just build-dev`).
+To see which key exchange and certificate the gateway's HTTPS connections
+use against servers of each kind, `just secured-connection-peers` starts
+four local servers with OpenSSL — one offering only post-quantum
+cryptography, one offering post-quantum and classical together, one
+offering classical with P-384, one classical with neither P-384 nor
+P-521 — and has a gateway on a fresh data root read a model listing from
+each, printing what each server recorded of the handshake. It drives model
+listings only, not a secure WebSocket link. It fails unless every server
+the machine's OpenSSL can provide served its whole listing and, for the
+first three, recorded one handshake with the exchange and certificate that
+server is there to show; a server the OpenSSL cannot provide is named and
+skipped.
 
 `just data-root-algorithms <data root>` names the algorithm of each hash
 and key Swage keeps in a data root that protects something, and fails on
-one other than SHA-384 or SHA-512 for a hash.
+one other than SHA-384 or SHA-512 for a hash. A key or certificate of your
+own under the data root's `secrets` directory keeps the algorithm you chose:
+the check names each one, every key in a file that holds several, and fails
+on none. Anything it could not read, it lists as unread.
+Swage creates no public keys or certificates of its own. The check
+writes nothing in the data root.
 
 ## Settings memory view
 
@@ -331,8 +347,9 @@ sections appear when there is something to show:
 - **Turn graph** — the revision, the context programme and succession
   fillers and fallbacks, and hooks that were available or skipped at setup.
 - **Compaction** — each compacted element, the strategy used, the token
-  count before and after, and each model call compaction made: its stage,
-  model, token usage, stop or failure reason, and its request and reply.
+  count before and after, how long the pass took where it was recorded, and
+  each model call compaction made: its stage, model, token usage, how long
+  it took, stop or failure reason, and its request and reply.
 - **Declared omissions** — elements the assembly left out, each with its
   reason.
 - **Fallbacks** — errors during assembly, and which fallback assembly was
@@ -410,7 +427,9 @@ The thread switcher lists **Main thread** first, then the branches,
 numbered in the order they were created. Each entry shows the opening of
 the message the branch was taken from and the date and time the branch was
 created, so two branches taken from the same message stay distinct; an
-abandoned branch is marked as such. Hover over the switcher to read the
+abandoned branch is marked as such. Where the message a branch was taken
+from no longer exists, or has no text, the entry shows the branch's number
+and creation time alone. Hover over the switcher to read the
 active thread's whole label where it is cut short.
 
 ## Commands and skills
@@ -422,8 +441,11 @@ Click a suggestion or use the arrow keys and press Enter or Tab to insert
 it. Add your request if you have one, then send the message. Escape closes
 the list and keeps what you typed. You can use several skills in one message.
 For example, “Please use /research for the comparison” loads the research
-skill and sends the whole sentence. Unknown names, paths, URLs and examples
-in inline code or a code block pass through as ordinary text. A message sent
+skill and sends the whole sentence. A name followed by a full stop, comma,
+question mark or closing bracket still loads its skill; one followed by a
+quotation mark or an ellipsis character (…) loads nothing. Unknown names,
+paths, URLs and examples in inline code or a code block pass through as
+ordinary text. A message sent
 while a reply is running loads its skills when its own turn starts.
 
 The agent sees skill names and descriptions. When a task fits, it can call
@@ -432,11 +454,13 @@ stays active in that session. The agent can read the skill’s reference files
 and run its scripts without asking for separate access to the folder. The
 folder is read-only.
 
-When Swage asks about loading a skill or running one of its scripts in
-the sandbox, **Allow once** covers that call. Choose **Trust** to allow
+In a sandboxed turn, where loading a skill or running one of its scripts
+needs review, Swage asks about the skill. **Allow once** covers that call. Choose **Trust** to allow
 that version of the skill and its scripts for the session, in the topic
 or everywhere. Changing any file in the skill requires fresh approval.
-You can forget the answer in Settings.
+You can forget the answer in Settings. A turn that runs without the
+sandbox offers no skill trust: it asks about the call as it would about any
+other tool call, and a skill you trusted does not answer it.
 
 Scripts run with the session’s sandbox limits. A script run directly by
 its absolute path, with literal arguments, can use the skill’s approval.
@@ -557,8 +581,10 @@ them one by one. **Read listing** beside the provider's models reads it again
 now. A model the listing does not name can still be entered by its upstream ID
 beside **Add model**. Discovery reads the saved credential, but some
 endpoints list their models without one, so a listing does not prove your key
-works. Choose **Use** beside the model you want (or select it under **Default
-model**), then wait for autosave confirmation. These changes apply to new
+works. Choose **Make default** on the row of the model you want, or
+**Keep as default** on the row of the default Swage chose to keep it (or
+select a model under **Default model**), then wait for autosave
+confirmation. These changes apply to new
 turns without restarting the gateway. A save that changes nothing leaves
 `config.toml` as it is on disk, comments included. A save that changes a
 provider's protocol, or removes a provider or a model, is refused if it
@@ -846,15 +872,19 @@ The models Swage offers are two things combined:
 
 - **What each provider's listing offers.** Every model a listing names is
   offered, under the key `<provider>/<model>` (for example
-  `openrouter/anthropic/claude-sonnet-4`), without anyone adding it. Such a
-  model is marked **From the listing** in Settings.
+  `openrouter/anthropic/claude-sonnet-4`), without anyone adding it, and is
+  marked **From the listing** in Settings. The exception is a model the
+  listing says cannot answer chat, such as an embedding or
+  speech-recognition model: it is offered only where you have added a row
+  for it, or where it is the default.
 - **What you decided about a model.** A row under `[models.entries.<key>]`
   in `config.toml` names a provider and a model and holds what you set on
   it: aliases, overrides of what the listing declares, a generation preset,
   a default effort, and whether it is offered. A row takes what its model's
   listing declares, matched by provider and model ID, whatever its key.
 
-Every model has an **Offered** switch in Settings. A model switched off
+Each model's row in Settings opens with a switch, labelled for screen
+readers **Offer** and the model's key. A model switched off
 (`offered = false` on its row) is offered nowhere a model is chosen: not in
 the composer's model menu, not as a default, not to an agent or workflow
 that names it. Everything set on it is kept, and switching it on again
@@ -952,8 +982,7 @@ again:
 - when the gateway starts, in the background, and every hour after that,
   for every provider.
 
-A Codex provider's listing is read only from Settings, which starts its App
-Server. A Google provider reads the Gemini API's listing
+A Google provider reads the Gemini API's listing
 (`GET /v1beta/models`) and offers the models that serve `generateContent`,
 with their display name and input and output token limits.
 
@@ -1089,8 +1118,11 @@ when the provider is built and when model discovery sends a credential.
 
 A provider with no credential is never judged. A credential is a key the
 provider is configured with, or one its `base_url` carries: a user name or
-password, a query value, or a path segment holding a run of twenty or more
-letters and digits with no separator, as a generated key is written. A
+password, a query value of eight bytes or more, or a path segment holding a
+run of twenty or more letters and digits, at least one of each, with no
+separator, as a generated key is written. (Which parts of an address are
+masked where it is recorded or shown to a wrapper is a separate, broader
+rule.) A
 route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
 carries none. The voice provider shares
 the default provider's route and follows the same setting.
@@ -1102,7 +1134,7 @@ provider kind. Codex models stay
 reachable through a supported API provider: use `openai-responses` for a
 GPT/Codex-family model served over Responses, or `openai` for an endpoint
 that serves it over Chat Completions. Add the upstream model ID to that
-provider and choose **Use**. An existing CLI sign-in does not enable the
+provider and choose **Make default** on its row. An existing CLI sign-in does not enable the
 disabled app-server route or automatically supply an API credential for
 these routes.
 
@@ -1295,7 +1327,7 @@ screen refetches when an entry is saved or removed anywhere.
 
 ## Workspace relinking
 
-In the topic's settings, open **Workspaces**. On a row marked **Missing
+In the topic's settings, open the **Folders** tab. On a row marked **Missing
 folder**, enter the replacement path on the gateway host and click
 **Relink**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
@@ -1766,7 +1798,13 @@ The last two both run once the static checks pass.
 10. **Projection freshness** checks the protocol projections against the
    artefacts regenerated by the tests.
 
-The gate ends with how long each command it ran took.
+After the stages, whether or not one failed, `just verify` (and
+`just test`) caps Cargo's target directory at 50 GB with `cargo sweep`,
+skipped with a notice where cargo-sweep is not installed, and prints how
+big the build artefacts are and how much the run cleaned. A failure to
+measure the target directory, before or after, or of that cleanup fails
+the run, as a stage does. Where the run started more than one external
+command, it ends with how long each of those commands took and the total.
 
 See [Build and test commands](#build-and-test-commands) for prerequisites.
 
@@ -1957,8 +1995,11 @@ installed plugin. A session that reviews actions asks the person before
 each install or enablement, with what the plugin would bring in. See
 [Installing from a conversation](#installing-from-a-conversation).
 
-**Session and memory** — `session_values`, `session_effort`,
-`tool_result_read`, `material_read` and `memory_read`. `session_effort`
+**Session and memory** — `skill_activate`, `session_values`,
+`session_effort`, `tool_result_read`, `material_read` and `memory_read`.
+`skill_activate` loads one of the session's skills and keeps it active
+for the rest of the session (see [Commands and skills](#commands-and-skills));
+it belongs to no bundle. `session_effort`
 reads and changes the reasoning effort of the session that calls it, as
 the composer's **Effort** menu does, and says whether a change costs the
 provider's prompt cache. It and `session_values` make up the
@@ -2010,8 +2051,9 @@ URL fetch or a read of a document, reference material or stored tool result.
 The setting limits the text, excluding metadata. One complete
 UTF-8 character always fits on a text page. Use the returned `follow_up`
 to continue. File searches run again and web pages are requested again,
-so results may shift if the source changes. For HTML, use the saved raw
-body. Python saves a long printout and offers a file read for the
+so results may shift if the source changes. An HTML page has no next
+page: the result gives the path of the saved raw body, and where the page
+was longer than the part shown, a `raw_body_follow_up` call that reads it. Python saves a long printout and offers a file read for the
 rest when it is text. That read needs the usual `file_read` grant. For
 binary output, Python and shell report the path of the saved file so a
 command can inspect it.
@@ -2321,9 +2363,11 @@ when the person asks it to. It has four actions:
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 
 `scope` is `topic`, `install`, or for `install` only `none`, which installs
-without enabling. `topic_id` names a topic other than the conversation's.
-With no `scope`, a change applies where the conversation is: its topic, or
-the whole install for a conversation outside any topic. Each change returns
+without enabling. `topic_id` names a topic other than the conversation's,
+and on its own means `scope` `topic` for that topic; it cannot be given
+with `install` or `none`. With neither `scope` nor `topic_id`, a change
+applies where the conversation is: its topic, or the whole install for a
+conversation outside any topic. Each change returns
 the plugin as `list` shows it, with a sentence saying what changed.
 
 The tool calls the service the HTTP routes call, so its installs meet the
@@ -2364,7 +2408,8 @@ under its `run_turn` grant and answers the pass that turn recorded.
 
 A package lists its shared functions in the top-level `variant_of` array.
 A location is `slot.<slot>`, `tools.<name>`, `providers.<name>`,
-`reply_controls.<name>` or `hooks.<point>.<function>`. Where several
+`reply_controls.<name>`, `hooks.<point>.<function>` or, for a provider
+call wrapper, `provider_wrappers.<name>`. Where several
 installed packages declare the same location, a session sees one tool,
 provider adapter, reply control or hook there, from the package it has
 chosen. This manifest fragment makes the package a candidate for both slots. A
@@ -2549,8 +2594,7 @@ the bytes sent, and reads the reply before the gateway does. A wrapper placed by
 to every provider, one added in **Settings → Providers** included: a turn's
 rounds, a completion a plugin asks for with `swage.complete`, a summary, a
 model listing read for Settings, and speech and transcription. A retried
-request is handed to it again for each attempt. Codex conversations run in
-the Codex app server and pass no wrapper.
+request is handed to it again for each attempt.
 
 The manifest declares the wrapper by name, and the script supplies its
 handlers with `swage.provide.providerWrapper(name, { request, reply })`;
@@ -2807,7 +2851,10 @@ wrapper's answer and before the request leaves, it commits a
 `provider_call_rewritten` event for each accepted rewrite, with the body
 that wrapper passed on where it replaced the body and the headers it set,
 and, for a turn's attempt, a `provider_call_leaving` event holding the
-request as it is ready to send; the turn inspector joins that record to
+request as it is ready to send, in the masked form a wrapper sees: headers
+that carry a credential are left out, and the provider's key, any secret
+delivered to a wrapper and every registered secret are masked, so the
+record is not byte for byte what went on the wire; the turn inspector joins that record to
 the attempt by its id. The attempt's outcome is `not_sent` where the
 request never reached the transport. A Stop once the transport has it
 records `interrupted`, which does not say whether the request reached the
@@ -2870,11 +2917,15 @@ another one or select **Conversation model**.
 A section has shared values unless it declares `varies_by`. Set
 `varies_by = "model"` in `[[provides.settings_sections]]` to give each model
 in the installation's catalogue its own values. Settings → Plugins shows
-the section default and each catalogue key with its effective values and
-whether it overrides the default. **Save override** saves that model's
-whole section. **Use default** clears its override. Removing a model
-discards its overrides, including when the gateway starts with the key absent
-from the catalogue. Adding the key again starts it on the section default.
+the section default and the key of each offered model with its effective
+values and whether it overrides the default. **Save for this one** saves
+that model's whole section as its override. **Follow the default**, shown
+where the model has an override, clears it. A model
+switched off is not shown and its key cannot be set, but its override is
+kept and applies again once the model is switched back on. An override is
+discarded when its key leaves the catalogue for good: its row is removed
+and no saved listing names the model, whether at a save or when the gateway
+starts. Adding the key again starts it on the section default.
 
 `GET /api/plugins/{name}/settings/{section}` reads the section defaults and
 the plugin revision serving. Add `?key=<catalogue-key>` to read one
@@ -3241,9 +3292,7 @@ workflow:
   message is unmarked. The mark is refused on a
   message under another role, and no provider is sent it.
   A before step runs on every round, the first
-  included, after the steps after `context_program`. On the Codex runtime
-  it runs once a turn, over the context the thread is handed, because
-  Codex makes its own rounds inside the thread. A before step that fails,
+  included, after the steps after `context_program`. A before step that fails,
   or returns messages that break these rules, leaves the messages as it
   received them.
 
@@ -3254,9 +3303,7 @@ workflow:
   the model had raised it. A step may drop, rewrite or add a call. Every
   call needs a tool name and an ID unique in the reply, and
   `finish_reason` may not change. While steps are served, a round's text is
-  held back until they return. On the Codex runtime the calls run inside
-  the round, so the reply arrives and returns with none, and Codex's own
-  thread keeps the model's words. A step that fails, or returns a reply
+  held back until they return. A step that fails, or returns a reply
   that breaks these rules, leaves the reply as it received it. A round's
   text is held back only when a step is served after the model call.
 - **Before and after `curator`.** A before step receives a pass's brief
@@ -3365,8 +3412,7 @@ Omit `model` to use the conversation's model and provider, including a
 delegated agent's. To choose another route, pass a model catalogue key or
 a unique alias. Swage sends the entry's upstream model ID using its
 provider's endpoint and credential. An unrecognised or ambiguous name is
-refused with a reason before any request is sent. Codex App Server entries
-serve turns and cannot serve `swage.complete`. The `plugin_completion` audit
+refused with a reason before any request is sent. The `plugin_completion` audit
 event records the resolved `model_key` and `provider_id`. When the person
 stops a turn, a call a step or hook serving that turn has in flight is
 withdrawn at once, so no request leaves after the Stop is accepted, and it
