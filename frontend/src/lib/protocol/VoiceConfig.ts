@@ -7,6 +7,12 @@
  */
 export type VoiceConfig = {
 /**
+ * The provider, by id, whose audio API serves speech-to-text and
+ * text-to-speech. Unset, the one provider that serves audio does,
+ * and with several none does until one is chosen.
+ */
+provider?: string | null,
+/**
  * Model id sent with speech-to-text requests, such as whisper-1.
  */
 transcription_model?: string | null,

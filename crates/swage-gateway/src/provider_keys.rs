@@ -396,22 +396,16 @@ pub(crate) async fn follow_key_changes(
 }
 
 /// Whether the running voice provider was built with the key `config`'s
-/// default provider reads as now through `keys`, on that same provider.
+/// voice provider reads as now through `keys`, on that same provider.
 pub(crate) async fn voice_key_unchanged(
     state: &AppState,
     keys: &ProviderKeys,
     config: &swage_config::ResolvedConfig,
 ) -> bool {
-    let voice_provider = config.models.default_model().and_then(|model| {
-        config
-            .providers
-            .entries
-            .get(&model.provider_id)
-            .map(|endpoint| (&model.provider_id, endpoint))
-    });
+    let voice_provider = crate::startup::voice_provider(config).ok();
     match (state.keys_built().voice, voice_provider) {
         (Some((built_for, was)), Some((provider_id, endpoint))) => {
-            built_for == *provider_id && BuiltKey::of(&keys.key(endpoint).await) == was
+            built_for == provider_id && BuiltKey::of(&keys.key(endpoint).await) == was
         }
         (None, None) => true,
         _ => false,

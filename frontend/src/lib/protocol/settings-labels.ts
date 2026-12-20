@@ -52,6 +52,7 @@ export const settingsLabels = {
   "tools.search": "Web search",
   "tools.search.base_url": "Base URL (required)",
   "tools.search.provider_type": "Search provider",
+  "voice.provider": "Voice provider",
   "voice.speech_model": "Speech model",
   "voice.transcription_model": "Transcription model"
 } as const;

@@ -4500,6 +4500,7 @@ mod tests {
         let settings_request = |model: &str| {
             let mut request =
                 voice_settings_request(Some(swage_protocol::client::settings::VoiceConfig {
+                    provider: None,
                     transcription_model: Some("whisper".into()),
                     speech_model: Some(model.into()),
                 }));
@@ -4805,6 +4806,7 @@ mod tests {
         let response = save_settings(
             &state,
             voice_settings_request(Some(swage_protocol::client::settings::VoiceConfig {
+                provider: None,
                 transcription_model: Some("whisper-1".to_string()),
                 speech_model: Some("tts-1".to_string()),
             })),
@@ -4841,6 +4843,7 @@ mod tests {
         let blank = save_settings(
             &state,
             voice_settings_request(Some(swage_protocol::client::settings::VoiceConfig {
+                provider: None,
                 transcription_model: Some(" ".to_string()),
                 speech_model: None,
             })),
