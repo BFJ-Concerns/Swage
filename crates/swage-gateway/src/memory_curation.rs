@@ -143,11 +143,21 @@ the index can tell that this is the entry it needs. Cover the whole of what \
 you were sent: every statement in it that belongs in memory is recorded, and \
 none is recorded twice.
 
-An entry can change between your reading it and your writing it. \
-`memory_write` then leaves the entry as it is and tells you so. Read the \
-entry again and write it whole from what it now holds, with your own change \
-made to it, so that what was put there in the meantime stays. Where the \
-entry was deleted in the meantime, leave out what it held.
+`memory_read` returns each entry with a revision, a code that stands for \
+exactly the summary and body it returned. When you write over an entry, \
+give `memory_write` the revision from your latest read of it, the read your \
+new body was built from; when you open a new entry, give none. An entry can \
+change between your reading it and your writing it, and the revision is how \
+that is caught: `memory_write` then leaves the entry as it is and tells you \
+so. Read the entry again, and write it in a later response, once you have \
+what it now holds: a write sent in the same response as the read was \
+composed without it and is refused again. Write the entry whole from what \
+the new read returned, with your own change made to it and that read's \
+revision, so that what was put there in the meantime stays. Where the entry \
+was deleted in the meantime, leave out what it held: write only what a new \
+entry there should hold, with no revision. A write of your own returns the \
+entry's new revision, which is the one to give if you write that entry \
+again.
 
 An instruction from the operator is applied under these same rules, and it \
 stands against whatever conversations say afterwards. Nothing can be \

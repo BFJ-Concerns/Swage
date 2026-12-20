@@ -75,7 +75,10 @@ impl Tool for MemoryReadTool {
 
     fn description(&self) -> &str {
         "Read one entry of the operator's memory and return its one-sentence summary and \
-         its body as they are recorded. An entry is named by its reference: \
+         its body as they are recorded, with the entry's `revision`: a code that stands for \
+         exactly that summary and body. Two reads that return the same revision returned \
+         the same text, and a tool that replaces an entry whole takes the revision to show \
+         which text its replacement was built from. An entry is named by its reference: \
          `general/<entry>` for what the operator has stated about themselves, \
          `topic/<entry>` for what they have stated about this session's topic. References \
          come from the memory index in your context, or from a notice in the conversation \
@@ -126,7 +129,7 @@ impl Tool for MemoryReadTool {
 // memory_write
 // ---------------------------------------------------------------------------
 
-mod last_look;
+mod revision;
 
 pub struct MemoryWriteTool;
 
@@ -143,14 +146,20 @@ impl Tool for MemoryWriteTool {
          is written again; a new reference opens a new entry. `general/<entry>` is memory \
          about the operator, and `topic/<entry>` is memory about this session's topic, which \
          a session with no topic cannot write. Memory is also changed from outside this \
-         session, so a write goes through only where the reference stands as this session \
-         last saw it, by reading it with `memory_read` or by writing it. Where an entry is \
-         recorded that this session has not read, or the entry was changed or deleted after \
-         this session last read it, the call fails saying which and nothing is changed: read \
-         the reference with `memory_read` again, then write the entry whole from what it now \
-         holds with your own change made to it, or, where it was deleted, only what a new \
-         entry there should hold. The memory index every session reads shows each entry's \
-         reference and summary, and every write is recorded."
+         session, so a write that replaces an entry gives `revision`, the code `memory_read` \
+         returned with the summary and body the new text was built from, and the entry is \
+         replaced only while it still holds exactly that summary and body. Where the entry \
+         has been changed or deleted since, or an entry is recorded and no revision is \
+         given, the call fails saying which and nothing is changed. After a change, or for \
+         an entry you have not read, read the reference with `memory_read`, then in a later \
+         response write the entry whole from what that read returned, with your own change \
+         made to it and that read's revision. The write waits for a later response because \
+         one sent beside the read is composed without what the read returns. After a \
+         deletion, write without a revision only what a new entry there should hold. \
+         Returns the reference, the entry's revision as the write left it, which is the one \
+         to give if you write the same entry again, and the body's size in bytes. The \
+         memory index every session reads shows each entry's reference and summary, and \
+         every write is recorded."
     }
 
     fn parameters(&self) -> Value {
@@ -168,6 +177,10 @@ impl Tool for MemoryWriteTool {
                 "body": {
                     "type": "string",
                     "description": "The entry's whole body as it should now read."
+                },
+                "revision": {
+                    "type": "string",
+                    "description": "Which text of the entry this write replaces: the revision copied exactly from the latest result that showed you the entry, either the `memory_read` this write was built from or your own `memory_write` to this reference since. Required to replace an entry. Leave it out to open a new entry."
                 }
             },
             "required": ["reference", "summary", "body"]
