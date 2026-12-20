@@ -13,14 +13,15 @@ A hash that protects something must be SHA-384 or SHA-512. A public-key
 algorithm Swage chooses for a key, certificate or signature it makes for
 itself must be post-quantum, or else P-384 or P-521. Swage makes one key for
 itself, the symmetric key its managed secrets are encrypted with, and no
-public key, certificate or signature; key or certificate material found in
-its own `secrets` directory beside that key is read with `openssl` and held to
-the same lines.
+public key, certificate or signature. A key or certificate found in the
+`secrets` directory beside that key is the operator's, which keeps the
+algorithm the operator chose: each one is read with `openssl`, or an SSH key
+with `ssh-keygen`, and named, and none fails the check.
 
 Exit status: 0 when every algorithm read is allowed, 1 when one is not, 2
-when the data root cannot be read. A digest that cannot be read either way is
-reported and does not fail the check, nor does one the data root keeps only as
-a record and checks nothing against: a managed secret's fingerprint marked
+when the data root cannot be read. A digest, file or key that cannot be read
+is reported as unread and does not fail the check, nor does a digest the data
+root keeps only as a record and checks nothing against: a managed secret's fingerprint marked
 unconfirmed when its store was carried forward, and a settled question's.
 """
 
@@ -66,6 +67,7 @@ class Report:
         self.refused = 0
         self.unread = 0
         self.kept = 0
+        self.operator = 0
 
     def line(self, verdict, what, algorithm, how):
         if verdict == "allowed":
@@ -74,6 +76,8 @@ class Report:
             self.refused += 1
         elif verdict == "kept":
             self.kept += 1
+        elif verdict == "operator":
+            self.operator += 1
         else:
             self.unread += 1
         print(f"{verdict:8} {what}: {algorithm} ({how})")
@@ -273,7 +277,8 @@ def check_journal_hashes(conn, report):
 
 
 def bundle_digest(directory, algorithm):
-    """A skill bundle's digest as Swage takes it, or None outside its bounds."""
+    """A skill bundle's digest as Swage takes it, or None outside its bounds.
+    A file that cannot be read raises OSError."""
     hasher = hashlib.new(algorithm)
     budget = {"bytes": BUNDLE_BYTES, "entries": BUNDLE_ENTRIES}
 
@@ -310,10 +315,7 @@ def bundle_digest(directory, algorithm):
                 return False
         return True
 
-    try:
-        return hasher.hexdigest() if visit(os.fsencode(directory), b"", 0) else None
-    except OSError:
-        return None
+    return hasher.hexdigest() if visit(os.fsencode(directory), b"", 0) else None
 
 
 def check_skill_digests(conn, report):
@@ -343,11 +345,19 @@ def check_skill_digests(conn, report):
         what = f"{holder} for skill {subject.get('name')} bundle digest"
         directory = Path(subject.get("directory", ""))
         algorithm = None
-        if (directory / "SKILL.md").is_file():
-            for candidate in CANDIDATES:
-                if bundle_digest(directory, candidate) == digest:
-                    algorithm = candidate
-                    break
+        try:
+            if (directory / "SKILL.md").is_file():
+                for candidate in CANDIDATES:
+                    if bundle_digest(directory, candidate) == digest:
+                        algorithm = candidate
+                        break
+        except OSError as error:
+            report.digest(
+                what,
+                None,
+                f"the skill's files could not be read: {error.strerror} at {error.filename}",
+            )
+            continue
         if algorithm is not None:
             report.digest(what, algorithm, "taken again from the skill's files")
         else:
@@ -358,54 +368,157 @@ def check_skill_digests(conn, report):
             )
 
 
-PEM_BLOCK = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
-ALLOWED_PUBLIC_KEYS = re.compile(r"ML-DSA|SLH-DSA|ML-KEM|MLDSA|SLHDSA|MLKEM|P-384|P-521|secp384r1|secp521r1")
+PEM_BLOCK = re.compile(
+    rb"-----BEGIN ([A-Z0-9 ]+)-----\r?\n.*?-----END \1-----", re.DOTALL
+)
+SSH_PUBLIC_KEY = re.compile(rb"^(ssh-|ecdsa-|sk-)", re.MULTILINE)
 
 
-def key_algorithm(path, label):
-    """What `openssl` names the public-key algorithm of a PEM file."""
-    if label == "CERTIFICATE REQUEST":
-        command = ["openssl", "req", "-noout", "-text", "-in", str(path)]
-    elif "CERTIFICATE" in label:
-        command = ["openssl", "x509", "-noout", "-text", "-in", str(path)]
-    elif label == "RSA PUBLIC KEY":
-        command = ["openssl", "rsa", "-RSAPublicKey_in", "-noout", "-text", "-in", str(path)]
-    elif "PUBLIC KEY" in label:
-        command = ["openssl", "pkey", "-pubin", "-noout", "-text_pub", "-in", str(path)]
-    else:
-        # Only the public half is shown, so no private material is read out.
-        command = ["openssl", "pkey", "-noout", "-text_pub", "-in", str(path)]
+def run_shown(command, block=None):
+    """What `command` printed, given `block` on its input, or None."""
     try:
-        shown = subprocess.run(command, capture_output=True, text=True, check=False)
+        shown = subprocess.run(command, input=block, capture_output=True, check=False)
     except FileNotFoundError:
         return None
     if shown.returncode != 0:
         return None
-    lines = shown.stdout.splitlines()
-    named = [line.strip() for line in lines if re.search(r"Public Key Algorithm|NIST CURVE|ASN1 OID|^[A-Z-]+ (Private|Public)-Key", line.strip())]
-    return "; ".join(named) or lines[0].strip()
+    return shown.stdout.decode(errors="replace")
 
 
-def check_own_key_material(root, report):
+def pem_algorithm(label, block):
+    """What `openssl` names the public-key algorithm of one PEM block."""
+    if label == "OPENSSH PRIVATE KEY":
+        public = openssh_public_line(block)
+        return ssh_algorithm(public) if public else None
+    if label == "CERTIFICATE REQUEST":
+        command = ["openssl", "req", "-noout", "-text"]
+    elif "CERTIFICATE" in label:
+        command = ["openssl", "x509", "-noout", "-text"]
+    elif label == "RSA PUBLIC KEY":
+        command = ["openssl", "rsa", "-RSAPublicKey_in", "-noout", "-text"]
+    elif "PUBLIC KEY" in label:
+        command = ["openssl", "pkey", "-pubin", "-noout", "-text_pub"]
+    else:
+        # Only the public half is shown, so no private material is read out.
+        command = ["openssl", "pkey", "-noout", "-text_pub", "-passin", "pass:"]
+    shown = run_shown(command, block)
+    if shown is None:
+        return None
+    lines = shown.splitlines()
+    named = [
+        line.strip()
+        for line in lines
+        if re.search(
+            r"Public Key Algorithm|NIST CURVE|ASN1 OID|^[A-Z0-9-]+ (Private|Public)-Key",
+            line.strip(),
+        )
+    ]
+    if "Modulus:" in (line.strip() for line in lines) and not any("rsa" in n.lower() for n in named):
+        # openssl names an RSA key by its size alone.
+        named = ["RSA", *named] if named else ["RSA", lines[0].strip()]
+    return "; ".join(named) or (lines[0].strip() if lines else None)
+
+
+def openssh_public_line(block):
+    """The public key an OpenSSH private key file holds, as a line of an
+    `authorized_keys` file. It is stored unencrypted ahead of the private
+    part, so no passphrase is needed and no private material is read."""
+    body = b"".join(block.strip().splitlines()[1:-1])
+    try:
+        data = base64.b64decode(body, validate=True)
+    except ValueError:
+        return None
+    magic = b"openssh-key-v1\0"
+    if not data.startswith(magic):
+        return None
+    offset = len(magic)
+
+    def string():
+        nonlocal offset
+        (length,) = struct.unpack_from(">I", data, offset)
+        offset += 4 + length
+        if offset > len(data):
+            raise ValueError("truncated")
+        return data[offset - length : offset]
+
+    try:
+        string()  # cipher
+        string()  # key derivation
+        string()  # key derivation options
+        offset += 4  # the number of keys
+        public = string()
+        (length,) = struct.unpack_from(">I", public, 0)
+        kind = public[4 : 4 + length]
+    except (ValueError, struct.error):
+        return None
+    return kind + b" " + base64.b64encode(public) + b"\n"
+
+
+def ssh_algorithm(key):
+    """What `ssh-keygen` names an SSH public key: its size and type."""
+    shown = run_shown(["ssh-keygen", "-l", "-f", "-"], key)
+    if shown is None:
+        return None
+    # "<bits> <fingerprint> <comment> (<type>)": the fingerprint and
+    # comment are left out.
+    named = shown.strip().split()
+    return f"{named[-1].strip('()')}, {named[0]} bits" if len(named) >= 2 else None
+
+
+def key_material(contents):
+    """Each key or certificate in a file's `contents`: its label and bytes."""
+    blocks = [
+        (match.group(1).decode(), match.group(0) + b"\n")
+        for match in PEM_BLOCK.finditer(contents)
+    ]
+    blocks += [
+        ("SSH PUBLIC KEY", line + b"\n")
+        for line in contents.splitlines()
+        if SSH_PUBLIC_KEY.match(line)
+    ]
+    return blocks
+
+
+def check_operator_key_material(root, report):
+    """Keys and certificates under `secrets` beside the managed secret key.
+    Swage makes none of them: each is the operator's, kept with the
+    algorithm the operator chose, so each is named and none fails the check.
+    Anything that cannot be read is said to be unread."""
     secrets = root / "secrets"
     if not secrets.is_dir():
         return
-    for path in sorted(secrets.rglob("*")):
-        if not path.is_file() or path == root / MANAGED_KEY_FILE:
-            continue
-        try:
-            head = path.read_bytes()[:65536]
-        except OSError:
-            continue
-        for label in {match.group(1).decode() for match in PEM_BLOCK.finditer(head)}:
-            what = f"{label.lower()} in {path}"
-            algorithm = key_algorithm(path, label)
-            if algorithm is None:
-                report.line("unread", what, "unknown", "openssl could not read it")
-            elif ALLOWED_PUBLIC_KEYS.search(algorithm):
-                report.line("allowed", what, algorithm, "read with openssl")
-            else:
-                report.line("refused", what, algorithm, "read with openssl")
+
+    def unreadable_directory(error):
+        report.line("unread", f"directory {error.filename}", "unknown", error.strerror)
+
+    for directory, subdirectories, files in os.walk(secrets, onerror=unreadable_directory):
+        subdirectories.sort()
+        for name in sorted(files):
+            path = Path(directory) / name
+            if path == root / MANAGED_KEY_FILE:
+                continue
+            try:
+                contents = path.read_bytes()
+            except OSError as error:
+                report.line("unread", f"file {path}", "unknown", error.strerror)
+                continue
+            blocks = key_material(contents)
+            for index, (label, block) in enumerate(blocks, start=1):
+                what = f"{label.lower()} in {path}"
+                if len(blocks) > 1:
+                    what = f"{label.lower()} {index} of {len(blocks)} in {path}"
+                algorithm = (
+                    ssh_algorithm(block) if label == "SSH PUBLIC KEY" else pem_algorithm(label, block)
+                )
+                if algorithm is None:
+                    report.line("unread", what, "unknown", "openssl and ssh-keygen could not read it")
+                else:
+                    report.line(
+                        "operator",
+                        what,
+                        algorithm,
+                        "the operator's own, kept as the operator chose it",
+                    )
 
 
 def main(argv):
@@ -422,7 +535,7 @@ def main(argv):
             check_journal_hashes(conn, report)
             check_skill_digests(conn, report)
         conn.close()
-        check_own_key_material(root, report)
+        check_operator_key_material(root, report)
     except (sqlite3.Error, OSError) as error:
         print(f"{root}: {error}", file=sys.stderr)
         return 2
@@ -431,7 +544,8 @@ def main(argv):
         return 2
     print(
         f"\n{report.allowed} allowed, {report.refused} not allowed, "
-        f"{report.unread} not read either way, {report.kept} kept as records only."
+        f"{report.unread} not read either way, {report.kept} kept as records only, "
+        f"{report.operator} the operator's own."
     )
     return 1 if report.refused else 0
 
