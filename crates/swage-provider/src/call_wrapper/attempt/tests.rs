@@ -386,10 +386,10 @@ async fn a_wrapper_is_handed_the_name_of_the_attempt_its_request_is_sent_for() {
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
     let attempt = AttemptId("attempt-1".to_owned());
 
-    during_attempt(
+    Box::pin(during_attempt(
         attempt.clone(),
         send(Some(&wrapper), "hosted", "", request(&base_url, "/")),
-    )
+    ))
     .await
     .expect("sent");
 
