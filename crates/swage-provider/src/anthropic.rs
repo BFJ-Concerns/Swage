@@ -72,7 +72,7 @@ const ANTHROPIC_REQUEST_DIVERGENCES: &[(&str, &str)] = &[
 /// lasts, so a request asks for the hour: a pause of up to an hour then
 /// costs the extra 0.75 of each newly written token, where five minutes
 /// would write the whole conversation again at 1.25.
-fn cache_breakpoint() -> serde_json::Value {
+pub(crate) fn cache_breakpoint() -> serde_json::Value {
     serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
 }
 

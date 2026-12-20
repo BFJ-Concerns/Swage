@@ -2201,12 +2201,24 @@ fn concrete_provider(
                 None => provider,
             })
         }
-        swage_config::Protocol::OpenAi => Box::new(
-            swage_provider::openai::OpenAiProvider::from_config(provider_config),
-        ),
-        swage_config::Protocol::OpenRouter => {
+        swage_config::Protocol::OpenAi => {
+            let cache = swage_provider::ChatPromptCache::for_endpoint(
+                &endpoint.protocol,
+                &provider_config.base_url,
+            );
             Box::new(swage_provider::openai::OpenAiProvider::from_config(
-                provider_config.with_own_reasoning_switch(true),
+                provider_config.with_chat_prompt_cache(cache),
+            ))
+        }
+        swage_config::Protocol::OpenRouter => {
+            let cache = swage_provider::ChatPromptCache::for_endpoint(
+                &endpoint.protocol,
+                &provider_config.base_url,
+            );
+            Box::new(swage_provider::openai::OpenAiProvider::from_config(
+                provider_config
+                    .with_own_reasoning_switch(true)
+                    .with_chat_prompt_cache(cache),
             ))
         }
         swage_config::Protocol::OpenAiResponses => Box::new(

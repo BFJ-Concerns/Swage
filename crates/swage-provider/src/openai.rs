@@ -21,7 +21,7 @@ use swage_core::{
 use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
-    CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
+    CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
 };
 pub(crate) use swage_config::effort_control::{
@@ -150,6 +150,10 @@ struct ChatCompletionsRequest {
     tools: Vec<OpenAiTool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<String>,
+    /// The key OpenAI's own endpoint routes a conversation's requests to
+    /// its prompt cache by: the session's id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
 }
 
 /// Streaming options for OpenAI-compatible chat completions.
@@ -346,7 +350,7 @@ impl OpenAiContent {
 
     fn into_parts(self) -> Vec<OpenAiContentPart> {
         match self {
-            Self::Text(text) => vec![OpenAiContentPart::Text { text }],
+            Self::Text(text) => vec![OpenAiContentPart::text(text)],
             Self::Parts(parts) => parts,
         }
     }
@@ -375,7 +379,7 @@ impl OpenAiContent {
             None => Self::Text(opening),
             Some(Self::Text(text)) => Self::Text(opening + &text),
             Some(Self::Parts(mut parts)) => {
-                parts.insert(0, OpenAiContentPart::Text { text: opening });
+                parts.insert(0, OpenAiContentPart::text(opening));
                 Self::Parts(parts)
             }
         }
@@ -397,8 +401,59 @@ impl OpenAiContent {
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum OpenAiContentPart {
-    Text { text: String },
-    ImageUrl { image_url: OpenAiImageUrl },
+    Text {
+        text: String,
+        /// A prompt-cache breakpoint in Anthropic's form, which OpenRouter
+        /// passes on to the Claude models it serves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<serde_json::Value>,
+    },
+    ImageUrl {
+        image_url: OpenAiImageUrl,
+    },
+}
+
+impl OpenAiContentPart {
+    fn text(text: String) -> Self {
+        Self::Text {
+            text,
+            cache_control: None,
+        }
+    }
+}
+
+/// Mark the system prompt, the message before the latest reply and the
+/// last message as prompt-cache breakpoints in Anthropic's form, as the
+/// Messages adapter marks them, on the last text part each carries. A
+/// message with no text, such as a reply that only calls tools, carries
+/// none, and the breakpoint before it holds.
+fn mark_claude_breakpoints(messages: &mut [OpenAiMessage]) {
+    let system = messages.iter().position(|message| message.role == "system");
+    let latest_reply = messages
+        .iter()
+        .rposition(|message| message.role == "assistant");
+    let before_reply = latest_reply.and_then(|reply| reply.checked_sub(1));
+    for position in [system, before_reply, messages.len().checked_sub(1)]
+        .into_iter()
+        .flatten()
+    {
+        let message = &mut messages[position];
+        let mut parts = match message.content.take() {
+            Some(content) if !content.is_empty() => content.into_parts(),
+            content => {
+                message.content = content;
+                continue;
+            }
+        };
+        if let Some(OpenAiContentPart::Text { cache_control, .. }) = parts
+            .iter_mut()
+            .rev()
+            .find(|part| matches!(part, OpenAiContentPart::Text { .. }))
+        {
+            *cache_control = Some(crate::anthropic::cache_breakpoint());
+        }
+        message.content = Some(OpenAiContent::Parts(parts));
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -835,9 +890,7 @@ impl OpenAiProvider {
                     parts
                         .iter()
                         .map(|part| match part {
-                            ContentPart::Text { text } => {
-                                OpenAiContentPart::Text { text: text.clone() }
-                            }
+                            ContentPart::Text { text } => OpenAiContentPart::text(text.clone()),
                             ContentPart::ImageUrl { url } => OpenAiContentPart::ImageUrl {
                                 image_url: OpenAiImageUrl { url: url.clone() },
                             },
@@ -953,9 +1006,11 @@ impl OpenAiProvider {
             if urls.is_empty() {
                 continue;
             }
-            parts.push(OpenAiContentPart::Text {
-                text: Self::tool_result_images_line(call_id, position, urls.len()),
-            });
+            parts.push(OpenAiContentPart::text(Self::tool_result_images_line(
+                call_id,
+                position,
+                urls.len(),
+            )));
             parts.extend(urls.into_iter().map(|url| OpenAiContentPart::ImageUrl {
                 image_url: OpenAiImageUrl { url },
             }));
@@ -1007,6 +1062,21 @@ impl OpenAiProvider {
         )
     }
 
+    /// Ask the endpoint's prompt cache for `messages` to `model` as the
+    /// endpoint takes it, returning the cache key to send, if any.
+    fn ask_prompt_cache(&self, model: &str, messages: &mut [OpenAiMessage]) -> Option<String> {
+        match self.config.chat_prompt_cache {
+            ChatPromptCache::Automatic => None,
+            ChatPromptCache::SessionKey => crate::attribution::prompt_cache_key(),
+            ChatPromptCache::ClaudeBreakpoints => {
+                if swage_config::model::names_a_claude_model(model) {
+                    mark_claude_breakpoints(messages);
+                }
+                None
+            }
+        }
+    }
+
     /// Build the request body for a text-only completion.
     fn build_request(&self, request: &CompletionRequest, stream: bool) -> ChatCompletionsRequest {
         let model = request
@@ -1016,8 +1086,10 @@ impl OpenAiProvider {
             .to_string();
         let tools = Self::convert_tool_definitions(&request.tool_definitions);
 
-        let messages = self.wire_messages(&request.messages, &model);
+        let mut messages = self.wire_messages(&request.messages, &model);
+        let prompt_cache_key = self.ask_prompt_cache(&model, &mut messages);
         ChatCompletionsRequest {
+            prompt_cache_key,
             model,
             effort: chat_effort_fields(
                 request.effort.as_ref(),
@@ -1053,8 +1125,10 @@ impl OpenAiProvider {
         // Convert JSON tool definitions to OpenAI wire format.
         let tools = Self::convert_tool_definitions(&request.tool_definitions);
 
-        let messages = self.wire_messages(&request.messages, &model);
+        let mut messages = self.wire_messages(&request.messages, &model);
+        let prompt_cache_key = self.ask_prompt_cache(&model, &mut messages);
         ChatCompletionsRequest {
+            prompt_cache_key,
             model,
             // ToolCompletionRequest has no per-call effort surface.
             effort: serde_json::Map::new(),
@@ -2111,6 +2185,109 @@ mod tests {
             reader.follow(chunk);
         }
         assert!(reader.text().is_empty());
+    }
+
+    fn conversation(model: &str) -> CompletionRequest {
+        CompletionRequest {
+            effort: None,
+            messages: vec![
+                ChatMessage::new(Role::System, "Be careful."),
+                ChatMessage::new(Role::User, "hello"),
+                ChatMessage::new(Role::Assistant, "hi"),
+                ChatMessage::new(Role::User, "again"),
+            ],
+            model: Some(model.into()),
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: Vec::new(),
+        }
+    }
+
+    /// OpenAI's own endpoint is sent the session's id as the key its prompt
+    /// cache routes by; any other Chat Completions endpoint is sent none.
+    #[tokio::test]
+    async fn openais_own_endpoint_is_sent_the_sessions_prompt_cache_key() {
+        use crate::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+        for (protocol, base_url, cache) in [
+            (
+                swage_config::Protocol::OpenAi,
+                "https://api.openai.com/v1",
+                ChatPromptCache::SessionKey,
+            ),
+            (
+                swage_config::Protocol::OpenAi,
+                "http://localhost:8080/v1",
+                ChatPromptCache::Automatic,
+            ),
+            (
+                swage_config::Protocol::OpenRouter,
+                "https://openrouter.ai/api/v1",
+                ChatPromptCache::ClaudeBreakpoints,
+            ),
+        ] {
+            assert_eq!(ChatPromptCache::for_endpoint(&protocol, base_url), cache);
+        }
+        let session_id = uuid::Uuid::new_v4();
+        let body = |cache: ChatPromptCache| {
+            let provider = OpenAiProvider::from_config(
+                ProviderConfig::new("key", "gpt-6", "https://api.openai.com/v1")
+                    .with_chat_prompt_cache(cache),
+            );
+            COMPLETION_ATTRIBUTION.scope(
+                CompletionAttribution {
+                    session_id,
+                    turn_id: None,
+                },
+                async move {
+                    serde_json::to_value(provider.build_request(&conversation("gpt-6"), true))
+                        .unwrap()
+                },
+            )
+        };
+        assert_eq!(
+            body(ChatPromptCache::SessionKey).await["prompt_cache_key"],
+            session_id.to_string()
+        );
+        assert!(
+            body(ChatPromptCache::Automatic)
+                .await
+                .get("prompt_cache_key")
+                .is_none()
+        );
+    }
+
+    /// A Claude model reached through OpenRouter is sent Anthropic's cache
+    /// breakpoints on the system prompt, the message before the latest
+    /// reply and the last message; another vendor's model is sent none.
+    #[test]
+    fn a_claude_model_through_openrouter_is_marked_for_its_cache() {
+        let provider = OpenAiProvider::from_config(
+            ProviderConfig::new("key", "x", "https://openrouter.ai/api/v1")
+                .with_chat_prompt_cache(ChatPromptCache::ClaudeBreakpoints),
+        );
+        let claude = serde_json::to_value(
+            provider.build_request(&conversation("anthropic/claude-sonnet-5-5"), true),
+        )
+        .unwrap();
+        let breakpoint = serde_json::json!({ "type": "ephemeral", "ttl": "1h" });
+        for (position, text) in [(0, "Be careful."), (1, "hello"), (3, "again")] {
+            assert_eq!(
+                claude["messages"][position]["content"],
+                serde_json::json!([
+                    { "type": "text", "text": text, "cache_control": breakpoint }
+                ]),
+                "message {position}"
+            );
+        }
+        assert_eq!(claude["messages"][2]["content"], "hi");
+        assert!(claude.get("prompt_cache_key").is_none());
+
+        let other =
+            serde_json::to_value(provider.build_request(&conversation("openai/gpt-5.5"), true))
+                .unwrap();
+        assert!(!other.to_string().contains("cache_control"));
     }
 
     /// Wherever a reply opening with a reasoning tag is split into

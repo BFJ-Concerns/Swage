@@ -372,6 +372,42 @@ pub struct ProviderConfig {
     /// `reasoning.enabled` field (OpenRouter), where the model names no
     /// switch field of its own.
     pub(crate) switches_reasoning_itself: bool,
+    /// How a Chat Completions request asks its endpoint's prompt cache.
+    pub(crate) chat_prompt_cache: ChatPromptCache,
+}
+
+/// How a Chat Completions request asks its endpoint to cache the opening it
+/// shares with the conversation's earlier requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatPromptCache {
+    /// Nothing is asked: the endpoint caches by itself or not at all, and
+    /// a strict OpenAI-compatible server refuses a field it does not know.
+    #[default]
+    Automatic,
+    /// The session's id is sent as `prompt_cache_key`, which OpenAI's own
+    /// endpoint routes a conversation's requests to its cache by.
+    SessionKey,
+    /// A Claude model is sent Anthropic's `cache_control` breakpoints,
+    /// which OpenRouter passes on; it caches nothing a request leaves
+    /// unmarked.
+    ClaudeBreakpoints,
+}
+
+impl ChatPromptCache {
+    /// What a Chat Completions endpoint speaking `protocol` at `base_url` is
+    /// asked: Claude breakpoints through OpenRouter, the session key at
+    /// OpenAI's own endpoint, and nothing at any other.
+    pub fn for_endpoint(protocol: &swage_config::Protocol, base_url: &str) -> Self {
+        match protocol {
+            swage_config::Protocol::OpenRouter => Self::ClaudeBreakpoints,
+            _ if url::Url::parse(base_url)
+                .is_ok_and(|url| url.host_str() == Some("api.openai.com")) =>
+            {
+                Self::SessionKey
+            }
+            _ => Self::Automatic,
+        }
+    }
 }
 
 impl ProviderConfig {
@@ -392,6 +428,7 @@ impl ProviderConfig {
             reads_images: false,
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
+            chat_prompt_cache: ChatPromptCache::Automatic,
         }
     }
 
@@ -408,6 +445,7 @@ impl ProviderConfig {
             reads_images: false,
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
+            chat_prompt_cache: ChatPromptCache::Automatic,
         }
     }
 
@@ -468,6 +506,13 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_short_replies(mut self, asked: bool) -> Self {
         self.asks_for_short_replies = asked;
+        self
+    }
+
+    /// Set how a Chat Completions request asks its endpoint's prompt cache.
+    #[must_use]
+    pub fn with_chat_prompt_cache(mut self, cache: ChatPromptCache) -> Self {
+        self.chat_prompt_cache = cache;
         self
     }
 
@@ -628,6 +673,10 @@ impl
             reads_images: model.reads_images(&provider.protocol).answer,
             asks_for_short_replies: model.asks_for_short_replies(provider).answer,
             switches_reasoning_itself: provider.protocol == swage_config::Protocol::OpenRouter,
+            chat_prompt_cache: ChatPromptCache::for_endpoint(
+                &provider.protocol,
+                provider.request_base_url(),
+            ),
         })
     }
 }
