@@ -132,6 +132,17 @@ def table_exists(conn, name):
     )
 
 
+def read_regular_file(path):
+    """The bytes of the regular file at `path`, following links. Anything
+    else there raises OSError: it is opened without waiting, so a pipe or
+    a device is refused rather than read from."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(0, "not a regular file", str(path))
+        return handle.read()
+
+
 def absent(error):
     """Whether `error` says nothing is at a path."""
     return isinstance(error, (FileNotFoundError, NotADirectoryError))
@@ -146,7 +157,7 @@ def managed_key(root):
         path = root / MANAGED_KEY_FILE
         where = str(path)
         try:
-            encoded = path.read_bytes().decode()
+            encoded = read_regular_file(path).decode()
         except OSError as error:
             # A link to nothing is there to be read and cannot be, as the
             # gateway finds it at start.
@@ -624,7 +635,7 @@ def check_operator_key_material(root, report):
             if path == root / MANAGED_KEY_FILE:
                 continue
             try:
-                contents = path.read_bytes()
+                contents = read_regular_file(path)
             except OSError as error:
                 report.line("unread", f"file {path}", "unknown", error.strerror)
                 continue
