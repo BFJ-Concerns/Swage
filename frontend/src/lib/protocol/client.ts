@@ -200,12 +200,12 @@ export async function createTopic(body: CreateTopicRequest): Promise<TopicRespon
   return request<TopicResponse>("POST", `/api/topics`, body);
 }
 
-/** List the agents a session outside any topic can start as, with the installation's starting agent. */
+/** List the agents of sessions started in no topic, saying which a new session can start as (`selectable`) and which it starts as where none is named (`is_default`), with the installation's choice of starting agent (`default_agent`). */
 export async function listGeneralAgentDefinitions(): Promise<EffectiveAgentDefinitionListResponse> {
   return request<EffectiveAgentDefinitionListResponse>("GET", `/api/agent-definitions`);
 }
 
-/** List the agents a session in a topic can start as, with the topic's own starting agent. */
+/** List a topic's agents, saying which a new session can start as (`selectable`) and which it starts as where none is named (`is_default`), with the topic's own choice of starting agent (`default_agent`), absent where it follows the installation's. */
 export async function listTopicAgentDefinitions(topicId: string): Promise<EffectiveAgentDefinitionListResponse> {
   return request<EffectiveAgentDefinitionListResponse>("GET", `/api/topics/${encodeURIComponent(topicId)}/agent-definitions`);
 }

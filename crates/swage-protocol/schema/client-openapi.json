@@ -16966,7 +16966,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "List the agents a session outside any topic can start as, with the installation's starting agent."
+        "summary": "List the agents of sessions started in no topic, saying which a new session can start as (`selectable`) and which it starts as where none is named (`is_default`), with the installation's choice of starting agent (`default_agent`)."
       }
     },
     "/api/agent-definitions/default": {
@@ -20342,7 +20342,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "List the agents a session in a topic can start as, with the topic's own starting agent."
+        "summary": "List a topic's agents, saying which a new session can start as (`selectable`) and which it starts as where none is named (`is_default`), with the topic's own choice of starting agent (`default_agent`), absent where it follows the installation's."
       }
     },
     "/api/topics/{topic_id}/default-surfaces": {

@@ -463,7 +463,10 @@ pub fn routes() -> Vec<Route> {
             path: "/api/agent-definitions",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "List the agents a session outside any topic can start as, with the installation's starting agent.",
+            summary: "List the agents of sessions started in no topic, saying which a new session can \
+                start as (`selectable`) and which it starts as where none is named \
+                (`is_default`), with the installation's choice of starting agent \
+                (`default_agent`).",
             request_optional: false,
             request: None,
             response: Response {
@@ -480,7 +483,10 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "List the agents a session in a topic can start as, with the topic's own starting agent.",
+            summary: "List a topic's agents, saying which a new session can start as (`selectable`) \
+                and which it starts as where none is named (`is_default`), with the topic's own \
+                choice of starting agent (`default_agent`), absent where it follows the \
+                installation's.",
             request_optional: false,
             request: None,
             response: Response {

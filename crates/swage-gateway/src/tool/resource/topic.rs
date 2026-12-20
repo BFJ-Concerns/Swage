@@ -20,8 +20,8 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         place it has moved to, for a saved surface to open in every new session of a topic \
         or to stop doing so, or for new sessions in a topic, or in the whole installation, \
         to start with another agent. A topic's security checks and the preset its sessions \
-        start under are `security_settings`'s, and the agents a topic offers, with what each \
-        one is, are `agent_definition`'s.\n\n\
+        start under are `security_settings`'s, and an agent is made, changed or deleted with \
+        `agent_definition`.\n\n\
         A rename changes the name people see and nothing else: the topic's memory, files and \
         configuration stay in the directory named by its `slug`, which never changes. \
         Deleting a topic deletes every session in it, and cannot be undone, so say so to the \
@@ -38,12 +38,22 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         named for them. Its body gives `topic_id` and `agent_id`. With a topic's id the \
         choice is that topic's own, and takes an agent that can be selected in that topic. \
         With `topic_id` null it is the installation's, which every topic without a choice of \
-        its own follows, and takes a global agent or the built-in assistant. `agent_id` is \
-        the agent's id as `agent_definition` lists it. Null there clears the choice, so that \
-        a topic follows the installation's again, and the installation starts its sessions \
-        with the built-in assistant. Sessions already started keep their agent. A session \
-        started afterwards with no agent named runs under the chosen agent's instructions \
-        and tool grants, so the person may be asked to approve the change.",
+        its own follows, and takes a global agent or the built-in assistant. Null as \
+        `agent_id` clears the choice, so that a topic follows the installation's again, and \
+        the installation starts its sessions with the built-in assistant.\n\n\
+        Two readings give the agents to choose from and the choice that stands: \
+        `list_topic_agent_definitions` for any topic, whichever one this session is in, and \
+        `list_general_agent_definitions` for the installation, whose choice sessions started \
+        in no topic follow. `agent_id` is the `id` of an agent listed there as `selectable`, \
+        and `display_name` is the name the person knows it by. `is_default` marks the agent \
+        new sessions there start with now, by a topic's own choice or by following the \
+        installation's. `default_agent` is the choice made there, absent where none has \
+        been; where it names an agent that `is_default` does not mark, that agent has been \
+        deleted or can no longer be selected, and sessions start with the built-in assistant \
+        until another is chosen.\n\n\
+        Sessions already started keep their agent. A session started afterwards with no \
+        agent named runs under the chosen agent's instructions and tool grants, so the \
+        person may be asked to approve the change.",
     operations: &[
         "list_topics",
         "get_topic",

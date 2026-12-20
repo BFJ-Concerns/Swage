@@ -61,7 +61,8 @@ impl PluginService {
                 return Err(PluginServiceError::Refused(format!(
                     "`secret_id` names no stored secret, or one an agent may not grant. An \
                      agent grants a plugin only a managed secret owned by \"{}\", which is one \
-                     an agent stored. Any other secret is the person's to grant on the Plugins \
+                     an agent stored, until the person gives it a value themselves: from then \
+                     it is theirs. Any other secret is the person's to grant on the Plugins \
                      page.",
                     crate::secret::AGENT_OWNER
                 )));

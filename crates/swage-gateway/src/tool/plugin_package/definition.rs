@@ -27,8 +27,9 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      A plugin's code reads a credential only through a secret it asks for, once a stored \
      secret has been granted to it. `grant_secret` grants the stored secret `secret_id` to \
      the secret the plugin asks for as `secret_name`, and the plugin's code can read its \
-     value from then on; `revoke_secret` takes the grant away. You may grant only a managed secret \
-     owned by \"agent\", which is one an agent stored with `secret`; any other is the \
+     value from then on; `revoke_secret` takes the grant away. You may grant only a \
+     managed secret owned by \"agent\", which is one an agent stored with `secret`, until \
+     the person gives it a value themselves: from then it is theirs. Any other is the \
      person's to grant on the Plugins page. The secret must also be active, and scoped \
      `global` or to this plugin. A grant belongs to one revision of the plugin: both actions \
      name the `revision` that `list` gives and are refused for any other, and a new revision \
