@@ -1963,6 +1963,80 @@ async fn a_stopped_action_keeps_what_its_call_answered() {
     assert!(started.elapsed() < swage_tool::call_stop::STOP_ANSWER_WAIT);
 }
 
+/// A call whose handover becomes ready together with the action's stop is
+/// given up without being polled on into its execution.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handover_ready_with_the_actions_stop_runs_nothing() {
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let reply = fixture
+        .storage
+        .get_message(fixture.reply_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let place = crate::question::question_place(&fixture.state, fixture.session_id)
+        .await
+        .unwrap();
+    let action = ReplyAction::new(
+        fixture
+            .state
+            .plugin_invocations
+            .begin("reply-notes", 1, Some(fixture.session_id))
+            .unwrap(),
+        &reply,
+        "Save to notes",
+        place,
+        swage_config::model::HitlConfig::default(),
+    );
+    let storage = Arc::clone(&fixture.state.storage);
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let waiting = std::sync::atomic::AtomicBool::new(false);
+    let arguments = json!({ "command": "x" });
+    let mut call = Box::pin(action.call_keeping_result(
+        &storage,
+        None,
+        "shell",
+        &arguments,
+        |_, _, _| async {
+            waiting.store(true, std::sync::atomic::Ordering::SeqCst);
+            released.await.unwrap();
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(HostCallFailure {
+                name: "ToolError".into(),
+                message: "ran".into(),
+            }
+            .into())
+        },
+    ));
+    // Polled until the call waits on its handover.
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if futures::poll!(call.as_mut()).is_pending()
+                && waiting.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(pending.is_ok(), "the call reaches its handover");
+    action.lifetime.interrupt("the action was stopped".into());
+    release.send(()).unwrap();
+    let stopped = call.await.expect_err("the stopped call does not finish");
+    assert_eq!(stopped.failure.name, "InterruptedError");
+    assert!(
+        !ran.load(std::sync::atomic::Ordering::SeqCst),
+        "the call ran after the stop"
+    );
+}
+
 /// A call whose settlement is being written when what runs it ends is
 /// settled with the outcome it returned, and accounted for once.
 #[tokio::test(flavor = "multi_thread")]

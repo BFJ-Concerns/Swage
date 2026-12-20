@@ -386,14 +386,17 @@ impl NestedStops {
             return NestedRun::NotRun;
         }
         tokio::pin!(dispatch);
+        // The stop is looked at first: a call is never polled on past a
+        // stop it has not been asked about, even where what it waited on
+        // became ready together with the stop.
         let by = tokio::select! {
             biased;
-            ran = &mut dispatch => return NestedRun::Ran(ran),
             stopped_by = stopped.wait_for(Option::is_some) => match stopped_by {
                 Ok(by) => by.expect("waited for a stop"),
                 // The program's host is gone, and the call with it.
                 Err(_) => return NestedRun::CutOff,
             },
+            ran = &mut dispatch => return NestedRun::Ran(ran),
         };
         let Some(answer_by) = stop.raise_by(by) else {
             return NestedRun::CutOff;
@@ -1054,6 +1057,26 @@ mod tests {
             assert!(matches!(run, NestedRun::CutOff));
             assert!(started.elapsed() < Duration::from_millis(100));
             tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!ran.load(Ordering::SeqCst), "the call ran after the stop");
+        }
+
+        /// A call whose handover becomes ready together with the stop is
+        /// cut off without being polled on into its execution.
+        #[tokio::test]
+        async fn a_handover_ready_with_the_stop_runs_nothing() {
+            let stops = NestedStops::default();
+            let stop = CallStop::default();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let ran = AtomicBool::new(false);
+            let run = stops.run(&stop, async {
+                released.await.unwrap();
+                ran.store(true, Ordering::SeqCst);
+            });
+            tokio::pin!(run);
+            assert!(futures::poll!(run.as_mut()).is_pending());
+            stops.stop_all(tokio::time::Instant::now() + STOP_ANSWER_WAIT);
+            release.send(()).unwrap();
+            assert!(matches!(run.await, NestedRun::CutOff));
             assert!(!ran.load(Ordering::SeqCst), "the call ran after the stop");
         }
 

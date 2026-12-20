@@ -287,9 +287,10 @@ impl ReplyAction {
                 let call_stop = CallStop::default();
                 let dispatch = dispatch(call_id.clone(), admission.clone(), call_stop.clone());
                 tokio::pin!(dispatch);
+                // The stop is looked at first, so a call is never polled on
+                // past a stop it has not been asked about.
                 let outcome = tokio::select! {
                     biased;
-                    outcome = &mut dispatch => outcome,
                     () = stop.cancelled(), if parent_call_id.is_none() => {
                         match call_stop.raise() {
                             Some(answer_by) => tokio::time::timeout_at(answer_by, &mut dispatch)
@@ -298,6 +299,7 @@ impl ReplyAction {
                             None => Err(interrupted()),
                         }
                     }
+                    outcome = &mut dispatch => outcome,
                 };
                 outcome
             }

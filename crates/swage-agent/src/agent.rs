@@ -4009,9 +4009,12 @@ impl Agent {
             };
             tokio::pin!(dispatch);
             loop {
+                // The stop is looked at first, so a call is never polled on
+                // past a stop it has not been asked about.
                 tokio::select! {
-                    result = &mut dispatch => return Ok(result),
+                    biased;
                     _ = cancel_token.cancelled() => break,
+                    result = &mut dispatch => return Ok(result),
                     Some(request) = requests.recv() => {
                         match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
                             Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
