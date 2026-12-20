@@ -72,12 +72,14 @@ async function openComposer(page: Page): Promise<void> {
   await expect(page.getByRole("textbox", { name: "Message", exact: true })).toBeVisible();
 }
 
-async function send(page: Page, prompt: string): Promise<void> {
+/** Sends `prompt` from a new conversation; `beforeSending` runs once it is typed. */
+async function send(page: Page, prompt: string, beforeSending?: () => Promise<void>): Promise<void> {
   await page.goto("/");
   await openComposer(page);
   const composer = page.getByRole("textbox", { name: "Message" });
   await expect(composer).toBeEnabled();
   await composer.fill(prompt);
+  await beforeSending?.();
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByLabel("Your message").getByText(prompt, { exact: true })).toBeVisible();
 }
@@ -475,13 +477,8 @@ test("follows a long reply to its end as it streams and leaves a reader who scro
 /** What a reply shows, top to bottom: a passage's text, or a run of calls' tool names. */
 type DrawnReply = (string | string[])[];
 
-/**
- * The reply the conversation ends on, as the document holds it now; empty
- * before it has drawn anything. Runs inside the page, so it names nothing
- * from this file.
- */
-function readDrawnReply(): DrawnReply {
-  const bubble = [...document.querySelectorAll('[aria-label="Assistant message"]')].at(-1);
+/** What a reply's bubble shows. Runs inside the page, so it names nothing from this file. */
+function drawBubble(bubble: Element | undefined): DrawnReply {
   const shown: DrawnReply = [];
   for (const child of bubble?.querySelectorAll(":scope > .body > *") ?? []) {
     if (child.matches(".tool-run")) {
@@ -496,8 +493,9 @@ function readDrawnReply(): DrawnReply {
   return shown;
 }
 
+/** The reply the conversation ends on, as the document holds it now; empty before it has drawn anything. */
 async function drawnReply(page: Page): Promise<DrawnReply> {
-  return page.evaluate(readDrawnReply);
+  return page.evaluate(`(${drawBubble.toString()})([...document.querySelectorAll('[aria-label="Assistant message"]')].at(-1))`);
 }
 
 // The scripted provider's "narrate" turn: three passages with a call after
@@ -521,19 +519,26 @@ function isStartOf(drawn: DrawnReply, whole: DrawnReply): boolean {
   });
 }
 
+type ReplyWatch = (onDrawing?: (drawn: DrawnReply) => Promise<void>) => Promise<DrawnReply[]>;
+
 /**
- * Watches the reply until the turn ends, returning each distinct drawing of
- * it on the way. The page records a drawing on every change to its document,
- * so none is missed however slowly this process polls; `onDrawing` sees each
- * one in order, at most one poll after the page drew it.
+ * Starts recording the reply the conversation ends on, and returns what waits
+ * for the turn to end and gives each distinct drawing of it from now on. The
+ * page records a drawing on every change to its document, so none is missed
+ * however slowly this process polls; `onDrawing` sees each one in order, at
+ * most one poll after the page drew it. A reply already in the document when
+ * `newReply` is set is not the one recorded.
  */
-async function watchReply(page: Page, onDrawing?: (drawn: DrawnReply) => Promise<void>): Promise<DrawnReply[]> {
+async function startWatchingReply(page: Page, { newReply = false } = {}): Promise<ReplyWatch> {
   const watch = `replyDrawings-${randomUUID()}`;
   await page.evaluate(`(() => {
-    const read = ${readDrawnReply.toString()};
+    const draw = ${drawBubble.toString()};
+    const bubbles = () => [...document.querySelectorAll('[aria-label="Assistant message"]')];
+    const earlier = new Set(${newReply} ? bubbles() : []);
     const seen = [];
     const record = () => {
-      const drawn = read();
+      const last = bubbles().at(-1);
+      const drawn = draw(last && !earlier.has(last) ? last : undefined);
       if (JSON.stringify(seen.at(-1)) !== JSON.stringify(drawn)) seen.push(drawn);
     };
     record();
@@ -541,22 +546,29 @@ async function watchReply(page: Page, onDrawing?: (drawn: DrawnReply) => Promise
     observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
     window[${JSON.stringify(watch)}] = { seen, stop: () => { observer.disconnect(); record(); } };
   })()`);
-  const seen: DrawnReply[] = [];
-  const sendButton = page.getByRole("button", { name: "Send", exact: true });
-  for (;;) {
-    const ended = await sendButton.isVisible();
-    const drawings = await page.evaluate(([key, ended, from]) => {
-      const watched = (window as unknown as Record<string, { seen: DrawnReply[]; stop(): void }>)[key];
-      if (ended) watched.stop();
-      return watched.seen.slice(from);
-    }, [watch, ended, seen.length] as const);
-    for (const drawn of drawings) {
-      seen.push(drawn);
-      await onDrawing?.(drawn);
+  return async (onDrawing) => {
+    const seen: DrawnReply[] = [];
+    const sendButton = page.getByRole("button", { name: "Send", exact: true });
+    for (;;) {
+      const ended = await sendButton.isVisible();
+      const drawings = await page.evaluate(([key, ended, from]) => {
+        const watched = (window as unknown as Record<string, { seen: DrawnReply[]; stop(): void }>)[key];
+        if (ended) watched.stop();
+        return watched.seen.slice(from);
+      }, [watch, ended, seen.length] as const);
+      for (const drawn of drawings) {
+        seen.push(drawn);
+        await onDrawing?.(drawn);
+      }
+      if (ended) return seen;
+      await page.waitForTimeout(40);
     }
-    if (ended) return seen;
-    await page.waitForTimeout(40);
-  }
+  };
+}
+
+/** Watches the reply from now until the turn ends; see `startWatchingReply`. */
+async function watchReply(page: Page, onDrawing?: (drawn: DrawnReply) => Promise<void>): Promise<DrawnReply[]> {
+  return (await startWatchingReply(page))(onDrawing);
 }
 
 test("shows reasoning and answer fragments before either finishes and keeps them separate on reload", async ({ page }) => {
@@ -651,9 +663,13 @@ test("shows reasoning inside the tool results in the running and saved conversat
 test("draws a reply's text and tool calls where each arrived, and the same once settled and reloaded", async ({ page }) => {
   const gateId = randomUUID();
   const gateFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}`);
-  await send(page, `narrate 300ms between calls gate ${gateId}`);
+  // Record from before the message is sent, so no drawing precedes the record.
+  let watchFromSending: ReplyWatch | undefined;
+  await send(page, `narrate 300ms between calls gate ${gateId}`, async () => {
+    watchFromSending = await startWatchingReply(page, { newReply: true });
+  });
 
-  const seen = await watchReply(page, async (drawn) => {
+  const seen = await watchFromSending!(async (drawn) => {
     if (drawn.length === 4) await writeFile(gateFile, "release");
   });
   // Every drawing on the way was the finished reply so far, in its order.
