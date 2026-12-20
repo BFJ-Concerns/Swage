@@ -86,7 +86,7 @@ fn run() -> Result<()> {
         Some("setup") => setup(),
         Some("build-dev") => {
             let options = BuildDevOptions::parse(args)?;
-            build_dev(&options)
+            build_dev(&options).map(|_| ())
         }
         Some("dev") => {
             let options = DevOptions::parse(args)?;
@@ -103,6 +103,7 @@ fn run() -> Result<()> {
         Some("check-design-tokens") => check_frontend_design_tokens(),
         Some("clippy") => clippy(),
         Some("test") => test(),
+        Some("test-e2e") => browser_journeys(args),
         Some("test-repeat") => test_repeat::run(args),
         Some("test-lib") => test_lib(args),
         Some("test-integration") => test_integration(args),
@@ -110,7 +111,7 @@ fn run() -> Result<()> {
         Some("sweep") => run_sweep(),
         Some("release" | "build") => {
             let options = ReleaseOptions::parse(args)?;
-            release(&options)
+            release(&options).map(|_| ())
         }
         Some("install") => {
             let options = InstallOptions::parse(args)?;
@@ -299,24 +300,80 @@ fn setup() -> Result<()> {
     Ok(())
 }
 
-fn build_dev(options: &BuildDevOptions) -> Result<()> {
+/// Builds the debug gateway and returns the executable Cargo built.
+fn build_dev(options: &BuildDevOptions) -> Result<PathBuf> {
     setup()?;
 
     if options.embed_frontend {
         build_frontend_release_if_needed(false)?;
     }
+    build_gateway(Profile::Debug)
+}
 
-    run_command(
-        "Building swage debug binary",
-        command("cargo", ["build", "-p", APP_PACKAGE, "--bin", BINARY_NAME]),
-    )?;
-    let binary = cargo_target_directory()?.join("debug").join(BINARY_NAME);
+#[derive(Clone, Copy)]
+enum Profile {
+    Debug,
+    Release,
+}
+
+/// Builds the gateway and returns the executable Cargo reports it built,
+/// which sits under a target triple's directory when a build target is
+/// configured, so no caller guesses its path.
+fn build_gateway(profile: Profile) -> Result<PathBuf> {
+    let (label, profile_args): (&str, &[&str]) = match profile {
+        Profile::Debug => ("Building swage debug binary", &[]),
+        Profile::Release => ("Building swage release binary", &["--release"]),
+    };
+    println!("==> {label}");
+    let started = Instant::now();
+    let built = (|| -> Result<PathBuf> {
+        let mut build = command(
+            "cargo",
+            [
+                "build",
+                "-p",
+                APP_PACKAGE,
+                "--bin",
+                BINARY_NAME,
+                "--message-format=json-render-diagnostics",
+            ],
+        )
+        .args(profile_args)
+        .stdout(Stdio::piped())
+        .spawn()?;
+        let messages = build.stdout.take().expect("piped cargo messages");
+        let binary = built_executable(io::BufReader::new(messages));
+        let status = build.wait()?;
+        if !status.success() {
+            return Err(format!("{label} failed with {status}").into());
+        }
+        binary
+    })();
+    let elapsed = started.elapsed();
+    record_stage_timing(label, elapsed, built.is_ok());
+    println!("<== {label}: {}", format_elapsed(elapsed));
+    let binary = built?;
     ensure_file(
         binary.as_path(),
-        &format!("debug binary was not produced: {}", binary.display()),
+        &format!("{label} produced no binary at {}", binary.display()),
     )?;
     println!("==> Built {}", binary.display());
-    Ok(())
+    Ok(binary)
+}
+
+/// The gateway executable named in Cargo's JSON build messages.
+fn built_executable(messages: impl io::BufRead) -> Result<PathBuf> {
+    let mut executable = None;
+    for line in messages.lines() {
+        let message: Value = serde_json::from_str(&line?)?;
+        if message["reason"] == "compiler-artifact"
+            && message["target"]["name"] == BINARY_NAME
+            && let Some(path) = message["executable"].as_str()
+        {
+            executable = Some(PathBuf::from(path));
+        }
+    }
+    executable.ok_or_else(|| format!("cargo reported no {BINARY_NAME} executable").into())
 }
 
 /// Resolve Cargo's target directory through Cargo itself, including config and
@@ -338,14 +395,12 @@ fn cargo_target_directory() -> Result<PathBuf> {
 
 struct CargoTargetPaths {
     root: PathBuf,
-    debug_binary: PathBuf,
     debug_deps: PathBuf,
     debug_incremental: PathBuf,
 }
 
 fn cargo_target_paths(target_directory: PathBuf) -> CargoTargetPaths {
     CargoTargetPaths {
-        debug_binary: target_directory.join("debug").join(BINARY_NAME),
         debug_deps: target_directory.join("debug/deps"),
         debug_incremental: target_directory.join("debug/incremental"),
         root: target_directory,
@@ -356,8 +411,8 @@ fn resolved_cargo_target_paths() -> Result<CargoTargetPaths> {
     Ok(cargo_target_paths(cargo_target_directory()?))
 }
 
-fn dev_gateway_command(paths: &CargoTargetPaths, options: &DevOptions) -> Command {
-    let mut gateway = Command::new(&paths.debug_binary);
+fn dev_gateway_command(binary: &Path, options: &DevOptions) -> Command {
+    let mut gateway = Command::new(binary);
     gateway
         .env("SWAGE_DEV_FRONTEND_PORT", &options.vite_port)
         .arg("gateway")
@@ -369,15 +424,14 @@ fn dev_gateway_command(paths: &CargoTargetPaths, options: &DevOptions) -> Comman
 }
 
 fn dev(options: &DevOptions) -> Result<()> {
-    build_dev(&BuildDevOptions::default())?;
+    let binary = build_dev(&BuildDevOptions::default())?;
     warn_if_vite_proxy_mismatch(&options.gateway_port)?;
 
     println!(
         "==> Starting Swage gateway on port {} (debug binary)",
         options.gateway_port
     );
-    let target_paths = resolved_cargo_target_paths()?;
-    let mut gateway = dev_gateway_command(&target_paths, options).spawn()?;
+    let mut gateway = dev_gateway_command(&binary, options).spawn()?;
 
     println!(
         "==> Starting Vite dev server on {}:{}",
@@ -471,6 +525,42 @@ fn test() -> Result<()> {
     run_with_final_sweep("test", run_test_suite)
 }
 
+/// Run the browser journeys against a gateway built from this tree, with the
+/// current frontend embedded. Arguments go to Playwright, so one journey runs
+/// alone as `just test-e2e -g "<journey title>"`.
+///
+/// The journeys are not part of `test` or `verify`: they take about as long
+/// as the rest of the gate together, so a build run's shakedown runs them once
+/// over everything it landed.
+fn browser_journeys(args: impl Iterator<Item = String>) -> Result<()> {
+    let gateway = build_dev(&BuildDevOptions {
+        embed_frontend: true,
+    })?;
+    // The frontend pins its Playwright version, and with it the Chromium
+    // build the journeys drive. Installing it through that pin registers the
+    // browser to this checkout, so Playwright keeps it while the pin stands;
+    // where it is already present this only checks it.
+    run_command(
+        "Installing the journeys' Chromium",
+        npm_command(
+            FRONTEND_DIR,
+            ["exec", "--", "playwright", "install", "--only-shell", "chromium"],
+        ),
+    )
+    .map_err(|error| {
+        format!(
+            "{error}; the browser journeys need the headless Chromium the frontend's Playwright pins, which `npm --prefix frontend exec -- playwright install --with-deps --only-shell chromium` installs"
+        )
+    })?;
+    // Only Cargo knows where its configuration put the executable it built.
+    let mut journeys = npm_command(FRONTEND_DIR, ["run", "test:e2e", "--"]);
+    journeys
+        .args(args)
+        .env("SWAGE_E2E_GATEWAY", gateway)
+        .env("PLAYWRIGHT_HTML_OPEN", "never");
+    run_command("Running browser journeys", journeys)
+}
+
 /// The gate and repeated measurements must schedule the same workspace.
 fn workspace_tests() -> Command {
     command(
@@ -530,17 +620,6 @@ fn run_test_suite() -> Result<()> {
         "Running frontend tests",
         npm_command(FRONTEND_DIR, ["test"]),
     );
-
-    // The recipe builds the gateway and frontend together. Pass Cargo's
-    // resolved target directory to the Node launcher even for config overrides.
-    match cargo_target_directory() {
-        Ok(target) => {
-            let mut journeys = command("just", ["test-e2e"]);
-            journeys.env("CARGO_TARGET_DIR", target);
-            record_stage_result(&mut failures, "Running browser journeys", journeys);
-        }
-        Err(error) => failures.push(format!("Preparing browser journeys failed: {error}")),
-    }
 
     // Desktop smoke runs last, but must still run if earlier test stages fail:
     // otherwise a broken desktop shell can hide behind unrelated failures.
@@ -916,64 +995,27 @@ fn run_sweep() -> Result<()> {
     result
 }
 
-fn release(options: &ReleaseOptions) -> Result<()> {
+fn release(options: &ReleaseOptions) -> Result<PathBuf> {
     setup()?;
     build_frontend_release_if_needed(options.force_frontend)?;
-
-    run_command(
-        "Building swage release binary",
-        command(
-            "cargo",
-            [
-                "build",
-                "--release",
-                "-p",
-                APP_PACKAGE,
-                "--bin",
-                BINARY_NAME,
-            ],
-        ),
-    )?;
-    let binary = release_binary_path(&cargo_target_directory()?);
-    ensure_file(&binary, "release binary was not produced")?;
-    println!("==> Built {}", binary.display());
-    Ok(())
+    build_gateway(Profile::Release)
 }
 
 fn install(options: &InstallOptions) -> Result<()> {
-    if options.skip_frontend {
+    let binary = if options.skip_frontend {
         ensure_file(
             FRONTEND_DIST_INDEX,
             "frontend/dist is missing; re-run without --skip-frontend",
         )?;
         println!("==> Reusing existing frontend/dist");
+        build_gateway(Profile::Release)?
     } else {
-        release(&ReleaseOptions::default())?;
-    }
-
-    if options.skip_frontend {
-        run_command(
-            "Building swage release binary",
-            command(
-                "cargo",
-                [
-                    "build",
-                    "--release",
-                    "-p",
-                    APP_PACKAGE,
-                    "--bin",
-                    BINARY_NAME,
-                ],
-            ),
-        )?;
-    }
+        release(&ReleaseOptions::default())?
+    };
 
     fs::create_dir_all(&options.prefix)?;
     let installed_binary = options.prefix.join(BINARY_NAME);
-    publish_binary_atomically(
-        &release_binary_path(&cargo_target_directory()?),
-        &installed_binary,
-    )?;
+    publish_binary_atomically(&binary, &installed_binary)?;
     println!("==> Installed swage to {}", installed_binary.display());
 
     let options = if options.lan_mode {
@@ -1019,10 +1061,6 @@ fn temporary_install_path(installed_binary: &Path) -> Result<PathBuf> {
             )
         })?;
     Ok(installed_binary.with_file_name(format!(".{file_name}.installing.{}", std::process::id())))
-}
-
-fn release_binary_path(target_directory: &Path) -> PathBuf {
-    target_directory.join("release").join(BINARY_NAME)
 }
 
 fn lan_configuration_command(binary: &Path, options: &InstallOptions) -> Command {
@@ -1635,13 +1673,13 @@ fn option_value(arg: &str) -> &str {
 
 fn print_help() {
     println!(
-        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-changelog-entries\n  gather-changelog (moves changelog.d/ entries into CHANGELOG.md)\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-repeat <filter> <count>\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
+        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-changelog-entries\n  gather-changelog (moves changelog.d/ entries into CHANGELOG.md)\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-e2e [playwright arguments...] (browser journeys)\n  test-repeat <filter> <count>\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{InstallOptions, lan_configuration_command, release_binary_path};
+    use super::{InstallOptions, built_executable, lan_configuration_command};
     use std::path::Path;
     use std::path::PathBuf;
 
@@ -1963,14 +2001,6 @@ mod tests {
     }
 
     #[test]
-    fn release_artifact_uses_the_resolved_target_directory() {
-        assert_eq!(
-            release_binary_path(Path::new("/custom/cargo-output")),
-            PathBuf::from("/custom/cargo-output/release/swage")
-        );
-    }
-
-    #[test]
     fn documented_verification_gate_matches_executed_stages() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let source = std::fs::read_to_string(root.join("xtask/src/main.rs"))
@@ -2087,10 +2117,6 @@ mod tests {
 
         assert_eq!(paths.root, PathBuf::from("/custom/cargo-target"));
         assert_eq!(
-            paths.debug_binary,
-            PathBuf::from("/custom/cargo-target/debug/swage")
-        );
-        assert_eq!(
             paths.debug_deps,
             PathBuf::from("/custom/cargo-target/debug/deps")
         );
@@ -2101,20 +2127,31 @@ mod tests {
     }
 
     #[test]
-    fn dev_gateway_command_uses_the_resolved_cargo_target_directory() {
-        let paths = cargo_target_paths(PathBuf::from("/custom/cargo-target"));
+    fn the_built_executable_is_the_one_cargo_reports() {
+        let messages = r#"{"reason":"compiler-artifact","target":{"name":"swage_gateway"},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"swage"},"executable":"/t/x86_64-unknown-linux-gnu/debug/swage"}
+{"reason":"build-finished","success":true}"#;
+        assert_eq!(
+            built_executable(messages.as_bytes()).unwrap(),
+            PathBuf::from("/t/x86_64-unknown-linux-gnu/debug/swage")
+        );
+        assert!(
+            built_executable(r#"{"reason":"build-finished","success":true}"#.as_bytes()).is_err()
+        );
+    }
+
+    #[test]
+    fn dev_gateway_command_starts_the_built_executable() {
+        let binary = Path::new("/custom/cargo-target/x86_64-unknown-linux-gnu/debug/swage");
         let options = DevOptions {
             gateway_port: "32143".to_owned(),
             vite_host: "127.0.0.1".to_owned(),
             vite_port: "5173".to_owned(),
         };
 
-        let command = dev_gateway_command(&paths, &options);
+        let command = dev_gateway_command(binary, &options);
 
-        assert_eq!(
-            command.get_program(),
-            std::path::Path::new("/custom/cargo-target/debug/swage"),
-        );
+        assert_eq!(command.get_program(), binary);
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             ["gateway", "start", "--foreground", "--port", "32143"],
