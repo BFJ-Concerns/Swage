@@ -217,16 +217,18 @@ impl ReportedUsage {
                 &mut sent.cache_write_input_tokens,
             ),
             grown(
-                reported.cache_write_hour_input_tokens,
-                &mut sent.cache_write_hour_input_tokens,
+                reported.cache_write_long_input_tokens,
+                &mut sent.cache_write_long_input_tokens,
             ),
-        );
+        )
+        // A lifetime is said whole, not in parts.
+        .with_write_lifetime(reported.cache_write_lifetime_seconds);
         sent.input_tokens = sent.input_tokens.max(reported.input_tokens);
         sent.output_tokens = sent.output_tokens.max(reported.output_tokens);
         let cache_grew = [
             growth.cache_read_input_tokens,
             growth.cache_write_input_tokens,
-            growth.cache_write_hour_input_tokens,
+            growth.cache_write_long_input_tokens,
         ]
         .into_iter()
         .any(|count| count.is_some_and(|count| count > 0));
@@ -387,19 +389,21 @@ pub enum ChatPromptCache {
     /// The session's id is sent as `prompt_cache_key`, which OpenAI's own
     /// endpoint routes a conversation's requests to its cache by.
     SessionKey,
-    /// A Claude model is sent Anthropic's `cache_control` breakpoints,
-    /// which OpenRouter passes on; it caches nothing a request leaves
-    /// unmarked.
-    ClaudeBreakpoints,
+    /// Every model is sent `cache_control` breakpoints, which OpenRouter
+    /// passes to the providers that cache only what a request marks
+    /// (Anthropic, Alibaba, Gemini's explicit cache) and makes OpenAI's own
+    /// breakpoints, and the session's id as `prompt_cache_key`, which
+    /// keeps a conversation's requests on the provider holding its cache.
+    RoutedBreakpoints,
 }
 
 impl ChatPromptCache {
     /// What a Chat Completions endpoint speaking `protocol` at `base_url` is
-    /// asked: Claude breakpoints through OpenRouter, the session key at
-    /// OpenAI's own endpoint, and nothing at any other.
+    /// asked: breakpoints and the session key through OpenRouter, the
+    /// session key at OpenAI's own endpoint, and nothing at any other.
     pub fn for_endpoint(protocol: &swage_config::Protocol, base_url: &str) -> Self {
         match protocol {
-            swage_config::Protocol::OpenRouter => Self::ClaudeBreakpoints,
+            swage_config::Protocol::OpenRouter => Self::RoutedBreakpoints,
             _ if url::Url::parse(base_url)
                 .is_ok_and(|url| url.host_str() == Some("api.openai.com")) =>
             {

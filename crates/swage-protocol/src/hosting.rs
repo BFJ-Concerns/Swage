@@ -494,9 +494,11 @@ pub struct PromptCacheModelRecord {
     /// Of `input_tokens`, those written to the cache.
     #[ts(type = "number")]
     pub cache_write_tokens: u64,
-    /// Of the writes, those kept for an hour.
+    /// Of the writes, those kept for the longer, dearer of the two
+    /// lifetimes the provider sells (Anthropic's hour, OpenAI's twelve
+    /// hours).
     #[ts(type = "number")]
-    pub cache_write_hour_tokens: u64,
+    pub cache_write_long_tokens: u64,
     /// The calls of each verdict.
     pub verdicts: Vec<PromptCacheVerdictCount>,
     /// Where the openings of the `changed` calls first differed, most

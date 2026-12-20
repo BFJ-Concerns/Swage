@@ -249,23 +249,23 @@ struct ResponsesUsage {
     input_tokens_details: Option<ResponsesInputDetails>,
 }
 
-/// The part of the input the prompt cache served. The API reports no
-/// writes: it caches every prompt long enough by itself.
+/// The part of the input the prompt cache served, and from GPT-5.6 the
+/// part written to it, which the API charges for.
 #[derive(Deserialize, Debug)]
 struct ResponsesInputDetails {
     #[serde(default)]
     cached_tokens: Option<u32>,
+    #[serde(flatten)]
+    writes: crate::openai::CacheWrites,
 }
 
 impl ResponsesUsage {
     fn token_usage(&self) -> swage_core::TokenUsage {
-        swage_core::TokenUsage::new(self.input_tokens, self.output_tokens).with_cache(
-            self.input_tokens_details
-                .as_ref()
-                .and_then(|details| details.cached_tokens),
-            None,
-            None,
-        )
+        let usage = swage_core::TokenUsage::new(self.input_tokens, self.output_tokens);
+        match &self.input_tokens_details {
+            Some(details) => details.writes.reported(usage, details.cached_tokens),
+            None => usage,
+        }
     }
 
     /// The usage a streamed event's `usage` object reports.
@@ -1549,6 +1549,21 @@ mod tests {
         assert_eq!(
             usage,
             swage_core::TokenUsage::new(2006, 300).with_cache(Some(1920), None, None)
+        );
+        let written = ResponsesUsage::from_event(&serde_json::json!({
+            "input_tokens": 3000,
+            "input_tokens_details": {
+                "cached_tokens": 1200,
+                "cache_write_tokens": 1800,
+                "cache_write_tokens_details": { "ttl_30m_tokens": 0, "ttl_12h_tokens": 1800 },
+            },
+            "output_tokens": 30,
+        }));
+        assert_eq!(
+            written,
+            swage_core::TokenUsage::new(3000, 30)
+                .with_cache(Some(1200), Some(1800), Some(1800))
+                .with_write_lifetime(Some(12 * 60 * 60))
         );
         let unsaid = ResponsesUsage::from_event(&serde_json::json!({
             "input_tokens": 12,

@@ -607,7 +607,7 @@ fn prompt_cache_observation(
         input_tokens: Some(4_000),
         cache_read_tokens: Some(cache_read_tokens),
         cache_write_tokens: Some(200),
-        cache_write_hour_tokens: Some(200),
+        cache_write_long_tokens: Some(200),
         verdict,
         changed_at: changed_at.map(str::to_owned),
         wait_ms: Some(90_000),

@@ -61,6 +61,10 @@ const ANTHROPIC_REQUEST_DIVERGENCES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The cache lifetimes the Messages API sells, in seconds: its five
+/// minutes and the hour a breakpoint can ask for.
+const WRITE_LIFETIMES: (u32, u32) = (300, 3600);
+
 /// The breakpoint each marked block carries. The Messages API reads from
 /// its prompt cache only what a request marks, and keeps a marked prefix
 /// for the lifetime the marker names: five minutes unless an hour is
@@ -464,12 +468,14 @@ impl ApiUsage {
     }
 
     fn token_usage(&self) -> TokenUsage {
-        TokenUsage::new(self.read_tokens(), self.output_tokens).with_cache(
-            self.cache_read_input_tokens,
-            self.cache_creation_input_tokens,
-            self.cache_creation
-                .and_then(|creation| creation.ephemeral_1h_input_tokens),
-        )
+        TokenUsage::new(self.read_tokens(), self.output_tokens)
+            .with_cache(
+                self.cache_read_input_tokens,
+                self.cache_creation_input_tokens,
+                self.cache_creation
+                    .and_then(|creation| creation.ephemeral_1h_input_tokens),
+            )
+            .with_lifetimes(WRITE_LIFETIMES.0, WRITE_LIFETIMES.1)
     }
 }
 
@@ -594,11 +600,9 @@ impl AnthropicStreamWitness {
     /// The usage the stream has reported so far, with `output_tokens`.
     fn usage(&self, output_tokens: u32) -> TokenUsage {
         let [_, written, read] = self.input_counts;
-        TokenUsage::new(self.input_counts.iter().flatten().sum(), output_tokens).with_cache(
-            read,
-            written,
-            self.hour_writes,
-        )
+        TokenUsage::new(self.input_counts.iter().flatten().sum(), output_tokens)
+            .with_cache(read, written, self.hour_writes)
+            .with_lifetimes(WRITE_LIFETIMES.0, WRITE_LIFETIMES.1)
     }
 
     fn observe(&mut self, event: &SseEvent) -> Result<(), serde_json::Error> {
@@ -4380,7 +4384,9 @@ mod tests {
         }
         assert_eq!(
             total,
-            TokenUsage::new(1045, 3).with_cache(Some(1000), Some(40), Some(40))
+            TokenUsage::new(1045, 3)
+                .with_cache(Some(1000), Some(40), Some(40))
+                .with_write_lifetime(Some(3600))
         );
         let witness = chunks
             .iter()

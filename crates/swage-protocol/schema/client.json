@@ -11594,8 +11594,8 @@
             "null"
           ]
         },
-        "cache_write_hour_input_tokens": {
-          "description": "Of the writes, how many the provider keeps for an hour, where it\noffers an hour beside a shorter lifetime and says which a write got.",
+        "cache_write_input_tokens": {
+          "description": "Of `input_tokens`, how many the provider wrote to its prompt cache.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -11603,8 +11603,17 @@
             "null"
           ]
         },
-        "cache_write_input_tokens": {
-          "description": "Of `input_tokens`, how many the provider wrote to its prompt cache.",
+        "cache_write_lifetime_seconds": {
+          "description": "The longest lifetime, in seconds, the provider says this call's\nwrites got.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cache_write_long_input_tokens": {
+          "description": "Of the writes, how many the provider keeps for the longer, dearer\nof the two lifetimes it sells (Anthropic's hour beside its five\nminutes, OpenAI's twelve hours beside its thirty minutes), where it\nsays which a write got.",
           "format": "uint32",
           "minimum": 0,
           "type": [

@@ -423,11 +423,11 @@ impl OpenAiContentPart {
 }
 
 /// Mark the system prompt, the message before the latest reply and the
-/// last message as prompt-cache breakpoints in Anthropic's form, as the
-/// Messages adapter marks them, on the last text part each carries. A
-/// message with no text, such as a reply that only calls tools, carries
-/// none, and the breakpoint before it holds.
-fn mark_claude_breakpoints(messages: &mut [OpenAiMessage]) {
+/// last message as prompt-cache breakpoints, `breakpoint` in Anthropic's
+/// form, as the Messages adapter marks them, on the last text part each
+/// carries. A message with no text, such as a reply that only calls tools,
+/// carries none, and the breakpoint before it holds.
+fn mark_breakpoints(messages: &mut [OpenAiMessage], breakpoint: &serde_json::Value) {
     let system = messages.iter().position(|message| message.role == "system");
     let latest_reply = messages
         .iter()
@@ -450,7 +450,7 @@ fn mark_claude_breakpoints(messages: &mut [OpenAiMessage]) {
             .rev()
             .find(|part| matches!(part, OpenAiContentPart::Text { .. }))
         {
-            *cache_control = Some(crate::anthropic::cache_breakpoint());
+            *cache_control = Some(breakpoint.clone());
         }
         message.content = Some(OpenAiContent::Parts(parts));
     }
@@ -550,22 +550,67 @@ struct PromptTokensDetails {
     /// Read from the cache: OpenAI, OpenRouter, llama.cpp and others.
     #[serde(default)]
     cached_tokens: Option<u32>,
-    /// Written to the cache, where a router reports a write it is charged
-    /// for (OpenRouter, for the providers that charge one).
+    /// Written to the cache, where the endpoint reports a write it charges
+    /// for (OpenAI from GPT-5.6, OpenRouter for the providers that charge
+    /// one), split by lifetime where OpenAI says.
+    #[serde(flatten)]
+    writes: CacheWrites,
+}
+
+/// The cache writes OpenAI reports beside the reads, in Chat Completions'
+/// `prompt_tokens_details` and the Responses API's `input_tokens_details`
+/// alike: `cache_write_tokens`, and of those, how many got its thirty
+/// minutes and how many its twelve hours.
+#[derive(Deserialize, Debug, Default)]
+pub(crate) struct CacheWrites {
     #[serde(default)]
     cache_write_tokens: Option<u32>,
+    #[serde(default)]
+    cache_write_tokens_details: Option<CacheWriteLifetimes>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct CacheWriteLifetimes {
+    #[serde(default)]
+    ttl_12h_tokens: Option<u32>,
+}
+
+/// OpenAI's cache lifetimes, in seconds: its default thirty minutes and
+/// the twelve hours a request can buy.
+const OPENAI_WRITE_LIFETIMES: (u32, u32) = (30 * 60, 12 * 60 * 60);
+
+impl CacheWrites {
+    /// `usage` with these writes and `read` of its input read from the
+    /// cache.
+    pub(crate) fn reported(
+        &self,
+        usage: swage_core::TokenUsage,
+        read: Option<u32>,
+    ) -> swage_core::TokenUsage {
+        usage
+            .with_cache(
+                read,
+                self.cache_write_tokens,
+                self.cache_write_tokens_details
+                    .as_ref()
+                    .and_then(|lifetimes| lifetimes.ttl_12h_tokens),
+            )
+            .with_lifetimes(OPENAI_WRITE_LIFETIMES.0, OPENAI_WRITE_LIFETIMES.1)
+    }
 }
 
 impl Usage {
     fn token_usage(&self) -> swage_core::TokenUsage {
-        let details = self.prompt_tokens_details.as_ref();
-        swage_core::TokenUsage::new(self.prompt_tokens, self.completion_tokens).with_cache(
-            details
-                .and_then(|details| details.cached_tokens)
-                .or(self.prompt_cache_hit_tokens),
-            details.and_then(|details| details.cache_write_tokens),
-            None,
-        )
+        let usage = swage_core::TokenUsage::new(self.prompt_tokens, self.completion_tokens);
+        let read = self
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cached_tokens)
+            .or(self.prompt_cache_hit_tokens);
+        match &self.prompt_tokens_details {
+            Some(details) => details.writes.reported(usage, read),
+            None => usage.with_cache(read, None, None),
+        }
     }
 }
 
@@ -1068,11 +1113,17 @@ impl OpenAiProvider {
         match self.config.chat_prompt_cache {
             ChatPromptCache::Automatic => None,
             ChatPromptCache::SessionKey => crate::attribution::prompt_cache_key(),
-            ChatPromptCache::ClaudeBreakpoints => {
-                if swage_config::model::names_a_claude_model(model) {
-                    mark_claude_breakpoints(messages);
-                }
-                None
+            ChatPromptCache::RoutedBreakpoints => {
+                // Only Anthropic sells a longer lifetime for a breakpoint
+                // to ask; the others keep a marked prefix for a lifetime
+                // of their own.
+                let breakpoint = if swage_config::model::names_a_claude_model(model) {
+                    crate::anthropic::cache_breakpoint()
+                } else {
+                    serde_json::json!({ "type": "ephemeral" })
+                };
+                mark_breakpoints(messages, &breakpoint);
+                crate::attribution::prompt_cache_key()
             }
         }
     }
@@ -2224,7 +2275,7 @@ mod tests {
             (
                 swage_config::Protocol::OpenRouter,
                 "https://openrouter.ai/api/v1",
-                ChatPromptCache::ClaudeBreakpoints,
+                ChatPromptCache::RoutedBreakpoints,
             ),
         ] {
             assert_eq!(ChatPromptCache::for_endpoint(&protocol, base_url), cache);
@@ -2258,36 +2309,53 @@ mod tests {
         );
     }
 
-    /// A Claude model reached through OpenRouter is sent Anthropic's cache
-    /// breakpoints on the system prompt, the message before the latest
-    /// reply and the last message; another vendor's model is sent none.
-    #[test]
-    fn a_claude_model_through_openrouter_is_marked_for_its_cache() {
+    /// Every model reached through OpenRouter is sent cache breakpoints on
+    /// the system prompt, the message before the latest reply and the last
+    /// message, a Claude model's asking for Anthropic's hour, and the
+    /// session's key, which keeps the conversation on one provider.
+    #[tokio::test]
+    async fn every_model_through_openrouter_is_marked_for_its_cache() {
+        use crate::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
         let provider = OpenAiProvider::from_config(
             ProviderConfig::new("key", "x", "https://openrouter.ai/api/v1")
-                .with_chat_prompt_cache(ChatPromptCache::ClaudeBreakpoints),
+                .with_chat_prompt_cache(ChatPromptCache::RoutedBreakpoints),
         );
-        let claude = serde_json::to_value(
-            provider.build_request(&conversation("anthropic/claude-sonnet-5-5"), true),
-        )
-        .unwrap();
-        let breakpoint = serde_json::json!({ "type": "ephemeral", "ttl": "1h" });
-        for (position, text) in [(0, "Be careful."), (1, "hello"), (3, "again")] {
-            assert_eq!(
-                claude["messages"][position]["content"],
-                serde_json::json!([
-                    { "type": "text", "text": text, "cache_control": breakpoint }
-                ]),
-                "message {position}"
-            );
-        }
-        assert_eq!(claude["messages"][2]["content"], "hi");
-        assert!(claude.get("prompt_cache_key").is_none());
-
-        let other =
-            serde_json::to_value(provider.build_request(&conversation("openai/gpt-5.5"), true))
+        let session_id = uuid::Uuid::new_v4();
+        for (model, breakpoint) in [
+            (
+                "anthropic/claude-sonnet-5-5",
+                serde_json::json!({ "type": "ephemeral", "ttl": "1h" }),
+            ),
+            ("qwen/qwen3-max", serde_json::json!({ "type": "ephemeral" })),
+            (
+                "google/gemini-2.5-pro",
+                serde_json::json!({ "type": "ephemeral" }),
+            ),
+        ] {
+            let body = COMPLETION_ATTRIBUTION
+                .scope(
+                    CompletionAttribution {
+                        session_id,
+                        turn_id: None,
+                    },
+                    async {
+                        serde_json::to_value(provider.build_request(&conversation(model), true))
+                    },
+                )
+                .await
                 .unwrap();
-        assert!(!other.to_string().contains("cache_control"));
+            for (position, text) in [(0, "Be careful."), (1, "hello"), (3, "again")] {
+                assert_eq!(
+                    body["messages"][position]["content"],
+                    serde_json::json!([
+                        { "type": "text", "text": text, "cache_control": breakpoint }
+                    ]),
+                    "{model}: message {position}"
+                );
+            }
+            assert_eq!(body["messages"][2]["content"], "hi");
+            assert_eq!(body["prompt_cache_key"], session_id.to_string());
+        }
     }
 
     /// Wherever a reply opening with a reasoning tag is split into
@@ -2313,6 +2381,14 @@ mod tests {
                 r#"{"prompt_tokens":900,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":880}}"#
             ),
             swage_core::TokenUsage::new(900, 10).with_cache(Some(0), Some(880), None)
+        );
+        assert_eq!(
+            usage(
+                r#"{"prompt_tokens":900,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":880,"cache_write_tokens_details":{"ttl_30m_tokens":880,"ttl_12h_tokens":0}}}"#
+            ),
+            swage_core::TokenUsage::new(900, 10)
+                .with_cache(Some(0), Some(880), Some(0))
+                .with_write_lifetime(Some(30 * 60))
         );
         assert_eq!(
             usage(r#"{"prompt_tokens":64,"completion_tokens":5,"prompt_cache_hit_tokens":60}"#),

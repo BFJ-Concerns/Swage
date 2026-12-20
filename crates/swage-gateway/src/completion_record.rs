@@ -246,9 +246,9 @@ impl CompletionAccount {
                 usage.cache_write_input_tokens,
                 witnessed.cache_write_input_tokens,
             );
-            usage.cache_write_hour_input_tokens = larger(
-                usage.cache_write_hour_input_tokens,
-                witnessed.cache_write_hour_input_tokens,
+            usage.cache_write_long_input_tokens = larger(
+                usage.cache_write_long_input_tokens,
+                witnessed.cache_write_long_input_tokens,
             );
         }
         usage.input_tokens = input_tokens.unwrap_or(0);
@@ -531,7 +531,7 @@ impl PromptCacheAccount {
             input_tokens: self.input_tokens,
             cache_read_tokens: self.usage.cache_read_input_tokens,
             cache_write_tokens: self.usage.cache_write_input_tokens,
-            cache_write_hour_tokens: self.usage.cache_write_hour_input_tokens,
+            cache_write_long_tokens: self.usage.cache_write_long_input_tokens,
             verdict: self.judgement.verdict,
             changed_at: self.judgement.changed_at.clone(),
             wait_ms: self.judgement.wait_ms,

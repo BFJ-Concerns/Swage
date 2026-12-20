@@ -1430,7 +1430,7 @@ async fn record_cache_use(
         input_tokens,
         cache_read_tokens: reported.cache_read_input_tokens,
         cache_write_tokens: None,
-        cache_write_hour_tokens: None,
+        cache_write_long_tokens: None,
         verdict: judgement.verdict,
         changed_at: None,
         wait_ms: None,

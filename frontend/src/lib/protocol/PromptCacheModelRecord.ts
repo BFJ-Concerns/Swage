@@ -25,9 +25,11 @@ cache_read_tokens: number,
  */
 cache_write_tokens: number,
 /**
- * Of the writes, those kept for an hour.
+ * Of the writes, those kept for the longer, dearer of the two
+ * lifetimes the provider sells (Anthropic's hour, OpenAI's twelve
+ * hours).
  */
-cache_write_hour_tokens: number,
+cache_write_long_tokens: number,
 /**
  * The calls of each verdict.
  */

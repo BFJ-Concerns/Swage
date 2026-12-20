@@ -19,7 +19,14 @@ cache_read_input_tokens?: number | null,
  */
 cache_write_input_tokens?: number | null,
 /**
- * Of the writes, how many the provider keeps for an hour, where it
- * offers an hour beside a shorter lifetime and says which a write got.
+ * Of the writes, how many the provider keeps for the longer, dearer
+ * of the two lifetimes it sells (Anthropic's hour beside its five
+ * minutes, OpenAI's twelve hours beside its thirty minutes), where it
+ * says which a write got.
  */
-cache_write_hour_input_tokens?: number | null, };
+cache_write_long_input_tokens?: number | null,
+/**
+ * The longest lifetime, in seconds, the provider says this call's
+ * writes got.
+ */
+cache_write_lifetime_seconds?: number | null, };

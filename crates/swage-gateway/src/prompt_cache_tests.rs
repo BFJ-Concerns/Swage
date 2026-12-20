@@ -367,7 +367,7 @@ fn observation(
         input_tokens: Some(1000),
         cache_read_tokens: Some(800),
         cache_write_tokens: Some(200),
-        cache_write_hour_tokens: Some(200),
+        cache_write_long_tokens: Some(200),
         verdict,
         changed_at: changed_at.map(str::to_owned),
         wait_ms: wait_seconds.map(|seconds| seconds * 1000),
@@ -389,7 +389,7 @@ fn the_record_is_read_by_provider_and_model() {
             input_tokens: None,
             cache_read_tokens: None,
             cache_write_tokens: None,
-            cache_write_hour_tokens: None,
+            cache_write_long_tokens: None,
             ..observation("opus", PromptCacheVerdict::Unreported, None, None)
         },
         observation("opus", PromptCacheVerdict::Missed, Some(2400), None),

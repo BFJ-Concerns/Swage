@@ -1924,8 +1924,8 @@
           "minimum": 0,
           "type": "integer"
         },
-        "cache_write_hour_tokens": {
-          "description": "Of the writes, those kept for an hour.",
+        "cache_write_long_tokens": {
+          "description": "Of the writes, those kept for the longer, dearer of the two\nlifetimes the provider sells (Anthropic's hour, OpenAI's twelve\nhours).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -2003,7 +2003,7 @@
         "input_tokens",
         "cache_read_tokens",
         "cache_write_tokens",
-        "cache_write_hour_tokens",
+        "cache_write_long_tokens",
         "verdicts",
         "changes"
       ],

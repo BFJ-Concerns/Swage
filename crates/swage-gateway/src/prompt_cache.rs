@@ -254,7 +254,7 @@ impl Judgement {
             "verdict": self.verdict,
             "read_tokens": usage.cache_read_input_tokens,
             "written_tokens": usage.cache_write_input_tokens,
-            "written_for_an_hour_tokens": usage.cache_write_hour_input_tokens,
+            "written_for_longer_tokens": usage.cache_write_long_input_tokens,
             "changed_at": self.changed_at,
             "wait_ms": self.wait_ms,
             "expected_tokens": self.expected_tokens,
@@ -372,7 +372,7 @@ fn stated_lifetime(usage: &TokenUsage) -> Option<u64> {
     usage
         .cache_write_input_tokens
         .filter(|written| *written > 0)?;
-    match usage.cache_write_hour_input_tokens? {
+    match usage.cache_write_long_input_tokens? {
         0 => Some(300),
         _ => Some(3600),
     }
@@ -576,7 +576,7 @@ pub(crate) fn summarize(observations: &[PromptCacheObservation]) -> Vec<PromptCa
                 input_tokens: sum(|observation| observation.input_tokens),
                 cache_read_tokens: sum(|observation| observation.cache_read_tokens),
                 cache_write_tokens: sum(|observation| observation.cache_write_tokens),
-                cache_write_hour_tokens: sum(|observation| observation.cache_write_hour_tokens),
+                cache_write_long_tokens: sum(|observation| observation.cache_write_long_tokens),
                 verdicts: VERDICTS
                     .into_iter()
                     .map(|verdict| PromptCacheVerdictCount {

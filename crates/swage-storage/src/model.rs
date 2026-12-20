@@ -1296,7 +1296,7 @@ pub struct PromptCacheObservation {
     pub input_tokens: Option<u32>,
     pub cache_read_tokens: Option<u32>,
     pub cache_write_tokens: Option<u32>,
-    pub cache_write_hour_tokens: Option<u32>,
+    pub cache_write_long_tokens: Option<u32>,
     pub verdict: swage_protocol::hosting::PromptCacheVerdict,
     /// The part where the call's opening first differed, for `changed`.
     pub changed_at: Option<String>,

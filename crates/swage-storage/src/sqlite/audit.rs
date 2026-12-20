@@ -152,7 +152,7 @@ fn row_to_prompt_cache_observation(
         input_tokens: row.get(6)?,
         cache_read_tokens: row.get(7)?,
         cache_write_tokens: row.get(8)?,
-        cache_write_hour_tokens: row.get(9)?,
+        cache_write_long_tokens: row.get(9)?,
         verdict: parse_verdict(&verdict)?,
         changed_at: row.get(11)?,
         wait_ms: wait_ms.map(|wait| wait.max(0) as u64),
@@ -172,7 +172,7 @@ impl AuditStore for SqliteStorage {
                 "INSERT INTO prompt_cache_observations (
                     call_id, observed_at, provider_id, model, session_id, turn_id,
                     input_tokens, cache_read_tokens, cache_write_tokens,
-                    cache_write_hour_tokens, verdict, changed_at, wait_ms, expected_tokens,
+                    cache_write_long_tokens, verdict, changed_at, wait_ms, expected_tokens,
                     stated_lifetime_seconds
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
@@ -185,7 +185,7 @@ impl AuditStore for SqliteStorage {
                     observation.input_tokens,
                     observation.cache_read_tokens,
                     observation.cache_write_tokens,
-                    observation.cache_write_hour_tokens,
+                    observation.cache_write_long_tokens,
                     verdict_text(observation.verdict),
                     observation.changed_at,
                     observation
@@ -210,7 +210,7 @@ impl AuditStore for SqliteStorage {
             let mut stmt = conn.prepare(
                 "SELECT call_id, observed_at, provider_id, model, session_id, turn_id,
                         input_tokens, cache_read_tokens, cache_write_tokens,
-                        cache_write_hour_tokens, verdict, changed_at, wait_ms, expected_tokens,
+                        cache_write_long_tokens, verdict, changed_at, wait_ms, expected_tokens,
                         stated_lifetime_seconds
                  FROM prompt_cache_observations
                  WHERE observed_at >= ?1
@@ -760,7 +760,7 @@ mod tests {
             input_tokens: Some(12_000),
             cache_read_tokens: Some(11_000),
             cache_write_tokens: Some(900),
-            cache_write_hour_tokens: Some(900),
+            cache_write_long_tokens: Some(900),
             verdict,
             changed_at: Some("message 4".into()),
             wait_ms: Some(61_000),

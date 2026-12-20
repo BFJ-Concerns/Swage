@@ -26,10 +26,16 @@ pub struct TokenUsage {
     /// Of `input_tokens`, how many the provider wrote to its prompt cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens: Option<u32>,
-    /// Of the writes, how many the provider keeps for an hour, where it
-    /// offers an hour beside a shorter lifetime and says which a write got.
+    /// Of the writes, how many the provider keeps for the longer, dearer
+    /// of the two lifetimes it sells (Anthropic's hour beside its five
+    /// minutes, OpenAI's twelve hours beside its thirty minutes), where it
+    /// says which a write got.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_hour_input_tokens: Option<u32>,
+    pub cache_write_long_input_tokens: Option<u32>,
+    /// The longest lifetime, in seconds, the provider says this call's
+    /// writes got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_lifetime_seconds: Option<u32>,
 }
 
 impl TokenUsage {
@@ -44,17 +50,41 @@ impl TokenUsage {
     }
 
     /// The cache counts a provider reported, `read` and `written` of the
-    /// input, and of the writes, `hour` kept for an hour.
+    /// input, and of the writes, `long` kept for the longer of its two
+    /// lifetimes.
     #[must_use]
     pub fn with_cache(
         mut self,
         read: Option<u32>,
         written: Option<u32>,
-        hour: Option<u32>,
+        long: Option<u32>,
     ) -> Self {
         self.cache_read_input_tokens = read;
         self.cache_write_input_tokens = written;
-        self.cache_write_hour_input_tokens = hour;
+        self.cache_write_long_input_tokens = long;
+        self
+    }
+
+    /// The lifetime the writes got, for a provider that sells `short` and
+    /// `long` lifetimes (in seconds) and says how many writes got the long
+    /// one: the long one where any did, the short one where it reported
+    /// none did, and nothing where it wrote nothing or did not say.
+    #[must_use]
+    pub fn with_lifetimes(mut self, short: u32, long: u32) -> Self {
+        let wrote = self
+            .cache_write_input_tokens
+            .is_some_and(|written| written > 0);
+        self.cache_write_lifetime_seconds = match self.cache_write_long_input_tokens {
+            Some(kept_long) if wrote => Some(if kept_long > 0 { long } else { short }),
+            _ => None,
+        };
+        self
+    }
+
+    /// The lifetime the provider said the writes got.
+    #[must_use]
+    pub fn with_write_lifetime(mut self, seconds: Option<u32>) -> Self {
+        self.cache_write_lifetime_seconds = seconds;
         self
     }
 
@@ -77,9 +107,12 @@ impl TokenUsage {
             other.cache_write_input_tokens,
         );
         sum(
-            &mut self.cache_write_hour_input_tokens,
-            other.cache_write_hour_input_tokens,
+            &mut self.cache_write_long_input_tokens,
+            other.cache_write_long_input_tokens,
         );
+        self.cache_write_lifetime_seconds = self
+            .cache_write_lifetime_seconds
+            .max(other.cache_write_lifetime_seconds);
     }
 }
 
