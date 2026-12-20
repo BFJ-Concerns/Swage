@@ -205,6 +205,7 @@ impl OpenAiVoiceProvider {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ProviderError> {
         crate::call_wrapper::send(
+            swage_protocol::plugin::provider_call::ProviderCallPurpose::Speech,
             self.call_wrapper.as_ref(),
             &self.provider,
             &self.base_url,

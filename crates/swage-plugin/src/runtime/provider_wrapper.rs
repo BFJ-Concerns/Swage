@@ -176,6 +176,7 @@ mod tests {
             )
         };
         let request = ProviderCallRequest {
+            purpose: swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
             call_id: uuid::Uuid::nil(),
             provider: "hosted".into(),
             method: "POST".into(),

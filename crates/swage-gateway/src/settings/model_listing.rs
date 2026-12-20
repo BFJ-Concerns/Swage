@@ -1,6 +1,6 @@
 //! Reading what a provider's model listing declares about each model.
 //!
-//! A listing is an OpenAI-shaped `{"data": [...]}` document, one entry per
+//! An OpenAI-shaped listing is a `{"data": [...]}` document, one entry per
 //! model, and the formats that extend it each say different things in
 //! different places. Every format is a reader from one entry to
 //! [`ListedCapabilities`]: it fills what that format declares and leaves the
@@ -28,7 +28,6 @@ type Reader = fn(&Value) -> ListedCapabilities;
 
 /// Every format a listing entry is read in, the more specific first.
 const READERS: &[Reader] = &[
-    read_swage_block,
     read_openrouter,
     read_reasoning_without_levels,
     read_openai_compatible,
@@ -50,22 +49,9 @@ fn read_entry(entry: &Value) -> Option<DiscoveredModel> {
         .as_str()
         .filter(|id| !id.trim().is_empty())?
         .to_owned();
-    let mut listed = ListedCapabilities::default();
-    for reader in READERS {
-        let mut fields = reader(entry);
-        if fields.effort == Some(EffortCapability::Switch)
-            && listed
-                .effort
-                .as_ref()
-                .is_some_and(|effort| *effort != EffortCapability::Switch)
-        {
-            fields.default_effort = None;
-        }
-        listed.fill_from(fields);
-    }
     Some(DiscoveredModel {
         id,
-        listed: listed.validated(),
+        listed: read_swage_block(entry.get("swage"), READERS.iter().map(|read| read(entry))),
     })
 }
 
@@ -78,18 +64,42 @@ fn read_entry(entry: &Value) -> Option<DiscoveredModel> {
 /// cache (`effort_change_costs_cache`). Each field is read on its own: one
 /// that is not in Swage's shape for it is left unset, and the rest of the
 /// block still counts.
-fn read_swage_block(entry: &Value) -> ListedCapabilities {
-    let Some(block) = entry.get("swage").and_then(Value::as_object) else {
-        return ListedCapabilities::default();
-    };
+pub(super) fn read_swage_block(
+    block: Option<&Value>,
+    native: impl IntoIterator<Item = ListedCapabilities>,
+) -> ListedCapabilities {
     let mut listed = ListedCapabilities::default();
-    for (key, value) in block {
-        let field = serde_json::Map::from_iter([(key.clone(), value.clone())]);
-        if let Ok(fields) = serde_json::from_value::<ListedCapabilities>(Value::Object(field)) {
-            listed.fill_from(fields);
+    if let Some(block) = block.and_then(Value::as_object) {
+        for (key, value) in block {
+            let field = serde_json::Map::from_iter([(key.clone(), value.clone())]);
+            if let Ok(fields) = serde_json::from_value::<ListedCapabilities>(Value::Object(field)) {
+                listed.fill_from(fields);
+            }
         }
+        listed.name = listed.name.as_deref().and_then(string_value);
+        listed.context_window = listed.context_window.filter(|limit| *limit > 0);
+        listed.output_limit = listed.output_limit.filter(|limit| *limit > 0);
+        listed = listed.validated();
     }
-    listed
+    for mut fields in native {
+        // A switch's on/off default says nothing about named levels.
+        if fields.effort == Some(EffortCapability::Switch)
+            && listed
+                .effort
+                .as_ref()
+                .is_some_and(|effort| *effort != EffortCapability::Switch)
+        {
+            fields.default_effort = None;
+        }
+        // A block can give just a default. Check it against the first
+        // available control before letting it displace that control's default.
+        if listed.effort.is_none() {
+            listed.effort = fields.effort.take();
+            listed = listed.validated();
+        }
+        listed.fill_from(fields);
+    }
+    listed.validated()
 }
 
 /// The fields every OpenAI-compatible server may give: a display `name`
@@ -240,7 +250,11 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
 /// whether reasoning is mandatory.
 fn levels(value: Option<&Value>) -> Vec<Effort> {
     let mut levels = Vec::new();
-    for name in strings(value).unwrap_or_default() {
+    let names = match value {
+        Some(Value::String(list)) => list.split(',').map(str::to_owned).collect(),
+        _ => strings(value).unwrap_or_default(),
+    };
+    for name in names {
         match effort(&name) {
             Some(Effort::Off) | None => {}
             Some(level) if !levels.contains(&level) => levels.push(level),
@@ -484,6 +498,49 @@ mod tests {
             let model = only(json!({"data": [{"id": "w", "swage": block}]}));
             assert!(model.listed.is_empty(), "{block}");
         }
+    }
+
+    #[test]
+    fn unusable_block_answers_leave_native_answers_available() {
+        for effort in [
+            json!(null),
+            json!({"control": "levels", "levels": [], "can_disable": false}),
+            json!({"control": "levels", "levels": ["low"], "can_disable": false}),
+        ] {
+            let model = only(json!({"data": [{
+                "id": "x", "name": "Native",
+                "top_provider": {"context_length": 8192, "max_completion_tokens": 512},
+                "reasoning": {"supported_efforts": ["low"], "default_effort": "low", "mandatory": true},
+                "swage": {"name": "  ", "context_window": 0, "output_limit": 0, "effort": effort,
+                         "default_effort": "high", "supports_tools": false}
+            }]}));
+            assert_eq!(model.listed.name.as_deref(), Some("Native"));
+            assert_eq!(model.listed.context_window, Some(8192));
+            assert_eq!(model.listed.output_limit, Some(512));
+            assert_eq!(
+                model.listed.effort,
+                Some(EffortCapability::Levels {
+                    levels: vec![Effort::Low],
+                    can_disable: false
+                })
+            );
+            assert_eq!(model.listed.default_effort, Some(Effort::Low));
+            assert_eq!(model.listed.supports_tools, Some(false));
+        }
+    }
+
+    #[test]
+    fn supported_efforts_accepts_comma_separated_names() {
+        let model = only(json!({"data": [{"id": "x", "reasoning": {
+            "supported_efforts": "low, HIGH, low, unknown"
+        }}]}));
+        assert_eq!(
+            model.listed.effort,
+            Some(EffortCapability::Levels {
+                levels: vec![Effort::Low, Effort::High],
+                can_disable: true
+            })
+        );
     }
 
     /// llama-swap's own listing gives a model's capabilities in OpenRouter's

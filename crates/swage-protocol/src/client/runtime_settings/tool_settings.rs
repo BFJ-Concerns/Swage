@@ -206,6 +206,13 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
             &["knowledge_curate_orientation"],
         ),
         bundle("materials-read", &["material_read"]),
+        // The changes the agent a person is talking to makes to their
+        // memory when it means to; a session nobody is talking to is never
+        // offered them, whatever it is granted.
+        bundle(
+            "memory-authoring",
+            &["memory_save", "memory_edit", "memory_delete"],
+        ),
     ])
 }
 

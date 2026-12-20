@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
 use swage_outbound_tls::PeerTrust;
+use swage_protocol::plugin::provider_call::ProviderCallPurpose;
 
 use crate::call_wrapper::{
     CallStopped, CallWrapper, ConnectionWatch, WrappedReply, stopped_in, watching_redirects,
@@ -321,6 +322,7 @@ impl HttpClient {
     /// told that the request left, as `call_wrapper::send_observed` tells it.
     pub async fn post_json<T, R>(
         &self,
+        purpose: ProviderCallPurpose,
         path: &str,
         body: &T,
         sent: impl crate::call_wrapper::Departing,
@@ -332,6 +334,7 @@ impl HttpClient {
         let url = format!("{}{}", self.base_url, path);
 
         let response = crate::call_wrapper::send_observed(
+            purpose,
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.base_url,
@@ -366,6 +369,7 @@ impl HttpClient {
     /// tells it.
     pub async fn post_stream(
         &self,
+        purpose: ProviderCallPurpose,
         path: &str,
         body: &impl Serialize,
         extra_headers: HeaderMap,
@@ -382,6 +386,7 @@ impl HttpClient {
         let mut headers = self.default_headers.clone();
         headers.extend(extra_headers);
         let response = crate::call_wrapper::send_observed(
+            purpose,
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.base_url,
@@ -1052,7 +1057,13 @@ mod tests {
         .unwrap();
         let body = serde_json::json!({});
         let (_, stream) = client
-            .post_stream("/", &body, HeaderMap::new(), |_| {})
+            .post_stream(
+                ProviderCallPurpose::Round,
+                "/",
+                &body,
+                HeaderMap::new(),
+                |_| {},
+            )
             .await
             .unwrap();
         tokio::time::pause();

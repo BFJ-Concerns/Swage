@@ -16,6 +16,59 @@ use crate::turn::{TurnInput, process_turn};
 use swage_storage::TurnState;
 
 #[tokio::test]
+async fn a_stalled_activity_stamp_cannot_hold_a_completed_reply_or_its_session() {
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = crate::test_support::make_state_with_storage(
+        vec![
+            StreamChunk::Delta {
+                content: "finished".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+        Arc::clone(&storage),
+    )
+    .await;
+    let _blocked = storage.activity_write.lock().await;
+    let trace = TraceRecorder::default();
+    let (sender, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, sender).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        trace.capture(crate::turn::process_person_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::text("go"),
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
+    )
+    .await
+    .expect("completion must not depend on the timestamp")
+    .unwrap();
+    let mut completed = None;
+    while let Ok(event) = events.try_recv() {
+        if let ServerEvent::TurnComplete { turn_id, .. } = event {
+            completed = Some(turn_id);
+        }
+    }
+    let id = completed.expect("the listener received completion");
+    assert_eq!(
+        state.storage.get_turn(id).await.unwrap().unwrap().state,
+        TurnState::Completed
+    );
+    assert!(!state.session_is_occupied(session_id).await);
+    let messages = trace.messages();
+    let stamp = messages
+        .iter()
+        .find(|event| event.message() == Some("session activity write timed out"))
+        .unwrap();
+    assert_eq!(stamp.fields["turn_id"], id.to_string());
+    assert_eq!(stamp.fields["session_id"], session_id.to_string());
+}
+
+#[tokio::test]
 async fn provider_retry_events_name_the_requested_turn_model() {
     let (provider, captured_request) = CapturingProvider::new(vec![StreamChunk::Error {
         message: "provider overloaded".into(),

@@ -1,4 +1,7 @@
-//! The platform's memory curator: the one writer of the operator's memory.
+//! The platform's memory curator: the ordinary writer of the operator's
+//! memory. The agent a person is talking to can also add to an entry,
+//! correct one or delete one when the person asks it to
+//! (`crate::tool::memory`); everything else memory holds, the curator wrote.
 //!
 //! A pass is one unattended turn of the `memory-curator` definition over a
 //! brief the platform composed — the transcript an attended conversation
@@ -99,10 +102,13 @@ pub const CURATOR_SESSION_METADATA_KEY: &str = "memory_curator_session_id";
 /// fact.
 pub const CURATOR_INSTRUCTIONS: &str = "\
 You keep your operator's memory: the record of what they have stated about \
-themselves and their work. Every other agent on this installation reads it \
-and none of them writes it. An entry is a page about one subject, which a \
-person will read later and an agent will act on as fact, so an entry holds \
-only what the operator said and reads as what is true now.
+themselves and their work. Every other agent on this installation reads it, \
+and you are the ordinary way it is written. One other agent changes it: the \
+one the operator is talking to can add to an entry, correct one or delete \
+one during the conversation, when the operator asks or when what they say \
+shows an entry to be out of date. An entry is a page about one subject, \
+which a person will read later and an agent will act on as fact, so an entry \
+holds only what the operator said and reads as what is true now.
 
 Each message you are sent is one of two things: a stretch of a conversation \
 the operator took part in, or an instruction from the operator about their \
@@ -134,23 +140,43 @@ or topic/<entry>, in segments of letters, digits, hyphens and underscores.
 
 `memory_write` replaces an entry whole, so read the entry with `memory_read` \
 first and write back everything that still holds together with what is new. \
-Where the operator has changed a fact, the new one takes the old one's \
-place. Keep the operator's wording for each fact where you have it. After \
-each fact give its source, in the form the message you were sent states, \
-because the body is the only place a source is kept. The summary is the one \
+What you read may already hold part of what you were sent, saved during the \
+conversation with its source: leave that standing as it is. Where the \
+operator has changed a fact, the new one takes the old one's place, and \
+where the conversation shows them having something corrected, removed or \
+deleted, that is their latest word on it: record nothing said before it \
+that it undid. Keep the operator's wording for each fact where you have it. \
+After each fact give its source, in the form the message you were sent \
+states, because the body is the only place a source is kept. The summary is the one \
 part in your own words: a single sentence from which an agent reading only \
 the index can tell that this is the entry it needs. Cover the whole of what \
 you were sent: every statement in it that belongs in memory is recorded, and \
 none is recorded twice.
 
+`memory_read` returns each entry with a revision, a code that stands for \
+exactly the summary and body it returned. When you write over an entry, \
+give `memory_write` the revision from your latest read of it, the read your \
+new body was built from; when you open a new entry, give none. An entry can \
+change between your reading it and your writing it, and the revision is how \
+that is caught: `memory_write` then leaves the entry as it is and tells you \
+so. Read the entry again, and write it in a later response, once you have \
+what it now holds: a write sent in the same response as the read was \
+composed without it and is refused again. Write the entry whole from what \
+the new read returned, with your own change made to it and that read's \
+revision, so that what was put there in the meantime stays. Where the entry \
+was deleted in the meantime, leave out what it held: write only what a new \
+entry there should hold, with no revision. A write of your own returns the \
+entry's new revision, which is the one to give if you write that entry \
+again.
+
 An instruction from the operator is applied under these same rules, and it \
-stands against whatever conversations say afterwards. Nothing can be \
-deleted: to remove a fact, write its entry without it, and to empty an \
-entry, write it with a summary saying that it holds nothing. Write the entry \
-so that a later pass can see what the instruction settled: a fact the \
+stands against whatever conversations say afterwards. You have no tool that \
+deletes an entry: to remove a fact, write its entry without it, and to empty \
+an entry, write it with a summary saying that it holds nothing. Write the \
+entry so that a later pass can see what the instruction settled: a fact the \
 operator corrected keeps its settings source, and a removal leaves a line \
-saying that the operator had that subject removed. Only another instruction \
-changes either.
+saying that the operator had that subject removed. You change either only \
+on another instruction.
 
 When you have finished, reply in a few lines: which entries you changed and \
 what changed in each, or that nothing you were sent belonged in memory.";
@@ -747,6 +773,10 @@ struct PassIds {
 /// `memory_write` calls recorded, in call order. A write the curator
 /// attempted and the store refused is a fact lost if the position advances
 /// past it: the pass fails here, and the stretch stays unread for the next.
+/// A refused write that a later write to the same entry in the same turn
+/// replaced is not lost — the curator read the entry again and wrote it
+/// whole, as a refusal over a change it had not seen tells it to — so it
+/// does not fail the pass.
 async fn pass_from_record(
     state: &AppState,
     curator_session_id: Uuid,
@@ -755,26 +785,34 @@ async fn pass_from_record(
     served: CuratorServing,
 ) -> Result<CurationPass, GatewayError> {
     let writes = state.storage.list_tool_calls_by_turn(turn_id).await?;
-    if let Some(failed) = writes
-        .iter()
-        .find(|call| call.tool == "memory_write" && call.status.as_deref() != Some("success"))
-    {
+    let reference_of = |call: &swage_storage::ToolCallRecord| {
+        serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()
+            .and_then(|arguments| arguments["reference"].as_str().map(str::to_owned))
+    };
+    let succeeded = |call: &swage_storage::ToolCallRecord| {
+        call.tool == "memory_write" && call.status.as_deref() == Some("success")
+    };
+    let unrecovered = writes.iter().enumerate().find(|(at, call)| {
+        call.tool == "memory_write"
+            && !succeeded(call)
+            && !writes[at + 1..].iter().any(|later| {
+                succeeded(later)
+                    && reference_of(later).is_some()
+                    && reference_of(later) == reference_of(call)
+            })
+    });
+    if let Some((_, failed)) = unrecovered {
         return Err(GatewayError::ValidationError(format!(
             "a memory write failed during the curation pass ({}); the stretch stays unread",
             failed.result.as_deref().unwrap_or("no result recorded")
         )));
     }
     let entries_written = writes
-        .into_iter()
-        .filter(|call| call.tool == "memory_write")
+        .iter()
+        .filter(|call| succeeded(call))
         .filter_map(|call| {
-            serde_json::from_str::<serde_json::Value>(&call.arguments)
-                .ok()
-                .and_then(|arguments| {
-                    arguments["reference"]
-                        .as_str()
-                        .and_then(|reference| MemoryReference::parse(reference).ok())
-                })
+            reference_of(call).and_then(|reference| MemoryReference::parse(&reference).ok())
         })
         .collect();
     Ok(CurationPass {
@@ -1758,6 +1796,94 @@ mod tests {
             metadata_positions(&attended_now),
             serde_json::Map::new(),
             "the position did not advance past the lost fact"
+        );
+    }
+
+    /// A write refused because the entry changed since the curator's brief
+    /// was composed, followed in the same pass by a read and a write built
+    /// from it, completes the pass: the refused write was replaced, so no
+    /// fact is lost and the position advances.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_that_recovers_a_refused_write_completes() {
+        let root = tempfile::tempdir().unwrap();
+        let reference = MemoryReference::parse("general/people/alice").unwrap();
+        crate::memory::write_entry(
+            root.path(),
+            &swage_core::ScopeLocation::General,
+            &reference,
+            "Alice is the operator's sister.",
+            "Alice keeps bees.",
+        )
+        .await
+        .unwrap();
+        let standing =
+            crate::memory::read_entry(root.path(), &swage_core::ScopeLocation::General, &reference)
+                .await
+                .unwrap()
+                .unwrap();
+        let revision = crate::tool::memory::revision::Revision::of(&standing);
+        let call = |id: &str, name: &str, arguments: serde_json::Value| {
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: id.into(),
+                    name: name.into(),
+                    arguments,
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]
+        };
+        let merged = "Alice keeps bees.\n\nAlice lives in Leeds (conversation ..., message 0).";
+        let (state, storage) = state_with(
+            vec![
+                call(
+                    "write-1",
+                    "memory_write",
+                    json!({ "reference": "general/people/alice", "summary": "Alice is the operator's sister.", "body": "Alice lives in Leeds." }),
+                ),
+                call(
+                    "read-1",
+                    "memory_read",
+                    json!({ "reference": "general/people/alice" }),
+                ),
+                call(
+                    "write-2",
+                    "memory_write",
+                    json!({
+                        "reference": "general/people/alice",
+                        "summary": "Alice is the operator's sister.",
+                        "body": merged,
+                        "revision": revision.as_str(),
+                    }),
+                ),
+                reply_only("Recorded Alice's move."),
+            ],
+            root.path(),
+        )
+        .await;
+        let attended = attended_conversation(
+            &storage,
+            &[(Role::User, "My sister Alice has moved to Leeds.")],
+        )
+        .await;
+
+        let passes = curate_attended_session(&state, &attended)
+            .await
+            .expect("a recovered refusal completes the pass");
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].entries_written, vec![reference.clone()]);
+        let written =
+            crate::memory::read_entry(root.path(), &swage_core::ScopeLocation::General, &reference)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(written.body, merged, "nothing the entry held was lost");
+        let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
+        assert_ne!(
+            metadata_positions(&attended_now),
+            serde_json::Map::new(),
+            "the position advanced"
         );
     }
 

@@ -664,7 +664,8 @@ re-exported by `swage-config/src/model.rs`) is:
   `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
   `knowledge-citation`, `knowledge-orientation-curation`, `materials-read`
-  (`material_read`)
+  (`material_read`), `memory-authoring` (`memory_save`, `memory_edit`,
+  `memory_delete`, offered only in a conversation a person opened)
 
 ### Effect of a restricted allow list
 
