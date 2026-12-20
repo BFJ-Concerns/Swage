@@ -59,8 +59,10 @@ impl PluginService {
                 .is_none_or(|secret| !crate::secret::an_agent_may_hand_on(&secret));
             if held_from_agents {
                 return Err(PluginServiceError::Refused(format!(
-                    "An agent grants a plugin only a managed secret an agent stored, owned by \
-                     \"{}\". Any other secret is the person's to grant on the Plugins page.",
+                    "`secret_id` names no stored secret, or one an agent may not grant. An \
+                     agent grants a plugin only a managed secret owned by \"{}\", which is one \
+                     an agent stored. Any other secret is the person's to grant on the Plugins \
+                     page.",
                     crate::secret::AGENT_OWNER
                 )));
             }

@@ -2004,7 +2004,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/recovery/exports",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "List the recovery exports this gateway process holds, newest first, each by what it counts.",
+            summary: "List the recovery exports this gateway process holds, newest first, each as a summary that counts what it holds.",
             request_optional: false,
             request: None,
             response: Response {
@@ -2018,7 +2018,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/recovery/exports",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Capture a recovery export of this installation and return its summary; the bundle itself is downloaded from Settings → Recovery.",
+            summary: "Capture a recovery export of this installation and return its summary, without the bundle, which is downloaded from Settings → Recovery.",
             request_optional: false,
             request: None,
             response: Response {

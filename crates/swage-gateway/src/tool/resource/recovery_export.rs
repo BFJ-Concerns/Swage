@@ -9,14 +9,19 @@ use super::ResourceRoutes;
 pub(super) const RECOVERY_EXPORT: ResourceRoutes = ResourceRoutes {
     resource: configuration::RECOVERY_EXPORT,
     about: "Capture a recovery export of this installation, and list the exports captured. An \
-        export holds what a new installation needs to take this one's place: its topics, \
-        their folders and conversations, its secrets, linked chats, devices and schedules. \
-        The gateway keeps the last twenty while it runs, and a restart loses them.\n\n\
-        Each export is answered by a summary that counts what it holds. The export itself \
-        carries the value of every stored secret, so no agent reads it: the person downloads \
-        it from Settings → Recovery.\n\n\
-        It applies when the person asks for a recovery export or a backup of the \
-        installation's records, or asks which exports there are.",
+        export is a bundle from which a fresh installation can be set up in this one's place. \
+        It holds the installation's topics and their folders, its secrets, linked chats, \
+        devices and schedules, and a record of each conversation: its topic, its agent and \
+        its settings, without what was said in it.\n\n\
+        `create_recovery_export` captures one and returns its summary: its `id`, when it was \
+        made, its size and a count of each kind of thing it holds. `list_recovery_exports` \
+        returns the same summaries, newest first. Neither returns the bundle, which carries \
+        the value of every secret the gateway holds: the person downloads it, from \
+        Settings → Recovery. Capturing an export saves no file. The gateway keeps the last \
+        twenty in memory and loses them when it restarts, so one that is wanted is \
+        downloaded before then.\n\n\
+        It applies when the person asks for a recovery export or a way to move or restore \
+        the installation, or asks which exports there are.",
     operations: &["list_recovery_exports", "create_recovery_export"],
     admits: &[],
 };

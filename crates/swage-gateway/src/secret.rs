@@ -180,14 +180,15 @@ pub(crate) fn an_agent_may_hand_on(record: &SecretRecord) -> bool {
 fn refuse_an_agents_creation(backend_kind: &str, owner_kind: &str) -> Result<(), GatewayError> {
     if backend_kind.trim() != MANAGED_BACKEND {
         return Err(GatewayError::ValidationError(format!(
-            "An agent stores a secret only with backend_kind \"{MANAGED_BACKEND}\" and the value \
-             it gives. A secret read from the gateway's environment or a file on its host is the \
-             person's to register."
+            "An agent stores only a managed secret, whose value it gives: send `backend_kind` \
+             \"{MANAGED_BACKEND}\" with the `value`. A secret read from the gateway's \
+             environment or from a file on its host is the person's to register."
         )));
     }
     if owner_kind.trim() != AGENT_OWNER {
         return Err(GatewayError::ValidationError(format!(
-            "A secret an agent stores is owned by \"{AGENT_OWNER}\": give owner_kind \"{AGENT_OWNER}\"."
+            "A secret an agent stores is marked as an agent's own, which is what lets an agent \
+             grant it to a plugin later: send `owner_kind` \"{AGENT_OWNER}\"."
         )));
     }
     Ok(())
@@ -335,8 +336,8 @@ impl SecretManager {
             && (existing.backend_kind != MANAGED_BACKEND || request.external_reference.is_some())
         {
             return Err(GatewayError::ValidationError(
-                "An agent rotates only a managed secret, by giving its new value. Where an \
-                 environment or file secret is read from is the person's to change."
+                "An agent rotates only a managed secret, and only by giving its new `value`. \
+                 Where an environment or file secret is read from is the person's to change."
                     .into(),
             ));
         }

@@ -655,12 +655,12 @@ export async function validateSecret(id: string): Promise<SecretValidationRespon
   return request<SecretValidationResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/validate`);
 }
 
-/** List the recovery exports this gateway process holds, newest first, each by what it counts. */
+/** List the recovery exports this gateway process holds, newest first, each as a summary that counts what it holds. */
 export async function listRecoveryExports(): Promise<RecoveryExportListResponse> {
   return request<RecoveryExportListResponse>("GET", `/api/recovery/exports`);
 }
 
-/** Capture a recovery export of this installation and return its summary; the bundle itself is downloaded from Settings → Recovery. */
+/** Capture a recovery export of this installation and return its summary, without the bundle, which is downloaded from Settings → Recovery. */
 export async function createRecoveryExport(): Promise<RecoveryExportSummary> {
   return request<RecoveryExportSummary>("POST", `/api/recovery/exports`);
 }

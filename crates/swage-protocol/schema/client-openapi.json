@@ -18251,7 +18251,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "List the recovery exports this gateway process holds, newest first, each by what it counts."
+        "summary": "List the recovery exports this gateway process holds, newest first, each as a summary that counts what it holds."
       },
       "post": {
         "operationId": "create_recovery_export",
@@ -18271,7 +18271,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Capture a recovery export of this installation and return its summary; the bundle itself is downloaded from Settings → Recovery."
+        "summary": "Capture a recovery export of this installation and return its summary, without the bundle, which is downloaded from Settings → Recovery."
       }
     },
     "/api/remembered-answers": {

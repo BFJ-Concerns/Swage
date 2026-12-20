@@ -88,7 +88,7 @@ async fn an_agent_cannot_store_a_secret_it_does_not_give_or_own() {
     for (backend_kind, owner_kind, expected) in [
         (FILE_BACKEND, AGENT_OWNER, "person's to register"),
         ("env", AGENT_OWNER, "person's to register"),
-        (MANAGED_BACKEND, "operator", "owner_kind \"agent\""),
+        (MANAGED_BACKEND, "operator", "`owner_kind` \"agent\""),
     ] {
         let refused = tool
             .execute(creation(backend_kind, owner_kind), &context)
