@@ -141,8 +141,9 @@ async fn settle_handoff(
             .settle_queued_input(turn_id, swage_storage::QueuedInputAdmission::Refused)
             .await?;
     }
-    if matches!(turn.state, TurnState::Failed | TurnState::Cancelled)
-        && let Some(thread) = state.storage.get(turn.thread_id).await?
+    // A runtime may have persisted its ending but failed the following
+    // idle write. Repair it while this turn still owns the session.
+    if let Some(thread) = state.storage.get(turn.thread_id).await?
         && thread.state == swage_storage::ThreadState::Processing
     {
         state

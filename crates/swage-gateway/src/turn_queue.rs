@@ -2328,6 +2328,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn hand_off_repairs_a_completed_turn_whose_thread_is_still_processing() {
+        use swage_storage::ThreadState;
+        let (state, session_id) = make_state_with_session(reply("Answered.")).await;
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+        let turn = state
+            .storage
+            .create_turn(swage_storage::model::NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Pending,
+                user_input: Some("first".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let owner = state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .unwrap()
+            .start(turn.id, CancellationToken::new());
+        state
+            .storage
+            .update_state(thread.id, ThreadState::Processing)
+            .await
+            .unwrap();
+        state
+            .storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        assert!(
+            crate::turn::turn_release::hand_off(&state, owner, None)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            state.storage.get(thread.id).await.unwrap().unwrap().state,
+            ThreadState::Idle
+        );
+    }
+
     /// A runtime that records its own ending never passes through
     /// `conclude`: a Stop acknowledged while it wrote that ending still keeps
     /// the queue standing.
