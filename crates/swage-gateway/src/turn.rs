@@ -1895,12 +1895,14 @@ async fn coordinate_turn(
     })
     .await?;
 
-    // Step 11: Project every AgentEvent to the client and the record
-    // (turn/projection.rs) until the agent's sender closes.
-    let ProjectedTurn {
-        turn_id,
-        mut record_integrity_lost,
-    } = heap_future::build(|| {
+    // Step 11: Join the runtime and project its events to the client and the record.
+    let (
+        ProjectedTurn {
+            turn_id,
+            mut record_integrity_lost,
+        },
+        agent_result,
+    ) = heap_future::build(|| {
         project_agent_events(
             state,
             TurnProjection {
@@ -1920,13 +1922,12 @@ async fn coordinate_turn(
                 workflow_observer: workflow_observer.as_ref(),
             },
             event_rx,
+            agent_handle,
         )
     })
     .await;
 
-    // Wait for the agent task to finish and surface any panic or error.
     let mut terminal_account = None;
-    let agent_result = agent_handle.await;
     let cancelled = matches!(&agent_result, Ok(Err(AgentError::Cancelled)));
     let mut escaped_error = None;
     match agent_result {

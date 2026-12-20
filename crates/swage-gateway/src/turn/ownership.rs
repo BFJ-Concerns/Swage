@@ -201,6 +201,7 @@ impl SessionTurns {
         else {
             return None;
         };
+        tracing::info!(session_id = %self.id, %turn_id, "turn stop accepted");
         *stop_requested = true;
         withdrawal.cancel();
         record_stop(*turn_id).await;
@@ -352,6 +353,7 @@ impl TurnClaim {
             .lock()
             .expect("stopped sessions poisoned")
             .remove(&self.session.id);
+        tracing::info!(session_id = %self.session.id, %turn_id, "turn started");
         *self.slot = Slot::Running {
             turn_id,
             token: token.clone(),
@@ -436,6 +438,7 @@ impl OwnedTurn {
                 drains,
             },
         );
+        tracing::info!(session_id = %self.session.id, turn_id = %self.turn_id, drains, "turn handed on");
         drains.then(|| DrainPermission {
             session: self.session.clone(),
             turn_id: self.turn_id,
@@ -556,6 +559,39 @@ mod tests {
     use crate::turn::{TurnInput, cancel_turn, claim_person_turn};
     use swage_protocol::client::{turn::MessageAttachment, websocket::ServerEvent};
     use swage_storage::{MessageOrigin, NewQueuedTurnInput};
+
+    #[tokio::test]
+    async fn the_journal_links_start_stop_and_release_by_session_and_turn() {
+        let trace = swage_agent::fixtures::TraceRecorder::default();
+        let session_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        trace
+            .capture(async {
+                let session = TurnOwnership::default().session(session_id);
+                let owner = session
+                    .claim()
+                    .await
+                    .unwrap()
+                    .start(turn_id, CancellationToken::new());
+                session.stop(async |_| {}).await.unwrap();
+                assert!(owner.release(TurnState::Cancelled).await.is_none());
+            })
+            .await;
+        let events = trace.messages();
+        let messages: Vec<_> = events
+            .iter()
+            .filter(|event| *event.metadata.level() == tracing::Level::INFO)
+            .filter(|event| {
+                event.fields.get("session_id") == Some(&session_id.to_string())
+                    && event.fields.get("turn_id") == Some(&turn_id.to_string())
+            })
+            .filter_map(|event| event.message())
+            .collect();
+        assert_eq!(
+            messages,
+            ["turn started", "turn stop accepted", "turn handed on"]
+        );
+    }
 
     /// A Stop records its questions while the turn still runs, so the
     /// turn's own cancellation finds them decided and leaves their reason;
