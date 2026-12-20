@@ -1124,8 +1124,8 @@ separator, as a generated key is written. (Which parts of an address are
 masked where it is recorded or shown to a wrapper is a separate, broader
 rule.) A
 route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
-carries none. The voice provider shares
-the default provider's route and follows the same setting.
+carries none. The voice provider follows
+the setting of the provider that serves voice.
 
 The built-in Codex app server (`protocol = "codex"`) is temporarily
 disabled: a configuration naming it does not load, until Swage can ask you
@@ -1863,7 +1863,7 @@ audio. `GET /api/voice/capabilities` returns:
   regardless of whether synthesis is configured.
 
 The two audio routes — `POST /api/voice/transcriptions` and
-`POST /api/voice/speech` — send requests to the default provider's
+`POST /api/voice/speech` — send requests to the voice provider's
 OpenAI-protocol audio endpoints using the model ids configured in `[voice]`.
 The transcription route returns a 422 validation error when transcription
 is unavailable. The speech route accepts requests before synthesis is

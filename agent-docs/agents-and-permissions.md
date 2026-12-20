@@ -1201,13 +1201,16 @@ The `[voice]` section configures speech transcription and synthesis.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `transcription_model` | string or absent | absent | Model id sent to the default provider's `/audio/transcriptions` endpoint |
-| `speech_model` | string or absent | absent | Model id sent to the default provider's `/audio/speech` endpoint |
+| `provider` | string or absent | absent | Provider id whose audio endpoints serve voice. Absent: the one configured provider whose protocol has OpenAI's audio API (`openai`, `openai-responses` or `openrouter`) |
+| `transcription_model` | string or absent | absent | Model id sent to the voice provider's `/audio/transcriptions` endpoint |
+| `speech_model` | string or absent | absent | Model id sent to the voice provider's `/audio/speech` endpoint |
 
-Voice uses the default provider's OpenAI-protocol audio endpoints. It never
-uses the chat model. When a capability is unavailable — because the default
-provider is absent, its credentials are unavailable, its protocol has no
-audio API, or a model id is unset — `GET /api/voice/capabilities` returns an
+Voice uses the voice provider's OpenAI-protocol audio endpoints
+(`voice_provider` in `startup.rs`). The default model and provider never
+move it, and it never uses the chat model. When a capability is
+unavailable — because no provider is named and several could serve it, the
+named provider is absent, its credentials are unavailable, its protocol has
+no audio API, or a model id is unset — `GET /api/voice/capabilities` returns an
 `unavailable_reason` naming what to address
 (see [Interfaces and tooling — Voice capabilities](interfaces-and-tooling.md#voice-capabilities)).
 
@@ -1215,11 +1218,12 @@ Config example:
 
 ```toml
 [voice]
+provider = "openai"
 transcription_model = "whisper-1"
 speech_model = "tts-1"
 ```
 
-Both ids can be edited in the web UI under **Settings → Voice**; a save
+The provider and both ids can be edited in the web UI under **Settings → Voice**; a save
 applies without a gateway restart.
 
 ## Experimentation controls

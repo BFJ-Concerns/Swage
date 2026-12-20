@@ -813,7 +813,8 @@ script's criteria:
 1. Loads pending (undelivered) events from storage.
 2. If no events: returns `{wake: false, reasoning: "no pending events"}`.
 3. Builds a prompt with the criteria and a JSON array of pending events.
-4. Calls a model (the gate model override, or the default model) with
+4. Calls a model (the gate model override, else the Light work model, else
+   the default model) with
    `max_tokens: 500`.
 5. Parses a `{wake: bool, reasoning: string}` JSON from the response.
 6. On parse failure, fails open: `wake: true`.
