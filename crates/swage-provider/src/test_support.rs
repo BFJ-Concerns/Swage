@@ -277,7 +277,12 @@ struct Seen {
     opened: usize,
     closed: usize,
     bytes: Vec<u8>,
+    /// Whether the fixture's own connection has been accepted and closed.
+    own_seen: bool,
 }
+
+/// What the fixture's own connection carries, and nothing else does.
+const OWN_CONNECTION: &[u8] = b"UNANSWERING-FIXTURE-OWN-CONNECTION";
 
 impl Unanswering {
     pub(crate) fn start() -> Self {
@@ -294,13 +299,20 @@ impl Unanswering {
                 kept.lock().unwrap().opened += 1;
                 std::thread::spawn(move || {
                     let mut buffer = [0_u8; 4096];
+                    let mut carried = Vec::new();
                     loop {
                         match socket.read(&mut buffer) {
                             Ok(0) | Err(_) => break,
-                            Ok(read) => kept.lock().unwrap().bytes.extend(&buffer[..read]),
+                            Ok(read) => carried.extend_from_slice(&buffer[..read]),
                         }
                     }
-                    kept.lock().unwrap().closed += 1;
+                    let mut seen = kept.lock().unwrap();
+                    if carried == OWN_CONNECTION {
+                        seen.own_seen = true;
+                    } else {
+                        seen.bytes.extend(carried);
+                    }
+                    seen.closed += 1;
                 });
             }
         });
@@ -313,22 +325,35 @@ impl Unanswering {
 
     /// Everything that reached the endpoint over `connections`
     /// connections, once each has been accepted and has closed; it fails
-    /// the test where they have not after five seconds. A connection the
-    /// client made can wait in the listener's queue before it is accepted,
-    /// so how many are open at a moment says nothing of how many there are.
+    /// the test where they have not after five seconds, or where there were
+    /// more. A connection the client made can wait in the listener's queue
+    /// before it is accepted, so how many are open at a moment says nothing
+    /// of how many there are. The fixture makes a connection of its own,
+    /// which it knows by what it carries; the listener accepts its queue
+    /// in order, so once that one has been seen, every connection made
+    /// before it has been accepted and counted.
     pub(crate) async fn received(&self, connections: usize) -> Vec<u8> {
+        {
+            use std::io::Write;
+            let mut own =
+                std::net::TcpStream::connect(self.address).expect("the endpoint takes connections");
+            own.write_all(OWN_CONNECTION).expect("the endpoint reads");
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             {
                 let seen = self.seen.lock().unwrap();
-                if seen.opened == connections && seen.closed == connections {
+                let (opened, closed) = (seen.opened - usize::from(seen.own_seen), seen.closed);
+                if seen.own_seen && seen.opened == closed {
+                    assert_eq!(
+                        opened, connections,
+                        "{opened} connection(s) made, {connections} expected"
+                    );
                     return seen.bytes.clone();
                 }
                 assert!(
-                    seen.opened <= connections && std::time::Instant::now() < deadline,
-                    "{} connection(s) made, {} closed, {connections} expected",
-                    seen.opened,
-                    seen.closed
+                    std::time::Instant::now() < deadline,
+                    "{opened} connection(s) made, {closed} closed, {connections} expected"
                 );
             }
             // The test's runtime closes a dropped connection on a task of its

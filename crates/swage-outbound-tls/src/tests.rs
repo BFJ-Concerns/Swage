@@ -3,7 +3,9 @@ use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
 use rustls::{CipherSuite, HandshakeKind, NamedGroup, SignatureScheme};
 
 use crate::provider::{SECP521R1, hash_length};
-use crate::test_peer::{Certificates, ML_DSA_87_CA, P384_CA, serve_once, trusting};
+use crate::test_peer::{
+    Certificates, ML_DSA_87_CA, P384_CA, serve_answering, serve_once, trusting,
+};
 use crate::{http_client_builder, install, provider};
 
 fn group_names(provider: &CryptoProvider) -> Vec<NamedGroup> {
@@ -96,9 +98,19 @@ fn ml_dsa_is_asked_for_first_then_ecdsa_on_p384_and_p521() {
 }
 
 #[test]
-fn installing_twice_is_harmless() {
+fn installing_twice_leaves_this_crates_provider_the_process_default() {
     install().unwrap();
     install().unwrap();
+    let installed = CryptoProvider::get_default().expect("a provider installed");
+    assert_eq!(group_names(installed), group_names(&provider()));
+    let suites = |provider: &CryptoProvider| -> Vec<CipherSuite> {
+        provider
+            .cipher_suites
+            .iter()
+            .map(|suite| suite.suite())
+            .collect()
+    };
+    assert_eq!(suites(installed), suites(&provider()));
 }
 
 /// What the peer on `port` answers a client that trusts `roots`, each in
@@ -267,4 +279,58 @@ async fn a_client_that_met_a_classical_peer_opens_on_the_hybrid_share_at_the_nex
     let record = mixed.await.unwrap();
     assert_eq!(record.group, Some(NamedGroup::X25519MLKEM768));
     assert_eq!(record.handshake, Some(HandshakeKind::Full));
+}
+
+#[tokio::test]
+async fn a_client_resumes_on_its_next_connection_the_session_a_peer_began() {
+    // One peer serves both connections from one configuration, so it can
+    // resume the session the first began; a client that kept no session
+    // would make a second full handshake.
+    let (port, peer) = serve_answering(
+        vec![kx_group::X25519MLKEM768, kx_group::SECP384R1],
+        rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES.to_vec(),
+        Certificates::both(),
+        "ok",
+        2,
+    )
+    .await;
+    let client = http_client_builder(&trusting(&[ML_DSA_87_CA, P384_CA]))
+        .unwrap()
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let answer = client
+            .get(format!("https://localhost:{port}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(answer, "ok");
+    }
+    let records = peer.await.unwrap();
+    assert_eq!(records[0].handshake, Some(HandshakeKind::Full));
+    assert_eq!(records[1].handshake, Some(HandshakeKind::Resumed));
+    // The resumed session still opens on the post-quantum share.
+    assert_eq!(records[1].group, Some(NamedGroup::X25519MLKEM768));
+}
+
+#[tokio::test]
+async fn clients_made_separately_resume_nothing_of_each_other() {
+    // Each configuration keeps its own sessions, so a second client meeting
+    // the peer the first met makes a full handshake.
+    let (port, peer) = serve_answering(
+        vec![kx_group::X25519MLKEM768],
+        rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES.to_vec(),
+        Certificates::both(),
+        "ok",
+        2,
+    )
+    .await;
+    for _ in 0..2 {
+        assert_eq!(fetch(port, &[ML_DSA_87_CA, P384_CA]).await.unwrap(), "ok");
+    }
+    let records = peer.await.unwrap();
+    assert_eq!(records[1].handshake, Some(HandshakeKind::Full));
 }

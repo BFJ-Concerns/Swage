@@ -1069,7 +1069,16 @@ describe("SettingsPage", () => {
     vi.mocked(pluginsApi.readPluginListing).mockResolvedValueOnce(listing([], {
       file: "/home/person/.swage/provider-calls.toml",
       wrappers: [
-        { plugin: "attested-calls", wrapper: "attested", revision: 2, problem: null },
+        {
+          plugin: "attested-calls",
+          wrapper: "attested",
+          revision: 2,
+          problem: null,
+          evidence: [
+            { name: "report", path: "/v1/attestation/report", max_age_seconds: 0 },
+            { name: "keys", path: "/v1/attestation/keys", max_age_seconds: 300 },
+          ],
+        },
         { plugin: "sealed-calls", wrapper: "sealed", revision: 3, problem: "the wrapper 'sealed' of plugin 'sealed-calls' placed around provider calls in provider-calls.toml is not installed" },
       ],
     }));
@@ -1081,6 +1090,15 @@ describe("SettingsPage", () => {
       "sealed · sealed-calls · revision 3",
     ]);
     expect(placement.textContent).toContain("/home/person/.swage/provider-calls.toml");
+    // What a wrapper has read from each provider on a person's calls is
+    // shown beside it, and nothing beside one that reads nothing.
+    const reads = [...placement.querySelectorAll<HTMLElement>("li li")].map((read) => read.textContent?.trim());
+    expect(reads).toEqual([
+      "/v1/attestation/report — for every call",
+      "/v1/attestation/keys — kept for 5 minutes",
+    ]);
+    expect(placement.querySelector('[aria-label="What attested reads from each provider"]')).not.toBeNull();
+    expect(placement.querySelector('[aria-label="What sealed reads from each provider"]')).toBeNull();
     expect(placement.querySelector('[role="alert"]')?.textContent).toContain("is not installed");
     expect(placement.querySelectorAll("button, input, select")).toHaveLength(0);
     expect(placement.textContent).toContain("Conversations that run in the Codex app server pass through none.");

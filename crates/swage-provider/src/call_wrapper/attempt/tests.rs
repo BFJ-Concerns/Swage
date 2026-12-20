@@ -43,6 +43,10 @@ struct Watching {
     stops_leaving: bool,
     /// Whether it reads the reply, stopping it at its first body bytes.
     stops_reply: bool,
+    /// Where set, it begins a read of `/held` on the request's connection
+    /// before it admits the request, and admits it once this says the
+    /// endpoint has the read, which it never answers.
+    holds_connection: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Watching {
@@ -55,6 +59,7 @@ impl Watching {
                 replaces: None,
                 stops_leaving: false,
                 stops_reply: false,
+                holds_connection: None,
             },
             heard,
         )
@@ -68,6 +73,13 @@ const UNSEALED: &str = "The reply was not sealed.";
 impl CallWrapper for Watching {
     async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
         let _ = self.told.send(Told::Asked(call.attempt));
+        if let Some(read) = &self.holds_connection {
+            let connection = call.connection.clone();
+            tokio::spawn(async move {
+                let _ = connection.read("/held").await;
+            });
+            read.notified().await;
+        }
         let mut headers = HeaderMap::new();
         if let Some(name) = self.sets {
             headers.insert(name, HeaderValue::from_static("1"));
@@ -357,6 +369,55 @@ async fn a_request_whose_connection_fails_once_it_is_handed_over_ends_at_dispatc
         "{told:?}"
     );
     assert!(endpoint.join().unwrap().starts_with("POST / HTTP/1.1\r\n"));
+}
+
+#[tokio::test]
+async fn a_request_let_go_before_its_connection_takes_it_ends_at_admission() {
+    use tokio::io::AsyncBufReadExt;
+    // Reads the wrapper's read of `/held` and never answers it, so the
+    // connection is busy when the request comes to leave on it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let read = Arc::new(tokio::sync::Notify::new());
+    let endpoint_read = Arc::clone(&read);
+    let (heads, mut received) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio::io::BufReader::new(socket);
+        let mut head = String::new();
+        while socket.read_line(&mut head).await.unwrap_or(0) > 0 {
+            if head.ends_with("\r\n\r\n") {
+                let _ = heads.send(std::mem::take(&mut head));
+                endpoint_read.notify_one();
+            }
+        }
+    });
+    let (mut watching, mut heard) = Watching::new();
+    watching.holds_connection = Some(read);
+    let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
+
+    let sending = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(&base_url, "/"),
+    );
+    tokio::time::timeout(Duration::from_millis(300), sending)
+        .await
+        .expect_err("the connection never takes the request");
+
+    let told = told_to_the_end(&mut heard).await;
+    assert_eq!(
+        told.last(),
+        Some(&over(Reached::Admission, EndCause::Released)),
+        "nothing was handed to the connection: {told:?}"
+    );
+    assert!(
+        received.recv().await.unwrap().starts_with("GET /held "),
+        "the read held the connection"
+    );
+    assert!(received.try_recv().is_err(), "the request never left");
 }
 
 #[tokio::test]

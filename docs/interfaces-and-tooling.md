@@ -2675,7 +2675,10 @@ whose peer cannot be verified, fails the attempt before any wrapper is
 asked. A request the wrappers let go leaves on that connection and on no
 other. The connection carries the one request and follows no redirect. If
 it closes before the request can be written, the attempt fails with
-nothing sent. A retry opens a connection of its own and asks the wrappers
+nothing sent. A request that does not leave on its connection — a wrapper
+stopped it, the gateway refused a rewrite, or its caller went away first —
+has its connection closed then, even where a wrapper kept the call it was
+handed. A retry opens a connection of its own and asks the wrappers
 again.
 
 A wrapper that judges a provider by what the provider publishes about
@@ -2719,7 +2722,11 @@ Each read is recorded as a `provider_evidence_read` event naming the
 source, its path, the peer's address and public key digest, the answer's
 status and size, and the SHA-384 of its body. A kept answer handed on is
 not read or recorded again; the record of the wrapper's decision names
-the read it came from instead. A source that gives no answer within ten seconds, or
+the read it came from instead. The read of a source with a positive
+`max_age_seconds` is recorded under no conversation, though it names the
+call it was made for, so that it stays on record for the decisions in
+other conversations that name it after the conversation it was read for
+is deleted. A source that gives no answer within ten seconds, or
 an answer of more than 1 MiB, stops the call. A wrapper stands around
 every provider's calls, so its paths are read from each provider's
 endpoint, and one that publishes nothing there answers so. An endpoint
@@ -2730,10 +2737,10 @@ A wrapped request goes out on HTTP/1.1, on a connection the gateway opens
 for it alone, and takes none of the settings of the client it was built
 with. The connection is made and secured within 30 seconds, and the reply
 waits no more than 300 seconds between reads, as a streaming reply does
-unwrapped. A model listing read for Settings gives up 30 seconds after
-its request is sent, wrapped or not; a wrapped listing's connection and
-the wrapper's evidence and decision come first, and the connection has 30
-seconds of its own. A proxy the environment names, such as `HTTPS_PROXY`, is
+unwrapped. A model listing read for Settings gives up 30 seconds after it
+began, wrapped or not: every page it is read in, and for a wrapped listing
+each page's connection, evidence and wrapper's decision, fall within those
+30 seconds. A proxy the environment names, such as `HTTPS_PROXY`, is
 not used: a wrapped call goes straight to its endpoint. No connection is
 kept for the next call, so each wrapped attempt to a hosted provider pays
 for a full TLS handshake.
@@ -2873,12 +2880,18 @@ request is not sent. A request a wrapper let go unchanged leaves a
 around is recorded against the revision that decided it. Every record made
 before the request leaves (the let-go, the rewrite, the proposed rewrite,
 and a stop or an abandonment at `request`) also holds `connection`, the
-connection the wrapper was told of, its TLS session included, and, for a
-wrapper that declares evidence, `evidence`: for each source, the
+connection the request leaves on or would have left on, its TLS session
+included. A stop made before any wrapper's handler ran — the placement
+could not be met, a variant could not be chosen, or evidence could not be
+read — names it too, so `connection` does not show that a wrapper saw the
+request. Where a wrapper declares evidence and all of it was gathered,
+the record also holds `evidence`: for each source, the
 `provider_evidence_read` event its answer came from (`read_event`), when
 that read was made (`read_at`), the SHA-384 of the answer's body, and
 whether it was kept from an earlier call (`kept`). So the record shows
-what each decision was made on.
+what each decision was made on. A stop or an abandonment that came before
+the gathering finished holds no `evidence`; the reads made by then are
+recorded with the call's id.
 
 A `provider_call_stopped` event records each stop a wrapper or its
 placement makes, with whether it came before the request was sent, as it
@@ -2897,7 +2910,9 @@ record as a `provider_call_reply_rewrite_proposed` event. A call that ended with
 went away, its request could not be sent, or its reply failed — leaves a
 `provider_call_abandoned` event for each wrapper it reached, with how far
 the call got and whether a transport failure or the caller letting go
-ended it. A call's events are written in order, and a Stop, a dropped
+ended it. A wrapper is reached once its evidence begins to be read, before
+its handler is entered. A call that ends while its request waits for its
+connection to take it ended before it was dispatched, and says so. A call's events are written in order, and a Stop, a dropped
 caller or a shutdown does not cut them short. A registered secret is
 masked from recorded headers and bytes as they decode, in base64 or cut
 across two parts of a reply.

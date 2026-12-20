@@ -5380,6 +5380,14 @@
       "PlacedProviderWrapper": {
         "description": "One wrapper placed around the install's provider calls.",
         "properties": {
+          "evidence": {
+            "default": [],
+            "description": "What the gateway reads from each provider's endpoint for this\nwrapper before it decides on a call, as the placed revision\ndeclares it; empty where it declares nothing or cannot be met.",
+            "items": {
+              "$ref": "#/components/schemas/PlacedWrapperEvidence"
+            },
+            "type": "array"
+          },
           "plugin": {
             "type": "string"
           },
@@ -5404,6 +5412,30 @@
           "plugin",
           "wrapper",
           "revision"
+        ],
+        "type": "object"
+      },
+      "PlacedWrapperEvidence": {
+        "description": "One path a placed wrapper declares, read from the endpoint of every\ncall it stands around and handed to it under `name`.",
+        "properties": {
+          "max_age_seconds": {
+            "description": "How long an answer is handed on to later calls that reach the same\npeer; zero where the path is read afresh for every call.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The path read, with any query, on the call's own endpoint.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "max_age_seconds"
         ],
         "type": "object"
       },
