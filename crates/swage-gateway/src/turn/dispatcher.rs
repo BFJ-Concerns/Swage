@@ -146,6 +146,7 @@ pub(super) async fn session_tool_surface(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
     agent_id: &str,
+    person_conversation: bool,
     session_metadata: Option<&serde_json::Value>,
     topic_id: Option<Uuid>,
     attribution: Option<CompletionAttribution>,
@@ -161,7 +162,7 @@ pub(super) async fn session_tool_surface(
         config,
         browser,
     ));
-    let mut registry = base_registry.for_agent(agent_id);
+    let mut registry = base_registry.for_agent(agent_id, person_conversation);
     // A gateway isolate cannot implement a tool forwarded to a paired device.
     if device
         .as_ref()
@@ -1577,10 +1578,15 @@ pub(crate) async fn build_gateway_dispatcher(
     } = match tool_surface {
         Some(surface) => surface,
         None => {
+            // A dispatcher built without the turn's own surface serves a
+            // session no person is known to be talking in — a delegated
+            // child, an agent's message, a plugin's reply — so the tools
+            // for a person's conversation stay out of it.
             session_tool_surface(
                 state,
                 config,
                 &agent_config.agent_id,
+                false,
                 session_metadata,
                 topic_id,
                 session_id.map(|session_id| CompletionAttribution {
@@ -1805,7 +1811,10 @@ impl DelegatedTools {
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
-        let mut registry = self.base_registry.for_agent(&session.agent_id);
+        let mut registry = self.base_registry.for_agent(
+            &session.agent_id,
+            crate::turn::is_person_conversation(&session.origin),
+        );
         if self
             .environment
             .device

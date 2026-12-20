@@ -147,6 +147,12 @@ pub struct PartialConfig {
     /// back.
     #[serde(skip)]
     pub model_listings: Option<crate::model_listing::ModelListings>,
+    /// The service addresses an agent set. Never read from or written to a
+    /// configuration file: the global load takes it from the record kept
+    /// beside `config.toml` ([`crate::agent_set_endpoints`]), and a resolved
+    /// configuration carries it back.
+    #[serde(skip)]
+    pub agent_set_endpoints: Option<crate::AgentSetEndpoints>,
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +185,7 @@ impl From<ResolvedConfig> for PartialConfig {
             dangerously_skip_permissions,
             default_agent,
             permission_preset,
+            agent_set_endpoints,
         } = r;
         PartialConfig {
             server: Some(PartialServerConfig {
@@ -271,6 +278,7 @@ impl From<ResolvedConfig> for PartialConfig {
             default_agent,
             permission_preset: Some(permission_preset),
             model_listings: Some(models.listings),
+            agent_set_endpoints: Some(agent_set_endpoints),
         }
     }
 }
@@ -449,6 +457,7 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
         default_agent: overlay.default_agent.or(base.default_agent),
         permission_preset: overlay.permission_preset.or(base.permission_preset),
         model_listings: overlay.model_listings.or(base.model_listings),
+        agent_set_endpoints: overlay.agent_set_endpoints.or(base.agent_set_endpoints),
     }
 }
 
@@ -615,6 +624,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         dangerously_skip_permissions: partial.dangerously_skip_permissions.unwrap_or(false),
         default_agent: partial.default_agent,
         permission_preset: partial.permission_preset.unwrap_or_default(),
+        agent_set_endpoints: partial.agent_set_endpoints.unwrap_or_default(),
     }
 }
 

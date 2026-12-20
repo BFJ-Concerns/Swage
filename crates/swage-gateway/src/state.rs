@@ -457,10 +457,10 @@ pub struct GatewayState {
     pub voice_provider: Arc<RwLock<Arc<dyn VoiceProvider>>>,
     /// Resolved configuration (server, provider, workspace, etc.).
     pub config: ResolvedConfig,
-    /// Drained-turn relays keyed by turn, settled before releasing their session.
     /// Orders queue writes and their announcements against the durable take.
     pub(crate) queue_arrivals: Arc<AsyncMutex<()>>,
     pub(crate) turn_followers: Arc<crate::websocket::turn_follow::TurnFollowers>,
+    /// Drained-turn relays keyed by turn, settled before releasing their session.
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
     /// The session claim held from the pending turn's creation through terminal delivery.
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
@@ -520,6 +520,10 @@ pub struct GatewayState {
     /// Whether graceful shutdown has begun cancelling active turns. Process
     /// signals reach that cleanup without signalling the HTTP shutdown token.
     pub(crate) turn_shutdown_started: Arc<AtomicBool>,
+    /// Wake retries before shutdown waits for a claim they may hold.
+    pub(crate) queue_takes_stopped: CancellationToken,
+    /// Wake delayed hand-offs once shutdown has decided the held turns' endings.
+    pub(crate) turn_endings_sealed: CancellationToken,
 
     /// Why every running turn is being stopped, set by shutdown before it
     /// wakes their tokens: each turn it cuts off then records itself
@@ -802,6 +806,8 @@ impl AppState {
             broadcast,
             shutdown_signal: CancellationToken::new(),
             turn_shutdown_started: Arc::new(AtomicBool::new(false)),
+            queue_takes_stopped: CancellationToken::new(),
+            turn_endings_sealed: CancellationToken::new(),
             turn_interruption: Default::default(),
             record_writes: tokio_util::task::TaskTracker::new(),
             workspace_changes: tokio_util::task::TaskTracker::new(),

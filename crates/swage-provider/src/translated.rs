@@ -135,6 +135,7 @@ impl TranslatedProvider {
         sent: impl crate::call_wrapper::Departing,
     ) -> Result<Exchange, ProviderError> {
         let response = crate::call_wrapper::send_observed(
+            swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
             config.call_wrapper(),
             config.provider_id_or(label),
             &config.base_url,

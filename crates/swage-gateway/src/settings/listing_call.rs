@@ -86,6 +86,7 @@ impl ListingCall {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ApiError> {
         swage_provider::call_wrapper::send(
+            swage_protocol::plugin::provider_call::ProviderCallPurpose::Listing,
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.address,
@@ -184,6 +185,10 @@ mod tests {
     #[async_trait]
     impl CallWrapper for Probe {
         async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+            assert_eq!(
+                call.purpose,
+                swage_protocol::plugin::provider_call::ProviderCallPurpose::Listing
+            );
             Ok(Admitted {
                 reply: Some(Box::new(Reader(call.provider))),
                 ..Admitted::default()

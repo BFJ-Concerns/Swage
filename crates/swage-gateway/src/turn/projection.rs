@@ -123,12 +123,15 @@ pub(super) fn append_compaction_record(
     }
 }
 
-/// Drain the agent's events until its sender closes, projecting each one.
-pub(super) async fn project_agent_events(
+/// Join the runtime while projecting its events. Once it ends, close
+/// admission to the channel and project everything it already sent, even
+/// when another sender outlives the runtime.
+pub(super) async fn project_agent_events<T>(
     state: &AppState,
     projection: TurnProjection<'_>,
     mut event_rx: mpsc::UnboundedReceiver<AgentEvent>,
-) -> ProjectedTurn {
+    mut runtime: tokio::task::JoinHandle<T>,
+) -> (ProjectedTurn, Result<T, tokio::task::JoinError>) {
     let TurnProjection {
         session_id,
         workflow_run_id,
@@ -159,11 +162,22 @@ pub(super) async fn project_agent_events(
         }
     };
 
-    // The loop runs until the agent drops its sender (channel closes) or
-    // the agent task completes.
+    let mut joined = None;
     let mut arguments_by_call = std::collections::HashMap::new();
     let mut preview_bytes_left = crate::state::DEFAULT_MAX_REPLAY_TOOL_BYTES;
-    while let Some(event) = event_rx.recv().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            result = &mut runtime, if joined.is_none() => {
+                joined = Some(result);
+                event_rx.close();
+                continue;
+            }
+            event = event_rx.recv() => match event {
+                Some(event) => event,
+                None => break,
+            }
+        };
         // A discarded attempt must never leave a call showing as in progress.
         if !arguments_by_call.is_empty()
             && (matches!(
@@ -634,6 +648,8 @@ pub(super) async fn project_agent_events(
                     output_unavailable_reason,
                     cost_microcents = ?cost_microcents,
                     cost_unavailable_reason,
+                    %session_id,
+                    %turn_id,
                     "turn_complete",
                 );
 
@@ -641,8 +657,21 @@ pub(super) async fn project_agent_events(
                 // (record_durability.rs): activity is reconstructable from
                 // turn and message timestamps, so losing this write is
                 // accepted with a warning.
-                if let Err(e) = state.storage.update_activity(session_id).await {
-                    tracing::warn!(error = %e, "failed to update session activity");
+                // A stalled timestamp must not keep a completed turn in
+                // the replay buffer or prevent the next message running.
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    state.storage.update_activity(session_id),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%session_id, %turn_id, %error, "failed to update session activity")
+                    }
+                    Err(_) => {
+                        tracing::warn!(%session_id, %turn_id, "session activity write timed out")
+                    }
                 }
 
                 // Populate usage fields only for context-subscribed connections.
@@ -785,10 +814,18 @@ pub(super) async fn project_agent_events(
         &mut record_integrity_lost,
     )
     .await;
-    ProjectedTurn {
-        turn_id,
-        record_integrity_lost,
-    }
+    // The channel can close before the runtime returns or panics.
+    let result = match joined {
+        Some(result) => result,
+        None => runtime.await,
+    };
+    (
+        ProjectedTurn {
+            turn_id,
+            record_integrity_lost,
+        },
+        result,
+    )
 }
 
 async fn flush_pending_snapshot(

@@ -31,6 +31,7 @@ use uuid::Uuid;
 /// In-memory storage for testing.
 pub(crate) struct MockStorage {
     pub(crate) db: Mutex<InMemoryDb>,
+    pub(crate) activity_write: Mutex<()>,
     remove_completed_turn_on_read: AtomicBool,
     fail_next_turn_read: AtomicBool,
     fail_next_response_write: AtomicBool,
@@ -979,6 +980,7 @@ impl MockStorage {
             turn_state_write_calls: AtomicUsize::new(0),
             terminal_writes: std::sync::Mutex::new(Vec::new()),
             idle_thread_state_write_calls: AtomicUsize::new(0),
+            activity_write: Mutex::new(()),
             fail_inbound_audit_writes: AtomicBool::new(false),
             fail_append_message_at: AtomicUsize::new(0),
             append_message_calls: AtomicUsize::new(0),
@@ -1527,6 +1529,7 @@ impl SessionStore for MockStorage {
     }
 
     async fn update_activity(&self, id: Uuid) -> Result<(), StorageError> {
+        let _write = self.activity_write.lock().await;
         if let Some(session) = self.db.lock().await.sessions.get_mut(&id) {
             session.updated_at = chrono::Utc::now();
         }

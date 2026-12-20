@@ -79,8 +79,8 @@ use serde_json::json;
 use swage_config::{PlacedWrapper, ProviderCallPlacement, ResolvedConfig};
 use swage_plugin::{PluginError, PluginHost, PluginRuntime};
 use swage_protocol::plugin::provider_call::{
-    CallBytes, PeerConnection, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart,
-    RequestDecision,
+    CallBytes, PeerConnection, ProviderCallPurpose, ProviderCallReply, ProviderCallRequest,
+    ReplyDecision, ReplyPart, RequestDecision,
 };
 use swage_provider::{
     Admitted, AttemptEnd, AttemptWatch, CallStopped, CallWrapper, EndCause, LeavingRequest,
@@ -473,6 +473,7 @@ impl WrapperServing {
 /// A call as the record and the handlers know it.
 #[derive(Clone)]
 struct CallScope {
+    purpose: ProviderCallPurpose,
     call_id: Uuid,
     attempt_id: Option<String>,
     provider: String,
@@ -640,6 +641,7 @@ impl CallWrapper for InstallCallWrapper {
     async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
         let attribution = swage_provider::attribution::current_attribution();
         let scope = CallScope {
+            purpose: call.purpose,
             call_id: Uuid::new_v4(),
             attempt_id: call.attempt.map(|id| id.0),
             provider: call.provider.clone(),
@@ -655,6 +657,7 @@ impl CallWrapper for InstallCallWrapper {
             });
         };
         let mut request = ProviderCallRequest {
+            purpose: scope.purpose,
             call_id: scope.call_id,
             provider: call.provider.clone(),
             method: call.method.as_str().to_owned(),
@@ -1847,6 +1850,7 @@ impl WrappedCall<'_> {
             "wrapper": self.placed.wrapper,
             "revision": self.placed.revision,
             "provider": self.scope.provider,
+            "purpose": self.scope.purpose,
             "url": self.scope.url,
             "turn_id": self.scope.turn_id,
         });

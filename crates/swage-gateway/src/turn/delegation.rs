@@ -545,10 +545,9 @@ impl GatewayDelegatedContextAssembler {
         let memory_index = Some(
             crate::memory::load_memory_index(&self.swage_root, &self.topic.location())
                 .await
-                .into_element(swage_context::memory::MemoryReach::for_tools(
-                    offered_tools.is_offered(crate::tool::memory::MEMORY_READ_TOOL),
-                    offered_tools.is_offered(crate::tool::memory::MEMORY_WRITE_TOOL),
-                )),
+                .into_element(swage_context::memory::MemoryReach::for_tools(|name| {
+                    offered_tools.is_offered(name)
+                })),
         );
         let reference_materials = crate::material::load_reference_materials(
             &self.state.storage,

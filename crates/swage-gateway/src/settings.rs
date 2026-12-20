@@ -2419,13 +2419,25 @@ async fn discovery_credential_for_endpoint(
     Ok(api_key)
 }
 
-/// The listing of `provider`'s models as `state` sends it.
+/// The listing of `provider`'s models as `state` sends it: under what the
+/// install has placed around its provider calls, and reaching only a public
+/// peer where an agent set the provider's address
+/// ([`swage_provider::endpoint_reach`]). Who set it is asked of the running
+/// configuration, which holds an agent's address once the change that set
+/// it is saved.
 fn listing_call(
     state: &AppState,
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
 ) -> Result<listing_call::ListingCall, ApiError> {
-    listing_call::ListingCall::for_provider(provider_id, provider, state.provider_call_wrapper())
+    let chosen_by = state
+        .active_config()
+        .provider_endpoint_chosen_by(provider_id, provider);
+    listing_call::ListingCall::for_provider(
+        provider_id,
+        provider,
+        swage_provider::endpoint_reach::around_calls(chosen_by, state.provider_call_wrapper()),
+    )
 }
 
 async fn discover_openai_compatible_models(
@@ -2767,7 +2779,10 @@ mod tests {
                             "last_id": "first"
                         }),
                         Some("first") => json!({
-                            "data": [{"id": "second", "display_name": "Second Claude"}],
+                            "data": [{
+                                "id": "second", "display_name": "Second Claude",
+                                "swage": {"context_window": 8192, "supports_tools": false}
+                            }],
                             "has_more": false,
                             "last_id": "second"
                         }),
@@ -2800,7 +2815,8 @@ mod tests {
             response.models[0].listed.name.as_deref(),
             Some("Second Claude")
         );
-        assert_eq!(response.models[0].listed.context_window, None);
+        assert_eq!(response.models[0].listed.context_window, Some(8192));
+        assert_eq!(response.models[0].listed.supports_tools, Some(false));
         let unfiltered = discover_models(
             &state,
             "draft".into(),

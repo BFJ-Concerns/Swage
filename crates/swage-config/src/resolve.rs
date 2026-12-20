@@ -121,12 +121,18 @@ pub fn load_running_config_from(root: &Path) -> Result<ResolvedConfig, ConfigErr
     resolve_layers(root, None, &installation_hierarchy(root), None)
 }
 
-/// Load configuration for a store carry. A saved listing that cannot be
-/// read cannot establish what a stored choice meant.
-pub fn load_running_config_for_carry(root: &Path) -> Result<ResolvedConfig, ConfigError> {
-    let listings =
-        crate::ModelListings::load(root).map_err(|problem| ConfigError::new(vec![problem]))?;
-    resolve_layers(root, None, &installation_hierarchy(root), Some(listings))
+/// Keep a failed listing read beside the configuration it produced. A
+/// running gateway can refresh a listing, but a release step that needs
+/// the saved catalogue cannot reconstruct it from a fresh provider call.
+pub fn load_running_config_with_listing_problem(
+    root: &Path,
+) -> Result<(ResolvedConfig, Option<ConfigProblem>), ConfigError> {
+    let (listings, problem) = match crate::ModelListings::load(root) {
+        Ok(saved) => (saved, None),
+        Err(problem) => (Default::default(), Some(problem)),
+    };
+    let config = resolve_layers(root, None, &installation_hierarchy(root), Some(listings))?;
+    Ok((config, problem))
 }
 
 /// Overlay a session's scope layers — its topic's `config.toml` and
@@ -215,7 +221,18 @@ fn resolve_layers(
     // starts: one it cannot read is taken as none, and the gateway says so
     // (`ModelListings::load`), rather than refusing a configuration that
     // stands without it.
+    //
+    // The record of the addresses agents set is read with them. One that
+    // cannot be read fails the load: taken as none, it would have every
+    // address called as the owner's own (`AgentSetEndpoints::load`).
     if !has_base {
+        let agent_set_endpoints = match crate::AgentSetEndpoints::load(root) {
+            Ok(record) => Some(record),
+            Err(problem) => {
+                problems.push(problem);
+                None
+            }
+        };
         config_chain.insert(
             0,
             PartialConfig {
@@ -223,6 +240,7 @@ fn resolve_layers(
                     saved_listings
                         .unwrap_or_else(|| crate::ModelListings::load(root).unwrap_or_default()),
                 ),
+                agent_set_endpoints,
                 ..PartialConfig::default()
             },
         );
@@ -586,7 +604,8 @@ mod tests {
             if corrupt {
                 fs::write(&cache, "not json").unwrap();
             }
-            let config = load_running_config_from(root.path()).unwrap();
+            let (config, problem) = load_running_config_with_listing_problem(root.path()).unwrap();
+            assert_eq!(problem.is_some(), corrupt);
             assert_eq!(config.models.default, "spare");
             assert!(config.models.default_is_automatic());
         }

@@ -1402,6 +1402,12 @@ pub struct ResolvedConfig {
     /// configuration carries its session's preset here.
     #[serde(default)]
     pub permission_preset: swage_protocol::client::permission::PermissionPreset,
+    /// The service addresses an agent set. Never read from or written to a
+    /// configuration file: the global load takes it from the record kept
+    /// beside `config.toml` ([`crate::agent_set_endpoints`]), and a scope's
+    /// overlay keeps the running configuration's.
+    #[serde(default, skip_serializing_if = "crate::AgentSetEndpoints::is_empty")]
+    pub agent_set_endpoints: crate::AgentSetEndpoints,
 }
 
 impl ResolvedConfig {

@@ -230,7 +230,29 @@ instruction given in the Memory tab states is cited as
 citation is plain text, not a link.
 
 Memory is the only way the operator reads and edits pages from Settings; there
-is no direct page-editing interface — every change runs through the curator.
+is no direct page-editing interface — every change made there runs through
+the curator.
+
+In a conversation, ask the assistant to remember, correct or forget
+something and it changes memory itself, then says in its reply which page it
+changed and how. It adds to a page with `memory_save`, changes or takes out
+one passage with `memory_edit`, and removes a page whole with
+`memory_delete`. What a save or an edit adds is cited to your message, in the
+same form the curator cites in; where the reply answers several of your
+messages at once, sent while an earlier reply was still running, it is cited
+to the conversation instead. The curator still reads the conversation once
+it falls quiet; most of what you say needs nothing from the assistant.
+
+Changes made at the same moment each keep the others. The curator rewrites a
+page whole, so its write names the revision of the page it was built from and
+goes through only while the page still stands at that revision. A page
+changed, opened or deleted since then is left as it stands, and the curator
+reads it again before writing.
+
+Each change, the curator's and the assistant's, is in the record as a
+`memory_entry` event: `memory_entry_written` for a page written, opened, added
+to or edited, and `memory_entry_deleted` for a page removed, which keeps the
+summary and text the page held.
 
 **Settings → Tools → Memory curator** switches the curator off. Off, it
 runs no pass over a quiet conversation; an instruction given in the Memory
@@ -1949,8 +1971,12 @@ the composer's **Effort** menu does, and says whether a change costs the
 provider's prompt cache. It and `session_values` make up the
 `session-authoring` bundle. `memory_read` reads a memory entry by
 its reference, from the general memory or the session's topic. Only the
-platform's memory curator holds `memory_write`; other agents change memory
-by asking the curator (see [Settings memory view](#settings-memory-view)).
+platform's memory curator holds `memory_write`, which replaces an entry
+whole. `memory_save`, `memory_edit` and `memory_delete`, the
+`memory-authoring` bundle, add to an entry, change one passage of it, and
+remove it; they are offered only in a conversation a person opened, never to
+a delegated child, a workflow worker or a scheduled run, whatever those are
+granted (see [Settings memory view](#settings-memory-view)).
 
 **Delegation** — `delegate` dispatches a child turn to a named agent:
 **Assistant** or a selectable definition visible in the session's

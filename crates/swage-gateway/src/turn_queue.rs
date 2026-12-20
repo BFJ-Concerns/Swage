@@ -327,11 +327,9 @@ fn report_drain(session_id: Uuid, drained: Result<Option<Uuid>, GatewayError>) {
     }
 }
 
-/// Run consecutive inputs for the same thread as one turn. Independent
-/// submissions and inputs with their own options run alone. The store claims the
-/// session with the turn, records each message in the group as its own row with
-/// its origin, and removes that group in one transaction, so a claim that
-/// loses to a live turn changes nothing and a failure leaves no half-state.
+/// Claim the session, then take the first group of compatible inputs
+/// (QueuedTurnInput::shares_turn_with). The store creates the turn, records
+/// each message with its origin and removes the group in one transaction.
 /// The rows stay out of the model's history until the turn admits them: the
 /// same attachment checks and inbound hooks a direct message passes.
 /// `None` when nothing was queued or a turn is already running (the queue
@@ -390,7 +388,7 @@ async fn drain_claimed(
             Err(error) => {
                 tracing::warn!(%session_id, %error, "queue take failed, retrying");
                 tokio::select! {
-                    () = state.shutdown_signal.cancelled() => return Ok(None),
+                    () = state.queue_takes_stopped.cancelled() => return Ok(None),
                     () = tokio::time::sleep(delay) => {}
                 }
                 delay = (delay * 2).min(tokio::time::Duration::from_secs(5));
@@ -1035,7 +1033,9 @@ mod tests {
         .unwrap();
         state.vacate_session(session_id).await;
         let draining = state.clone();
-        let mut first = tokio::spawn(async move { drain_queue(&draining, session_id).await });
+        let trace = swage_agent::fixtures::TraceRecorder::default();
+        let first =
+            tokio::spawn(trace.capture(async move { drain_queue(&draining, session_id).await }));
         let first_turn = loop {
             let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 tokio::select! {
@@ -1099,11 +1099,25 @@ mod tests {
             settled.is_ok(),
             "the first turn must actually settle while delivery is blocked"
         );
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), &mut first)
-                .await
-                .is_err(),
-            "the drained turn must wait for its completion to enter the session before handing off"
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if trace.messages().iter().any(|event| {
+                    event.message() == Some("turn waiting to hand on")
+                        && event.fields["step"] == "delivering session events"
+                        && event.fields["turn_id"] == first_turn.to_string()
+                        && event.fields["session_id"] == session_id.to_string()
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the journal identifies the session relay holding the completed turn");
+        assert!(!first.is_finished());
+        assert_eq!(
+            state.turn_ownership.session(session_id).held_turn().await,
+            Some(first_turn)
         );
         assert_eq!(
             state
@@ -1118,6 +1132,12 @@ mod tests {
             "the next drain must not claim its input before the preceding completion is delivered"
         );
         drop(listeners);
+        let ran = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("hand-off resumed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ran, Some(first_turn));
         let mut delivered = Vec::new();
         loop {
             let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
@@ -2325,6 +2345,140 @@ mod tests {
                 .claim_arrival(Some(turn.id))
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_a_failed_queue_take_before_waiting_for_its_claim() {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let (state, session_id) =
+            crate::test_support::make_state_with_storage(reply("answered"), Arc::clone(&storage))
+                .await;
+        storage.fail_next_queue_take();
+        let mut drain = std::pin::pin!(drain_queue(&state, session_id));
+        assert!(futures::poll!(&mut drain).is_pending());
+        let mut shutdown = std::pin::pin!(crate::shutdown::shutdown_active_turns(&state));
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        assert!(!state.shutdown_signal.is_cancelled());
+        assert!(matches!(
+            futures::poll!(&mut drain),
+            std::task::Poll::Ready(Ok(None))
+        ));
+        shutdown.await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_gives_a_delayed_handoff_one_last_attempt() {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let (state, session_id) =
+            crate::test_support::make_state_with_storage(reply("answered"), Arc::clone(&storage))
+                .await;
+        let mut owner = state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .unwrap()
+            .start(Uuid::new_v4(), CancellationToken::new());
+        let settlement = owner.observe_settlement();
+        storage.fail_next_turn_read();
+        assert!(
+            crate::turn::turn_release::hand_off(&state, owner, None)
+                .await
+                .is_none()
+        );
+        // Fail the next read too. The observer is dropped if the final
+        // attempt fails, instead of waiting for another retry.
+        storage.fail_next_turn_read();
+        crate::shutdown::shutdown_active_turns(&state).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), settlement)
+                .await
+                .expect("settlement ended with shutdown")
+                .is_err()
+        );
+        assert!(!state.session_is_occupied(session_id).await);
+    }
+
+    #[tokio::test]
+    async fn a_submission_cannot_claim_after_the_shutdown_snapshot() {
+        use crate::handlers::turns::{SubmitTurnRequest, accept_submission};
+        let (state, session_id) = make_state_with_session(reply("Answered.")).await;
+        let request = SubmitTurnRequest {
+            conversation_id: session_id,
+            thread_id: None,
+            message: "too late".into(),
+            attachments: Vec::new(),
+            output_schema: None,
+            compaction_focus: None,
+            model: None,
+        };
+        let id = Uuid::new_v4();
+        let claim = state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .unwrap();
+        let mut snapshot = std::pin::pin!(state.turn_ownership.held());
+        assert!(futures::poll!(&mut snapshot).is_pending());
+        let mut submission = std::pin::pin!(accept_submission(state.clone(), request, id, true));
+        assert!(futures::poll!(&mut submission).is_pending());
+        state
+            .turn_shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(claim);
+        assert!(snapshot.await.is_empty());
+        let error = submission
+            .await
+            .expect_err("shutdown prevents a fresh claim");
+        assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+        assert!(state.storage.get_turn(id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn hand_off_repairs_a_completed_turn_whose_thread_is_still_processing() {
+        use swage_storage::ThreadState;
+        let (state, session_id) = make_state_with_session(reply("Answered.")).await;
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+        let turn = state
+            .storage
+            .create_turn(swage_storage::model::NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Pending,
+                user_input: Some("first".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let owner = state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .unwrap()
+            .start(turn.id, CancellationToken::new());
+        state
+            .storage
+            .update_state(thread.id, ThreadState::Processing)
+            .await
+            .unwrap();
+        state
+            .storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        assert!(
+            crate::turn::turn_release::hand_off(&state, owner, None)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            state.storage.get(thread.id).await.unwrap().unwrap().state,
+            ThreadState::Idle
         );
     }
 

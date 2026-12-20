@@ -1,0 +1,297 @@
+//! Which service addresses an agent set, kept apart from the configuration
+//! the owner wrote.
+//!
+//! A service endpoint is an address the gateway itself calls because a
+//! setting names it: a provider's `base_url`, read for its model listing
+//! and sent every model turn, and the search backend's `base_url`. The
+//! owner may point one anywhere, a model server on this machine or their
+//! network included. An agent allowed to change settings may set one too,
+//! and an address an agent set is called only where it is public, so that
+//! an agent cannot have the gateway call the machine's own services, the
+//! network behind it or a cloud metadata address on its behalf.
+//!
+//! [`AgentSetEndpoints`] is how the gateway knows which is which. It is
+//! kept in [`AGENT_SET_ENDPOINTS_FILE`] beside the global `config.toml`,
+//! which holds only what was chosen and not who chose it, and it is written
+//! only by the gateway, as it saves a change an agent made. It holds, for
+//! each setting an agent set, the address the agent gave it:
+//!
+//! - a setting is named by its dotted path in the Settings document
+//!   ([`provider_address_setting`], [`SEARCH_ADDRESS_SETTING`]);
+//! - an entry speaks only for the address it holds. Once the setting holds
+//!   another address, whoever wrote it and by whatever route, a hand edit
+//!   of `config.toml` included, the entry says nothing
+//!   ([`AgentSetEndpoints::retain_current`] drops it at the next save);
+//! - a setting with no entry was set by the owner, so a data root that has
+//!   no such file holds only the owner's choices.
+//!
+//! A loaded configuration carries the record
+//! (`ResolvedConfig::agent_set_endpoints`), so a caller about to reach an
+//! endpoint asks the configuration it is running under who chose it
+//! ([`ResolvedConfig::provider_endpoint_chosen_by`],
+//! [`ResolvedConfig::search_endpoint_chosen_by`]) and hands the answer to
+//! what makes the call (`swage_provider::endpoint_reach`).
+//!
+//! A file that cannot be read fails the configuration load, naming the
+//! file. Taking it for empty would call every address as the owner's own.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ConfigProblem, ConfigProblemKind};
+use crate::model::{ProviderEndpointConfig, ResolvedConfig, SearchProviderConfig};
+
+/// The file, beside the global `config.toml`, that holds every service
+/// address an agent set.
+pub const AGENT_SET_ENDPOINTS_FILE: &str = "agent-set-endpoints.json";
+
+/// The setting that holds the search backend's address.
+pub const SEARCH_ADDRESS_SETTING: &str = "tools.search.base_url";
+
+/// The setting that holds the address of the provider `provider_id`.
+pub fn provider_address_setting(provider_id: &str) -> String {
+    format!("providers.{provider_id}.base_url")
+}
+
+/// Who chose the address a service endpoint is called at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointChosenBy {
+    /// The owner: in Settings, in `config.toml`, or by leaving a default.
+    Person,
+    /// An agent, through a settings change it was allowed to make.
+    Agent,
+}
+
+/// The address an agent gave each setting it set, keyed by the setting.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentSetEndpoints {
+    #[serde(default)]
+    pub addresses: BTreeMap<String, String>,
+}
+
+impl AgentSetEndpoints {
+    pub fn path(root: &Path) -> PathBuf {
+        root.join(AGENT_SET_ENDPOINTS_FILE)
+    }
+
+    /// Read the record kept under `root`; an absent file holds nothing.
+    pub fn load(root: &Path) -> Result<Self, ConfigProblem> {
+        let path = Self::path(root);
+        let problem = |message: String| ConfigProblem {
+            file_path: path.clone(),
+            field_path: None,
+            kind: ConfigProblemKind::DiscoveryError { message },
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(body) => serde_json::from_str(&body).map_err(|error| {
+                problem(format!(
+                    "the record of the service addresses agents set cannot be read ({error}). \
+                     Every address is called as the owner's own once this file is removed"
+                ))
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(problem(format!(
+                "failed to read the record of the service addresses agents set: {error}"
+            ))),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("agent-set endpoints serialise as JSON")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.addresses.is_empty()
+    }
+
+    /// Record that an agent gave `setting` the address `address`.
+    pub fn agent_set(&mut self, setting: impl Into<String>, address: impl Into<String>) {
+        self.addresses.insert(setting.into(), address.into());
+    }
+
+    /// Drop what is recorded of `setting`: the owner has taken the address
+    /// it holds as their own.
+    pub fn forget(&mut self, setting: &str) {
+        self.addresses.remove(setting);
+    }
+
+    /// Whether an agent gave `setting` the address `address`.
+    pub fn holds(&self, setting: &str, address: &str) -> bool {
+        self.addresses
+            .get(setting)
+            .is_some_and(|set| set == address)
+    }
+
+    /// Keep only the entries `config` still bears out: a setting removed,
+    /// or holding another address, is no longer the agent's.
+    pub fn retain_current(&mut self, config: &ResolvedConfig) {
+        let current = config.service_endpoints();
+        self.addresses.retain(|setting, address| {
+            current
+                .iter()
+                .any(|(held, at)| held == setting && at == address)
+        });
+    }
+}
+
+impl ResolvedConfig {
+    /// Every service address this configuration sets, each with the setting
+    /// that holds it. A provider left at its protocol's own address sets
+    /// none.
+    pub fn service_endpoints(&self) -> Vec<(String, &str)> {
+        let providers = self.providers.entries.iter().filter_map(|(id, provider)| {
+            let address = provider.base_url.as_deref()?;
+            Some((provider_address_setting(id), address))
+        });
+        let search = self
+            .runtime
+            .tools
+            .search
+            .as_ref()
+            .map(|search| (SEARCH_ADDRESS_SETTING.to_owned(), search.base_url.as_str()));
+        providers.chain(search).collect()
+    }
+
+    /// Who chose `address`, the address `setting` holds or is about to.
+    ///
+    /// An agent chose it where the record holds it for that setting
+    /// ([`AgentSetEndpoints::holds`]), unless the owner has given some
+    /// service an address of the same origin: where the owner already has
+    /// the gateway call a scheme, host and port, a second service there is
+    /// reached as the first is, so an agent can add a provider beside a
+    /// local one the owner runs.
+    pub fn endpoint_chosen_by(&self, setting: &str, address: &str) -> EndpointChosenBy {
+        if !self.agent_set_endpoints.holds(setting, address) {
+            return EndpointChosenBy::Person;
+        }
+        let Some(named) = origin(address) else {
+            return EndpointChosenBy::Agent;
+        };
+        let owner_calls_origin = self.service_endpoints().iter().any(|(held, at)| {
+            !self.agent_set_endpoints.holds(held, at) && origin(at).as_ref() == Some(&named)
+        });
+        if owner_calls_origin {
+            EndpointChosenBy::Person
+        } else {
+            EndpointChosenBy::Agent
+        }
+    }
+
+    /// Who chose the address `provider`, configured as `provider_id`, is
+    /// called at.
+    pub fn provider_endpoint_chosen_by(
+        &self,
+        provider_id: &str,
+        provider: &ProviderEndpointConfig,
+    ) -> EndpointChosenBy {
+        provider
+            .base_url
+            .as_deref()
+            .map_or(EndpointChosenBy::Person, |address| {
+                self.endpoint_chosen_by(&provider_address_setting(provider_id), address)
+            })
+    }
+
+    /// Who chose the address the search backend `search` is called at.
+    pub fn search_endpoint_chosen_by(&self, search: &SearchProviderConfig) -> EndpointChosenBy {
+        self.endpoint_chosen_by(SEARCH_ADDRESS_SETTING, &search.base_url)
+    }
+}
+
+/// The scheme, host and port `address` names; `None` where it names none.
+fn origin(address: &str) -> Option<url::Origin> {
+    let origin = url::Url::parse(address.trim()).ok()?.origin();
+    origin.is_tuple().then_some(origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Protocol;
+
+    fn provider(base_url: &str) -> ProviderEndpointConfig {
+        ProviderEndpointConfig {
+            protocol: Protocol::OpenAi,
+            base_url: Some(base_url.to_owned()),
+            ..ProviderEndpointConfig::default()
+        }
+    }
+
+    fn config(providers: &[(&str, &str)], agent_set: &[(&str, &str)]) -> ResolvedConfig {
+        let mut config = ResolvedConfig::default();
+        for (id, base_url) in providers {
+            config
+                .providers
+                .entries
+                .insert((*id).to_owned(), provider(base_url));
+        }
+        for (id, base_url) in agent_set {
+            config
+                .agent_set_endpoints
+                .agent_set(provider_address_setting(id), *base_url);
+        }
+        config
+    }
+
+    fn chosen_by(config: &ResolvedConfig, id: &str) -> EndpointChosenBy {
+        config.provider_endpoint_chosen_by(id, &config.providers.entries[id])
+    }
+
+    #[test]
+    fn an_entry_speaks_only_for_the_address_it_holds() {
+        let mut config = config(
+            &[
+                ("probe", "https://models.example/v1"),
+                ("own", "http://127.0.0.1:11434/v1"),
+            ],
+            &[("probe", "https://models.example/v1")],
+        );
+        assert_eq!(chosen_by(&config, "probe"), EndpointChosenBy::Agent);
+        assert_eq!(chosen_by(&config, "own"), EndpointChosenBy::Person);
+
+        // The owner points the provider elsewhere: the entry no longer
+        // speaks for it, and the next save drops it.
+        config.providers.entries.get_mut("probe").unwrap().base_url =
+            Some("https://elsewhere.example/v1".to_owned());
+        assert_eq!(chosen_by(&config, "probe"), EndpointChosenBy::Person);
+        let mut record = config.agent_set_endpoints.clone();
+        record.retain_current(&config);
+        assert!(record.is_empty());
+    }
+
+    #[test]
+    fn an_origin_the_owner_has_a_service_at_is_the_owners_wherever_it_appears() {
+        let config = config(
+            &[
+                ("own", "http://127.0.0.1:11434/v1"),
+                ("beside", "http://127.0.0.1:11434/other"),
+                ("another-port", "http://127.0.0.1:8080/v1"),
+            ],
+            &[
+                ("beside", "http://127.0.0.1:11434/other"),
+                ("another-port", "http://127.0.0.1:8080/v1"),
+            ],
+        );
+        assert_eq!(chosen_by(&config, "beside"), EndpointChosenBy::Person);
+        assert_eq!(chosen_by(&config, "another-port"), EndpointChosenBy::Agent);
+    }
+
+    #[test]
+    fn the_record_loads_back_and_an_unreadable_one_fails_the_load() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(AgentSetEndpoints::load(root.path()).unwrap().is_empty());
+
+        let mut record = AgentSetEndpoints::default();
+        record.agent_set(SEARCH_ADDRESS_SETTING, "https://search.example");
+        std::fs::write(AgentSetEndpoints::path(root.path()), record.to_json()).unwrap();
+        assert_eq!(AgentSetEndpoints::load(root.path()).unwrap(), record);
+        let loaded = crate::resolve::load_running_config_from(root.path()).unwrap();
+        assert_eq!(loaded.agent_set_endpoints, record);
+
+        std::fs::write(AgentSetEndpoints::path(root.path()), "{").unwrap();
+        let error = crate::resolve::load_running_config_from(root.path()).unwrap_err();
+        assert!(error.to_string().contains(AGENT_SET_ENDPOINTS_FILE));
+    }
+}

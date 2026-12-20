@@ -73,6 +73,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use swage_core::ProviderError;
+use swage_protocol::plugin::provider_call::ProviderCallPurpose;
 
 use attempt::Watched;
 pub use attempt::{AttemptEnd, AttemptWatch, EndCause, LeavingRequest, Reached, RewriteTarget};
@@ -103,6 +104,7 @@ pub trait CallWrapper: Send + Sync + fmt::Debug {
 /// A request as a wrapper is handed it.
 #[derive(Debug, Clone)]
 pub struct OutgoingCall {
+    pub purpose: ProviderCallPurpose,
     /// The attempt the request is sent for, as its record names it; `None`
     /// where whoever makes the call records no attempt
     /// ([`crate::attribution::current_attempt`]).
@@ -238,12 +240,13 @@ impl From<SendError> for ProviderError {
 /// through `wrapper` where there is one. A key the address carries is
 /// masked in what the wrapper reads ([`address_credentials`]).
 pub async fn send(
+    purpose: ProviderCallPurpose,
     wrapper: Option<&Arc<dyn CallWrapper>>,
     provider: &str,
     address: &str,
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, SendError> {
-    send_observed(wrapper, provider, address, request, |_| {}).await
+    send_observed(purpose, wrapper, provider, address, request, |_| {}).await
 }
 
 /// [`send`], telling `sent` that the request left, with the body a wrapper
@@ -253,6 +256,7 @@ pub async fn send(
 /// for one a wrapper stopped, its caller withdrew first, or that never
 /// reached a connection — its address unresolved, its endpoint refusing.
 pub async fn send_observed(
+    purpose: ProviderCallPurpose,
     wrapper: Option<&Arc<dyn CallWrapper>>,
     provider: &str,
     address: &str,
@@ -307,6 +311,7 @@ pub async fn send_observed(
     .ok_or_else(withdrawal)?
     .map_err(|error| SendError::Connection(naming_request(error, request.url(), address)))?;
     let asked = wrapper.before_send(OutgoingCall {
+        purpose,
         attempt: crate::attribution::current_attempt(),
         provider: provider.to_owned(),
         method: request.method().clone(),
@@ -1600,6 +1605,7 @@ mod tests {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
 
         let response = send(
+            ProviderCallPurpose::Round,
             Some(&wrapper),
             "hosted",
             "",
@@ -1659,9 +1665,15 @@ mod tests {
     async fn a_reply_stopped_part_way_ends_on_the_wrappers_reason() {
         let (base_url, _received) = serve_once("hello");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(RefusingReplies);
-        let response = send(Some(&wrapper), "hosted", "", request(&base_url, "/sealed"))
-            .await
-            .expect("sent");
+        let response = send(
+            ProviderCallPurpose::Round,
+            Some(&wrapper),
+            "hosted",
+            "",
+            request(&base_url, "/sealed"),
+        )
+        .await
+        .expect("sent");
         let error = response.text().await.expect_err("the reply is stopped");
         assert_eq!(
             stopped_in(&error),
@@ -1677,6 +1689,7 @@ mod tests {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
         let endpoint = Unanswering::start();
         let error = send(
+            ProviderCallPurpose::Round,
             Some(&wrapper),
             "hosted",
             "",
@@ -1729,6 +1742,7 @@ mod tests {
         ] {
             let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader(header));
             let error = send(
+                ProviderCallPurpose::Round,
                 Some(&wrapper),
                 "hosted",
                 "",
@@ -1756,6 +1770,7 @@ mod tests {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader("x-note"));
         let endpoint = Unanswering::start();
         let error = send(
+            ProviderCallPurpose::Round,
             Some(&wrapper),
             "hosted",
             "",
@@ -1830,6 +1845,7 @@ mod tests {
         let (base_url, received) = serve_once("echoed local-ollama-key");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: false });
         let response = send(
+            ProviderCallPurpose::Round,
             Some(&wrapper),
             "hosted",
             "",
@@ -1855,6 +1871,7 @@ mod tests {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: true });
         let endpoint = Unanswering::start();
         let error = send(
+            ProviderCallPurpose::Round,
             Some(&wrapper),
             "hosted",
             "",
@@ -1903,9 +1920,15 @@ mod tests {
     async fn a_changed_reply_part_cannot_pass_on_its_masked_view() {
         let (base_url, _received) = serve_once("echoed sealing-key");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
-        let response = send(Some(&wrapper), "hosted", "", request(&base_url, "/"))
-            .await
-            .expect("sent");
+        let response = send(
+            ProviderCallPurpose::Round,
+            Some(&wrapper),
+            "hosted",
+            "",
+            request(&base_url, "/"),
+        )
+        .await
+        .expect("sent");
         let error = response
             .text()
             .await
@@ -1914,6 +1937,42 @@ mod tests {
             stop.reason
                 .contains("reply part containing masked credentials")
         }));
+    }
+
+    #[tokio::test]
+    async fn anthropic_token_counts_identify_their_purpose_to_wrappers() {
+        use crate::{LlmProvider, ProviderConfig, anthropic::AnthropicProvider};
+
+        #[derive(Debug)]
+        struct Counting(std::sync::Mutex<Vec<ProviderCallPurpose>>);
+        #[async_trait]
+        impl CallWrapper for Counting {
+            async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+                self.0.lock().unwrap().push(call.purpose);
+                Ok(Admitted::default())
+            }
+        }
+
+        let (base_url, received) = serve_once(r#"{"input_tokens":42}"#);
+        let wrapper = Arc::new(Counting(std::sync::Mutex::default()));
+        let config = ProviderConfig::new("fixture-key", "model", base_url)
+            .with_call_wrapper(Some(wrapper.clone()));
+        let provider = AnthropicProvider::from_config(config);
+        let count = provider
+            .count_tokens(&crate::test_support::empty_completion_request())
+            .await
+            .unwrap();
+        assert_eq!(count, Some(42));
+        assert!(
+            received
+                .recv()
+                .unwrap()
+                .starts_with("POST /v1/messages/count_tokens ")
+        );
+        assert_eq!(
+            serde_json::to_value(&*wrapper.0.lock().unwrap()).unwrap(),
+            serde_json::json!(["count_tokens"])
+        );
     }
 
     #[tokio::test]
@@ -1951,7 +2010,12 @@ mod tests {
         )
         .expect("client");
         let _: serde_json::Value = client
-            .post_json("/", &serde_json::json!({}), |_| {})
+            .post_json(
+                ProviderCallPurpose::Round,
+                "/",
+                &serde_json::json!({}),
+                |_| {},
+            )
             .await
             .expect("sent");
         let received = received.recv().expect("request");
@@ -2025,6 +2089,7 @@ mod tests {
             let seen = Arc::clone(&wrapper.seen);
             let wrapper: Arc<dyn CallWrapper> = Arc::new(wrapper);
             let response = send(
+                ProviderCallPurpose::Round,
                 Some(&wrapper),
                 "hosted",
                 &address,
@@ -2089,6 +2154,7 @@ mod tests {
         let seen = Arc::clone(&wrapper.seen);
         let wrapper: Arc<dyn CallWrapper> = Arc::new(wrapper);
         let response = send(
+            ProviderCallPurpose::Round,
             Some(&wrapper),
             "hosted",
             &base_url,
@@ -2191,6 +2257,7 @@ mod tests {
         let (base_url, received) = serve_once("ok");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Rewriting);
         send(
+            ProviderCallPurpose::Round,
             Some(&wrapper),
             "hosted",
             &base_url,
@@ -2237,6 +2304,7 @@ mod tests {
         let _ = tokio::time::timeout(
             wait,
             send_observed(
+                ProviderCallPurpose::Round,
                 wrapped.then_some(&wrapper),
                 "hosted",
                 address,
@@ -2359,6 +2427,7 @@ mod tests {
         let (base_url, requests) = redirecting(wait, redirect);
         let sent = std::sync::Mutex::new(0);
         let response = send_observed(
+            ProviderCallPurpose::Round,
             None,
             "hosted",
             &base_url,
@@ -2469,6 +2538,7 @@ mod tests {
         });
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Recording::default());
         let mut response = send(
+            ProviderCallPurpose::Round,
             Some(&wrapper),
             "hosted",
             &base_url,
@@ -2522,6 +2592,7 @@ mod tests {
             let departure = Marking(departure.clone());
             async move {
                 send_observed(
+                    ProviderCallPurpose::Round,
                     None,
                     "hosted",
                     &base_url,
@@ -2545,6 +2616,7 @@ mod tests {
         let outcome = crate::withdrawal::within(
             token,
             send_observed(
+                ProviderCallPurpose::Round,
                 None,
                 "hosted",
                 &base_url,
@@ -2573,6 +2645,7 @@ mod tests {
             let call = crate::withdrawal::within(
                 token.clone(),
                 send(
+                    ProviderCallPurpose::Round,
                     wrapped.then_some(&wrapper),
                     "hosted",
                     &base_url,
@@ -2693,6 +2766,7 @@ mod tests {
         .await;
         let sent = std::sync::Mutex::new(0);
         let outcome = send_observed(
+            ProviderCallPurpose::Round,
             None,
             "hosted",
             &base_url,
@@ -2725,6 +2799,7 @@ mod tests {
         let call = crate::withdrawal::within(
             token.clone(),
             send(
+                ProviderCallPurpose::Round,
                 None,
                 "hosted",
                 &base_url,
@@ -2773,6 +2848,7 @@ mod tests {
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(500),
             send_observed(
+                ProviderCallPurpose::Round,
                 Some(&wrapper),
                 "hosted",
                 &address,
