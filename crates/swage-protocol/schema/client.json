@@ -1498,6 +1498,18 @@
       ],
       "type": "object"
     },
+    "ConversationModelResponse": {
+      "description": "The model a conversation's next turn runs on, by its catalogue key.",
+      "properties": {
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
+    },
     "ConversationResponse": {
       "properties": {
         "agent_display_name": {
@@ -10537,6 +10549,19 @@
       },
       "type": "object"
     },
+    "SetConversationModelRequest": {
+      "additionalProperties": false,
+      "description": "Request body for `PUT /api/conversations/{id}/model`: the model the\nconversation's turns run on from its next turn, by a key or an alias the\nconversation's catalogue offers.",
+      "properties": {
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
+    },
     "SetDefaultAgentRequest": {
       "additionalProperties": false,
       "description": "Set a topic's starting agent, or the installation choice when topic_id is absent.\nA null agent_id clears this scope's choice.",
@@ -15975,6 +16000,72 @@
       ],
       "type": "object"
     },
+    "WorkflowScriptDetail": {
+      "description": "One saved workflow with the script it runs: the version a session\nstarting it by name runs now.",
+      "properties": {
+        "argument_contract": {
+          "$ref": "#/$defs/WorkflowArgumentContract"
+        },
+        "carrying_skill": {
+          "description": "The shipped or operator skill that carries this workflow, when it is\nnot an authored row of the topic. A carried workflow is immutable in\nplace; a same-named authored row shadows it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "has_captured_sources_grant": {
+          "description": "Whether this script may read the observations captured by this run.",
+          "type": "boolean"
+        },
+        "has_delivery_grant": {
+          "type": "boolean"
+        },
+        "head_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "topic_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "topic_id",
+        "name",
+        "description",
+        "head_version",
+        "has_delivery_grant",
+        "has_captured_sources_grant",
+        "argument_contract",
+        "created_at",
+        "updated_at",
+        "source"
+      ],
+      "type": "object"
+    },
     "WorkflowScriptListResponse": {
       "properties": {
         "scripts": {
@@ -16536,6 +16627,9 @@
     "conversation_list": {
       "$ref": "#/$defs/ConversationListResponse"
     },
+    "conversation_model": {
+      "$ref": "#/$defs/ConversationModelResponse"
+    },
     "conversation_socket_query": {
       "$ref": "#/$defs/ConversationSocketQuery"
     },
@@ -16794,6 +16888,9 @@
     "set_conversation_effort": {
       "$ref": "#/$defs/SetConversationEffortRequest"
     },
+    "set_conversation_model_request": {
+      "$ref": "#/$defs/SetConversationModelRequest"
+    },
     "set_default_agent": {
       "$ref": "#/$defs/SetDefaultAgentRequest"
     },
@@ -16938,6 +17035,9 @@
     "workflow_run_status_request": {
       "$ref": "#/$defs/WorkflowRunStatusRequest"
     },
+    "workflow_script_detail": {
+      "$ref": "#/$defs/WorkflowScriptDetail"
+    },
     "workflow_script_list": {
       "$ref": "#/$defs/WorkflowScriptListResponse"
     },
@@ -17008,6 +17108,8 @@
     "channel_link_code_response",
     "create_conversation_request",
     "create_conversation_branch_request",
+    "set_conversation_model_request",
+    "conversation_model",
     "conversation",
     "recent_sessions_query",
     "turn_list_query",
@@ -17091,6 +17193,7 @@
     "create_workflow_script_request",
     "update_workflow_script_request",
     "workflow_script_list",
+    "workflow_script_detail",
     "workflow_argument_contract",
     "start_workflow_run_request",
     "start_inline_workflow_run_request",

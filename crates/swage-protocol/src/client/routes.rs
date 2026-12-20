@@ -27,12 +27,14 @@ use super::{
     context::TurnContextResponse,
     conversation::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
-        ConversationEffortResponse, ConversationListResponse, ConversationResponse,
-        ConversationThreadDetail, CreateConversationBranchRequest, CreateConversationRequest,
-        RecentSessionsQuery, RecentSessionsResponse, SetConversationEffortRequest,
+        ConversationEffortResponse, ConversationListResponse, ConversationModelResponse,
+        ConversationResponse, ConversationThreadDetail, CreateConversationBranchRequest,
+        CreateConversationRequest, RecentSessionsQuery, RecentSessionsResponse,
+        SetConversationEffortRequest, SetConversationModelRequest,
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
+    material::{CreateMaterialRequest, MaterialListResponse, MaterialResponse},
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
@@ -63,8 +65,9 @@ use super::{
         UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
     },
     topic::{
-        CreateTopicRequest, DirectoryListing, DirectoryQuery, RelinkWorkspaceAttachmentRequest,
-        SetDefaultAgentRequest, TopicListResponse, TopicResponse, UpdateTopicRequest,
+        CreateTopicRequest, CreateWorkspaceAttachmentRequest, DirectoryListing, DirectoryQuery,
+        RelinkWorkspaceAttachmentRequest, SetDefaultAgentRequest, TopicListResponse, TopicResponse,
+        UpdateTopicRequest, UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse,
         WorkspaceAttachmentResponse,
     },
     turn::{TurnListQuery, TurnListResponse},
@@ -72,6 +75,7 @@ use super::{
     workflow::{
         PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRun,
         WorkflowRunDetailResponse, WorkflowRunListQuery, WorkflowRunListResponse,
+        WorkflowScriptDetail, WorkflowScriptListResponse,
     },
 };
 
@@ -185,6 +189,30 @@ pub struct Response {
 }
 
 impl Route {
+    /// The JSON Schema of this route's request body, complete in itself:
+    /// a reference to the named schema, with it and every definition it
+    /// refers to under `$defs`. `None` for a route that takes no body.
+    pub fn request_schema(&self) -> Option<serde_json::Value> {
+        static SURFACE: std::sync::LazyLock<serde_json::Value> =
+            std::sync::LazyLock::new(|| schemars::schema_for!(super::ClientSurface).to_value());
+        let name = self.request.as_deref()?;
+        let surface = SURFACE.get("$defs")?.as_object()?;
+        let mut definitions = serde_json::Map::new();
+        let mut pending = vec![name.to_owned()];
+        while let Some(next) = pending.pop() {
+            if definitions.contains_key(&next) {
+                continue;
+            }
+            let schema = surface.get(&next)?;
+            referenced_definitions(schema, &mut pending);
+            definitions.insert(next, schema.clone());
+        }
+        Some(serde_json::json!({
+            "$ref": format!("{DEFINITION_PREFIX}{name}"),
+            "$defs": definitions,
+        }))
+    }
+
     /// Render this template with deterministic values suitable for a router probe.
     pub fn probe_path(&self) -> String {
         self.path_parameters
@@ -195,6 +223,31 @@ impl Route {
                     parameter.kind.probe_value(),
                 )
             })
+    }
+}
+
+/// How a schema in the surface's document refers to one of its definitions.
+const DEFINITION_PREFIX: &str = "#/$defs/";
+
+/// Add the name of every definition `schema` refers to.
+fn referenced_definitions(schema: &serde_json::Value, names: &mut Vec<String>) {
+    match schema {
+        serde_json::Value::Object(fields) => {
+            for (key, value) in fields {
+                match value.as_str().filter(|_| key == "$ref") {
+                    Some(reference) => {
+                        names.extend(reference.strip_prefix(DEFINITION_PREFIX).map(str::to_owned));
+                    }
+                    None => referenced_definitions(value, names),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                referenced_definitions(item, names);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -451,6 +504,86 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "list_topic_workspaces",
+            method: Method::Get,
+            path: "/api/topics/{id}/workspaces",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the folders attached to a topic, with each one's access and trust.",
+            request: None,
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<WorkspaceAttachmentListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "attach_topic_workspace",
+            method: Method::Post,
+            path: "/api/topics/{id}/workspaces",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Attach a folder on the gateway's machine to a topic, so its sessions can work in it.",
+            request: schema::<CreateWorkspaceAttachmentRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 201,
+                body: schema::<WorkspaceAttachmentResponse>(),
+            },
+        },
+        Route {
+            operation_id: "update_topic_workspace_trust",
+            method: Method::Put,
+            path: "/api/topics/{topic_id}/workspaces/{workspace_id}/trust",
+            path_parameters: vec![
+                Parameter {
+                    name: "topic_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "workspace_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Trust or stop trusting a folder attached to a topic.",
+            request: schema::<UpdateWorkspaceTrustRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<WorkspaceAttachmentResponse>(),
+            },
+        },
+        Route {
+            operation_id: "detach_topic_workspace",
+            method: Method::Delete,
+            path: "/api/topics/{topic_id}/workspaces/{workspace_id}",
+            path_parameters: vec![
+                Parameter {
+                    name: "topic_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "workspace_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Detach a folder from a topic. The folder itself is left as it is.",
+            request: None,
+            request_optional: false,
+            response: Response {
+                status: 204,
+                body: None,
+            },
+        },
+        Route {
             operation_id: "list_conversations",
             method: Method::Get,
             path: "/api/conversations",
@@ -645,6 +778,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "set_conversation_model",
+            method: Method::Put,
+            path: "/api/conversations/{id}/model",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Choose the model a conversation runs on from its next turn, by a key or an alias its catalogue offers.",
+            request: schema::<SetConversationModelRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<ConversationModelResponse>(),
+            },
+        },
+        Route {
             operation_id: "list_conversation_branches",
             method: Method::Get,
             path: "/api/conversations/{id}/branches",
@@ -753,6 +903,40 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "list_workflow_scripts",
+            method: Method::Get,
+            path: "/api/topics/{id}/workflow-scripts",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the workflows a topic's sessions can start by name, without their scripts.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowScriptListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_workflow_script",
+            method: Method::Get,
+            path: "/api/workflow-scripts/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read a saved workflow with the script it runs.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowScriptDetail>(),
+            },
+        },
+        Route {
             operation_id: "list_workflow_runs",
             method: Method::Get,
             path: WORKFLOW_RUN_LIST_PATH,
@@ -835,6 +1019,54 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<WorkflowRun>(),
+            },
+        },
+        Route {
+            operation_id: "list_session_materials",
+            method: Method::Get,
+            path: "/api/sessions/{id}/materials",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the reference material attached to a conversation, each with its status.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<MaterialListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "create_material",
+            method: Method::Post,
+            path: "/api/materials",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Attach text as reference material to a conversation or a topic, under a title and a relative path.",
+            request_optional: false,
+            request: schema::<CreateMaterialRequest>(),
+            response: Response {
+                status: 201,
+                body: schema::<MaterialResponse>(),
+            },
+        },
+        Route {
+            operation_id: "archive_material",
+            method: Method::Post,
+            path: "/api/materials/{id}/archive",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Remove attached material from the conversation it was attached to.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<MaterialResponse>(),
             },
         },
         Route {
@@ -1394,7 +1626,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Rename this session's surface.",
+            summary: "Rename a surface.",
             request_optional: false,
             request: schema::<RenameSurfaceRequest>(),
             response: Response {
@@ -2082,6 +2314,26 @@ pub fn routes() -> Vec<Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_schema_carries_every_definition_it_refers_to() {
+        for route in routes() {
+            let Some(schema) = route.request_schema() else {
+                assert_eq!(route.request, None, "{} has no schema", route.operation_id);
+                continue;
+            };
+            let mut referenced = Vec::new();
+            referenced_definitions(&schema, &mut referenced);
+            assert!(!referenced.is_empty(), "{}", route.operation_id);
+            for name in referenced {
+                assert!(
+                    schema["$defs"].get(&name).is_some(),
+                    "{} refers to {name} without carrying it",
+                    route.operation_id
+                );
+            }
+        }
+    }
 
     #[test]
     fn operation_ids_are_unique_and_path_parameters_match_the_template() {

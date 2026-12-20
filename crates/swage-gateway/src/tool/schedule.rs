@@ -197,7 +197,10 @@ fn nullable_delivery_target_schema() -> Value {
 impl Tool for ScheduleTool {
     fn effect(&self, params: &Value) -> swage_tool::session_policy::CallEffect {
         use swage_tool::session_policy::CallEffect;
-        if params.get("action").and_then(Value::as_str) == Some("list") {
+        if matches!(
+            params.get("action").and_then(Value::as_str),
+            Some("list" | "runs")
+        ) {
             CallEffect::Observe
         } else {
             CallEffect::Act
@@ -211,7 +214,7 @@ impl Tool for ScheduleTool {
     fn description(&self) -> &str {
         "Create and manage standing schedules — recurring or one-off background work the \
          gateway runs on its own clock, whether or not this conversation is still open. Set \
-         `action` to create, list, update, pause, resume, or remove.\n\n\
+         `action` to create, list, update, pause, resume, remove, run_now or runs.\n\n\
          You choose where each run executes with `session` (required on create). Almost always \
          set it to `fresh`: every run gets its own new session, opened with just the task and the \
          previous run's outcome — a clean, minimal context each time, not the entire history of \
@@ -231,19 +234,21 @@ impl Tool for ScheduleTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["create", "list", "update", "pause", "resume", "remove"],
+                    "enum": ["create", "list", "update", "pause", "resume", "remove", "run_now", "runs"],
                     "description": "create: define a new schedule. list: return every schedule \
                                     with its status, next run time, and creator. update: change an \
                                     existing schedule's task, timing, or gate (a gate may name files under the session's workspace to look at before deciding). pause: stop future \
                                     runs without deleting the schedule. resume: re-arm a paused \
                                     schedule from its stored timing. remove: delete a schedule \
-                                    permanently."
+                                    permanently. run_now: start one run at once, outside the \
+                                    schedule's timing, and return without waiting for it. runs: \
+                                    return the schedule's recorded runs with their outcomes."
                 },
                 "schedule_id": {
                     "type": "string",
                     "description": "The schedule's UUID, from a create result or a list entry. \
-                                    Required for update, pause, resume, and remove; ignored \
-                                    otherwise."
+                                    Required for update, pause, resume, remove, run_now and \
+                                    runs; ignored otherwise."
                 },
                 "message": {
                     "type": "string",
@@ -412,10 +417,13 @@ impl Tool for ScheduleTool {
             "pause" => self.pause(state, &params, session_id).await,
             "resume" => self.resume(state, &params, session_id).await,
             "remove" => self.remove(state, &params, session_id).await,
+            "run_now" => self.run_now(state, &params).await,
+            "runs" => self.runs(state, &params).await,
             other => Err(invalid(
                 SCHEDULE_TOOL,
                 format!(
-                    "unknown action '{other}': use create, list, update, pause, resume, or remove"
+                    "unknown action '{other}': use create, list, update, pause, resume, remove, \
+                     run_now, or runs"
                 ),
             )),
         }
@@ -577,6 +585,43 @@ impl ScheduleTool {
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
         Ok(json!({ "schedule": schedule }))
+    }
+}
+
+impl ScheduleTool {
+    /// Start one run now, outside the schedule's timing, as the Schedules
+    /// page's Run now does. The run goes on apart from this call, which may
+    /// be over long before it is; its outcome is in the schedule's runs.
+    async fn run_now(&self, state: &AppState, params: &Value) -> Result<Value, ToolError> {
+        let schedule_id = schedule_id(params)?;
+        let found = state
+            .storage
+            .get_schedule(schedule_id)
+            .await
+            .map_err(|error| map_service_error(SCHEDULE_TOOL, error.into()))?;
+        if found.is_none() {
+            return Err(invalid(
+                SCHEDULE_TOOL,
+                format!("no schedule with id {schedule_id}"),
+            ));
+        }
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::schedule::trigger_schedule(&state, schedule_id).await {
+                tracing::warn!(%schedule_id, %error, "a schedule run started by an agent failed to start");
+            }
+        });
+        Ok(json!({ "status": "started", "schedule_id": schedule_id }))
+    }
+
+    /// The schedule's recorded runs in the order they ran, as the Schedules
+    /// page lists them.
+    async fn runs(&self, state: &AppState, params: &Value) -> Result<Value, ToolError> {
+        let schedule_id = schedule_id(params)?;
+        let runs = crate::schedule::list_schedule_runs(state, schedule_id)
+            .await
+            .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        Ok(json!(runs))
     }
 }
 
@@ -948,6 +993,82 @@ mod tests {
             message.contains("invalid stored delivery routing"),
             "{message}"
         );
+    }
+
+    /// Run now, as the Schedules page offers it: the call returns once the
+    /// run is started, and the run is then among the schedule's runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_now_starts_a_run_the_schedules_runs_then_show() {
+        use swage_storage::{NewSchedule, ScheduleKind, ScheduleStatus, ScheduleStore};
+        use swage_tool::session_policy::CallEffect;
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let topic = storage.general_scope().await.unwrap();
+        let schedule_id = Uuid::new_v4();
+        storage
+            .create_schedule(NewSchedule {
+                id: schedule_id,
+                message: "Work".into(),
+                status: ScheduleStatus::Paused,
+                kind: ScheduleKind::Interval,
+                expression: "every 1 hour".into(),
+                session_policy: wire::SessionPolicy::Fresh {
+                    topic_id: Some(topic.id),
+                    agent_id: "gateway".into(),
+                },
+                creator: ScheduleCreator::Agent {
+                    agent_id: "gateway".into(),
+                },
+                delivery_routing: json!({}),
+                gate: None,
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ScheduleTool.effect(&json!({"action": "runs"})),
+            CallEffect::Observe
+        );
+        assert_eq!(
+            ScheduleTool.effect(&json!({"action": "run_now"})),
+            CallEffect::Act
+        );
+        let missing = ScheduleTool
+            .run_now(&state, &json!({"schedule_id": Uuid::new_v4()}))
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("no schedule"), "{missing}");
+
+        let started = ScheduleTool
+            .run_now(&state, &json!({"schedule_id": schedule_id}))
+            .await
+            .expect("the run starts");
+        assert_eq!(started["status"], "started");
+        let runs = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let runs = ScheduleTool
+                    .runs(&state, &json!({"schedule_id": schedule_id}))
+                    .await
+                    .expect("the schedule's runs");
+                if !runs["runs"].as_array().unwrap().is_empty() {
+                    return runs;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the run is recorded");
+        assert_eq!(runs["runs"][0]["trigger"], "manual", "{runs}");
     }
 
     #[test]

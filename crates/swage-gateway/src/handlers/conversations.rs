@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use swage_core::GatewayError;
 use swage_protocol::client::conversation::{
-    ConversationEffortResponse, SetConversationEffortRequest,
+    ConversationEffortResponse, ConversationModelResponse, SetConversationEffortRequest,
+    SetConversationModelRequest,
 };
 use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
@@ -22,6 +23,7 @@ use crate::{
         mask_conversation_detail, mask_conversation_list, mask_recent_sessions, mask_thread_detail,
         typed_response,
     },
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     service::{ConversationResponse, ConversationService, CreateConversationBranchRequest},
     state::AppState,
@@ -156,6 +158,18 @@ pub async fn set_conversation_effort(
     ))
 }
 
+/// `PUT /api/conversations/:id/model` — make a model the conversation's
+/// from its next turn, as the composer's choice does when a message is
+/// sent; a running turn keeps the model it began on.
+pub async fn set_conversation_model(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<SetConversationModelRequest>,
+) -> Result<Json<ConversationModelResponse>, ApiError> {
+    let model = crate::conversation_model::select(&state, id, request.model.trim()).await?;
+    Ok(Json(ConversationModelResponse { model }))
+}
+
 /// `GET /api/topics/:topic_id/sessions` — list sessions for a topic.
 ///
 /// Returns 200 with `{ conversations: [...] }`, or 404 if the topic is not found.
@@ -196,11 +210,20 @@ pub async fn create_topic_session(
 
 /// `DELETE /api/conversations/:id` — delete a conversation.
 ///
-/// Returns 204 No Content on success, or 404 if not found.
+/// Returns 204 No Content on success, 404 if not found, or 409 where an
+/// agent asks to delete the conversation it is running in.
 pub async fn delete_conversation(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    if caller.is_session(id) {
+        return Err(ApiError::conflict(
+            "This is the conversation you are running in, and it cannot be deleted while it \
+             runs. The person can delete it themselves."
+                .into(),
+        ));
+    }
     // The session's processes stop while the session row still exists, so
     // each stop is recorded against it; then the row goes.
     if state

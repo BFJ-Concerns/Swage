@@ -1,0 +1,237 @@
+//! The tool of a configuration resource, made from the routes its screen
+//! calls.
+//!
+//! Whatever a person changes on a screen, the screen changes by calling a
+//! route in the client manifest (`swage_protocol::client::routes`). A
+//! resource's tool offers an allowed agent those same routes as its
+//! operations and adds nothing of its own, so the two cannot differ: the
+//! handler that serves the screen serves the agent, and a setting a route
+//! gains is one the agent can read and change with no tool written for it.
+//!
+//! # Adding to it
+//!
+//! - **A setting on a route a resource already calls** needs nothing here.
+//!   The tool tells the model each operation's body from the route's own
+//!   request type.
+//! - **A route** joins its resource by its `operation_id`, in the
+//!   resource's file. A route the manifest lacks goes into the manifest
+//!   first, beside its handler. `catalogue`'s tests refuse a route that
+//!   changes something and belongs to no resource.
+//! - **A resource** is a kind registered in `swage_tool::configuration`, a
+//!   file here holding its [`ResourceRoutes`] (`turn_graph` is the one to
+//!   copy), and a line in [`catalogue::RESOURCES`]. It is granted,
+//!   refused and asked about by that kind, like any tool.
+//! - **A change no route makes**, as of a preference a browser keeps for
+//!   itself, is given a route first, with its body in `swage-protocol`
+//!   like any other, and then joins a resource. Whatever carries the
+//!   change on from the handler, to a page showing the conversation for
+//!   one, belongs to the route, so a tool here still only calls it.
+//!
+//! # What each part settles
+//!
+//! - **Reach.** [`route_call`] sends the operation to the route's handler
+//!   through `crate::server::agent_router`, the table the network router is
+//!   built from. The tool holds no logic of the resource's. Where a route's
+//!   shape suits a screen and not an agent, as a save of a whole document
+//!   does, the route changes or gains a sibling, and the screen may use
+//!   that too; the tool never makes up the difference.
+//! - **The grant.** The tool's name is the resource's kind, so a grant
+//!   names the resource in `allow`, `deny` or `require_approval`, and
+//!   dispatch refuses an agent without it before the tool runs. A resource
+//!   that no wildcard should grant joins
+//!   `swage_tool::permission::EXPLICIT_GRANT_TOOLS`. A person asked to
+//!   approve a call is asked about its one operation, and an answer they
+//!   have remembered covers that operation alone.
+//! - **The record.** The request carries the calling session
+//!   (`crate::config_change::AgentCaller`), and the handler records the
+//!   change under it through `crate::config_change::RouteCaller`: the
+//!   record a person's change gets, attributed to the session and the tool.
+//! - **Reading.** A resource's reading routes are operations of the same
+//!   tool, so the agent reads what stands with the call the screen reads it
+//!   with, and `explain` returns what an operation takes without running
+//!   it.
+//!
+//! The text the model reads is in three places: the resource's own
+//! account of itself in its file, the account of how any resource's tool is
+//! called in [`definition`], and each operation's line, which is its
+//! route's `summary` in the manifest.
+
+mod catalogue;
+mod conversation;
+mod definition;
+mod route_call;
+mod surface;
+#[cfg(test)]
+mod tests;
+mod topic;
+mod turn_graph;
+mod workflow;
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use swage_core::ToolError;
+use swage_protocol::client::routes::{Method, Route, routes};
+use swage_tool::{
+    configuration::ConfigurationResource,
+    context::ToolContext,
+    session_policy::CallEffect,
+    tool::{Tool, ToolDisplayHints},
+};
+
+use crate::config_change::AgentCaller;
+
+/// One resource as its tool presents it: the kind it is granted by, its own
+/// account of itself for the model, and the routes its screen calls.
+pub(crate) struct ResourceRoutes {
+    pub(crate) resource: ConfigurationResource,
+    /// What the resource is, when its tool applies and where another tool
+    /// takes over, and what its changes do that the model would not guess.
+    /// It opens the tool's description, ahead of the shared account of how
+    /// the tool is called and the list of operations.
+    pub(crate) about: &'static str,
+    /// The `operation_id` of each manifest route the resource's screen
+    /// calls, readings included.
+    pub(crate) operations: &'static [&'static str],
+    /// The operations among them whose change widens what a later turn may
+    /// reach outside its sandbox, as attaching a folder to a topic does. A
+    /// session that asks reviews each such call whether or not this turn is
+    /// sandboxed ([`CallEffect::Admit`]).
+    pub(crate) admits: &'static [&'static str],
+}
+
+/// The tool for one resource.
+pub struct ResourceTool {
+    kind: &'static str,
+    description: String,
+    parameters: Value,
+    operations: Vec<Route>,
+    admits: &'static [&'static str],
+}
+
+/// The argument naming which operation a call runs.
+const OPERATION: &str = "operation";
+
+/// One call's arguments.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    operation: String,
+    #[serde(default)]
+    explain: bool,
+    #[serde(default)]
+    path: Map<String, Value>,
+    #[serde(default)]
+    query: Map<String, Value>,
+    body: Option<Value>,
+}
+
+/// The tool of every resource in the catalogue.
+pub fn resource_tools() -> Vec<Arc<dyn Tool>> {
+    let manifest = routes();
+    catalogue::RESOURCES
+        .iter()
+        .map(|resource| Arc::new(ResourceTool::new(resource, &manifest)) as Arc<dyn Tool>)
+        .collect()
+}
+
+impl ResourceTool {
+    fn new(resource: &ResourceRoutes, manifest: &[Route]) -> Self {
+        let operations: Vec<Route> = resource
+            .operations
+            .iter()
+            .map(|id| {
+                manifest
+                    .iter()
+                    .find(|route| route.operation_id == *id)
+                    .unwrap_or_else(|| panic!("{id} is not a route in the client manifest"))
+                    .clone()
+            })
+            .collect();
+        Self {
+            kind: resource.resource.kind(),
+            description: definition::description(resource.about, &operations),
+            parameters: definition::parameters(&operations),
+            operations,
+            admits: resource.admits,
+        }
+    }
+
+    fn operation(&self, id: &str) -> Option<&Route> {
+        self.operations
+            .iter()
+            .find(|route| route.operation_id == id)
+    }
+}
+
+/// Whether an operation only reads: it returns what is stored and changes
+/// nothing.
+fn reads(route: &Route) -> bool {
+    route.method == Method::Get
+}
+
+#[async_trait]
+impl Tool for ResourceTool {
+    fn name(&self) -> &str {
+        self.kind
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters(&self) -> Value {
+        self.parameters.clone()
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    fn effect(&self, params: &Value) -> CallEffect {
+        let operation = params[OPERATION].as_str();
+        let reading = operation
+            .and_then(|id| self.operation(id))
+            .is_some_and(reads);
+        if reading || params["explain"] == true {
+            CallEffect::Observe
+        } else if operation.is_some_and(|id| self.admits.contains(&id)) {
+            CallEffect::Admit
+        } else {
+            CallEffect::Act
+        }
+    }
+
+    fn display_hints(&self) -> ToolDisplayHints {
+        ToolDisplayHints {
+            summary_param: Some(OPERATION),
+        }
+    }
+
+    fn approval_action_argument(&self) -> Option<&str> {
+        Some(OPERATION)
+    }
+
+    async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {
+        let invalid = |message: String| super::invalid_configuration_call(self.kind, message);
+        let call: Call =
+            serde_json::from_value(params).map_err(|error| invalid(error.to_string()))?;
+        let route = self.operation(&call.operation).ok_or_else(|| {
+            invalid(format!(
+                "`{}` is not one of this tool's operations.",
+                call.operation
+            ))
+        })?;
+        if call.explain {
+            return Ok(definition::explanation(route));
+        }
+        let request = route_call::request(route, &call.path, &call.query, call.body.as_ref())
+            .map_err(invalid)?;
+        let state =
+            super::require_gateway_state(context, self.kind, "This tool needs a gateway session.")?;
+        let caller = AgentCaller::from_tool(self.kind, context)?;
+        route_call::send(self.kind, state, caller, request).await
+    }
+}

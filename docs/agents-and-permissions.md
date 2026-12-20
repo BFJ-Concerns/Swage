@@ -158,8 +158,36 @@ tools can also be granted individually in **Settings → Tools**.
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
-| `topic` | The topics and their current settings. A topic's security checks are listed only for an agent that could read them with `security_settings` without waiting for you to approve; an agent whose read needs your approval asks for it through `security_settings`. It can change a topic's name, description and tags. |
+| `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, and choose the saved surfaces each new session in the topic opens with. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder widens what later sessions can reach, so a session that reviews actions asks you first, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. |
 | `security_settings` | The running session’s permission preset and the installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
+
+`conversation`, outside the bundle, lists and reads conversations, starts
+an empty one in a topic or in the general scope, branches one from a
+message, sets a branch aside, stops a running conversation as Stop does,
+deletes one, switches one to another model, attaches reference material to
+one or removes it, and runs a control a plugin offers on a reply. It
+changes no conversation's agent, effort or permissions, and sends no
+message. An agent cannot stop or delete the conversation it is running in,
+or run a reply control on it.
+
+`surface`, outside the bundle, lists and reads any conversation's
+surfaces and the surface library, and makes the changes the surface panel
+and the library make: create and rename a surface, write, move and remove
+its modules, leave, edit, resolve and delete notes, save a surface to the
+library and delete a library entry. A note it leaves or edits is recorded
+as that agent's.
+
+`workflow`, outside the bundle, lists a topic's saved workflows and reads
+one with its script, so that an agent asked to change a workflow can start
+from what is saved; it saves changes with `workflow_save`. It also lists
+and reads workflow runs as Activity shows them, stops a run, and resumes
+an interrupted one. A Stop an agent asks for is recorded as that agent's,
+in its conversation.
+
+Each of `topic`, `conversation`, `surface` and `workflow` makes its changes through
+the routes the screens call, so a change made by an agent is checked,
+applied and recorded as the same change made on the screen is, and the
+screen opened afterwards shows it.
 
 `plugin_settings`, outside the bundle, lists, reads and saves the settings
 sections installed plugins declare. For a section that varies by model, it

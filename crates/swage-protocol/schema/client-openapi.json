@@ -1511,6 +1511,18 @@
         ],
         "type": "object"
       },
+      "ConversationModelResponse": {
+        "description": "The model a conversation's next turn runs on, by its catalogue key.",
+        "properties": {
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
       "ConversationResponse": {
         "properties": {
           "agent_display_name": {
@@ -10550,6 +10562,19 @@
         },
         "type": "object"
       },
+      "SetConversationModelRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `PUT /api/conversations/{id}/model`: the model the\nconversation's turns run on from its next turn, by a key or an alias the\nconversation's catalogue offers.",
+        "properties": {
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
       "SetDefaultAgentRequest": {
         "additionalProperties": false,
         "description": "Set a topic's starting agent, or the installation choice when topic_id is absent.\nA null agent_id clears this scope's choice.",
@@ -15988,6 +16013,72 @@
         ],
         "type": "object"
       },
+      "WorkflowScriptDetail": {
+        "description": "One saved workflow with the script it runs: the version a session\nstarting it by name runs now.",
+        "properties": {
+          "argument_contract": {
+            "$ref": "#/components/schemas/WorkflowArgumentContract"
+          },
+          "carrying_skill": {
+            "description": "The shipped or operator skill that carries this workflow, when it is\nnot an authored row of the topic. A carried workflow is immutable in\nplace; a same-named authored row shadows it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "has_captured_sources_grant": {
+            "description": "Whether this script may read the observations captured by this run.",
+            "type": "boolean"
+          },
+          "has_delivery_grant": {
+            "type": "boolean"
+          },
+          "head_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "topic_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "topic_id",
+          "name",
+          "description",
+          "head_version",
+          "has_delivery_grant",
+          "has_captured_sources_grant",
+          "argument_contract",
+          "created_at",
+          "updated_at",
+          "source"
+        ],
+        "type": "object"
+      },
       "WorkflowScriptListResponse": {
         "properties": {
           "scripts": {
@@ -16998,6 +17089,48 @@
         "summary": "Run a plugin's control on an assistant reply of the conversation."
       }
     },
+    "/api/conversations/{id}/model": {
+      "put": {
+        "operationId": "set_conversation_model",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetConversationModelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationModelResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Choose the model a conversation runs on from its next turn, by a key or an alias its catalogue offers."
+      }
+    },
     "/api/conversations/{id}/permission-preset": {
       "get": {
         "operationId": "get_permission_preset",
@@ -17263,6 +17396,70 @@
           }
         },
         "summary": "Whether this machine can run the per-turn sandbox, as the gateway found when it started, and whether the install asks for it."
+      }
+    },
+    "/api/materials": {
+      "post": {
+        "operationId": "create_material",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMaterialRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterialResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Attach text as reference material to a conversation or a topic, under a title and a relative path."
+      }
+    },
+    "/api/materials/{id}/archive": {
+      "post": {
+        "operationId": "archive_material",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterialResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Remove attached material from the conversation it was attached to."
       }
     },
     "/api/memory/instructions": {
@@ -18120,6 +18317,38 @@
         "summary": "The recent-sessions list across every scope, newest activity first, automated sessions grouped beneath their source; `topic_id` narrows to a topic and `archived=true` lists the archived sessions instead."
       }
     },
+    "/api/sessions/{id}/materials": {
+      "get": {
+        "operationId": "list_session_materials",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterialListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the reference material attached to a conversation, each with its status."
+      }
+    },
     "/api/sessions/{session_id}/surfaces": {
       "get": {
         "operationId": "list_surfaces",
@@ -18784,7 +19013,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Rename this session's surface."
+        "summary": "Rename a surface."
       }
     },
     "/api/surfaces/{surface_id}/annotations": {
@@ -19401,6 +19630,110 @@
         "summary": "List workflow runs for a topic, optionally filtered by task."
       }
     },
+    "/api/topics/{id}/workflow-scripts": {
+      "get": {
+        "operationId": "list_workflow_scripts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowScriptListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the workflows a topic's sessions can start by name, without their scripts."
+      }
+    },
+    "/api/topics/{id}/workspaces": {
+      "get": {
+        "operationId": "list_topic_workspaces",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceAttachmentListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the folders attached to a topic, with each one's access and trust."
+      },
+      "post": {
+        "operationId": "attach_topic_workspace",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateWorkspaceAttachmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceAttachmentResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Attach a folder on the gateway's machine to a topic, so its sessions can work in it."
+      }
+    },
     "/api/topics/{topic_id}/default-surfaces": {
       "get": {
         "operationId": "list_topic_default_surfaces",
@@ -19579,6 +19912,40 @@
         "summary": "Create a conversation in a topic."
       }
     },
+    "/api/topics/{topic_id}/workspaces/{workspace_id}": {
+      "delete": {
+        "operationId": "detach_topic_workspace",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "topic_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Detach a folder from a topic. The folder itself is left as it is."
+      }
+    },
     "/api/topics/{topic_id}/workspaces/{workspace_id}/relink": {
       "put": {
         "operationId": "relink_topic_workspace",
@@ -19628,6 +19995,57 @@
           }
         },
         "summary": "Relink a topic workspace attachment to a moved folder."
+      }
+    },
+    "/api/topics/{topic_id}/workspaces/{workspace_id}/trust": {
+      "put": {
+        "operationId": "update_topic_workspace_trust",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "topic_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateWorkspaceTrustRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceAttachmentResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Trust or stop trusting a folder attached to a topic."
       }
     },
     "/api/turn-graph": {
@@ -19953,6 +20371,38 @@
           }
         },
         "summary": "Resume an interrupted workflow run."
+      }
+    },
+    "/api/workflow-scripts/{id}": {
+      "get": {
+        "operationId": "get_workflow_script",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowScriptDetail"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read a saved workflow with the script it runs."
       }
     }
   }
