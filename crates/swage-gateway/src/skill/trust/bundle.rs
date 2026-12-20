@@ -74,8 +74,30 @@ fn fd_path(dir: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
+/// What no bundle can be: a tree too large or too deep, a link, a file
+/// with another name, or anything but a file or directory. A bundle that
+/// is one is not one a skill's answer can cover, however often it is read.
+#[derive(Debug)]
+struct NotABundle;
+
+impl std::fmt::Display for NotABundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot take a bounded snapshot of this skill")
+    }
+}
+
+impl std::error::Error for NotABundle {}
+
 fn invalid() -> io::Error {
-    io::Error::other("Cannot take a bounded snapshot of this skill")
+    io::Error::other(NotABundle)
+}
+
+/// Whether `error` says the tree is no bundle, as against a read that
+/// failed and may succeed when tried again.
+pub(super) fn is_not_a_bundle(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<NotABundle>())
 }
 
 struct Bundle<'a> {

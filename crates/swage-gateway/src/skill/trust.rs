@@ -15,17 +15,69 @@ use swage_protocol::client::question::QuestionSubject;
 use super::TurnSkillFiles;
 use crate::state::AppState;
 
-/// The digests of the skill bundle in `directory`, beneath the data root
-/// `root`, as a store a release made is carried: the release's SHA-256 and
-/// this build's SHA-384. `None` where no bounded snapshot of a bundle can be
-/// taken there.
+/// The digests of the skill bundle at `relative`, a directory beneath the
+/// data root `root`, as a store a release made is carried: the release's
+/// SHA-256 and this build's SHA-384, of the files a skill there will run
+/// from. A shipped skill runs from the files this build restores at start,
+/// so its digests are of those, whatever the data root's copy holds now.
+///
+/// `Ok(None)` where no bundle is there to be run: the skill is gone, or its
+/// tree is one no answer can cover. A failure to read files that are there
+/// is an error, so the carry stops and a later start tries again rather
+/// than lose an answer for a skill that has not changed.
 pub(crate) fn bundle_digests_as_carried(
     root: &Path,
+    relative: &Path,
+) -> Result<Option<swage_storage::sqlite::SkillBundleDigests>, String> {
+    let Some(name) = crate::shipped_skill_projection::skill_named_by(relative) else {
+        return digests_of_bundle(root, &root.join(relative));
+    };
+    let Some(skill) = crate::shipped_skills::find_by_name(name) else {
+        return Ok(None);
+    };
+    let restored = tempfile::tempdir().map_err(|error| {
+        format!("the files of shipped skill {name} could not be laid out to compare: {error}")
+    })?;
+    let directory = restored.path().join(name);
+    crate::shipped_skill_projection::project(skill, &directory).map_err(|error| {
+        format!("the files of shipped skill {name} could not be laid out to compare: {error}")
+    })?;
+    digests_of_bundle(restored.path(), &directory)
+}
+
+fn digests_of_bundle(
+    root: &Path,
     directory: &Path,
-) -> Option<swage_storage::sqlite::SkillBundleDigests> {
-    directory.join("SKILL.md").is_file().then_some(())?;
-    let (release, current) = bundle::release_and_current(root, directory).ok()?;
-    Some(swage_storage::sqlite::SkillBundleDigests { release, current })
+) -> Result<Option<swage_storage::sqlite::SkillBundleDigests>, String> {
+    let unread = |error: std::io::Error| {
+        format!(
+            "the files of the skill in {} could not be read: {error}. Make them readable and start again; the answer remembered for the skill is kept until then",
+            directory.display()
+        )
+    };
+    match std::fs::metadata(directory.join("SKILL.md")) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if is_absent(&error) => return Ok(None),
+        Err(error) => return Err(unread(error)),
+    }
+    match bundle::release_and_current(root, directory) {
+        Ok((release, current)) => Ok(Some(swage_storage::sqlite::SkillBundleDigests {
+            release,
+            current,
+        })),
+        Err(error) if is_absent(&error) || bundle::is_not_a_bundle(&error) => Ok(None),
+        Err(error) => Err(unread(error)),
+    }
+}
+
+/// Whether `error` says nothing is at a path, or a link stands in it where
+/// a bundle's walk follows none.
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) || error.raw_os_error() == Some(libc::ELOOP)
 }
 
 struct Review {
@@ -199,7 +251,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("SKILL.md"), "---\ndescription: Demo\n---\n").unwrap();
 
-        let digests = bundle_digests_as_carried(root.path(), &dir).unwrap();
+        let relative = Path::new("general/skills/demo");
+        let digests = bundle_digests_as_carried(root.path(), relative)
+            .unwrap()
+            .unwrap();
         assert_eq!(digests.current.len(), 96);
         assert_eq!(
             digests.current,
@@ -209,13 +264,17 @@ mod tests {
 
         fs::write(dir.join("helper.sh"), "echo added").unwrap();
         assert_ne!(
-            bundle_digests_as_carried(root.path(), &dir)
+            bundle_digests_as_carried(root.path(), relative)
+                .unwrap()
                 .unwrap()
                 .release,
             digests.release,
             "a changed bundle is not the one answered for"
         );
-        assert!(bundle_digests_as_carried(root.path(), &root.path().join("general")).is_none());
+        assert_eq!(
+            bundle_digests_as_carried(root.path(), Path::new("general")),
+            Ok(None)
+        );
     }
 
     /// `scripts/data-root-algorithms.py` takes a bundle's digest again to
@@ -237,7 +296,9 @@ mod tests {
             fs::set_permissions(dir.join(path), fs::Permissions::from_mode(mode)).unwrap();
         }
 
-        let digests = bundle_digests_as_carried(root.path(), &dir).unwrap();
+        let digests = bundle_digests_as_carried(root.path(), Path::new("general/skills/demo"))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             digests.current,
             "8546a1c7997dd82fbb2da9f51e8d0c772579fad4a2a28511f46f534f89032292b785e3b060c9e111c67a5384b9629e88"
@@ -245,6 +306,79 @@ mod tests {
         assert_eq!(
             digests.release,
             "241270153d45582f9b147f1a77ecda46ff8bdbdc2ea36e60d186e7e92791258a"
+        );
+    }
+
+    /// Files that are there but cannot be read stop the carry, so a later
+    /// start tries again; a skill that is gone, or a link where its
+    /// directory was, is no bundle to run.
+    #[test]
+    fn a_bundle_that_cannot_be_read_is_an_error_and_a_missing_one_is_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("general/skills/demo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "x").unwrap();
+        fs::write(dir.join("helper.sh"), "echo").unwrap();
+        let relative = Path::new("general/skills/demo");
+
+        fs::set_permissions(dir.join("helper.sh"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(dir.join("helper.sh")).is_err() {
+            let refused = bundle_digests_as_carried(root.path(), relative).unwrap_err();
+            assert!(refused.contains("could not be read"), "{refused}");
+            assert!(refused.contains(&dir.display().to_string()), "{refused}");
+        }
+        fs::set_permissions(dir.join("helper.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            bundle_digests_as_carried(root.path(), relative)
+                .unwrap()
+                .is_some()
+        );
+
+        symlink(&dir, root.path().join("general/skills/linked")).unwrap();
+        assert_eq!(
+            bundle_digests_as_carried(root.path(), Path::new("general/skills/linked")),
+            Ok(None)
+        );
+        assert_eq!(
+            bundle_digests_as_carried(root.path(), Path::new("general/skills/gone")),
+            Ok(None)
+        );
+    }
+
+    /// A shipped skill runs from the files start restores, so its answer is
+    /// compared with those, not with a copy that was damaged or deleted.
+    #[tokio::test]
+    async fn a_shipped_skill_is_digested_as_start_restores_it() {
+        let root = tempfile::tempdir().unwrap();
+        crate::shipped_skill_projection::regenerate(root.path())
+            .await
+            .unwrap();
+        let relative = Path::new("generated/shipped-skills/commission");
+        let restored = bundle::release_and_current(root.path(), &root.path().join(relative))
+            .map(
+                |(release, current)| swage_storage::sqlite::SkillBundleDigests { release, current },
+            )
+            .unwrap();
+
+        let projected = root.path().join(relative);
+        fs::write(projected.join("SKILL.md"), "damaged").unwrap();
+        assert_eq!(
+            bundle_digests_as_carried(root.path(), relative),
+            Ok(Some(restored.clone()))
+        );
+        fs::remove_dir_all(root.path().join("generated")).unwrap();
+        assert_eq!(
+            bundle_digests_as_carried(root.path(), relative),
+            Ok(Some(restored))
+        );
+        assert_eq!(
+            bundle_digests_as_carried(
+                root.path(),
+                Path::new("generated/shipped-skills/no-such-skill")
+            ),
+            Ok(None)
         );
     }
 
