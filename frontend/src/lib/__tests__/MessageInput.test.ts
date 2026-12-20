@@ -122,8 +122,10 @@ describe("MessageInput", () => {
   }
 
   it("offers the scope’s commands and completes a choice without sending", async () => {
-    vi.mocked(listSkills).mockResolvedValue(["notes", "check"].map((name) => ({
-      name, description: "About " + name, level: "topic", tools: [], always_active: false, shipped: false, switched_on: true,
+    // A switched-off skill has no command, so "assembly" is never offered.
+    vi.mocked(listSkills).mockResolvedValue(["notes", "check", "assembly"].map((name) => ({
+      name, description: "About " + name, level: "topic", tools: [], always_active: false, shipped: false,
+      switched_on: name !== "assembly",
     })));
     const store = mountComponent(undefined, { topicId: "work", skillAgentId: "writer" });
     const key = (key: string) => flushSync(() => {
