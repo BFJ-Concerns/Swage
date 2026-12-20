@@ -155,10 +155,15 @@ def managed_key(root):
             return None, where, error.strerror
         except UnicodeDecodeError:
             return None, where, "not base64 text"
+    text = encoded.strip()
     try:
-        key = base64.b64decode(encoded.strip(), validate=True)
+        key = base64.b64decode(text, validate=True)
     except ValueError:
         return None, where, "not base64 text"
+    # The gateway's decoder refuses padding or unused bits that do not
+    # match the bytes' own encoding, which Python's accepts.
+    if base64.b64encode(key).decode() != text:
+        return None, where, "not base64 in the one form the gateway reads"
     if len(key) != MANAGED_KEY_BYTES:
         return (
             None,
@@ -404,15 +409,16 @@ def check_skill_digests(conn, report):
             )
 
 
-PEM_BLOCK = re.compile(
-    rb"-----BEGIN ([A-Z0-9 ]+)-----\r?\n.*?-----END \1-----", re.DOTALL
+PEM_LINE = re.compile(rb"-----(BEGIN|END) ([A-Z0-9 ]+)-----")
+# The key types OpenSSH writes, plain or as certificates. A line naming one
+# as a word of its own holds an SSH key, after any options, host names or
+# known_hosts marker; `ssh-keygen` judges whether the key is whole.
+SSH_KEY_TYPE = re.compile(
+    rb"(?<![\w.@-])(?:ssh-(?:ed25519|ed448|rsa|dss)|ecdsa-sha2-nistp\d+"
+    rb"|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)"
+    rb"(?:-cert-v01@openssh\.com)?(?![\w.@-])"
 )
-PEM_BEGIN = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
-# An SSH public key as an `authorized_keys`, `known_hosts` or `.pub` line
-# holds it, after any options or host names: its type and its base64 blob.
-# The blob is whatever follows the type; `ssh-keygen` judges whether it is
-# one.
-SSH_PUBLIC_KEY = re.compile(rb"(?:^|\s)((?:ssh-|ecdsa-|sk-)[\w@.-]+)\s+(\S+)")
+KNOWN_HOSTS_MARKER = re.compile(rb"^\s*@[\w-]+\s+")
 # What DER key material `openssl` is asked to read a file as, in turn.
 DER_FORMS = (
     ("certificate", ["openssl", "x509", "-inform", "DER", "-noout", "-text"]),
@@ -521,48 +527,68 @@ def ssh_algorithm(key):
 
 
 def key_material(contents):
-    """Each key or certificate in a file's `contents`, as (label, bytes),
-    and the label of each PEM block begun and never ended."""
-    blocks = [
-        (match.group(1).decode(), match.group(0) + b"\n")
-        for match in PEM_BLOCK.finditer(contents)
-    ]
-    ended = len(blocks)
-    begun = [match.group(1).decode() for match in PEM_BEGIN.finditer(contents)]
-    blocks += [
-        ("SSH PUBLIC KEY", match.group(1) + b" " + match.group(2) + b"\n")
-        for line in contents.splitlines()
-        if not line.lstrip().startswith(b"#")
-        for match in [SSH_PUBLIC_KEY.search(line)]
-        if match
-    ]
-    unended = begun[ended:] if len(begun) > ended else []
-    return blocks, unended
+    """Each piece of key material in a file's `contents`, in order, as
+    (label, form, bytes). The form is `pem`, `ssh` or `der`, or `unended`
+    for a PEM block begun and never ended and `cut` for DER bytes that end
+    part-way through an element."""
+    found = []
+    opened = None
+    for line in contents.splitlines(keepends=True):
+        marker = PEM_LINE.search(line)
+        if marker and marker.group(1) == b"BEGIN":
+            if opened is not None:
+                found.append((opened[0], "unended", b""))
+            opened = (marker.group(2).decode(), [line])
+            continue
+        if opened is not None:
+            opened[1].append(line)
+            if marker and marker.group(2).decode() == opened[0]:
+                found.append((opened[0], "pem", b"".join(opened[1])))
+                opened = None
+            continue
+        if not line.lstrip().startswith(b"#") and SSH_KEY_TYPE.search(line):
+            entry = KNOWN_HOSTS_MARKER.sub(b"", line.strip())
+            found.append(("SSH public key", "ssh", entry + b"\n"))
+    if opened is not None:
+        found.append((opened[0], "unended", b""))
+    if found:
+        return found
+    return der_elements(contents)
 
 
 def der_elements(contents):
-    """`contents` split into the DER elements it holds one after another, as
-    a chain of certificates is, or None where it is not such a run."""
-    elements = []
+    """`contents` read as DER elements one after another, as a chain of
+    certificates is: each whole element, then any bytes that end part-way
+    through one. Empty where the contents do not open as DER."""
+    found = []
     offset = 0
     while offset < len(contents):
-        if contents[offset] != 0x30 or offset + 2 > len(contents):
-            return None
-        first = contents[offset + 1]
-        if first < 0x80:
-            header, length = 2, first
-        else:
-            count = first & 0x7F
-            if count == 0 or count > 4 or offset + 2 + count > len(contents):
-                return None
-            header = 2 + count
-            length = int.from_bytes(contents[offset + 2 : offset + header], "big")
-        end = offset + header + length
-        if end > len(contents):
-            return None
-        elements.append(contents[offset:end])
+        end = der_element_end(contents, offset)
+        if end is None:
+            if found:
+                found.append(("DER element", "cut", contents[offset:]))
+            return found
+        found.append(("DER element", "der", contents[offset:end]))
         offset = end
-    return elements or None
+    return found
+
+
+def der_element_end(contents, offset):
+    """Where the DER SEQUENCE at `offset` ends, or None where none is whole
+    there."""
+    if offset + 2 > len(contents) or contents[offset] != 0x30:
+        return None
+    first = contents[offset + 1]
+    if first < 0x80:
+        header, length = 2, first
+    else:
+        count = first & 0x7F
+        if count == 0 or count > 4 or offset + 2 + count > len(contents):
+            return None
+        header = 2 + count
+        length = int.from_bytes(contents[offset + 2 : offset + header], "big")
+    end = offset + header + length
+    return end if end <= len(contents) else None
 
 
 def der_material(element):
@@ -602,52 +628,35 @@ def check_operator_key_material(root, report):
             except OSError as error:
                 report.line("unread", f"file {path}", "unknown", error.strerror)
                 continue
-            blocks, unended = key_material(contents)
-            for label in unended:
+            found = key_material(contents)
+            if not found:
                 report.line(
                     "unread",
-                    f"{label.lower()} in {path}",
+                    f"file {path}",
                     "unknown",
-                    "it begins and never ends",
+                    "no key or certificate openssl or ssh-keygen can read",
                 )
-            if not blocks and not unended:
-                elements = der_elements(contents)
-                if elements is None:
-                    report.line(
-                        "unread",
-                        f"file {path}",
-                        "unknown",
-                        "no key or certificate openssl or ssh-keygen can read",
-                    )
-                    continue
-                for index, element in enumerate(elements, start=1):
-                    der = der_material(element)
-                    place = f"{index} of {len(elements)} " if len(elements) > 1 else ""
-                    if der is None:
-                        report.line(
-                            "unread",
-                            f"DER element {place}in {path}",
-                            "unknown",
-                            "openssl could not read it",
-                        )
-                        continue
-                    kind, algorithm = der
-                    report.line(
-                        "operator",
-                        f"{kind} {place}in {path}",
-                        algorithm,
-                        "the operator's own, kept as the operator chose it",
-                    )
                 continue
-            for index, (label, block) in enumerate(blocks, start=1):
-                what = f"{label.lower()} in {path}"
-                if len(blocks) > 1:
-                    what = f"{label.lower()} {index} of {len(blocks)} in {path}"
-                algorithm = (
-                    ssh_algorithm(block) if label == "SSH PUBLIC KEY" else pem_algorithm(label, block)
-                )
+            for index, (label, form, data) in enumerate(found, start=1):
+                place = f" {index} of {len(found)}" if len(found) > 1 else ""
+                if form == "unended":
+                    algorithm, why = None, "it begins and never ends"
+                elif form == "cut":
+                    algorithm, why = None, "it ends part-way through"
+                elif form == "ssh":
+                    algorithm, why = ssh_algorithm(data), "ssh-keygen could not read it"
+                elif form == "der":
+                    der = der_material(data)
+                    if der is not None:
+                        label, algorithm = der
+                    else:
+                        algorithm = None
+                    why = "openssl could not read it"
+                else:
+                    algorithm, why = pem_algorithm(label, data), "openssl could not read it"
+                what = f"{label.lower()}{place} in {path}"
                 if algorithm is None:
-                    report.line("unread", what, "unknown", "openssl and ssh-keygen could not read it")
+                    report.line("unread", what, "unknown", why)
                 else:
                     report.line(
                         "operator",
