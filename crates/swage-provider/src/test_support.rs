@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use swage_core::{ChatMessage, CompletionRequest, Role};
 
 use crate::{LlmProvider, ProviderConfig};
@@ -258,5 +260,80 @@ impl crate::call_wrapper::ReplyReader for StoppingReader {
             provider: self.0.clone(),
             reason: StopsAtEnd::REASON.to_owned(),
         })
+    }
+}
+
+/// An endpoint that takes connections, answers nothing and keeps whatever
+/// reaches it, for a test that a request stopped before it left sends
+/// nothing. A wrapped call opens its connection before its wrapper is
+/// asked, so such a test needs an endpoint the connection can be made to.
+pub(crate) struct Unanswering {
+    address: std::net::SocketAddr,
+    seen: Arc<std::sync::Mutex<Seen>>,
+}
+
+#[derive(Default)]
+struct Seen {
+    opened: usize,
+    closed: usize,
+    bytes: Vec<u8>,
+}
+
+impl Unanswering {
+    pub(crate) fn start() -> Self {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+        let kept = Arc::clone(&seen);
+        // The listener's thread ends with the test process.
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let kept = Arc::clone(&kept);
+                kept.lock().unwrap().opened += 1;
+                std::thread::spawn(move || {
+                    let mut buffer = [0_u8; 4096];
+                    loop {
+                        match socket.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => kept.lock().unwrap().bytes.extend(&buffer[..read]),
+                        }
+                    }
+                    kept.lock().unwrap().closed += 1;
+                });
+            }
+        });
+        Self { address, seen }
+    }
+
+    pub(crate) fn base_url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    /// Everything that reached the endpoint over `connections`
+    /// connections, once each has been accepted and has closed; it fails
+    /// the test where they have not after five seconds. A connection the
+    /// client made can wait in the listener's queue before it is accepted,
+    /// so how many are open at a moment says nothing of how many there are.
+    pub(crate) async fn received(&self, connections: usize) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let seen = self.seen.lock().unwrap();
+                if seen.opened == connections && seen.closed == connections {
+                    return seen.bytes.clone();
+                }
+                assert!(
+                    seen.opened <= connections && std::time::Instant::now() < deadline,
+                    "{} connection(s) made, {} closed, {connections} expected",
+                    seen.opened,
+                    seen.closed
+                );
+            }
+            // The test's runtime closes a dropped connection on a task of its
+            // own, so the wait yields to it.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }

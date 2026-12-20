@@ -2145,12 +2145,18 @@ mod tests {
     /// the owner wrote, and the gateway starts again on that file.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_listing_dropping_the_diagnosis_reader_model_is_still_followed() {
-        listing_dropping_a_diagnosis_model_is_followed("diagnosis_reader_model").await;
+        Box::pin(listing_dropping_a_diagnosis_model_is_followed(
+            "diagnosis_reader_model",
+        ))
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_listing_dropping_the_diagnosis_synthesis_model_is_still_followed() {
-        listing_dropping_a_diagnosis_model_is_followed("diagnosis_synthesis_model").await;
+        Box::pin(listing_dropping_a_diagnosis_model_is_followed(
+            "diagnosis_synthesis_model",
+        ))
+        .await;
     }
 
     async fn listing_dropping_a_diagnosis_model_is_followed(field: &str) {

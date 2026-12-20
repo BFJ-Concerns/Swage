@@ -8,7 +8,10 @@
 //! - `request` is handed each request once it is built and before anything
 //!   is sent ([`ProviderCallRequest`]), and answers a [`RequestDecision`]:
 //!   send it as built, send other bytes in its place, or stop the call with
-//!   a reason the conversation shows.
+//!   a reason the conversation shows. With the request it is handed the
+//!   connection the request leaves on if it is let go ([`PeerConnection`]),
+//!   and what the endpoint published of itself at each path the package
+//!   declared ([`ProviderEvidence`]).
 //! - `reply`, which a wrapper may leave out, is handed the reply in parts
 //!   as it arrives, before the gateway reads any of it
 //!   ([`ProviderCallReply`]), and answers a [`ReplyDecision`] for each part.
@@ -23,6 +26,12 @@
 //! provider's credential is never among what it is handed. A secret of its
 //! own reaches it as any plugin's does, through `swage.readSecret` under a
 //! recorded grant.
+//!
+//! The network stays the gateway's too. The gateway opens the connection
+//! before the handler is asked, reads over it what the package declared, and
+//! sends a request the wrapper lets go on that connection and no other. A
+//! handler therefore decides with the peer and its evidence in hand, and
+//! asks the gateway for nothing while it decides.
 
 use std::collections::BTreeMap;
 
@@ -57,8 +66,10 @@ pub struct ProviderCallRequest {
     pub provider: String,
     /// The HTTP method, in upper case.
     pub method: String,
-    /// The endpoint origin, consisting of the scheme, host and port.
-    /// The path, query, user information and fragment are withheld.
+    /// The endpoint origin as a URL that ends in `/`: the scheme, the host,
+    /// and the port where it is not the scheme's own, as
+    /// `https://api.example.com/` or `http://127.0.0.1:8080/`. The path,
+    /// query, user information and fragment are withheld.
     pub url: String,
     /// The request's headers as the gateway built them, by lower-case name,
     /// without any that carries the provider's credential. A header that
@@ -71,6 +82,102 @@ pub struct ProviderCallRequest {
     pub session_id: Option<Uuid>,
     /// The turn the call serves, where it serves one.
     pub turn_id: Option<Uuid>,
+    /// The connection the gateway has open to the endpoint. The request
+    /// leaves on it if every wrapper lets it go, and on no other.
+    pub connection: PeerConnection,
+    /// What the endpoint published of itself, under the name the package's
+    /// manifest gives each source it declares for this wrapper. Every
+    /// declared source is here: a call whose evidence could not be read is
+    /// stopped before the handler is asked.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub evidence: BTreeMap<String, ProviderEvidence>,
+}
+
+/// The connection a request is about to leave on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct PeerConnection {
+    /// The IP address and port the connection was made to, as
+    /// `203.0.113.7:443` or `[2001:db8::7]:443`.
+    pub address: String,
+    /// The TLS session the connection runs in. Absent where the endpoint's
+    /// address is plain `http`: nothing then vouches for who the peer is,
+    /// and `address` is all there is to go by.
+    pub tls: Option<TlsSession>,
+}
+
+/// The TLS session of a connection, as it stood once the handshake ended
+/// and the peer's certificate had been verified against the machine's
+/// certificate store for the endpoint's host name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct TlsSession {
+    /// The protocol version.
+    pub version: TlsVersion,
+    /// The key exchange group, by its name in IANA's TLS Supported Groups
+    /// registry, such as `X25519MLKEM768` or `secp384r1`.
+    pub group: String,
+    /// The cipher suite, by its name in IANA's TLS Cipher Suites registry,
+    /// such as `TLS_AES_256_GCM_SHA384`.
+    pub cipher_suite: String,
+    /// The certificates the peer presented, its own first, each as the
+    /// base64 (standard alphabet, padded) of its DER encoding.
+    pub certificates: Vec<String>,
+    /// The SHA-384 digest of the SubjectPublicKeyInfo of the peer's own
+    /// certificate, DER encoded, in lower-case hexadecimal: the peer's
+    /// public key, whichever certificate carries it.
+    pub public_key_sha384: String,
+    /// Keying material exported from the session, known to both ends of
+    /// this connection and to no other: the 32 bytes RFC 9266 defines as
+    /// the `tls-exporter` channel binding (label
+    /// `EXPORTER-Channel-Binding`, empty context), in lower-case
+    /// hexadecimal. Absent on TLS 1.2, where the binding is not sound
+    /// without an extension the gateway cannot confirm was negotiated.
+    pub exporter: Option<String>,
+}
+
+/// A TLS protocol version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub enum TlsVersion {
+    #[serde(rename = "1.2")]
+    Tls12,
+    #[serde(rename = "1.3")]
+    Tls13,
+}
+
+/// What an endpoint answered when the gateway read one declared path from
+/// it: a `GET` carrying no credential and no part of any request, sent over
+/// a connection to the endpoint whose peer is the one `connection` names.
+///
+/// The gateway keeps an answer for as long as the declaration allows and
+/// hands the kept copy to later calls that reach the same peer — the same
+/// public key over TLS, the same address without it — so most calls wait
+/// for no read. A source declared with no keeping is read afresh, on the
+/// connection the request is about to leave on, for every call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProviderEvidence {
+    /// The path read, with its query, as the manifest declares it.
+    pub path: String,
+    /// The status the endpoint answered with. An endpoint that publishes
+    /// nothing at the path says so here; the answer is handed on whatever
+    /// its status.
+    pub status: u16,
+    /// The answer's headers, by lower-case name, a repeated header's values
+    /// joined with `, `. A value that is not text is left out.
+    pub headers: BTreeMap<String, String>,
+    /// The answer's body.
+    pub body: CallBytes,
+    /// How long before the handler was entered the gateway read the
+    /// answer, in whole seconds. An answer read for this call is older than
+    /// zero where reading the call's other evidence, or waiting for the
+    /// wrapper to be free, took a second or more. A kept answer that
+    /// outlives its declaration while the rest are read is read again,
+    /// once. It can still be handed on older than its declaration allows
+    /// where the call's reads take longer than that, or where the wrapper
+    /// is busy with another call once the evidence is gathered.
+    #[ts(type = "number")]
+    pub age_seconds: u64,
 }
 
 /// What the `request` handler answers.

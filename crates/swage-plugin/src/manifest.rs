@@ -154,10 +154,55 @@ pub struct ProviderDeclaration {
 /// the install places it, which is neither the manifest's to do nor the
 /// turn graph's: a wrapper stands around calls no turn makes, so it has no
 /// place in `[graph]`.
+///
+/// A wrapper that judges a provider by what the provider publishes about
+/// itself declares where that is published ([`EvidenceDeclaration`]). The
+/// package holds no grant and its handlers reach no network: the embedder
+/// reads each declared path and hands the handler what it read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderWrapperDeclaration {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<EvidenceDeclaration>,
+}
+
+/// Something a provider's endpoint publishes about itself that a wrapper's
+/// `request` handler is handed with each request, under `name`.
+///
+/// ```toml
+/// [[provides.provider_wrappers]]
+/// name = "attested"
+///
+/// [[provides.provider_wrappers.evidence]]
+/// name = "report"
+/// path = "/v1/attestation/report"
+/// max_age_seconds = 300
+/// ```
+///
+/// The embedder reads `path` from the endpoint a call is going to — the
+/// scheme, host and port of the provider's own address, and nowhere else —
+/// with a `GET` that carries no credential, over a connection whose peer the
+/// handler is told of. It reads outside any handler, so no call waits on
+/// another's read, and records each read. A wrapper is placed around every
+/// provider's calls, so the path is read from each provider's endpoint; one
+/// that publishes nothing there answers so, and the handler is handed that
+/// answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceDeclaration {
+    /// The name the handler finds the answer under: a lower-case identifier.
+    pub name: String,
+    /// The path to read, with any query: it begins with one `/` and is sent
+    /// as written.
+    pub path: String,
+    /// How long an answer may be handed on before it is read again, to
+    /// calls that reach the same peer. Left out or zero, nothing is kept:
+    /// the path is read for every call, on the connection that call's
+    /// request leaves on, which is what evidence bound to one connection
+    /// needs.
+    #[serde(default)]
+    pub max_age_seconds: u64,
 }
 
 /// A named step of the turn the plugin fills: the embedder names the
@@ -675,6 +720,9 @@ impl PluginManifest {
                 )));
             }
         }
+        for wrapper in &self.provides.provider_wrappers {
+            validate_evidence(wrapper)?;
+        }
         if self.provides.provider_wrappers.is_empty() {
             return Ok(());
         }
@@ -778,6 +826,41 @@ pub fn validate_plugin_name(name: &str) -> Result<(), ManifestError> {
         return Err(ManifestError::Invalid(format!(
             "name '{name}' must match [a-z0-9-]+"
         )));
+    }
+    Ok(())
+}
+
+/// Each source of evidence a wrapper declares has a name of its own that a
+/// script can read as a property, and a path that can be sent as written to
+/// whichever endpoint a call is going to: it names no other host and holds
+/// nothing a request line cannot.
+fn validate_evidence(wrapper: &ProviderWrapperDeclaration) -> Result<(), ManifestError> {
+    let mut seen = std::collections::HashSet::new();
+    for source in &wrapper.evidence {
+        let refused = |what: &str| {
+            Err(ManifestError::Invalid(format!(
+                "evidence '{}' of provider wrapper '{}' {what}",
+                source.name, wrapper.name
+            )))
+        };
+        let mut chars = source.name.chars();
+        if !(chars.next().is_some_and(|first| first.is_ascii_lowercase())
+            && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_')))
+        {
+            return refused("must have a name matching [a-z][a-z0-9_]*");
+        }
+        if !seen.insert(&source.name) {
+            return refused("is declared twice");
+        }
+        let path = &source.path;
+        if !path.starts_with('/')
+            || path.starts_with("//")
+            || !path.chars().all(|c| c.is_ascii_graphic() && c != '#')
+        {
+            return refused(
+                "must have a path that begins with a single '/' and holds only visible ASCII without a '#': it is read from the endpoint a call goes to, and from nowhere else",
+            );
+        }
     }
     Ok(())
 }
@@ -952,6 +1035,46 @@ mod tests {
             by_model.to_string().contains("varies by model"),
             "{by_model}"
         );
+    }
+
+    #[test]
+    fn a_wrapper_declares_the_evidence_it_is_handed_by_name_and_path() {
+        let source = |name: &str, path: &str| {
+            format!(
+                "{WRAPPER}\n[[provides.provider_wrappers.evidence]]\nname = \"{name}\"\npath = \"{path}\"\n"
+            )
+        };
+        let manifest =
+            PluginManifest::parse(&source("report", "/v1/attestation/report?format=json"))
+                .expect("parses");
+        assert_eq!(
+            manifest.provides.provider_wrappers[0].evidence,
+            [EvidenceDeclaration {
+                name: "report".to_owned(),
+                path: "/v1/attestation/report?format=json".to_owned(),
+                max_age_seconds: 0,
+            }]
+        );
+
+        for (name, path, says) in [
+            ("Report", "/report", "must have a name"),
+            (
+                "report",
+                "https://elsewhere.example/report",
+                "must have a path",
+            ),
+            ("report", "//elsewhere.example/report", "must have a path"),
+            ("report", "/report#part", "must have a path"),
+        ] {
+            let error = PluginManifest::parse(&source(name, path)).expect_err("refused");
+            assert!(error.to_string().contains(says), "{error}");
+        }
+        let twice = format!(
+            "{}\n[[provides.provider_wrappers.evidence]]\nname = \"report\"\npath = \"/other\"\n",
+            source("report", "/report")
+        );
+        let error = PluginManifest::parse(&twice).expect_err("refused");
+        assert!(error.to_string().contains("declared twice"), "{error}");
     }
 
     #[test]

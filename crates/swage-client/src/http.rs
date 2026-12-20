@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 
 use crate::error::ClientError;
 use crate::runtime::RuntimeMetadata;
+use swage_outbound_tls::PeerTrust;
 use uuid::Uuid;
 
 pub use swage_protocol::client::topic::{
@@ -83,6 +84,20 @@ impl GatewayClient {
     }
 
     fn with_token(address: &str, token: Option<&str>) -> Result<Self, ClientError> {
+        // The address's scheme decides the trust. A plain-HTTP gateway needs
+        // no certificates, so its client never loads the machine's store and
+        // works on a machine that has none; with redirects off, no request
+        // from it can reach an HTTPS address. An HTTPS gateway is verified
+        // against the machine's store.
+        Self::trusting(address, token, &PeerTrust::for_address(address))
+    }
+
+    /// [`Self::with_token`] for a gateway verified as `trust` says.
+    fn trusting(
+        address: &str,
+        token: Option<&str>,
+        trust: &PeerTrust,
+    ) -> Result<Self, ClientError> {
         let mut headers = reqwest::header::HeaderMap::new();
         let token = token
             .map(reqwest::header::HeaderValue::from_str)
@@ -98,23 +113,16 @@ impl GatewayClient {
         if let Some(value) = &token {
             headers.insert("X-Swage-Token", value.clone());
         }
-        let mut builder = reqwest::Client::builder()
+        let unavailable = |reason: String| ClientError::ClientUnavailable {
+            address: address.to_owned(),
+            reason,
+        };
+        let client = swage_outbound_tls::http_client_builder(trust)
+            .map_err(|error| unavailable(error.to_string()))?
             .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none());
-        // The address's scheme decides the transport. A plain-HTTP gateway
-        // needs no certificates, so its client never loads the system's
-        // store and works on a machine that has none; with redirects off, no
-        // request from it can reach an HTTPS address. An HTTPS gateway is
-        // verified against the system's store.
-        if !is_https(address) {
-            builder = builder.tls_certs_only([]);
-        }
-        let client = builder
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|error| ClientError::ClientUnavailable {
-                address: address.to_owned(),
-                reason: error_chain(&error),
-            })?;
+            .map_err(|error| unavailable(error_chain(&error)))?;
         Ok(Self {
             client,
             base_url: address.trim_end_matches('/').to_owned(),
@@ -1150,15 +1158,6 @@ mod topic_type_tests {
     }
 }
 
-/// Whether `address` names an HTTPS origin, the one scheme whose client
-/// needs the system's certificate store.
-fn is_https(address: &str) -> bool {
-    address
-        .trim_start()
-        .get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-}
-
 /// `error` with each cause behind it, which is where reqwest keeps the
 /// reason a client could not be made.
 fn error_chain(error: &dyn std::error::Error) -> String {
@@ -1184,6 +1183,35 @@ mod tests {
     fn new_strips_trailing_slash() {
         let client = GatewayClient::new("http://127.0.0.1:3000/");
         assert_eq!(client.base_url(), "http://127.0.0.1:3000");
+    }
+
+    #[tokio::test]
+    async fn an_https_gateway_is_reached_on_swages_tls_and_verified_by_the_trust_given() {
+        use swage_outbound_tls::test_peer::rustls::NamedGroup;
+        use swage_outbound_tls::test_peer::rustls::crypto::aws_lc_rs::{
+            DEFAULT_CIPHER_SUITES, kx_group,
+        };
+        use swage_outbound_tls::test_peer::{self, Certificates};
+
+        let (port, peer) = test_peer::serve_once_answering(
+            vec![kx_group::X25519, kx_group::X25519MLKEM768],
+            DEFAULT_CIPHER_SUITES.to_vec(),
+            Certificates::both(),
+            r#"{"status":"ok"}"#,
+        )
+        .await;
+        let client = GatewayClient::trusting(
+            &format!("https://localhost:{port}"),
+            None,
+            &test_peer::trusting(&[test_peer::ML_DSA_87_CA]),
+        )
+        .unwrap();
+
+        client.health().await.unwrap();
+
+        let record = peer.await.unwrap();
+        assert_eq!(record.group, Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(record.certificate, "ML-DSA-87");
     }
 
     #[test]

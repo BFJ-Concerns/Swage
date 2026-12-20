@@ -102,8 +102,55 @@ struct Seen {
     requests: Vec<(HeaderMap, String)>,
 }
 
+/// An endpoint that reads each request's head and closes the connection
+/// without answering.
+async fn spawn_closing_endpoint() -> String {
+    use tokio::io::AsyncBufReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut socket = tokio::io::BufReader::new(socket);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await.unwrap_or(0) > 0
+                    && !line.ends_with("\r\n\r\n")
+                {}
+            });
+        }
+    });
+    format!("http://{address}/v1")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_to_an_endpoint_no_connection_reaches_is_not_put_to_its_wrappers() {
+    let (state, storage) = gateway(
+        "http://127.0.0.1:9/v1",
+        &[CLOSING],
+        vec![placed("closing-calls", "closing", 1)],
+    )
+    .await;
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("nothing listens");
+    assert!(
+        !matches!(error, ProviderError::CallStopped { .. }),
+        "a failure to connect, not a stop: {error:?}"
+    );
+    assert!(events(&storage, REWRITTEN_EVENT).await.is_empty());
+    assert!(events(&storage, super::ABANDONED_EVENT).await.is_empty());
+}
+
 /// An endpoint that takes sealed requests only, and answers each with a
 /// sealed completion, whole or as an event stream as the request asks.
+/// The address a connection to `base_url` reaches, as a wrapper is told it.
+fn endpoint_address(base_url: &str) -> String {
+    let url = reqwest::Url::parse(base_url).unwrap();
+    format!("{}:{}", url.host_str().unwrap(), url.port().unwrap())
+}
+
 async fn spawn_sealed_endpoint(seen: Arc<Mutex<Seen>>) -> String {
     spawn_endpoint(seen, true).await
 }
@@ -317,6 +364,15 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
     assert_eq!(rewritten[0].entity_id, "attested-calls");
     assert_eq!(rewritten[0].metadata["headers"]["X-Attested"], "hosted");
     assert_eq!(rewritten[1].metadata["headers"]["x-sealed"], "1");
+    // Each records the connection its wrapper was told of when it decided.
+    for event in &rewritten {
+        assert_eq!(
+            event.metadata["connection"]["address"].as_str(),
+            Some(endpoint_address(&base_url).as_str()),
+            "{event:?}"
+        );
+        assert!(event.metadata["connection"]["tls"].is_null(), "{event:?}");
+    }
     assert_eq!(rewritten[0].metadata["provider"], "hosted");
     let origin = reqwest::Url::parse(&base_url)
         .unwrap()
@@ -381,6 +437,11 @@ async fn a_wrapper_that_stops_a_request_sends_nothing_and_its_reason_is_the_erro
     assert_eq!(
         stopped[0].metadata["reason"],
         "The endpoint's evidence is stale."
+    );
+    // The refusal records the connection the wrapper refused.
+    assert_eq!(
+        stopped[0].metadata["connection"]["address"].as_str(),
+        Some(endpoint_address(&base_url).as_str())
     );
 }
 
@@ -449,11 +510,19 @@ async fn a_reply_a_handler_fails_to_read_is_stopped_without_the_scripts_error() 
     let stopped = events(&storage, STOPPED_EVENT).await;
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].metadata["stopped_at"], "reply");
+    // A stop once the request has left adds nothing to what the call's
+    // earlier records hold of its connection.
+    assert!(stopped[0].metadata.get("connection").is_none());
 
     // The request it let go unchanged is recorded against the revision
-    // that let it go, under the same call.
+    // that let it go, under the same call, with the connection it was told
+    // of when it decided.
     let admitted = events(&storage, ADMITTED_EVENT).await;
     assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(
+        admitted[0].metadata["connection"]["address"].as_str(),
+        Some(endpoint_address(&base_url).as_str())
+    );
     assert_eq!(admitted[0].entity_id, "throwing-calls");
     assert_eq!(admitted[0].metadata["revision"], 1);
     assert_eq!(
@@ -468,17 +537,13 @@ async fn a_call_before_the_wrappers_are_served_is_stopped_not_sent_unwrapped() {
         wrappers: vec![placed("attested-calls", "attested", 1)],
     })
     .expect("a placement") as Arc<dyn swage_provider::CallWrapper>;
+    let base_url = spawn_closing_endpoint().await;
     let request = reqwest::Client::new()
-        .post("http://127.0.0.1:9/v1/chat/completions")
+        .post(format!("{base_url}/chat/completions"))
         .body("{}");
-    let error = swage_provider::call_wrapper::send(
-        Some(&wrapper),
-        "hosted",
-        "http://127.0.0.1:9/v1",
-        request,
-    )
-    .await
-    .expect_err("stopped");
+    let error = swage_provider::call_wrapper::send(Some(&wrapper), "hosted", &base_url, request)
+        .await
+        .expect_err("stopped");
     assert!(
         matches!(error, swage_provider::call_wrapper::SendError::Stopped(_)),
         "{error:?}"
@@ -713,9 +778,11 @@ async fn a_wrapper_is_told_when_each_call_it_was_handed_is_over() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_whose_request_cannot_be_sent_is_recorded_and_its_wrappers_told() {
-    // Nothing listens here, so the request fails as it is sent.
+    // The endpoint takes the request and closes without answering, so the
+    // request fails once it has been handed to its connection.
+    let base_url = spawn_closing_endpoint().await;
     let (state, storage) = gateway(
-        "http://127.0.0.1:9/v1",
+        &base_url,
         &[CLOSING],
         vec![placed("closing-calls", "closing", 1)],
     )
@@ -1014,6 +1081,10 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
             url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
             session_id: None,
             turn_id: None,
+            connection: swage_protocol::plugin::provider_call::PeerConnection {
+                address: "127.0.0.1:1".to_owned(),
+                tls: None,
+            },
         },
         storage: Arc::clone(&storage) as Arc<dyn Storage>,
         invocations: invocations.clone(),
@@ -1021,6 +1092,7 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
         admitted_secrets: Arc::default(),
         delivered_secrets: Arc::default(),
         reply_actor: Mutex::new(None),
+        evidence_origins: Mutex::new(Vec::new()),
         settled: std::sync::atomic::AtomicBool::new(false),
         last_write: Mutex::new(None),
     };
@@ -2100,4 +2172,587 @@ async fn dropping_a_call_while_a_request_wrapper_is_running_records_termination(
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+}
+
+/// Declares two sources of evidence, one read for every call and one kept
+/// for five minutes, refuses a call whose fresh evidence is missing, and
+/// passes on in headers what it was handed, so the endpoint can compare it
+/// with the connection the request reached it on.
+const EVIDENCED: (&str, &str) = (
+    r#"
+    name = "evidenced-calls"
+    version = "1"
+    description = "Checks what each provider publishes before a call."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "evidenced"
+    [[provides.provider_wrappers.evidence]]
+    name = "report"
+    path = "/attestation/report?fresh=1"
+    [[provides.provider_wrappers.evidence]]
+    name = "keys"
+    path = "/attestation/keys"
+    max_age_seconds = 300
+    "#,
+    r#"swage.provide.providerWrapper("evidenced", {
+        request(call) {
+            const { report, keys } = call.evidence;
+            if (report.status !== 200) {
+                return { action: "veto", reason: `No evidence: ${report.status}.` };
+            }
+            return { action: "rewrite", headers: {
+                "x-report": report.body.text,
+                "x-report-age": String(report.age_seconds),
+                "x-keys": keys.body.text,
+                "x-keys-age": String(keys.age_seconds),
+                "x-peer": call.connection.address,
+                "x-tls": String(call.connection.tls),
+            } };
+        },
+    });"#,
+);
+
+/// What the evidence endpoint saw: each request by its path and the
+/// address of the connection it arrived on, as the endpoint sees it.
+#[derive(Default)]
+struct SeenOnConnections {
+    requests: Vec<(String, std::net::SocketAddr, HeaderMap)>,
+}
+
+/// An endpoint that publishes the address of the connection each evidence
+/// read arrives on, answers 404 for the report while `missing` is set, and
+/// completes chat requests.
+async fn spawn_evidence_endpoint(
+    seen: Arc<Mutex<SeenOnConnections>>,
+    missing: bool,
+) -> (String, std::net::SocketAddr) {
+    use axum::extract::{ConnectInfo, Request};
+    use axum::http::StatusCode;
+    let endpoint = Router::new().fallback(
+        move |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, request: Request| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let path = request
+                    .uri()
+                    .path_and_query()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                seen.lock()
+                    .unwrap()
+                    .requests
+                    .push((path.clone(), peer, request.headers().clone()));
+                match path.as_str() {
+                    "/attestation/report?fresh=1" if missing => {
+                        (StatusCode::NOT_FOUND, String::new())
+                    }
+                    "/attestation/report?fresh=1" => (StatusCode::OK, peer.to_string()),
+                    "/attestation/keys" => (StatusCode::OK, format!("keys-for-{peer}")),
+                    _ => (
+                        StatusCode::OK,
+                        json!({
+                            "id": "evidenced-1",
+                            "model": "sealed-model",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "hello" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 3, "completion_tokens": 1 }
+                        })
+                        .to_string(),
+                    ),
+                }
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            endpoint.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    (format!("http://{address}/v1"), address)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_connection() {
+    use sha2::Digest as _;
+    let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
+    let (base_url, endpoint) = spawn_evidence_endpoint(Arc::clone(&seen), false).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[EVIDENCED],
+        vec![placed("evidenced-calls", "evidenced", 1)],
+    )
+    .await;
+
+    for _ in 0..2 {
+        let whole = state
+            .active_provider()
+            .complete(request("hi"))
+            .await
+            .expect("the wrapped call completes");
+        assert_eq!(whole.content, "hello");
+    }
+
+    let requests = std::mem::take(&mut seen.lock().unwrap().requests);
+    let paths: Vec<_> = requests.iter().map(|(path, ..)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/attestation/report?fresh=1",
+            "/attestation/keys",
+            "/v1/chat/completions",
+            "/attestation/report?fresh=1",
+            "/v1/chat/completions",
+        ],
+        "the kept source is read once, the fresh one for every call"
+    );
+    let (_, first_connection, _) = &requests[0];
+    let (_, second_connection, _) = &requests[3];
+    assert_ne!(
+        first_connection, second_connection,
+        "each call its own connection"
+    );
+    for (path, connection, headers) in &requests {
+        if path != "/v1/chat/completions" {
+            assert!(
+                !headers.contains_key("authorization"),
+                "{path}: {headers:?}"
+            );
+            continue;
+        }
+        assert_eq!(
+            headers["x-report"],
+            connection.to_string(),
+            "the fresh evidence was read on the connection the request arrived on"
+        );
+        assert_eq!(headers["x-report-age"], "0");
+        assert_eq!(headers["x-keys"], format!("keys-for-{first_connection}"));
+        assert_eq!(headers["x-peer"], endpoint.to_string());
+        assert_eq!(headers["x-tls"], "null");
+    }
+    let (.., second_request_headers) = &requests[4];
+    assert!(
+        second_request_headers["x-keys-age"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            < 300
+    );
+
+    let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    let read: Vec<_> = reads
+        .iter()
+        .map(|event| event.metadata["evidence"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        read,
+        ["report", "keys", "report"],
+        "a kept copy is not read again"
+    );
+    assert!(
+        reads
+            .iter()
+            .all(|event| event.entity_id == "evidenced-calls")
+    );
+    assert_eq!(reads[0].metadata["path"], "/attestation/report?fresh=1");
+    assert_eq!(reads[0].metadata["status"], 200);
+    assert_eq!(reads[0].metadata["peer_address"], endpoint.to_string());
+    let body = first_connection.to_string();
+    assert_eq!(reads[0].metadata["bytes"], body.len());
+    assert_eq!(
+        reads[0].metadata["sha384"],
+        sha2::Sha384::digest(body.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+
+    // Each decision names the read every answer it was handed came from:
+    // the second call's kept keys are the first call's read.
+    let decided = events(&storage, REWRITTEN_EVENT).await;
+    assert_eq!(decided.len(), 2, "{decided:?}");
+    let origin = |call: usize, name: &str| {
+        let origin = &decided[call].metadata["evidence"][name];
+        (
+            origin["read_event"].as_str().unwrap().to_owned(),
+            origin["kept"].as_bool().unwrap(),
+            origin["sha384"].clone(),
+        )
+    };
+    for (call, name, read, kept) in [
+        (0, "report", 0, false),
+        (0, "keys", 1, false),
+        (1, "report", 2, false),
+        (1, "keys", 1, true),
+    ] {
+        assert_eq!(
+            origin(call, name),
+            (
+                reads[read].id.clone(),
+                kept,
+                reads[read].metadata["sha384"].clone()
+            ),
+            "call {call}, {name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapper_refuses_a_call_whose_endpoint_publishes_no_evidence() {
+    let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
+    let (base_url, _) = spawn_evidence_endpoint(Arc::clone(&seen), true).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[EVIDENCED],
+        vec![placed("evidenced-calls", "evidenced", 1)],
+    )
+    .await;
+
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&error, ProviderError::CallStopped { reason, sent: false, .. }
+            if reason == "No evidence: 404."),
+        "{error:?}"
+    );
+    let paths: Vec<_> = std::mem::take(&mut seen.lock().unwrap().requests)
+        .into_iter()
+        .map(|(path, ..)| path)
+        .collect();
+    assert!(
+        !paths.iter().any(|path| path == "/v1/chat/completions"),
+        "{paths:?}"
+    );
+    let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    assert_eq!(
+        reads[0].metadata["status"], 404,
+        "an answer of any status is read"
+    );
+    // The refusal names the read it was made on.
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(
+        stopped[0].metadata["evidence"]["report"]["read_event"].as_str(),
+        Some(reads[0].id.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_evidence_cannot_be_read_is_stopped_unsent() {
+    use tokio::io::AsyncReadExt;
+    // Takes each connection and closes it as soon as anything arrives.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let kept = Arc::clone(&received);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buffer = [0_u8; 4096];
+            if let Ok(read) = socket.read(&mut buffer).await {
+                kept.lock().unwrap().extend_from_slice(&buffer[..read]);
+            }
+        }
+    });
+    let (state, storage) = gateway(
+        &base_url,
+        &[EVIDENCED],
+        vec![placed("evidenced-calls", "evidenced", 1)],
+    )
+    .await;
+
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("stopped");
+    assert!(
+        matches!(&error, ProviderError::CallStopped { reason, sent: false, .. }
+            if reason.contains("could not be handed what provider hosted publishes about itself")),
+        "{error:?}"
+    );
+    let received = String::from_utf8_lossy(&received.lock().unwrap()).into_owned();
+    assert!(!received.contains("chat/completions"), "{received}");
+    assert!(
+        events(&storage, super::evidence::EVIDENCE_READ_EVENT)
+            .await
+            .is_empty()
+    );
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped[0].entity_id, "evidenced-calls");
+}
+
+/// Declares a source read for every call, one kept for a second, and one
+/// the endpoint is slow to answer, and refuses every call with the ages it
+/// was handed.
+const AGED: (&str, &str) = (
+    r#"
+    name = "aged-calls"
+    version = "1"
+    description = "Says how old each source was when it decided."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "aged"
+    [[provides.provider_wrappers.evidence]]
+    name = "fresh"
+    path = "/fresh"
+    [[provides.provider_wrappers.evidence]]
+    name = "kept"
+    path = "/kept"
+    max_age_seconds = 1
+    [[provides.provider_wrappers.evidence]]
+    name = "slow"
+    path = "/slow"
+    "#,
+    r#"swage.provide.providerWrapper("aged", {
+        request(call) {
+            const { fresh, kept, slow } = call.evidence;
+            return { action: "veto", reason: `fresh=${fresh.age_seconds} kept=${kept.age_seconds} slow=${slow.age_seconds}` };
+        },
+    });"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_is_read_again() {
+    use axum::extract::Request;
+    let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let kept_reads = Arc::clone(&reads);
+    let endpoint = Router::new().fallback(move |request: Request| {
+        let reads = Arc::clone(&kept_reads);
+        async move {
+            let path = request.uri().path().to_owned();
+            reads.lock().unwrap().push(path.clone());
+            if path == "/slow" {
+                tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+            }
+            path
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, storage) = gateway(&base_url, &[AGED], vec![placed("aged-calls", "aged", 1)]).await;
+
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("refused");
+    let ProviderError::CallStopped { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    // The fresh answer waited out the slow one; the kept one outlived its
+    // second meanwhile and was read again after it.
+    let age = |name: &str| -> u64 {
+        reason
+            .split(' ')
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .and_then(|age| age.parse().ok())
+            .unwrap_or_else(|| panic!("{reason}"))
+    };
+    assert!(age("fresh") >= 2, "{reason}");
+    assert_eq!((age("kept"), age("slow")), (0, 0), "{reason}");
+    assert_eq!(
+        *reads.lock().unwrap(),
+        ["/fresh", "/kept", "/slow", "/kept"]
+    );
+    let recorded: Vec<_> = events(&storage, super::evidence::EVIDENCE_READ_EVENT)
+        .await
+        .iter()
+        .map(|event| event.metadata["evidence"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(recorded, ["fresh", "kept", "slow", "kept"]);
+}
+
+/// Declares a source kept for two seconds, one kept for one, and one read
+/// for every call, and refuses every call with the ages it was handed.
+const CASCADED: (&str, &str) = (
+    r#"
+    name = "cascaded-calls"
+    version = "1"
+    description = "Says how old each source was when it decided."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "cascaded"
+    [[provides.provider_wrappers.evidence]]
+    name = "first"
+    path = "/first"
+    max_age_seconds = 2
+    [[provides.provider_wrappers.evidence]]
+    name = "second"
+    path = "/second"
+    max_age_seconds = 1
+    [[provides.provider_wrappers.evidence]]
+    name = "third"
+    path = "/third"
+    "#,
+    r#"swage.provide.providerWrapper("cascaded", {
+        request(call) {
+            const { first, second, third } = call.evidence;
+            return { action: "veto", reason: `first=${first.age_seconds} second=${second.age_seconds} third=${third.age_seconds}` };
+        },
+    });"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() {
+    use axum::extract::Request;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let slow = Arc::new(AtomicBool::new(false));
+    let (kept_reads, kept_slow) = (Arc::clone(&reads), Arc::clone(&slow));
+    let endpoint = Router::new().fallback(move |request: Request| {
+        let (reads, slow) = (Arc::clone(&kept_reads), Arc::clone(&kept_slow));
+        async move {
+            let path = request.uri().path().to_owned();
+            reads.lock().unwrap().push(path.clone());
+            if slow.load(Ordering::SeqCst) && (path == "/second" || path == "/third") {
+                tokio::time::sleep(std::time::Duration::from_millis(1_250)).await;
+            }
+            path
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, _storage) = gateway(
+        &base_url,
+        &[CASCADED],
+        vec![placed("cascaded-calls", "cascaded", 1)],
+    )
+    .await;
+    let reason = |error: ProviderError| -> String {
+        let ProviderError::CallStopped { reason, .. } = error else {
+            panic!("{error:?}");
+        };
+        reason
+    };
+
+    // The first call reads and keeps `first` and `second`.
+    reason(
+        state
+            .active_provider()
+            .complete(request("hi"))
+            .await
+            .expect_err("refused"),
+    );
+    assert_eq!(*reads.lock().unwrap(), ["/first", "/second", "/third"]);
+    reads.lock().unwrap().clear();
+    slow.store(true, Ordering::SeqCst);
+
+    // The second is handed both kept, then reads `third` for 1.25 s, which
+    // outlives `second`; reading `second` again for 1.25 s outlives
+    // `first`, which is checked before `second` and is read again too.
+    let reason = reason(
+        state
+            .active_provider()
+            .complete(request("hi"))
+            .await
+            .expect_err("refused"),
+    );
+    assert_eq!(*reads.lock().unwrap(), ["/third", "/second", "/first"]);
+    let age = |name: &str| -> u64 {
+        reason
+            .split(' ')
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .and_then(|age| age.parse().ok())
+            .unwrap_or_else(|| panic!("{reason}"))
+    };
+    assert_eq!((age("first"), age("second")), (0, 0), "{reason}");
+}
+
+/// Declares two sources kept for a second and one read for every call, and
+/// refuses every call with the ages it was handed.
+const OUTRUN: (&str, &str) = (
+    r#"
+    name = "outrun-calls"
+    version = "1"
+    description = "Says how old each source was when it decided."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "outrun"
+    [[provides.provider_wrappers.evidence]]
+    name = "one"
+    path = "/one"
+    max_age_seconds = 1
+    [[provides.provider_wrappers.evidence]]
+    name = "two"
+    path = "/two"
+    max_age_seconds = 1
+    [[provides.provider_wrappers.evidence]]
+    name = "every"
+    path = "/every"
+    "#,
+    r#"swage.provide.providerWrapper("outrun", {
+        request(call) {
+            const { one, two } = call.evidence;
+            return { action: "veto", reason: `one=${one.age_seconds} two=${two.age_seconds}` };
+        },
+    });"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on_aged() {
+    use axum::extract::Request;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let slow = Arc::new(AtomicBool::new(false));
+    let (kept_reads, kept_slow) = (Arc::clone(&reads), Arc::clone(&slow));
+    let endpoint = Router::new().fallback(move |request: Request| {
+        let (reads, slow) = (Arc::clone(&kept_reads), Arc::clone(&kept_slow));
+        async move {
+            let path = request.uri().path().to_owned();
+            reads.lock().unwrap().push(path.clone());
+            if slow.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(1_250)).await;
+            }
+            path
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, _storage) = gateway(
+        &base_url,
+        &[OUTRUN],
+        vec![placed("outrun-calls", "outrun", 1)],
+    )
+    .await;
+    let refused = || async {
+        let error = state
+            .active_provider()
+            .complete(request("hi"))
+            .await
+            .expect_err("refused");
+        let ProviderError::CallStopped { reason, .. } = error else {
+            panic!("{error:?}");
+        };
+        reason
+    };
+
+    refused().await;
+    reads.lock().unwrap().clear();
+    slow.store(true, Ordering::SeqCst);
+
+    // Every read now takes longer than either kept answer's second, so each
+    // read again outlives the other. Each is read again once, and the one
+    // read first is handed on with the age the second's read gave it.
+    let reason = refused().await;
+    assert_eq!(*reads.lock().unwrap(), ["/every", "/one", "/two"]);
+    let age = |name: &str| -> u64 {
+        reason
+            .split(' ')
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .and_then(|age| age.parse().ok())
+            .unwrap_or_else(|| panic!("{reason}"))
+    };
+    assert_eq!((age("one"), age("two")), (1, 0), "{reason}");
 }

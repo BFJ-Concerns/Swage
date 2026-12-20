@@ -5,23 +5,31 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 use std::time::Duration;
 use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
+use swage_outbound_tls::PeerTrust;
 
 use crate::call_wrapper::{
     CallStopped, CallWrapper, ConnectionWatch, WrappedReply, stopped_in, watching_redirects,
 };
 use crate::provider::spawn_stream_forwarder;
 
-pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder();
+/// The longest a provider client that streams waits between one read of a
+/// reply and the next ([`provider_read_bound`]).
+pub(crate) const READ_IDLE_LIMIT: Duration = Duration::from_secs(300);
+
+/// `builder` with the bound a provider client that streams sets between one
+/// read of a reply and the next.
+pub(crate) fn provider_read_bound(
+    builder: reqwest::ClientBuilder,
+    stream: bool,
+) -> reqwest::ClientBuilder {
     if stream {
-        // Bound the idle time between reads throughout the response.
-        builder.read_timeout(Duration::from_secs(300))
+        builder.read_timeout(READ_IDLE_LIMIT)
     } else {
         builder
     }
 }
 
-/// Make the client `builder` describes for `provider_id`'s requests to
+/// Make the client `configure` describes for `provider_id`'s requests to
 /// `address`, following redirects as `follows` decides where no wrapper
 /// stands around them ([`under_wrapper`]), or the error a turn reports when
 /// this machine cannot make it — no certificate store to verify an HTTPS
@@ -30,14 +38,15 @@ pub(crate) fn build_provider_client(
     provider_id: &str,
     address: &str,
     wrapper: Option<&Arc<dyn CallWrapper>>,
-    builder: impl Fn() -> reqwest::ClientBuilder,
+    configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     follows: impl Fn() -> reqwest::redirect::Policy,
 ) -> Result<reqwest::Client, ProviderError> {
-    build_client_for(address, || under_wrapper(wrapper, builder(), follows())).map_err(|message| {
-        ProviderError::ClientUnavailable {
-            provider: provider_id.to_owned(),
-            message,
-        }
+    build_client_for(address, |builder| {
+        under_wrapper(wrapper, configure(builder), follows())
+    })
+    .map_err(|message| ProviderError::ClientUnavailable {
+        provider: provider_id.to_owned(),
+        message,
     })
 }
 
@@ -46,10 +55,12 @@ pub(crate) fn build_provider_client(
 /// decides; the client's redirect policy is set here and nowhere else. Its
 /// connections and the redirects its endpoints answer with are watched
 /// ([`ConnectionWatch`]), so a call is taken for sent exactly when it
-/// reached an endpoint. A client under a wrapper follows no redirect: the
-/// wrapper is asked about the address a request goes to, and a redirect
-/// would carry the request on to one it was never asked about. The redirect
-/// comes back as the reply instead, which the wrapper reads like any other.
+/// reached an endpoint. A client under a wrapper builds its requests and
+/// sends none of them: each leaves on a connection the transport opened for
+/// it and told the wrapper of (`call_wrapper::connection`), which follows
+/// no redirect, since a redirect would carry the request on to a peer the
+/// wrapper was never asked about. The redirect comes back as the reply
+/// instead, which the wrapper reads like any other.
 pub fn under_wrapper(
     wrapper: Option<&Arc<dyn CallWrapper>>,
     builder: reqwest::ClientBuilder,
@@ -64,25 +75,34 @@ pub fn under_wrapper(
         .redirect(watching_redirects(follows))
 }
 
-/// Make the client `builder` describes for requests to `address`, or say in
-/// words why this machine cannot.
+/// Make the client `configure` describes for requests to `address`, or say
+/// in words why this machine cannot.
 ///
-/// A client is verified against the system's certificate store. Where this
+/// `configure` is handed a builder whose TLS is Swage's own
+/// (`swage_outbound_tls::http_client_builder`) and sets everything else.
+/// The peer is verified against the machine's certificate store. Where this
 /// machine cannot load one, a plain-HTTP address is still served, by a client
-/// that holds no certificates and so fails any HTTPS address a redirect
+/// that trusts no certificate and so fails any HTTPS address a redirect
 /// leads it to; an HTTPS address is refused with the reason the store could
 /// not be loaded.
 pub fn build_client_for(
     address: &str,
-    builder: impl Fn() -> reqwest::ClientBuilder,
+    configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, String> {
-    builder().build().or_else(|error| {
+    let made = |trust: &PeerTrust| {
+        let builder =
+            swage_outbound_tls::http_client_builder(trust).map_err(|error| error_chain(&error))?;
+        configure(builder)
+            .build()
+            .map_err(|error| error_chain(&error))
+    };
+    made(&PeerTrust::machine_store()).or_else(|error| {
         let plain_http =
             reqwest::Url::parse(address.trim()).is_ok_and(|url| url.scheme() == "http");
-        if plain_http && let Ok(client) = builder().tls_certs_only([]).build() {
+        if plain_http && let Ok(client) = made(&PeerTrust::no_certificate()) {
             return Ok(client);
         }
-        Err(error_chain(&error))
+        Err(error)
     })
 }
 
@@ -284,7 +304,7 @@ impl HttpClient {
             provider_id,
             &base_url,
             wrapper.as_ref(),
-            || provider_client_builder(stream),
+            |builder| provider_read_bound(builder, stream),
             reqwest::redirect::Policy::default,
         )?;
 
@@ -782,7 +802,7 @@ mod tests {
             "example",
             "http://127.0.0.1:1",
             None,
-            || reqwest::Client::builder().user_agent("not\na header"),
+            |builder| builder.user_agent("not\na header"),
             reqwest::redirect::Policy::default,
         )
         .expect_err("an invalid header cannot make a client");

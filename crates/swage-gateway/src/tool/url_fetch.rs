@@ -125,18 +125,19 @@ impl Tool for UrlFetchTool {
         let parsed_url = parse_fetch_url(&url, self.name())?;
         ensure_url_target_is_safe(&parsed_url, self.name()).await?;
 
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!(
-                "Swage/",
-                env!("CARGO_PKG_VERSION"),
-                " (url_fetch tool)"
-            ))
-            .build()
-            .map_err(|e| ToolError::ExecutionFailed {
-                name: self.name().to_owned(),
-                message: format!("Failed to build HTTP client: {e}"),
-            })?;
+        let client = swage_provider::http::build_client_for(parsed_url.as_str(), |builder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!(
+                    "Swage/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (url_fetch tool)"
+                ))
+        })
+        .map_err(|message| ToolError::ExecutionFailed {
+            name: self.name().to_owned(),
+            message: format!("Failed to build HTTP client: {message}"),
+        })?;
 
         let call = Self {
             timeout: call_limits::timeout(&params, self.name(), self.timeout)?,

@@ -229,7 +229,7 @@ impl Tool for WebSearchTool {
                 timeout: call_limits::timeout(&params, self.name(), call_limits::WEB_TIMEOUT)?,
                 client: swage_provider::http::build_client_for(
                     &config.base_url,
-                    reqwest::Client::builder,
+                    std::convert::identity,
                 )
                 .map_err(|message| {
                     search_failure(format!("Could not create the search client ({message})"))

@@ -44,15 +44,12 @@ impl fmt::Debug for TelegramClientConfig {
 
 impl TelegramClient {
     pub fn new(config: TelegramClientConfig) -> Result<Self, GatewayError> {
-        let http = reqwest::Client::builder()
-            .timeout(config.request_timeout)
-            .build()
-            .map_err(|error| {
-                GatewayError::ValidationError(format!(
-                    "failed to build telegram HTTP client: {}",
-                    error.without_url()
-                ))
-            })?;
+        let http = swage_provider::http::build_client_for(&config.base_url, |builder| {
+            builder.timeout(config.request_timeout)
+        })
+        .map_err(|reason| {
+            GatewayError::ValidationError(format!("failed to build telegram HTTP client: {reason}"))
+        })?;
         Ok(Self {
             http,
             base_url: config.base_url.trim_end_matches('/').to_string(),

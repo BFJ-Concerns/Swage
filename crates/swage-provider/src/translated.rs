@@ -24,7 +24,7 @@ use swage_core::{
 use swage_protocol::client::provider_account::TranslatedRequestEnvelope;
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
-use crate::http::{build_provider_client, map_http_error, provider_client_builder};
+use crate::http::{build_provider_client, map_http_error, provider_read_bound};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
@@ -112,7 +112,7 @@ impl TranslatedProvider {
             config.provider_id_or(label),
             url,
             config.call_wrapper(),
-            || provider_client_builder(true),
+            |builder| provider_read_bound(builder, true),
             reqwest::redirect::Policy::default,
         )?;
         let mut post = client.post(url).json(body);

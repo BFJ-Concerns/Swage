@@ -90,20 +90,65 @@ forwarded request. Enforce downstream access at that proxy.
 
 ## Outbound TLS
 
-`outbound_tls::install()` (`crates/swage-gateway/src/outbound_tls.rs`) runs
-first in `main` and makes one rustls crypto provider, built on aws-lc-rs,
-the process default. Where a provider is already installed, it accepts
-that provider if its key-exchange groups have the same names in the same
-order, comparing nothing else (cipher suites, signature algorithms and
-group implementations are not checked), and otherwise returns
-`OtherProviderInstalled`. Every client in the `swage` binary builds
-from that default: reqwest 0.13 on its `rustls` feature, with
-rustls-platform-verifier for roots, and tokio-tungstenite on
-`rustls-tls-native-roots` in `swage-client` and `swage-device`. That covers
-provider calls, model listings, fetches, channels, deliveries, the command
-line's link to a gateway and a device's. OpenSSL is not in the build.
+The `swage-outbound-tls` crate (`crates/swage-outbound-tls`) holds the TLS
+of the connections Swage opens. A client that dials out is built through
+it, by one of three functions, each given the `PeerTrust` its peer is
+verified by:
 
-`outbound_tls::provider()` keeps everything aws-lc-rs offers and reorders it:
+| Client | Built with |
+|---|---|
+| A reqwest client | `http_client_builder(&trust)`, which returns a `reqwest::ClientBuilder` for the caller's timeouts, headers, redirects and proxy; it offers HTTP/2 and HTTP/1.1 |
+| A tokio-tungstenite socket | `websocket_connector(&trust)`, handed to `connect_async_tls_with_config` |
+| A connection the caller secures itself | `client_config(&trust)`, a `rustls::ClientConfig` with no application protocol set |
+
+`reqwest::Client::new`, `reqwest::Client::builder` and
+`tokio_tungstenite::connect_async` configure their own TLS and are not for
+a connection that leaves the machine; a test's client on loopback may use
+them. Every client in the `swage` binary is built through the crate:
+
+| Client | How |
+|---|---|
+| Provider calls, model listings, the fetch and search tools, Telegram, deliveries, the DevTools client | `swage_provider::http::build_client_for(address, configure)`, which hands `configure` an `http_client_builder` on `machine_store()` and, where the store cannot be read and `address` is plain HTTP, one on `no_certificate()` |
+| Webhooks | `http_client_builder(&PeerTrust::machine_store())`, since one client serves every address |
+| `swage-client`'s `GatewayClient` and `GatewayWebSocket`; `swage-device`'s registration and link | `http_client_builder` and `websocket_connector` on `PeerTrust::for_address`, following no redirect |
+| A provider call under a wrapper | `client_config`, on the `PeerTrust` the wrapper names (`CallWrapper::peer_trust`), with resumption disabled and HTTP/1.1 alone set on it (`swage-provider`'s `call_wrapper/connection/tls.rs`) |
+
+`PeerTrust` is where a client says whose certificate it accepts; reqwest
+ignores `add_root_certificate` and `tls_certs_only` on a builder that
+carries a configuration.
+
+| `PeerTrust` | Accepts |
+|---|---|
+| `machine_store()` | A peer the machine's certificate store vouches for, checked by rustls-platform-verifier |
+| `machine_store_and(roots)` | The same, and a peer one of `roots` signed; how a test trusts its own peer |
+| `no_certificate()` | No peer. For a client that speaks only plain HTTP or WebSocket, so that it is made on a machine with no certificate store |
+| `for_address(address)` | `machine_store()` for an `https` or `wss` address and `no_certificate()` for any other; for a client that follows no redirect to another scheme |
+
+A function returns `PeerVerificationUnavailable` where the machine's store
+cannot be read.
+
+Every configuration the crate makes is built on `provider()`
+(`src/provider.rs`), a rustls crypto provider on aws-lc-rs, and keeps its
+own session store (`src/session_store.rs`). The store resumes sessions and
+never names the key exchange group a peer chose before, so every connection
+opens with the provider's first key share.
+
+`install()` runs first in `main` and also makes `provider()` the process
+default. No client in the binary depends on it; it covers a client built
+any other way, since reqwest 0.13 on its `rustls` feature reads the default
+each time a client is built and tokio-tungstenite builds its own
+configuration from it. Such a client keeps rustls's own session store,
+which opens the next connection to a name with the group its peer last
+chose. Where a provider is already installed, `install()` accepts that
+provider if its key-exchange groups have the same names in the same order,
+comparing nothing else (cipher suites, signature algorithms and group
+implementations are not checked), and otherwise returns
+`OtherProviderInstalled`.
+
+OpenSSL is not in the build, so a peer that offers only finite-field DHE or
+RSA key exchange, only CBC suites, or only TLS 1.0 or 1.1 is refused.
+
+`provider()` keeps everything aws-lc-rs offers and reorders it:
 
 | What | Order |
 |---|---|
@@ -112,8 +157,14 @@ line's link to a gateway and a device's. OpenSSL is not in the build.
 | Signature verification | rustls-webpki's ML-DSA-44, -65 and -87 added; schemes asked for in the order ML-DSA, ECDSA P-384 and P-521, then the rest |
 | Cipher suites | SHA-384 suites before SHA-256 ones; ciphers as aws-lc-rs ships them |
 
-P-521 is a group of the module's own (`SECP521R1`), built on aws-lc-rs's
+P-521 is a group of the crate's own (`SECP521R1`), built on aws-lc-rs's
 agreement API.
+
+The crate's `test-fixtures` feature exports `test_peer`: a TLS peer on
+loopback that offers the groups, suites and certificates a test names,
+answers one HTTP request and records what the connection used, with the
+roots that signed its certificates (`test_peer::trusting`). A crate's tests
+of a client it builds here take it as a dev-dependency.
 
 Outside the provider:
 
@@ -2911,7 +2962,12 @@ client's connector and wraps the policy it is given
 request waits on a new connection, holds one, or was answered with a
 redirect; a request that reached an endpoint stays sent whatever a later
 hop does, and one that takes a connection the client already held counts
-as having left; that policy alone decides whether a 307 or 308 goes on),
+as having left; that policy alone decides whether a 307 or 308 goes on.
+That is an unwrapped call's path. A wrapped call's client only builds the
+request: `send_observed` opens a `HeldConnection` before the wrappers are
+asked, and `transmit_on` sends on it, marking departure when the
+connection is handed the request; it follows no redirect, which comes
+back as the reply),
 with the body a wrapper replaced it with (`as_sent`). A vetoed request,
 one withdrawn before it left, or one whose address never resolved or whose
 endpoint refused the connection, is never recorded as sent; one withdrawn
@@ -2981,7 +3037,14 @@ arm writes it ahead of the stop; `ReplyReader::part_refused`, awaited
 before `AttemptWatch::over`, writes what a refusal left; `Drop` writes
 what a caller that went away left).
 Each stop records `provider_call_stopped` (`stopped_at` `request`,
-`dispatch` or `reply`, `reason`). `AttemptWatch::over` is told once how
+`dispatch` or `reply`, `reason`). A record made at `request`, and every
+`provider_call_admitted`, `provider_call_rewritten` and
+`provider_call_rewrite_proposed`, also holds `connection`, the
+`PeerConnection` the wrapper was handed (`CallScope::connection`, added by
+`WrappedCall::with_connection`), and for a wrapper that declares evidence,
+`evidence`: each source's `read_event`, `read_at`, `sha384` and `kept`
+(`evidence::ReadRecord`, carried in the cache with each kept answer and
+held per wrapper in `CallRecord::evidence_origins`). `AttemptWatch::over` is told once how
 the attempt ended (`EndCause`): a rewrite `send` refused (a protected
 header set, masked bytes changed: `Refused` with its `RewriteTarget`) is
 recorded as a stop against the wrapper that made the refused change — the

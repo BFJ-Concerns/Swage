@@ -22,18 +22,28 @@
 //!
 //! # The order of one attempt
 //!
-//! [`send`] asks the wrapper ([`CallWrapper::before_send`]); checks what it
-//! answered and applies it; hands the watch the request as it leaves
-//! ([`AttemptWatch::leaving`]); sends; hands the reader the reply's head;
-//! and returns the reply, whose body passes the reader as the adapter reads
-//! it. A step that fails ends the attempt there, and whatever ends it the
-//! watch is told once ([`AttemptWatch::over`]).
+//! [`send`] opens a connection to the request's endpoint
+//! ([`HeldConnection`]); asks the wrapper, handing it that connection
+//! ([`CallWrapper::before_send`]); checks what it answered and applies it;
+//! hands the watch the request as it leaves ([`AttemptWatch::leaving`]);
+//! sends the request on the connection the wrapper was handed; hands the
+//! reader the reply's head; and returns the reply, whose body passes the
+//! reader as the adapter reads it. A step that fails ends the attempt
+//! there, and whatever ends it once the wrapper has answered, the watch is
+//! told once ([`AttemptWatch::over`]).
+//!
+//! The connection comes first so that a wrapper decides knowing which peer
+//! the request will reach, and the request it lets go has no other
+//! connection to leave on ([`connection`]). An endpoint that cannot be
+//! reached, or whose peer cannot be verified, therefore fails the attempt
+//! before any wrapper is asked.
 //!
 //! # What a wrapper is handed
 //!
 //! The endpoint's origin, the method, the body and the explicitly built
-//! headers are visible. The path and query can contain credentials and are
-//! withheld along with user information and credential headers.
+//! headers are visible, with the connection the request will leave on. The
+//! path and query can contain credentials and are withheld along with user
+//! information and credential headers.
 //!
 //! A wrapper cannot change where a request goes or its method. A request
 //! whose body is not held in memory cannot be handed over, so under a
@@ -51,6 +61,7 @@
 //! `http::failure_chunk` is how an adapter's stream ends on either.
 
 pub mod attempt;
+pub mod connection;
 
 use std::fmt;
 use std::sync::Arc;
@@ -65,6 +76,7 @@ use swage_core::ProviderError;
 
 use attempt::Watched;
 pub use attempt::{AttemptEnd, AttemptWatch, EndCause, LeavingRequest, Reached, RewriteTarget};
+pub use connection::{ConnectionError, ConnectionStage, HeldConnection, PeerTrust, Published};
 
 use crate::attribution::AttemptId;
 
@@ -76,8 +88,16 @@ use crate::attribution::AttemptId;
 /// call: an error is never a reason to send the request unwrapped.
 #[async_trait]
 pub trait CallWrapper: Send + Sync + fmt::Debug {
-    /// Called with each request once it is built and before it is sent.
+    /// Called with each request once it is built and the connection it
+    /// will leave on is open, and before it is sent.
     async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped>;
+
+    /// How the peer of a call under this wrapper is verified: against the
+    /// machine's certificate store unless an implementation says more, as
+    /// a test does to trust its own peer.
+    fn peer_trust(&self) -> PeerTrust {
+        PeerTrust::machine_store()
+    }
 }
 
 /// A request as a wrapper is handed it.
@@ -96,6 +116,10 @@ pub struct OutgoingCall {
     /// The request's own headers, without the provider's credential.
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// The open connection the request leaves on if it is let go: who its
+    /// peer is, and a way to read what the endpoint publishes over it
+    /// before then.
+    pub connection: HeldConnection,
 }
 
 /// A request a wrapper lets go.
@@ -179,6 +203,9 @@ pub enum SendError {
     Withdrawn { provider: String, sent: bool },
     /// The request could not be built or sent.
     Transport(reqwest::Error),
+    /// The connection a wrapped request leaves on could not be opened, or
+    /// failed before the reply's head arrived.
+    Connection(ConnectionError),
 }
 
 impl From<SendError> for ProviderError {
@@ -202,6 +229,7 @@ impl From<SendError> for ProviderError {
             },
             SendError::Redirect { provider, status } => Self::Redirect { provider, status },
             SendError::Transport(error) => Self::StreamError(error.to_string()),
+            SendError::Connection(error) => Self::StreamError(error.to_string()),
         }
     }
 }
@@ -252,7 +280,8 @@ pub async fn send_observed(
         provider: provider.to_owned(),
         reason: reason.to_owned(),
     };
-    let (client, request) = request.build_split();
+    // Under a wrapper the client the request was built with sends nothing.
+    let (_, request) = request.build_split();
     let mut request =
         request.map_err(|error| SendError::Transport(address_masked(error, address)))?;
     let body = match request.body() {
@@ -267,6 +296,16 @@ pub async fn send_observed(
     } else {
         redact(&body, &secrets, true).0.into()
     };
+    // The connection first: the wrapper is asked about the peer this
+    // request will reach, and what it lets go leaves on this connection.
+    let trust = wrapper.peer_trust();
+    let connection = unless_withdrawn(
+        withdrawn.as_ref(),
+        HeldConnection::open(request.url(), &trust),
+    )
+    .await
+    .ok_or_else(withdrawal)?
+    .map_err(|error| SendError::Connection(naming_request(error, request.url(), address)))?;
     let asked = wrapper.before_send(OutgoingCall {
         attempt: crate::attribution::current_attempt(),
         provider: provider.to_owned(),
@@ -274,6 +313,7 @@ pub async fn send_observed(
         url: endpoint_origin(request.url()),
         headers: visible_headers(request.headers(), &secrets),
         body: masked_body.clone(),
+        connection: connection.clone(),
     });
     let Admitted {
         body: replacement,
@@ -281,15 +321,10 @@ pub async fn send_observed(
         reply,
         watch,
         credentials,
-    } = match &withdrawn {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => return Err(withdrawal()),
-            admitted = asked => admitted,
-        },
-        None => asked.await,
-    }
-    .map_err(SendError::Stopped)?;
+    } = unless_withdrawn(withdrawn.as_ref(), asked)
+        .await
+        .ok_or_else(withdrawal)?
+        .map_err(SendError::Stopped)?;
     // From here the attempt has a watch to tell, whichever way it ends.
     let mut watched = Watched::new(watch);
     let replacement = replacement.filter(|replacement| *replacement != masked_body);
@@ -343,7 +378,14 @@ pub async fn send_observed(
     }
     watched.reach(Reached::Dispatch);
     let departure = Departure::new(replacement, sent);
-    let outcome = transmit(&client, request, &departure.connecting, withdrawn.as_ref()).await;
+    let outcome = transmit_on(
+        &connection,
+        request,
+        address,
+        &departure.connecting,
+        withdrawn.as_ref(),
+    )
+    .await;
     let response = match departure.settle(outcome, provider, address) {
         Ok(response) => response,
         Err(error) => {
@@ -355,6 +397,12 @@ pub async fn send_observed(
                     EndCause::Released
                 }
                 SendError::Transport(error) => EndCause::Failed(error.to_string()),
+                SendError::Connection(error) => {
+                    if !error.request_left() {
+                        watched.reach(Reached::Admission);
+                    }
+                    EndCause::Failed(error.to_string())
+                }
                 // The transport ends a request only as withdrawn or failed.
                 other => EndCause::Failed(format!("{other:?}")),
             };
@@ -395,9 +443,27 @@ pub async fn send_observed(
     Ok(response)
 }
 
-/// Why [`transmit`] has no reply to give.
+/// `waited`'s outcome, or `None` where `withdrawn` is cancelled first: what
+/// was waited for is dropped there, unfinished.
+async fn unless_withdrawn<T>(
+    withdrawn: Option<&CancellationToken>,
+    waited: impl Future<Output = T>,
+) -> Option<T> {
+    match withdrawn {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => None,
+            outcome = waited => Some(outcome),
+        },
+        None => Some(waited.await),
+    }
+}
+
+/// Why [`transmit`] or [`transmit_on`] has no reply to give.
 enum Untransmitted {
     Transport(reqwest::Error),
+    /// The connection a wrapped request was to leave on failed.
+    Connection(ConnectionError),
     /// Whoever asked for the call went away while the transport held it.
     Withdrawn,
 }
@@ -530,14 +596,52 @@ async fn transmit(
         }
         client.execute(request).await
     });
-    match withdrawn {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => Err(Untransmitted::Withdrawn),
-            sent = sending => sent.map_err(Untransmitted::Transport),
-        },
-        None => sending.await.map_err(Untransmitted::Transport),
+    unless_withdrawn(withdrawn, sending)
+        .await
+        .ok_or(Untransmitted::Withdrawn)?
+        .map_err(Untransmitted::Transport)
+}
+
+/// Send a wrapped `request` on `connection`, the one its wrapper was
+/// handed, recording in `connecting` when the connection is handed it, and
+/// give it up as soon as `withdrawn` is cancelled. It goes nowhere else: a
+/// connection that cannot carry it fails the attempt, and a redirect comes
+/// back as the reply. A failure names the request's URL as
+/// [`naming_request`] gives it for the provider's configured `address`.
+async fn transmit_on(
+    connection: &HeldConnection,
+    request: reqwest::Request,
+    address: &str,
+    connecting: &Arc<Connecting>,
+    withdrawn: Option<&CancellationToken>,
+) -> Result<reqwest::Response, Untransmitted> {
+    let url = request.url().clone();
+    let sending = connection.send(request, || {
+        connecting.handed.store(true, Ordering::SeqCst);
+        if let Some(marks) = &connecting.marks {
+            marks.mark();
+        }
+    });
+    unless_withdrawn(withdrawn, sending)
+        .await
+        .ok_or(Untransmitted::Withdrawn)?
+        .map_err(|error| Untransmitted::Connection(naming_request(error, &url, address)))
+}
+
+/// `error` saying which URL its request was for, with every key
+/// [`address_credentials`] finds in `address` masked, as [`address_masked`]
+/// has a client's error say it; where the URL cannot be shown masked, the
+/// error names the endpoint's host and port alone.
+fn naming_request(
+    mut error: ConnectionError,
+    url: &reqwest::Url,
+    address: &str,
+) -> ConnectionError {
+    let masked = mask_address_credentials(url.as_str(), address);
+    if reqwest::Url::parse(&masked).is_ok() {
+        error.url = Some(masked);
     }
+    error
 }
 
 /// A request handed to [`transmit`], not yet known to have left. Settled or
@@ -577,6 +681,7 @@ impl<F: Departing> Departure<F> {
                 self.connecting.reached()
                     || (self.connecting.left() && !error.is_connect() && !error.is_builder())
             }
+            Err(Untransmitted::Connection(error)) => error.request_left(),
             Err(Untransmitted::Withdrawn) => self.connecting.left(),
         };
         if let Some((rewritten, sent)) = self.sent.take()
@@ -586,6 +691,7 @@ impl<F: Departing> Departure<F> {
         }
         outcome.map_err(|error| match error {
             Untransmitted::Transport(error) => SendError::Transport(address_masked(error, address)),
+            Untransmitted::Connection(error) => SendError::Connection(error),
             Untransmitted::Withdrawn => SendError::Withdrawn {
                 provider: provider.to_owned(),
                 sent: left,
@@ -1383,6 +1489,7 @@ async fn read_body_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Unanswering;
 
     /// A local endpoint that answers one request with `reply` and hands
     /// back the request as it arrived, head and body.
@@ -1568,15 +1675,24 @@ mod tests {
     #[tokio::test]
     async fn a_stopped_call_sends_nothing_and_is_not_retriable() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
-        // Nothing listens here: a request that left would fail as transport.
+        let endpoint = Unanswering::start();
         let error = send(
             Some(&wrapper),
             "hosted",
             "",
-            request("http://user:pass@127.0.0.1:9", "/open").header("x-stop", "1"),
+            request(
+                &endpoint.base_url().replace("http://", "http://user:pass@"),
+                "/open",
+            )
+            .header("x-stop", "1"),
         )
         .await
         .expect_err("stopped");
+        assert_eq!(
+            endpoint.received(1).await,
+            b"",
+            "nothing of the request left"
+        );
         let error = ProviderError::from(error);
         assert!(
             matches!(&error, ProviderError::CallStopped { provider, reason, sent: false }
@@ -1603,6 +1719,7 @@ mod tests {
 
     #[tokio::test]
     async fn credential_and_authority_headers_cannot_be_rewritten() {
+        let endpoint = Unanswering::start();
         for header in [
             "authorization",
             "x-api-key",
@@ -1615,7 +1732,7 @@ mod tests {
                 Some(&wrapper),
                 "hosted",
                 "",
-                request("http://127.0.0.1:9", "/"),
+                request(&endpoint.base_url(), "/"),
             )
             .await
             .expect_err("a protected rewrite stops before transport");
@@ -1627,17 +1744,23 @@ mod tests {
                 "{header}"
             );
         }
+        assert_eq!(
+            endpoint.received(5).await,
+            b"",
+            "nothing of any request left"
+        );
     }
 
     #[tokio::test]
     async fn rewriting_a_header_with_a_masked_value_stops_before_send() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader("x-note"));
+        let endpoint = Unanswering::start();
         let error = send(
             Some(&wrapper),
             "hosted",
             "",
             reqwest::Client::new()
-                .post("http://127.0.0.1:9")
+                .post(endpoint.base_url())
                 .header("x-goog-api-key", "placeholder-key")
                 .header("x-note", "say placeholder-key"),
         )
@@ -1647,6 +1770,11 @@ mod tests {
             matches!(ProviderError::from(error), ProviderError::CallStopped {
             sent: false, reason, ..
         } if reason.contains("protected request header"))
+        );
+        assert_eq!(
+            endpoint.received(1).await,
+            b"",
+            "nothing of the request left"
         );
     }
 
@@ -1725,12 +1853,13 @@ mod tests {
     #[tokio::test]
     async fn a_changed_request_body_cannot_send_its_masked_view() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: true });
+        let endpoint = Unanswering::start();
         let error = send(
             Some(&wrapper),
             "hosted",
             "",
             reqwest::Client::new()
-                .post("http://127.0.0.1:9")
+                .post(endpoint.base_url())
                 .header("x-api-key", "local-ollama-key")
                 .header("x-test", "say local-ollama-key")
                 .body("say local-ollama-key"),
@@ -1740,6 +1869,11 @@ mod tests {
         assert!(
             matches!(ProviderError::from(error), ProviderError::CallStopped { sent: false, reason, .. }
             if reason.contains("request body containing masked credentials"))
+        );
+        assert_eq!(
+            endpoint.received(1).await,
+            b"",
+            "nothing of the request left"
         );
     }
 

@@ -1,0 +1,309 @@
+//! A wrapped call to a TLS peer on loopback: what its wrapper is told of
+//! the session, and that the request leaves on that session and no other.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use swage_outbound_tls::test_peer;
+use swage_protocol::plugin::provider_call::{PeerConnection, TlsVersion};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+use super::super::{Admitted, CallStopped, CallWrapper, OutgoingCall, SendError, send};
+use super::{ConnectionStage, PeerTrust};
+
+// The P-384 leaf the outbound TLS crate's test peer serves, signed by
+// `test_peer::P384_CA` and valid for `localhost` and `127.0.0.1`. The key
+// protects nothing.
+const LEAF: &[u8] =
+    include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/p384-leaf.pem");
+const LEAF_KEY: &[u8] =
+    include_bytes!("../../../../swage-outbound-tls/src/test_peer/fixtures/p384-leaf.key");
+
+/// The SHA-384 digest of the leaf's SubjectPublicKeyInfo, as OpenSSL gives
+/// it: `openssl x509 -in p384-leaf.pem -pubkey -noout | openssl pkey -pubin
+/// -outform DER | openssl dgst -sha384`.
+const LEAF_PUBLIC_KEY_SHA384: &str = "0834e238b096cba84f2de8700822ae9269cd0c9fa318d82102ae71e0bba0a95fbba673c6d982437bee588880bf2618c9";
+
+fn der(pem: &[u8]) -> CertificateDer<'static> {
+    CertificateDer::from_pem_slice(pem).unwrap()
+}
+
+/// What the peer saw: each connection it accepted, as the request lines
+/// that arrived on it, and the channel binding of the last session.
+#[derive(Debug, Default)]
+struct PeerSaw {
+    connections: Vec<Vec<String>>,
+    exporter: Option<String>,
+    group: Option<rustls::NamedGroup>,
+}
+
+/// A TLS peer on loopback offering only `version`, which answers every
+/// request on a connection with its path until the client closes it.
+async fn tls_peer(
+    version: &'static rustls::SupportedProtocolVersion,
+) -> (u16, Arc<Mutex<PeerSaw>>) {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[version])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![der(LEAF)],
+            PrivateKeyDer::from_pem_slice(LEAF_KEY).unwrap(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let saw = Arc::new(Mutex::new(PeerSaw::default()));
+    let kept = Arc::clone(&saw);
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let index = {
+                let mut saw = kept.lock().unwrap();
+                saw.connections.push(Vec::new());
+                saw.connections.len() - 1
+            };
+            let Ok(stream) = acceptor.accept(socket).await else {
+                continue;
+            };
+            {
+                let connection = stream.get_ref().1;
+                let mut saw = kept.lock().unwrap();
+                saw.group = connection
+                    .negotiated_key_exchange_group()
+                    .map(|group| group.name());
+                saw.exporter = connection
+                    .export_keying_material([0_u8; 32], b"EXPORTER-Channel-Binding", Some(&[]))
+                    .ok()
+                    .map(|bytes| super::tls::lower_hex(&bytes));
+            }
+            let mut stream = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    stream.read_line(&mut header).await.unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                kept.lock().unwrap().connections[index].push(line.trim_end().to_owned());
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{path}",
+                    path.len()
+                );
+                stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    (port, saw)
+}
+
+/// Lets every request go, keeping the connection it was told of and what
+/// it read at `/evidence` over it.
+#[derive(Debug)]
+struct Checking {
+    trust: PeerTrust,
+    told: Mutex<Vec<(PeerConnection, Bytes)>>,
+}
+
+impl Checking {
+    fn trusting(trust: PeerTrust) -> Arc<Self> {
+        Arc::new(Self {
+            trust,
+            told: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl CallWrapper for Checking {
+    async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        let published = call.connection.read("/evidence").await.expect("read");
+        self.told
+            .lock()
+            .unwrap()
+            .push((call.connection.peer().clone(), published.body));
+        Ok(Admitted::default())
+    }
+
+    fn peer_trust(&self) -> PeerTrust {
+        self.trust.clone()
+    }
+}
+
+fn request(port: u16) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
+        .post(format!("https://localhost:{port}/v1/messages"))
+        .bearer_auth("sealing-key")
+        .body("abc")
+}
+
+#[tokio::test]
+async fn a_wrapper_is_told_the_tls_session_its_request_then_leaves_on() {
+    let (port, saw) = tls_peer(&rustls::version::TLS13).await;
+    let checking = Checking::trusting(test_peer::trusting(&[test_peer::P384_CA]));
+    let wrapper: Arc<dyn CallWrapper> = checking.clone();
+
+    let reply = send(Some(&wrapper), "hosted", "", request(port))
+        .await
+        .expect("sent")
+        .text()
+        .await
+        .expect("read");
+    assert_eq!(reply, "/v1/messages");
+
+    let told = checking.told.lock().unwrap();
+    let [(peer, evidence)] = told.as_slice() else {
+        panic!("one call: {told:?}");
+    };
+    assert_eq!(evidence, "/evidence");
+    assert_eq!(peer.address, format!("127.0.0.1:{port}"));
+    let session = peer.tls.as_ref().expect("a TLS session");
+    let saw = saw.lock().unwrap();
+    assert_eq!(session.version, TlsVersion::Tls13);
+    assert_eq!(
+        Some(session.group.as_str()),
+        saw.group.map(super::tls::group_name).as_deref(),
+        "the group the peer negotiated"
+    );
+    assert_eq!(session.cipher_suite, "TLS_AES_256_GCM_SHA384");
+    assert_eq!(
+        session.certificates,
+        [base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            der(LEAF)
+        )]
+    );
+    assert_eq!(session.public_key_sha384, LEAF_PUBLIC_KEY_SHA384);
+    assert_eq!(
+        session.exporter, saw.exporter,
+        "the binding both ends of this session derive"
+    );
+    assert!(session.exporter.as_ref().is_some_and(|hex| hex.len() == 64));
+    assert_eq!(
+        saw.connections,
+        [vec![
+            "GET /evidence HTTP/1.1".to_owned(),
+            "POST /v1/messages HTTP/1.1".to_owned(),
+        ]],
+        "what the wrapper read and the request it let go share the one connection"
+    );
+}
+
+#[tokio::test]
+async fn a_tls_1_2_session_is_described_without_a_channel_binding() {
+    let (port, _) = tls_peer(&rustls::version::TLS12).await;
+    let checking = Checking::trusting(test_peer::trusting(&[test_peer::P384_CA]));
+    let wrapper: Arc<dyn CallWrapper> = checking.clone();
+
+    send(Some(&wrapper), "hosted", "", request(port))
+        .await
+        .expect("sent");
+
+    let told = checking.told.lock().unwrap();
+    let session = told[0].0.tls.as_ref().expect("a TLS session");
+    assert_eq!(session.version, TlsVersion::Tls12);
+    assert_eq!(session.exporter, None);
+    assert_eq!(session.public_key_sha384, LEAF_PUBLIC_KEY_SHA384);
+    assert_eq!(
+        session.cipher_suite,
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+    );
+}
+
+#[tokio::test]
+async fn a_peer_the_machine_cannot_verify_is_refused_before_any_wrapper_is_asked() {
+    let (port, saw) = tls_peer(&rustls::version::TLS13).await;
+    let checking = Checking::trusting(PeerTrust::machine_store());
+    let wrapper: Arc<dyn CallWrapper> = checking.clone();
+
+    let error = send(Some(&wrapper), "hosted", "", request(port))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&error, SendError::Connection(error)
+            if error.stage == ConnectionStage::Opening
+                && !error.request_left()
+                && error.message.contains("could not be secured")),
+        "{error:?}"
+    );
+    assert!(checking.told.lock().unwrap().is_empty(), "no wrapper asked");
+    let saw = saw.lock().unwrap();
+    assert!(
+        saw.connections.iter().all(Vec::is_empty),
+        "nothing reached the peer: {:?}",
+        saw.connections
+    );
+}
+
+/// Lets every request go and reads nothing.
+#[derive(Debug)]
+struct Passing;
+
+#[async_trait]
+impl CallWrapper for Passing {
+    async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        Ok(Admitted::default())
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_outlasts_its_requests_timeout_fails_on_a_held_connection() {
+    // Answers the head and the first bytes of a longer body, then holds the
+    // connection open with nothing more.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        while socket.read_line(&mut line).await.unwrap() > 0 && !line.ends_with("\r\n\r\n") {}
+        socket
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhalf")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+    let wrapper: Arc<dyn CallWrapper> = Arc::new(Passing);
+
+    let reply = send(
+        Some(&wrapper),
+        "hosted",
+        "",
+        reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .timeout(std::time::Duration::from_secs(1)),
+    )
+    .await
+    .expect("the head arrives in time");
+    let started = std::time::Instant::now();
+    let error = reply.bytes().await.expect_err("the body does not");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        format!("{:?}", error).contains("did not carry the reply within the request's 1 seconds"),
+        "{error:?}"
+    );
+    peer.abort();
+}

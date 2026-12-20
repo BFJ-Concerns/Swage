@@ -15,6 +15,7 @@ use super::super::{
 };
 use super::{AttemptEnd, AttemptWatch, EndCause, LeavingRequest, Reached, RewriteTarget};
 use crate::attribution::{AttemptId, during_attempt};
+use crate::test_support::Unanswering;
 
 /// What a wrapper and its watch were told of one attempt, in order.
 #[derive(Debug, PartialEq)]
@@ -161,7 +162,7 @@ fn over(reached: Reached, cause: EndCause) -> Told {
     Told::Over(AttemptEnd { reached, cause })
 }
 
-/// Nothing listens here: a request that left would fail as transport.
+/// Nothing listens here: no connection can be made to it.
 const NOWHERE: &str = "http://127.0.0.1:9";
 
 #[tokio::test]
@@ -204,13 +205,24 @@ async fn a_watch_that_stops_the_request_as_it_leaves_sends_nothing() {
     let (mut watching, mut heard) = Watching::new();
     watching.stops_leaving = true;
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
+    let endpoint = Unanswering::start();
 
-    let error = send(Some(&wrapper), "hosted", "", request(NOWHERE, "/"))
-        .await
-        .expect_err("stopped before transport");
+    let error = send(
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(&endpoint.base_url(), "/"),
+    )
+    .await
+    .expect_err("stopped before transport");
     assert!(
         matches!(ProviderError::from(error), ProviderError::CallStopped { sent: false, reason, .. }
             if reason == UNRECORDED)
+    );
+    assert_eq!(
+        endpoint.received(1).await,
+        b"",
+        "nothing of the request left"
     );
     assert_eq!(
         told_to_the_end(&mut heard).await,
@@ -232,11 +244,22 @@ async fn a_rewrite_the_transport_refuses_never_leaves_and_its_watch_is_told_why(
     let (mut watching, mut heard) = Watching::new();
     watching.sets = Some("authorization");
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
+    let endpoint = Unanswering::start();
 
-    let error = send(Some(&wrapper), "hosted", "", request(NOWHERE, "/"))
-        .await
-        .expect_err("refused before transport");
+    let error = send(
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(&endpoint.base_url(), "/"),
+    )
+    .await
+    .expect_err("refused before transport");
     assert!(matches!(error, SendError::Stopped(_)), "{error:?}");
+    assert_eq!(
+        endpoint.received(1).await,
+        b"",
+        "nothing of the request left"
+    );
     assert_eq!(
         told_to_the_end(&mut heard).await,
         [
@@ -254,14 +277,49 @@ async fn a_rewrite_the_transport_refuses_never_leaves_and_its_watch_is_told_why(
 }
 
 #[tokio::test]
-async fn a_request_that_cannot_be_sent_ends_at_dispatch() {
+async fn an_endpoint_no_connection_can_be_made_to_is_never_put_to_the_wrapper() {
     let (watching, mut heard) = Watching::new();
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
 
     let error = send(Some(&wrapper), "hosted", "", request(NOWHERE, "/"))
         .await
         .expect_err("nothing listens");
-    assert!(matches!(error, SendError::Transport(_)), "{error:?}");
+    assert!(
+        matches!(&error, SendError::Connection(error)
+            if error.stage == super::super::ConnectionStage::Opening && !error.request_left()),
+        "{error:?}"
+    );
+    drop(wrapper);
+    assert_eq!(
+        heard.recv().await,
+        None,
+        "a wrapper is asked only about a request that has a connection to leave on"
+    );
+}
+
+#[tokio::test]
+async fn a_request_whose_connection_fails_once_it_is_handed_over_ends_at_dispatch() {
+    use std::io::{BufRead, BufReader};
+    // Reads the request's head and closes without answering.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 && !line.ends_with("\r\n\r\n") {}
+        line
+    });
+    let (watching, mut heard) = Watching::new();
+    let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
+
+    let error = send(Some(&wrapper), "hosted", "", request(&base_url, "/"))
+        .await
+        .expect_err("no reply");
+    assert!(
+        matches!(&error, SendError::Connection(error) if error.request_left()),
+        "{error:?}"
+    );
     let told = told_to_the_end(&mut heard).await;
     assert!(
         matches!(
@@ -277,6 +335,7 @@ async fn a_request_that_cannot_be_sent_ends_at_dispatch() {
         ),
         "{told:?}"
     );
+    assert!(endpoint.join().unwrap().starts_with("POST / HTTP/1.1\r\n"));
 }
 
 #[tokio::test]
@@ -327,10 +386,10 @@ async fn a_wrapper_is_handed_the_name_of_the_attempt_its_request_is_sent_for() {
     let wrapper: Arc<dyn CallWrapper> = Arc::new(watching);
     let attempt = AttemptId("attempt-1".to_owned());
 
-    during_attempt(
+    Box::pin(during_attempt(
         attempt.clone(),
         send(Some(&wrapper), "hosted", "", request(&base_url, "/")),
-    )
+    ))
     .await
     .expect("sent");
 

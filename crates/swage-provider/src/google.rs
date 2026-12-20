@@ -20,7 +20,7 @@ use swage_core::{
 };
 
 use crate::http::{
-    build_provider_client, provider_client_builder, request_destination, sse_stream_from_bytes,
+    build_provider_client, provider_read_bound, request_destination, sse_stream_from_bytes,
 };
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
@@ -559,7 +559,7 @@ impl GoogleProvider {
             self.config.provider_id_or(ADAPTER),
             &url,
             self.config.call_wrapper(),
-            || provider_client_builder(stream),
+            |builder| provider_read_bound(builder, stream),
             follows,
         )?;
         let mut request = client.post(url).json(body);
@@ -2134,8 +2134,9 @@ mod tests {
     #[tokio::test]
     async fn whole_and_streamed_requests_pass_the_call_wrapper_without_the_key() {
         let wrapper = std::sync::Arc::new(Refusing::default());
+        let endpoint = crate::test_support::Unanswering::start();
         let provider = GoogleProvider::from_config(
-            ProviderConfig::new("test-key", "gemini-pro", "http://127.0.0.1:9")
+            ProviderConfig::new("test-key", "gemini-pro", endpoint.base_url())
                 .with_call_wrapper(Some(wrapper.clone())),
         );
         let request = CompletionRequest {
@@ -2162,12 +2163,23 @@ mod tests {
                 if message.contains("No evidence for this endpoint.")),
             "{chunks:?}"
         );
-        let handed = wrapper.0.lock().unwrap();
-        assert_eq!(handed.len(), 2);
-        for call in handed.iter() {
-            assert!(!call.headers.contains_key("x-goog-api-key"), "{call:?}");
-            assert!(!String::from_utf8_lossy(&call.body).contains("test-key"));
+        {
+            let handed = wrapper.0.lock().unwrap();
+            assert_eq!(handed.len(), 2);
+            for call in handed.iter() {
+                assert!(!call.headers.contains_key("x-goog-api-key"), "{call:?}");
+                assert!(!String::from_utf8_lossy(&call.body).contains("test-key"));
+            }
         }
+        // The wrapper keeps every call it was handed, and with each the
+        // connection its request would have left on.
+        drop(provider);
+        drop(wrapper);
+        assert_eq!(
+            endpoint.received(2).await,
+            b"",
+            "nothing of either request left"
+        );
     }
 
     /// The chunks a wrapped Gemini stream of `frames` gives, under a
