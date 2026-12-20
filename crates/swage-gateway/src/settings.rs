@@ -2006,6 +2006,7 @@ pub(crate) async fn list_models(
                 &state.active_config().experimentation,
                 base_url,
                 api_key.as_deref(),
+                listing_wrapper(state, &provider_id, &provider),
             )
             .await
             .map_err(|error| ApiError::validation(error.to_string()))?
@@ -2544,25 +2545,35 @@ async fn discovery_credential_for_endpoint(
     Ok(api_key)
 }
 
-/// The listing of `provider`'s models as `state` sends it: under what the
-/// install has placed around its provider calls, and reaching only a public
-/// peer where an agent set the provider's address
-/// ([`swage_provider::endpoint_reach`]). Who set it is asked of the running
-/// configuration, which holds an agent's address once the change that set
-/// it is saved.
+/// The listing of `provider`'s models as `state` sends it, under
+/// [`listing_wrapper`].
 fn listing_call(
     state: &AppState,
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
 ) -> Result<listing_call::ListingCall, ApiError> {
-    let chosen_by = state
-        .active_config()
-        .provider_endpoint_chosen_by(provider_id, provider);
     listing_call::ListingCall::for_provider(
         provider_id,
         provider,
-        swage_provider::endpoint_reach::around_calls(chosen_by, state.provider_call_wrapper()),
+        listing_wrapper(state, provider_id, provider),
     )
+}
+
+/// What stands around a listing of `provider`'s models, whatever reads it:
+/// what the install has placed around its provider calls, reaching only a
+/// public peer where an agent set the provider's address
+/// ([`swage_provider::endpoint_reach`]). Who set it is asked of the running
+/// configuration, which holds an agent's address once the change that set
+/// it is saved.
+fn listing_wrapper(
+    state: &AppState,
+    provider_id: &str,
+    provider: &swage_config::ProviderEndpointConfig,
+) -> Option<std::sync::Arc<dyn swage_provider::CallWrapper>> {
+    let chosen_by = state
+        .active_config()
+        .provider_endpoint_chosen_by(provider_id, provider);
+    swage_provider::endpoint_reach::around_calls(chosen_by, state.provider_call_wrapper())
 }
 
 async fn discover_openai_compatible_models(
