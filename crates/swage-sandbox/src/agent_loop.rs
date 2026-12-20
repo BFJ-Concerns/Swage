@@ -418,10 +418,12 @@ mod tests {
     }
 
     /// Tool that never finishes on its own and records when its execution is
-    /// dropped — the moment a real tool's processes would be stopped.
+    /// dropped — the moment a real tool's processes would be stopped. One
+    /// that attends its stop says it will answer one, and then never does.
     struct HangingTool {
         started: Arc<tokio::sync::Notify>,
         dropped: Arc<AtomicBool>,
+        attends_stop: bool,
     }
 
     struct SetOnDrop(Arc<AtomicBool>);
@@ -443,11 +445,12 @@ mod tests {
         fn parameters(&self) -> Value {
             json!({"type": "object"})
         }
-        async fn execute(
-            &self,
-            _params: Value,
-            _ctx: &dyn ToolContext,
-        ) -> Result<Value, ToolError> {
+        async fn execute(&self, _params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            let _attended = self.attends_stop.then(|| {
+                ctx.call_stop()
+                    .expect("the loop gives each call a stop")
+                    .attend()
+            });
             let _running = SetOnDrop(Arc::clone(&self.dropped));
             self.started.notify_one();
             std::future::pending().await
@@ -482,6 +485,7 @@ mod tests {
         let tool = HangingTool {
             started: Arc::clone(&started),
             dropped: Arc::clone(&dropped),
+            attends_stop: false,
         };
         let loop_handle = tokio::spawn(async move { run_loop(conn, vec![Box::new(tool)]).await });
         let _ = host.receive().await.unwrap();
@@ -748,6 +752,82 @@ mod tests {
 
         host.send(&IpcMessage::Shutdown).await.unwrap();
         let _ = host.receive().await.unwrap();
+        loop_handle.await.unwrap().unwrap();
+    }
+
+    /// A tool that attends its stop and never answers holds the loop only
+    /// until the answer is due: the cancelled call is answered then, its
+    /// execution dropped, and the loop takes its next call.
+    #[tokio::test]
+    async fn a_stop_attended_but_never_answered_frees_the_loop_at_the_deadline() {
+        let (conn, mut host) = make_connection_pair();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let tool = HangingTool {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+            attends_stop: true,
+        };
+        let loop_handle = tokio::spawn(async move {
+            run_loop(conn, vec![Box::new(tool), Box::new(FailingTool)]).await
+        });
+        let _ = host.receive().await.unwrap();
+
+        host.send(&IpcMessage::ToolCallRequest {
+            request_id: "req-hang".into(),
+            tool_name: "hang".into(),
+            parameters: json!({}),
+        })
+        .await
+        .unwrap();
+        started.notified().await;
+        let cancelled_at = tokio::time::Instant::now();
+        host.send(&IpcMessage::ToolCallCancel {
+            request_id: "req-hang".into(),
+        })
+        .await
+        .unwrap();
+        let reply = host
+            .receive_timeout(Duration::from_secs(5))
+            .await
+            .expect("the cancelled call is answered at the deadline");
+        let waited = cancelled_at.elapsed();
+        match reply {
+            IpcMessage::ToolCallResult {
+                request_id, error, ..
+            } => {
+                assert_eq!(request_id, "req-hang");
+                assert_eq!(error.as_deref(), Some("tool call cancelled"));
+            }
+            other => panic!("expected ToolCallResult, got {other:?}"),
+        }
+        assert!(
+            waited >= swage_tool::call_stop::STOP_ANSWER_WAIT - Duration::from_millis(20),
+            "the loop gave up before the answer was due: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(2),
+            "the loop waited past the deadline: {waited:?}"
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+
+        host.send(&IpcMessage::ToolCallRequest {
+            request_id: "req-next".into(),
+            tool_name: "fail".into(),
+            parameters: json!({}),
+        })
+        .await
+        .unwrap();
+        match host.receive_timeout(Duration::from_secs(5)).await.unwrap() {
+            IpcMessage::ToolCallResult { request_id, .. } => assert_eq!(request_id, "req-next"),
+            other => panic!("expected ToolCallResult, got {other:?}"),
+        }
+
+        host.send(&IpcMessage::Shutdown).await.unwrap();
+        assert!(matches!(
+            host.receive().await.unwrap(),
+            IpcMessage::ShutdownAck
+        ));
         loop_handle.await.unwrap().unwrap();
     }
 }
