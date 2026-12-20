@@ -238,7 +238,9 @@ something and it changes memory itself, then says in its reply which page it
 changed and how. It adds to a page with `memory_save`, changes or takes out
 one passage with `memory_edit`, and removes a page whole with
 `memory_delete`. What a save or an edit adds is cited to your message, in the
-same form the curator cites in. The curator still reads the conversation once
+same form the curator cites in; where the reply answers several of your
+messages at once, sent while an earlier reply was still running, it is cited
+to the conversation instead. The curator still reads the conversation once
 it falls quiet; most of what you say needs nothing from the assistant.
 
 Changes made at the same moment each keep the others. The curator rewrites a

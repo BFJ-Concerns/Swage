@@ -204,8 +204,12 @@ async fn record_entry_change(
 /// message the calling turn answers, in the form the curator's briefs give
 /// and the Memory view links — `(conversation <id>, message <position>)`,
 /// with the branch's thread between them where the turn runs on a branch.
-/// A call outside a turn, and a thread no operator has spoken on, cite the
-/// conversation alone.
+/// A turn answers one message when exactly one operator message was
+/// admitted with it. Where several were — messages queued while another
+/// turn ran and drained into this one — the call cannot say which of them
+/// it draws on, and a call outside a turn or a turn admitted with none has
+/// no message to name: each of those cites the conversation alone, never
+/// a message the fact may not have come from.
 ///
 /// The tool writes the source because the model cannot: it is never shown
 /// its conversation's id or a message's position, and the body is the only
@@ -229,19 +233,20 @@ async fn conversation_source(
     let Some(turn) = turn else {
         return Ok(format!("(conversation {conversation})"));
     };
-    let stated_at = state
+    let admitted = state
         .storage
         .list_messages_by_thread(turn.thread_id)
         .await
         .map_err(unread)?
         .into_iter()
-        .rev()
-        .find(|message| {
+        .filter(|message| {
             matches!(message.origin, MessageOrigin::User)
                 && message.history != MessageHistory::TranscriptOnly
+                && message.turn_id == Some(turn.id)
         })
-        .map(|message| message.position);
-    let Some(position) = stated_at else {
+        .map(|message| message.position)
+        .collect::<Vec<_>>();
+    let [position] = admitted[..] else {
         return Ok(format!("(conversation {conversation})"));
     };
     let on_branch = match conversation.parse::<uuid::Uuid>() {
@@ -854,37 +859,47 @@ mod tests {
                 .id
         }
 
-        /// A turn in `state` on `thread_id` answering the operator messages
-        /// given, each appended in order with an assistant reply after it.
+        /// A turn in `state` on `thread_id`: the operator messages of
+        /// `earlier` turns first, each with a reply, then the turn with the
+        /// operator messages `admitted` with it, as a direct message or a
+        /// drained queue records them.
         async fn turn_answering(
             &self,
             thread_id: uuid::Uuid,
-            said: &[&str],
+            earlier: &[&str],
+            admitted: &[&str],
             state: swage_storage::TurnState,
         ) -> uuid::Uuid {
             use swage_storage::store::{MessageStore, TurnStore};
-            for text in said {
-                for (role, origin) in [
-                    (swage_core::Role::User, MessageOrigin::User),
-                    (swage_core::Role::Assistant, MessageOrigin::Assistant),
-                ] {
-                    self.storage
-                        .append_message(swage_storage::model::AppendMessage {
-                            client_id: None,
-                            thread_id,
-                            turn_id: None,
-                            role,
-                            origin,
-                            delivered: false,
-                            content: (*text).into(),
-                            attachments: vec![],
-                            agent_id: "test-agent".into(),
-                        })
-                        .await
-                        .unwrap();
-                }
+            let append = |text: &str, role, origin, turn_id| {
+                self.storage
+                    .append_message(swage_storage::model::AppendMessage {
+                        client_id: None,
+                        thread_id,
+                        turn_id,
+                        role,
+                        origin,
+                        delivered: false,
+                        content: text.into(),
+                        attachments: vec![],
+                        agent_id: "test-agent".into(),
+                    })
+            };
+            for text in earlier {
+                append(text, swage_core::Role::User, MessageOrigin::User, None)
+                    .await
+                    .unwrap();
+                append(
+                    text,
+                    swage_core::Role::Assistant,
+                    MessageOrigin::Assistant,
+                    None,
+                )
+                .await
+                .unwrap();
             }
-            self.storage
+            let turn = self
+                .storage
                 .create_turn(swage_storage::NewTurn {
                     thread_id,
                     agent_id: "test-agent".into(),
@@ -894,7 +909,18 @@ mod tests {
                 })
                 .await
                 .unwrap()
-                .id
+                .id;
+            for text in admitted {
+                append(
+                    text,
+                    swage_core::Role::User,
+                    MessageOrigin::User,
+                    Some(turn),
+                )
+                .await
+                .unwrap();
+            }
+            turn
         }
     }
 
@@ -1544,7 +1570,8 @@ mod tests {
         let turn = fixture
             .turn_answering(
                 thread.id,
-                &["Hello.", "Please remember I am vegetarian."],
+                &["Hello."],
+                &["Please remember I am vegetarian."],
                 swage_storage::TurnState::Processing,
             )
             .await;
@@ -1584,6 +1611,58 @@ mod tests {
         );
     }
 
+    /// Messages queued while another turn ran are drained into one turn
+    /// each as its own message; a change made in that turn cannot say which
+    /// of them it came from, so it cites the conversation, never one of
+    /// them that may not be its source.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_in_a_turn_that_drained_several_messages_cites_the_conversation() {
+        use swage_storage::store::ThreadStore;
+        let dir = TempDir::new().unwrap();
+        let fixture = session_fixture(&dir, false).await;
+        let thread = ThreadStore::create(
+            fixture.storage.as_ref(),
+            swage_storage::NewThread {
+                session_id: fixture.session.id,
+                agent_id: "test-agent".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = fixture
+            .turn_answering(
+                thread.id,
+                &[],
+                &["Remember I am vegetarian.", "Also, what time is it?"],
+                swage_storage::TurnState::Processing,
+            )
+            .await;
+
+        let ctx = fixture.ctx(Some(turn));
+        MemorySaveTool
+            .execute(
+                json!({
+                    "reference": "general/profile",
+                    "text": "The operator is vegetarian.",
+                    "summary": "Who the operator is."
+                }),
+                &ctx,
+            )
+            .await
+            .expect("save");
+        let read = MemoryReadTool
+            .execute(json!({ "reference": "general/profile" }), &ctx)
+            .await
+            .expect("read");
+        assert_eq!(
+            read["body"],
+            format!(
+                "The operator is vegetarian. (conversation {})",
+                fixture.session.id
+            )
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_on_a_branch_cites_the_branch_with_its_message() {
         use swage_storage::store::{MessageStore, ThreadStore};
@@ -1601,6 +1680,7 @@ mod tests {
         fixture
             .turn_answering(
                 main.id,
+                &[],
                 &["I live in Leeds."],
                 swage_storage::TurnState::Completed,
             )
@@ -1621,6 +1701,7 @@ mod tests {
         let turn = fixture
             .turn_answering(
                 branch.child_thread_id,
+                &[],
                 &["Actually I moved to York."],
                 swage_storage::TurnState::Processing,
             )
