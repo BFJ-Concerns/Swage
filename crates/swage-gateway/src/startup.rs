@@ -1367,7 +1367,8 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         hold::WorkflowHoldTool, knowledge::KnowledgeCiteTool,
         knowledge::KnowledgeCurateOrientationTool, knowledge::KnowledgeCurateTool,
         knowledge::KnowledgeOrientTool, knowledge::KnowledgeRecordTool,
-        knowledge::KnowledgeSearchTool, memory::MemoryReadTool, memory::MemoryWriteTool,
+        knowledge::KnowledgeSearchTool, memory::MemoryDeleteTool, memory::MemoryEditTool,
+        memory::MemoryReadTool, memory::MemorySaveTool, memory::MemoryWriteTool,
         run_event::RunEventPostTool, schedule::ScheduleTool, schedule::WakeMeLaterTool,
         session_variable::SessionVariableTool, surface::SurfaceLibraryTool,
         surface::SurfaceReadTool, surface::SurfaceWriteTool, task_definition::TaskDefinitionTool,
@@ -1397,9 +1398,14 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(crate::tool::workflow_save::WorkflowSaveTool),
         // The operator's memory follows the calling session's scope on the
         // gateway host: every session may read; the curator alone holds the
-        // write tool (`Tool::platform_holder`).
+        // whole-entry write (`Tool::platform_holder`); the agent a person is
+        // talking to saves, edits and deletes an entry when it means to,
+        // and no other session is offered those (`Tool::person_conversation_only`).
         Arc::new(MemoryReadTool),
         Arc::new(MemoryWriteTool),
+        Arc::new(MemorySaveTool),
+        Arc::new(MemoryEditTool),
+        Arc::new(MemoryDeleteTool),
         // Schedule tools reach the gateway's schedule service through the host
         // tool context; both are host-only (requires_device_execution).
         Arc::new(ScheduleTool),
@@ -4829,7 +4835,7 @@ mod tests {
             false,
         );
 
-        let mut registry = dispatcher.registry().for_agent("gateway");
+        let mut registry = dispatcher.registry().for_agent("gateway", true);
         for name in ["shell", "browser_act"] {
             assert!(registry.register(Arc::new(PluginTool(name))).is_err());
         }

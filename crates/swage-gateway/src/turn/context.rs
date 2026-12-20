@@ -138,6 +138,14 @@ pub(crate) fn session_carries_memory(session: &swage_storage::Session) -> bool {
     )
 }
 
+/// Whether a person opened the session to talk to its agent — the web UI,
+/// the CLI or a channel — so the session's turns answer their own words.
+/// Only such a session is offered the tools that serve a person's
+/// conversation (`Tool::person_conversation_only`).
+pub(crate) fn is_person_conversation(origin: &swage_storage::SessionOrigin) -> bool {
+    matches!(origin, swage_storage::SessionOrigin::Direct)
+}
+
 pub(crate) fn is_default_context_assembly(assembly_name: &str) -> bool {
     let assembly_name = assembly_name.trim();
     assembly_name.is_empty() || assembly_name == "default"
