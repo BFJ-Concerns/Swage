@@ -150,8 +150,17 @@ p384_certificate="$(certificate p-384 -algorithm EC -pkeyopt ec_paramgen_curve:P
 p256_certificate="$(certificate p-256 -algorithm EC -pkeyopt ec_paramgen_curve:P-256)"
 mapfile -t unmade <"$work/unmade"
 
-pq_groups="$(offered MLKEM1024 MLKEM768)"
-both_groups="$(offered SecP384r1MLKEM1024 X25519MLKEM768 SecP256r1MLKEM768 MLKEM1024 MLKEM768 secp384r1 X25519 secp256r1)"
+# Every ML-KEM group this script knows, and any other the OpenSSL lists:
+# each is a post-quantum exchange, alone or paired with a classical one.
+pure_mlkem=(MLKEM1024 MLKEM768 MLKEM512)
+hybrid_mlkem=(SecP384r1MLKEM1024 X25519MLKEM768 SecP256r1MLKEM768 curveSM2MLKEM768)
+listed_mlkem=()
+if [[ -n "${groups_offered:-}" ]]; then
+  mapfile -t listed_mlkem < <(grep -i mlkem <<<"$groups_offered" |
+    grep -vixF -f <(printf '%s\n' "${pure_mlkem[@]}" "${hybrid_mlkem[@]}") || true)
+fi
+pq_groups="$(offered "${pure_mlkem[@]}")"
+both_groups="$(offered "${hybrid_mlkem[@]}" "${listed_mlkem[@]}" "${pure_mlkem[@]}" secp384r1 X25519 secp256r1)"
 p384_groups="$(offered secp384r1 secp521r1 X25519 secp256r1)"
 neither_groups="$(offered X25519 secp256r1)"
 
