@@ -709,6 +709,9 @@ async fn run_turn_inner(
                         }
                         "thread/tokenUsage/updated" => {
                             let last = incoming.params.pointer("/tokenUsage/last").or_else(|| incoming.params.get("last"));
+                            if let Some(last) = last {
+                                record_cache_use(&state, &request, last, serving_model.as_ref()).await;
+                            }
                             attempt_usage = last.and_then(|last| {
                                 let input = last
                                     .get("inputTokens")
@@ -1391,6 +1394,57 @@ fn provider_error(error: swage_codex::ClientError) -> AgentError {
     ))
 }
 
+/// Record the prompt cache's part in one model call Codex made inside a
+/// turn, from the usage it reported for the call (`usage`, its `last`
+/// usage). Codex sends its requests itself, so the call is judged by its
+/// own report alone, and has no `completion` event for its record to name.
+async fn record_cache_use(
+    state: &AppState,
+    request: &CodexTurnRequest,
+    usage: &Value,
+    serving: Option<&TurnServingModel>,
+) {
+    let count = |key: &str| {
+        usage
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|count| u32::try_from(count).ok())
+    };
+    let input_tokens = count("inputTokens");
+    let reported = swage_core::TokenUsage::new(input_tokens.unwrap_or(0), 0).with_cache(
+        count("cachedInputTokens"),
+        None,
+        None,
+    );
+    let judgement = crate::prompt_cache::Judgement::alone(&reported);
+    let observation = swage_storage::PromptCacheObservation {
+        call_id: Uuid::new_v4(),
+        observed_at: chrono::Utc::now(),
+        provider_id: request
+            .provider_id
+            .clone()
+            .unwrap_or_else(|| "codex".to_owned()),
+        model: serving.map_or_else(|| request.model.clone(), |model| model.model_id.clone()),
+        session_id: Some(request.session_id),
+        turn_id: Some(request.turn_id),
+        input_tokens,
+        cache_read_tokens: reported.cache_read_input_tokens,
+        cache_write_tokens: None,
+        cache_write_hour_tokens: None,
+        verdict: judgement.verdict,
+        changed_at: None,
+        wait_ms: None,
+        expected_tokens: None,
+        stated_lifetime_seconds: None,
+    };
+    if let Err(error) = state
+        .storage
+        .record_prompt_cache_observation(observation)
+        .await
+    {
+        tracing::warn!(%error, "failed to record a Codex call's use of its prompt cache");
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2308,7 +2362,7 @@ mod tests {
                 "receive":{"method":"turn/start","params":{"input":[{"type":"text","text":"Your previous response did not match the required output schema. Respond again with only valid JSON that matches the output schema."}]}},
                 "send":[
                     {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"second"}}},
-                    {"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":20,"outputTokens":4}}}},
+                    {"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":20,"cachedInputTokens":10,"outputTokens":4}}}},
                     {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":r#"{"result":true}"#}},
                     {"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"second","status":"completed"}}}
                 ]
@@ -2340,6 +2394,37 @@ mod tests {
             .cloned()
             .expect("completed turn is retained");
         assert_eq!((turn.input_tokens, turn.output_tokens), (Some(30), Some(7)));
+        // Each model call's use of the prompt cache is recorded, from what
+        // Codex reported of it.
+        let observations = storage.db.lock().await.prompt_cache_observations.clone();
+        let cache_use: Vec<_> = observations
+            .iter()
+            .map(|observation| {
+                (
+                    observation.input_tokens,
+                    observation.cache_read_tokens,
+                    observation.verdict,
+                    observation.turn_id,
+                )
+            })
+            .collect();
+        assert_eq!(
+            cache_use,
+            [
+                (
+                    Some(10),
+                    None,
+                    swage_protocol::hosting::PromptCacheVerdict::Unreported,
+                    Some(output.turn_id)
+                ),
+                (
+                    Some(20),
+                    Some(10),
+                    swage_protocol::hosting::PromptCacheVerdict::Served,
+                    Some(output.turn_id)
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
