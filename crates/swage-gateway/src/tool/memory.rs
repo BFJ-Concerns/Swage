@@ -26,7 +26,7 @@ use swage_storage::{MessageHistory, MessageOrigin};
 use swage_tool::context::ToolContext;
 
 use crate::memory::{
-    MEMORY_CURATOR_AGENT_ID, MemoryEntry, MemoryReference, delete_entry, read_entry,
+    MEMORY_CURATOR_AGENT_ID, MemoryEntry, MemoryReference, delete_entry, hold_changes, read_entry,
     scope_location_for, write_entry,
 };
 use crate::state::AppState;
@@ -383,6 +383,7 @@ impl Tool for MemoryWriteTool {
         let summary = single_line_summary(tool, required_str(tool, &params, "summary")?)?;
         let body = required_str(tool, &params, "body")?;
         let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        let _changes = hold_changes().await;
         target.write(tool, summary, body).await?;
         record_entry_change(
             tool,
@@ -464,6 +465,9 @@ impl Tool for MemorySaveTool {
         let text = required_str(tool, &params, "text")?.trim();
         let given_summary = replacement_summary(tool, &params)?;
         let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        // Held from the read to the write: what the save keeps is what the
+        // entry holds when the save is written.
+        let _changes = hold_changes().await;
         let existing = target.read_before_change(tool).await?;
         let opened = existing.is_none();
         let kept_summary = existing.as_ref().and_then(|entry| entry.summary.as_deref());
@@ -580,6 +584,7 @@ impl Tool for MemoryEditTool {
             .trim();
         let given_summary = replacement_summary(tool, &params)?;
         let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        let _changes = hold_changes().await;
         let Some(entry) = target.read_before_change(tool).await? else {
             return Err(unchanged(
                 tool,
@@ -689,6 +694,7 @@ impl Tool for MemoryDeleteTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let tool = self.name();
         let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        let _changes = hold_changes().await;
         let removed = delete_entry(
             &target.state.config_root,
             &target.location,
@@ -1194,6 +1200,106 @@ mod tests {
             again.to_string().contains("Nothing was changed."),
             "{again}"
         );
+    }
+
+    /// Changes to one entry made at the same moment each keep what the
+    /// others did: every save's addition and every edit's replacement are
+    /// in the entry at the end, and no edit's quoted passage survives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_made_together_to_one_entry_each_keep_the_others() {
+        let dir = TempDir::new().unwrap();
+        let fixture = session_fixture(&dir, false).await;
+        let seed = (0..8)
+            .map(|n| format!("old fact {n}."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        MemoryWriteTool
+            .execute(
+                json!({ "reference": "general/profile", "summary": "Who the operator is.", "body": seed }),
+                &fixture.ctx(None),
+            )
+            .await
+            .expect("seed");
+
+        let contexts = (0..16).map(|_| fixture.ctx(None)).collect::<Vec<_>>();
+        let changes = contexts.iter().enumerate().map(|(n, ctx)| async move {
+            if n % 2 == 0 {
+                MemorySaveTool
+                    .execute(
+                        json!({ "reference": "general/profile", "text": format!("added fact {n}.") }),
+                        ctx,
+                    )
+                    .await
+            } else {
+                let k = n / 2;
+                MemoryEditTool
+                    .execute(
+                        json!({
+                            "reference": "general/profile",
+                            "old_text": format!("old fact {k}."),
+                            "new_text": format!("new fact {k}.")
+                        }),
+                        ctx,
+                    )
+                    .await
+            }
+        });
+        for result in futures::future::join_all(changes).await {
+            result.expect("every change succeeds");
+        }
+
+        let body = MemoryReadTool
+            .execute(
+                json!({ "reference": "general/profile" }),
+                &fixture.ctx(None),
+            )
+            .await
+            .expect("read")["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for n in 0..8 {
+            assert!(body.contains(&format!("added fact {}.", n * 2)), "{body}");
+            assert!(body.contains(&format!("new fact {n}.")), "{body}");
+            assert!(!body.contains(&format!("old fact {n}.")), "{body}");
+        }
+    }
+
+    /// A save that runs beside a deletion of its entry either comes after
+    /// it, opening the entry afresh, or before it and goes with it: the
+    /// deleted text never comes back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_beside_a_deletion_never_brings_the_deleted_text_back() {
+        for _ in 0..20 {
+            let dir = TempDir::new().unwrap();
+            let fixture = session_fixture(&dir, false).await;
+            let (writer, saver, deleter) =
+                (fixture.ctx(None), fixture.ctx(None), fixture.ctx(None));
+            MemoryWriteTool
+                .execute(
+                    json!({ "reference": "general/pets", "summary": "The operator's pets.", "body": "A cat called Mog." }),
+                    &writer,
+                )
+                .await
+                .expect("seed");
+            let (saved, deleted) = tokio::join!(
+                MemorySaveTool.execute(
+                    json!({ "reference": "general/pets", "text": "A dog called Rex.", "summary": "The operator's pets." }),
+                    &saver,
+                ),
+                MemoryDeleteTool.execute(json!({ "reference": "general/pets" }), &deleter),
+            );
+            saved.expect("save");
+            deleted.expect("delete");
+            if let Ok(entry) = MemoryReadTool
+                .execute(json!({ "reference": "general/pets" }), &writer)
+                .await
+            {
+                let body = entry["body"].as_str().unwrap();
+                assert!(!body.contains("Mog"), "the deleted text came back: {body}");
+                assert!(body.contains("Rex"), "{body}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
