@@ -13,8 +13,9 @@ pub(super) const CHANNEL: ResourceRoutes = ResourceRoutes {
         to no one else: it links whichever account sends it first, once, within 24 hours. On \
         Telegram the person sends `/link` followed by the code to the bot.\n\n\
         A code links chats to the topic and agent its body names, or to the general scope where \
-        it names none, and sends that chat's replies back to the chat alone. The readings return each service's state, the chats already linked, and \
-        the codes not yet used.\n\n\
+        it names none, and sends that chat's replies back to the chat alone. The readings return each service's state, the chats already linked, with \
+        the address of any webhook a chat also sends to cut to its origin, and the codes not \
+        yet used.\n\n\
         It applies when the person asks to reach an agent from a messaging service, or asks \
         which chats are linked.",
     operations: &[

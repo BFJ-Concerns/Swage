@@ -209,7 +209,7 @@ pub(crate) fn as_told_to_an_agent(mut settings: SettingsResponse) -> SettingsRes
 
 /// A Base URL as records and listings tell it: its origin alone, since some
 /// providers take a key in the URL's path, user, password or query.
-fn told_base_url(url: &str) -> Option<String> {
+pub(crate) fn told_base_url(url: &str) -> Option<String> {
     url::Url::parse(url.trim())
         .ok()
         .map(|parsed| parsed.origin().ascii_serialization())

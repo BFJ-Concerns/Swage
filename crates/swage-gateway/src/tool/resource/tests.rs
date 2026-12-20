@@ -706,6 +706,43 @@ async fn a_link_code_an_agent_issues_sends_replies_nowhere_else() {
     assert!(changes_by(&state, "channel").await.is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_reads_a_linked_chats_webhook_by_its_origin() {
+    let (state, session_id, _home) = sqlite_state().await;
+    crate::onboarding::create_channel_link(
+        &state,
+        crate::onboarding::CreateChannelLinkRequest {
+            integration: "telegram".into(),
+            account: "fixture-account".into(),
+            conversation: "fixture-chat".into(),
+            topic_id: None,
+            agent_id: None,
+            home_target: Some(crate::channel_gateway::DeliveryTarget::Webhook {
+                url: "https://hook-user:hook-password@hooks.example/path-token?key=query-token"
+                    .into(),
+            }),
+        },
+    )
+    .await
+    .expect("the person links a chat with a webhook");
+
+    let listed = resource_tool("channel")
+        .execute(
+            json!({"operation": "list_channel_links"}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("a reading");
+    assert_eq!(
+        listed["links"][0]["home_target"]["url"], "https://hooks.example",
+        "{listed}"
+    );
+    let listed = listed.to_string();
+    for held in ["hook-password", "path-token", "query-token"] {
+        assert!(!listed.contains(held), "{held} reached the agent");
+    }
+}
+
 /// An app over an in-memory SQLite store, with a session in the general
 /// scope and its configuration root in a directory of its own.
 async fn sqlite_state() -> (AppState, Uuid, tempfile::TempDir) {

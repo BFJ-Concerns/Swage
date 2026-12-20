@@ -64,10 +64,31 @@ pub async fn list_channel_statuses(
 }
 
 /// `GET /api/onboarding/channels` — list durable external-channel links.
+///
+/// An agent reads a link's `home_target` with any address in it cut to its
+/// origin, as it reads a provider's: a webhook can carry its credential in
+/// the URL's user, path or query.
 pub async fn list_channel_links(
     State(state): State<AppState>,
+    caller: crate::config_change::RouteCaller,
 ) -> Result<Json<ChannelLinkListResponse>, ApiError> {
-    Ok(Json(crate::onboarding::list_channel_links(&state).await?))
+    let mut listed = crate::onboarding::list_channel_links(&state).await?;
+    if caller.agent().is_some() {
+        for target in listed
+            .links
+            .iter_mut()
+            .filter_map(|link| link.home_target.as_mut())
+        {
+            if let Some(url) = target.get_mut("url") {
+                let told = url
+                    .as_str()
+                    .and_then(crate::settings::told_base_url)
+                    .unwrap_or_default();
+                *url = serde_json::Value::String(told);
+            }
+        }
+    }
+    Ok(Json(listed))
 }
 
 /// `POST /api/onboarding/channels` — link an external channel origin to a session.

@@ -182,7 +182,8 @@ person's settings already give a provider or the search backend
 (`settings::refuse_private_endpoints_an_agent_names`). `channel` refuses a
 link code an agent asks for with a `home_target` (`handlers::channels`): it
 would send the linked chat's replies to a second destination the person
-redeeming the code never sees. `skill` switches a skill for the
+redeeming the code never sees, and `list_channel_links` gives an agent a
+link's `home_target` with its `url` cut to its origin. `skill` switches a skill for the
 install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
 `EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`
 and `channel`.
