@@ -17,6 +17,10 @@
 //!   resource's file. A route the manifest lacks goes into the manifest
 //!   first, beside its handler. `catalogue`'s tests refuse a route that
 //!   changes something and belongs to no resource.
+//! - **A route whose method misstates its effect**, as a GET that saves
+//!   what it reads or a POST that only answers, is declared in the
+//!   manifest's `DECLARED_EFFECTS`. A tool here acts or observes, and the
+//!   catalogue counts the route as a change, by that declaration.
 //! - **A route that suits a screen and not an agent**, as a save of a whole
 //!   document does, gains a sibling route that makes the same change in a
 //!   shape an agent can call, beside it and served by the same service, and
@@ -79,7 +83,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use swage_core::ToolError;
-use swage_protocol::client::routes::{Method, Route, routes};
+use swage_protocol::client::routes::{Effect, Route, routes};
 use swage_tool::{
     configuration::ConfigurationResource,
     context::ToolContext,
@@ -166,9 +170,9 @@ impl ResourceTool {
 }
 
 /// Whether an operation only reads: it returns what is stored and changes
-/// nothing.
+/// nothing, as the manifest declares its effect.
 fn reads(route: &Route) -> bool {
-    route.method == Method::Get
+    route.effect() == Effect::Reads
 }
 
 #[async_trait]

@@ -61,6 +61,21 @@ fn a_reading_and_an_explanation_observe_and_a_change_acts() {
     }
 }
 
+#[test]
+fn an_operation_acts_or_observes_by_its_declared_effect_and_not_its_method() {
+    let tool = resource_tool("settings");
+    // A GET that saves the provider's listing acts, so a session that may
+    // only observe cannot make it; a POST that only answers observes.
+    assert_eq!(
+        tool.effect(&json!({"operation": "discover_provider_models", "path": {"id": "local"}})),
+        CallEffect::Act
+    );
+    assert_eq!(
+        tool.effect(&json!({"operation": "describe_provider_capabilities", "body": {}})),
+        CallEffect::Observe
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_explanation_gives_the_body_its_route_takes_and_runs_nothing() {
     let (state, session_id) = make_state_with_session(vec![]).await;

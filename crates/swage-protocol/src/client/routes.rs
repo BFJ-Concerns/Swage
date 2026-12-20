@@ -143,6 +143,10 @@ const DECLARED_EFFECTS: &[(&str, Effect)] = &[
     // differs from the saved one, which can change the automatic default
     // model.
     ("discover_provider_models", Effect::Changes),
+    // Answers what a turn would do with the model rows its body carries,
+    // saved or draft, and stores and sends nothing; POST only to carry
+    // the rows.
+    ("describe_provider_capabilities", Effect::Reads),
 ];
 
 /// One route on the client surface.
