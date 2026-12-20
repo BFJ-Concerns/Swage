@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use swage_protocol::plugin::provider_call::ProviderCallPurpose;
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
@@ -1575,6 +1576,7 @@ impl AnthropicProvider {
         let client = self.make_http_client(false)?;
         let result: Result<MessagesResponse, _> = client
             .post_json(
+                ProviderCallPurpose::Round,
                 ANTHROPIC_MESSAGES_PATH,
                 body,
                 |rewritten: Option<bytes::Bytes>| {
@@ -1698,7 +1700,12 @@ impl LlmProvider for AnthropicProvider {
         let body = self.build_count_request(request);
         let client = self.make_http_client(false)?;
         let response: CountTokensResponse = client
-            .post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body, |_| {})
+            .post_json(
+                ProviderCallPurpose::CountTokens,
+                ANTHROPIC_COUNT_TOKENS_PATH,
+                &body,
+                |_| {},
+            )
             .await?;
         Ok(Some(response.input_tokens))
     }
@@ -1815,6 +1822,7 @@ impl LlmProvider for AnthropicProvider {
             let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
                 .post_stream(
+                    ProviderCallPurpose::Round,
                     ANTHROPIC_MESSAGES_PATH,
                     &body,
                     HeaderMap::new(),

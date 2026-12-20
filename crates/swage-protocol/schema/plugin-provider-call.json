@@ -53,6 +53,31 @@
       ],
       "type": "object"
     },
+    "ProviderCallPurpose": {
+      "description": "What the gateway is asking the provider to do.",
+      "oneOf": [
+        {
+          "const": "listing",
+          "description": "Read a page of the provider's model listing.",
+          "type": "string"
+        },
+        {
+          "const": "count_tokens",
+          "description": "Count the input tokens in a prompt without generating a response.",
+          "type": "string"
+        },
+        {
+          "const": "round",
+          "description": "Generate a model response, streamed or whole.",
+          "type": "string"
+        },
+        {
+          "const": "speech",
+          "description": "Transcribe audio or synthesise speech.",
+          "type": "string"
+        }
+      ]
+    },
     "ProviderCallReply": {
       "description": "One part of the reply to the call `call_id` names: what the wrapper's\n`reply` handler receives, before the gateway reads the part.\n\nThe parts of several calls may arrive interleaved. What a wrapper keeps\nbetween parts is its script's own, under `call_id`; an isolate that\nstarted afresh part-way through a reply holds none of it.",
       "properties": {
@@ -108,6 +133,9 @@
           "description": "The provider the request is for, by its configured id: the key it\nhas under `providers` in `config.toml`, which Settings shows beside\nits name.",
           "type": "string"
         },
+        "purpose": {
+          "$ref": "#/$defs/ProviderCallPurpose"
+        },
         "session_id": {
           "description": "The session the call serves, where it serves one.",
           "format": "uuid",
@@ -131,6 +159,7 @@
       },
       "required": [
         "call_id",
+        "purpose",
         "provider",
         "method",
         "url",

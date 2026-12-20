@@ -7,7 +7,9 @@
 //! choice that named no one model in a column of its own
 //! (`sessions.unmatched_model_choice`). Which model a name meant is in the
 //! data root's configuration and not in the store, so the step reads it
-//! there.
+//! there. A queued API request could also name an alias in
+//! `turn_queue.requested_model`. Resolve that name independently of the
+//! session selection before the queue starts admitting requests by key.
 //!
 //! Both releases also took with SHA-256 stored digests that protect
 //! something, which the next form takes with SHA-384; the step takes them
@@ -25,6 +27,7 @@ use super::super::carry::Failure;
 use super::{DataRoot, RenamedColumn, Step};
 use crate::WorkflowRunModels;
 
+mod choice_audit;
 mod protecting_digests;
 
 pub(super) const STEP: Step = Step {
@@ -40,97 +43,115 @@ pub(super) const STEP: Step = Step {
 /// What the next form holds that the release's rows give only with the data
 /// root beside them or a digest taken again.
 fn from_data_root(conn: &Connection, data_root: &dyn DataRoot) -> Result<(), Failure> {
-    key_chosen_models(conn, data_root)?;
-    protecting_digests::take_again(conn, data_root)
+    protecting_digests::take_again(conn, data_root)?;
+    key_chosen_models(conn, data_root)
 }
 
-/// A session with a model chosen for it, as 0.0.2 stored the choice.
 struct Chosen {
     session: String,
     scope: ScopeLocation,
     agent: String,
     choice: String,
-    workflow_worker: bool,
+    queued: Option<String>,
+    run: Option<String>,
     run_models: Option<String>,
 }
 
-/// Give each session the catalogue key its chosen model names among the
-/// models the session is offered, and set a choice that names no one model
-/// aside as it was given. A workflow worker uses its run's catalogue
-/// scope when one was captured. Every rewrite is recorded under its session.
+#[derive(Default)]
+struct Catalogues(HashMap<(ScopeLocation, String), ResolvedConfig>);
+
+impl Catalogues {
+    fn get(
+        &mut self,
+        root: &dyn DataRoot,
+        scope: ScopeLocation,
+        agent: String,
+    ) -> Result<&ResolvedConfig, Failure> {
+        Ok(match self.0.entry((scope, agent)) {
+            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+            std::collections::hash_map::Entry::Vacant(unread) => {
+                let (scope, agent) = unread.key();
+                let config = root.catalogue_config(scope, agent).map_err(|why| {
+                    Failure(format!("catalogue for {scope}, agent {agent}: {why}"))
+                })?;
+                unread.insert(config)
+            }
+        })
+    }
+}
+
 fn key_chosen_models(conn: &Connection, data_root: &dyn DataRoot) -> Result<(), Failure> {
     let mut statement = conn.prepare(
-        "SELECT sessions.id, topics.is_general, topics.slug, sessions.agent_id,
-                sessions.selected_model_id, sessions.origin_kind = 'workflow_worker',
-                workflow_runs.models_json
-         FROM sessions JOIN topics ON topics.id = sessions.topic_id
-         LEFT JOIN workflow_runs ON sessions.origin_kind = 'workflow_worker'
-                                AND workflow_runs.id = sessions.origin_source_id
-         WHERE trim(coalesce(sessions.selected_model_id, '')) <> ''
-         ORDER BY sessions.id",
+        "WITH choices(session_id, choice, queued) AS (
+             SELECT id, selected_model_id, NULL FROM sessions
+             UNION ALL
+             SELECT session_id, requested_model, id FROM turn_queue
+         )
+         SELECT s.id, topics.is_general, topics.slug, s.agent_id, c.choice, c.queued,
+                r.id, r.models_json
+         FROM choices c JOIN sessions s ON s.id = c.session_id
+         JOIN topics ON topics.id = s.topic_id
+         LEFT JOIN workflow_runs r ON c.queued IS NULL AND s.origin_kind = 'workflow_worker'
+                                   AND r.id = s.origin_source_id
+         WHERE trim(c.choice) <> ''
+         ORDER BY s.id, c.queued",
     )?;
     let chosen = statement
         .query_map([], |row| {
-            let general: bool = row.get(1)?;
-            let slug: String = row.get(2)?;
             Ok(Chosen {
                 session: row.get(0)?,
-                scope: if general {
+                scope: if row.get(1)? {
                     ScopeLocation::General
                 } else {
-                    ScopeLocation::topic(slug)
+                    ScopeLocation::topic(row.get::<_, String>(2)?)
                 },
                 agent: row.get(3)?,
                 choice: row.get(4)?,
-                workflow_worker: row.get(5)?,
-                run_models: row.get(6)?,
+                queued: row.get(5)?,
+                run: row.get(6)?,
+                run_models: row.get(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut catalogues: HashMap<(ScopeLocation, String), ResolvedConfig> = HashMap::new();
-    for Chosen {
-        session,
-        scope,
-        agent,
-        choice,
-        workflow_worker,
-        run_models,
-    } in chosen
-    {
-        let (scope, agent) = match run_models {
-            Some(models) => workflow_catalogue(conn, &models)?.unwrap_or((scope, agent)),
-            // The old workflow dispatcher stored keys. A worker whose run
-            // has been deleted has no captured catalogue left to consult.
-            None if workflow_worker => continue,
-            None => (scope, agent),
-        };
-        let config = match catalogues.entry((scope, agent)) {
-            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
-            std::collections::hash_map::Entry::Vacant(unread) => {
-                let (scope, agent) = unread.key();
-                let config = data_root.catalogue_config(scope, agent).map_err(Failure)?;
-                unread.insert(config)
-            }
-        };
-        match named(config, &choice)? {
-            Named::Key(key) if key == choice => {}
-            Named::Key(key) => {
-                conn.execute(
-                    "UPDATE sessions SET selected_model_id = ?2 WHERE id = ?1",
-                    params![session, key],
-                )?;
-                record(conn, &session, "model alias carried as its catalogue key")?;
-            }
-            Named::NoOneModel(why) => {
-                conn.execute(
-                    "UPDATE sessions SET selected_model_id = NULL, unmatched_model_choice = ?2
-                     WHERE id = ?1",
-                    params![session, choice],
-                )?;
-                record(conn, &session, why)?;
+    let mut catalogues = Catalogues::default();
+    let audit = choice_audit::Audit::default();
+    for saved in chosen {
+        // Workflow dispatch saved exact keys. Only a direct send could
+        // have written an alias, and it used the worker's own catalogue.
+        if let (Some(run), Some(models)) = (&saved.run, &saved.run_models) {
+            let captured = workflow_catalogue(conn, models)
+                .map_err(|why| Failure(format!("workflow run {run}: {}", why.0)))?;
+            if let Some((scope, agent)) = captured {
+                let config = catalogues
+                    .get(data_root, scope, agent)
+                    .map_err(|why| Failure(format!("workflow run {run}: {}", why.0)))?;
+                if exact_key(config, &saved.choice) {
+                    continue;
+                }
             }
         }
+        let config = catalogues.get(data_root, saved.scope.clone(), saved.agent.clone())?;
+        let (key, summary) = match named(config, &saved.choice)? {
+            Named::Key(key) if key == saved.choice => continue,
+            Named::Key(key) => (Some(key), "model alias carried as its catalogue key"),
+            Named::NoOneModel(why) => (None, why),
+        };
+        if let Some(id) = &saved.queued {
+            // Keep an unresolved request explicit so admission refuses it.
+            // NULL would silently give it the conversation's model.
+            let Some(key) = key else { continue };
+            conn.execute(
+                "UPDATE turn_queue SET requested_model = ?2 WHERE id = ?1",
+                params![id, key],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE sessions SET selected_model_id = ?2, unmatched_model_choice = ?3 WHERE id = ?1",
+                params![saved.session, key, key.is_none().then_some(&saved.choice)],
+            )?;
+        }
+        audit.record(conn, data_root, &saved, key, summary)?;
     }
     Ok(())
 }
@@ -169,42 +190,55 @@ enum Named<'a> {
     NoOneModel(&'static str),
 }
 
+/// A configured row owns its provider/model pair even under another
+/// key. The release could not have generated a second key for that pair.
+fn listing_candidates<'a>(
+    config: &'a ResolvedConfig,
+    choice: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    listing_key_readings(choice, &config.providers)
+        .into_iter()
+        .filter(|&(id, model)| {
+            !config
+                .models
+                .every_row()
+                .any(|(_, row)| !row.from_listing && row.provider_id == id && row.model_id == model)
+        })
+}
+
+/// The served catalogue already contains every current listing key.
+/// Only a withdrawn chat model can supply a further historical key.
+fn exact_key(config: &ResolvedConfig, choice: &str) -> bool {
+    let models = &config.models;
+    models.entries.contains_key(choice)
+        || (!models.withheld.contains_key(choice)
+            && listing_candidates(config, choice).any(|(id, model)| {
+                models
+                    .listings
+                    .for_provider(id, &config.providers.entries[id])
+                    .and_then(|listing| listing.models.get(model))
+                    .is_some_and(|row| row.missing && row.listed.answers_chat != Some(false))
+            }))
+}
+
 fn named<'a>(config: &'a ResolvedConfig, choice: &'a str) -> Result<Named<'a>, Failure> {
     let models = &config.models;
-    if models.entries.contains_key(choice) {
+    if exact_key(config, choice) {
         return Ok(Named::Key(choice));
     }
     let withheld = models.withheld.contains_key(choice);
-    let known_listing_key = choice.match_indices('/').any(|(at, _)| {
-        models
-            .listings
-            .providers
-            .get(&choice[..at])
-            .is_some_and(|listing| listing.models.contains_key(&choice[at + 1..]))
-    });
-
-    // A withdrawn listing row can have been the saved key. An offered
-    // alias reusing that name cannot establish that it was the same model.
-    // A switched-off configured row was excluded when the release looked
-    // up an otherwise working alias.
-    if known_listing_key && !withheld {
-        return Ok(Named::Key(choice));
-    }
     Ok(match models.lookup(choice) {
         Ok(Some(_))
             if !withheld
-                && listing_key_readings(choice, &config.providers)
-                    .into_iter()
-                    .any(|(id, _)| {
-                        models
-                            .listings
-                            .for_provider(id, &config.providers.entries[id])
-                            .is_none()
-                    }) =>
+                && listing_candidates(config, choice).any(|(id, _)| {
+                    models
+                        .listings
+                        .for_provider(id, &config.providers.entries[id])
+                        .is_none()
+                }) =>
         {
             return Err(Failure(
-                "a saved model choice matches an alias but could be a listing key, and its provider's saved listing is missing; restore a matching listing or choose an offered model by its exact key in the previous release before upgrading"
-                    .into(),
+                "a saved model choice matches an alias but could be a listing key, and its provider's saved listing is missing. Choose an offered model by its exact key in the previous release or restore a matching saved listing before upgrading.".into(),
             ));
         }
         Ok(Some((key, _))) => Named::Key(key),
@@ -212,24 +246,6 @@ fn named<'a>(config: &'a ResolvedConfig, choice: &'a str) -> Result<Named<'a>, F
         Ok(None) => Named::NoOneModel("no model the session was offered had that name"),
         Err(_) => Named::NoOneModel("several models the session was offered had that name"),
     })
-}
-
-/// The audit records the decision without copying configuration text or
-/// the stored choice, either of which could contain a registered secret.
-fn record(conn: &Connection, session: &str, summary: &str) -> Result<(), Failure> {
-    conn.execute(
-        "INSERT INTO audit_events
-             (id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at)
-         VALUES (?1, ?2, 'session', ?2, 'model_choice_carried', ?3, ?4, ?5)",
-        params![
-            uuid::Uuid::new_v4().to_string(),
-            session,
-            summary,
-            r#"{"source_schema":"0.0.2"}"#,
-            chrono::Utc::now().to_rfc3339(),
-        ],
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -323,6 +339,7 @@ mod tests {
                 models,
                 ..Default::default()
             };
+            config.providers.entries.insert("house".into(), provider);
             config.providers.entries.insert(
                 "codex".into(),
                 ProviderEndpointConfig {
@@ -343,6 +360,156 @@ mod tests {
         ) -> Result<Option<super::super::SkillBundleDigests>, String> {
             Ok(None)
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_sends_to_workers_use_their_own_aliases_even_after_run_deletion() {
+        for delete in ["", "DELETE FROM workflow_runs;"] {
+            let rows = format!("{ROWS} {delete}");
+            let (_directory, path) = made_by_release::store("0.0.3", &rows);
+            let storage = SqliteStorage::open_in_data_root(&path, &AsReleaseLeftIt).unwrap();
+            let result = storage
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT selected_model_id FROM sessions WHERE id='workflow-worker-alias'",
+                        [],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.as_deref(), Some("house/small"));
+        }
+    }
+
+    #[test]
+    fn a_configured_pair_cannot_supply_a_listing_key() {
+        let mut config = ResolvedConfig::default();
+        let provider = ProviderEndpointConfig::default();
+        config
+            .providers
+            .entries
+            .insert("local".into(), provider.clone());
+        config.models.entries.insert(
+            "mine".into(),
+            ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: "chat".into(),
+                aliases: vec!["local/chat".into()],
+                ..Default::default()
+            },
+        );
+        for listed in [false, true] {
+            if listed {
+                config.models.listings.follow(
+                    "local",
+                    &provider,
+                    [("chat".into(), Default::default())],
+                );
+            }
+            config.models.serve(&config.providers);
+            assert!(
+                matches!(
+                    super::named(&config, "local/chat"),
+                    Ok(super::Named::Key("mine"))
+                ),
+                "listed={listed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listing_row_that_answers_no_chat_cannot_claim_an_alias() {
+        let mut config = ResolvedConfig::default();
+        let provider = ProviderEndpointConfig::default();
+        config
+            .providers
+            .entries
+            .insert("local".into(), provider.clone());
+        config.models.entries.insert(
+            "mine".into(),
+            ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: "chat".into(),
+                aliases: vec!["local/audio".into()],
+                ..Default::default()
+            },
+        );
+        config.models.listings.follow(
+            "local",
+            &provider,
+            [(
+                "audio".into(),
+                swage_config::ListedCapabilities {
+                    answers_chat: Some(false),
+                    ..Default::default()
+                },
+            )],
+        );
+        config.models.serve(&config.providers);
+        assert!(matches!(
+            super::named(&config, "local/audio"),
+            Ok(super::Named::Key("mine"))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queued_alias_uses_the_session_catalogue_without_pinning_the_session() {
+        let rows = format!("{ROWS}
+            UPDATE turn_queue SET requested_model = 'quick';
+            INSERT INTO turn_queue (id, session_id, thread_id, seq, origin, content, created_at, attended, unattended_only, requested_model)
+            VALUES ('queued-2', 'session-1', 'thread-1', 1, 'user', 'second', '2026-12-01T09:04:00Z', 0, 1, 'best');");
+        let (_directory, path) = made_by_release::store("0.0.3", &rows);
+        let storage = SqliteStorage::open_in_data_root(&path, &AsReleaseLeftIt).unwrap();
+        let result = storage.with_conn(|conn| {
+            conn.prepare(
+                "SELECT requested_model, selected_model_id, json_extract(e.metadata_json, '$.saved_choice')
+                 FROM turn_queue q JOIN sessions s ON s.id=q.session_id
+                 LEFT JOIN audit_events e ON json_extract(e.metadata_json, '$.queued_id') = q.id
+                 ORDER BY q.seq",
+            )?.query_map([], |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            )))?.collect::<Result<Vec<_>, _>>()
+        }).await.unwrap();
+        assert_eq!(
+            result,
+            [
+                ("house/small".into(), None, Some("quick".into())),
+                ("best".into(), None, None),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_secret_withholds_both_names_without_losing_the_choice() {
+        let rows = format!(
+            "{ROWS}
+            INSERT INTO secrets
+                (id, name, material_kind, owner_kind, backend_kind, scope_kind,
+                 reference, external_reference, metadata_json, status, created_at, updated_at)
+            VALUES ('secret', 'example', 'provider_key', 'user', 'file', 'global',
+                    'secret://example', NULL, '{{}}', 'active', 'now', 'now');"
+        );
+        let (_directory, path) = made_by_release::store("0.0.3", &rows);
+        let storage = SqliteStorage::open_in_data_root(&path, &AsReleaseLeftIt).unwrap();
+        let (choice, metadata) = storage
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT selected_model_id, e.metadata_json FROM sessions s
+                 JOIN audit_events e ON e.session_id = s.id
+                 WHERE s.id = 'by-alias' AND e.event_kind = 'model_choice_carried'",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(choice, "house/small");
+        let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+        assert_eq!(metadata["saved_choice"], "[REDACTED_SECRET]");
+        assert_eq!(metadata["model_key"], "[REDACTED_SECRET]");
     }
 
     #[test]
@@ -370,10 +537,11 @@ mod tests {
                     base_url: Some("http://127.0.0.1:10".into()),
                     ..provider
                 };
-                config
-                    .models
-                    .listings
-                    .follow("house/sub", &old_provider, []);
+                config.models.listings.follow(
+                    "house/sub",
+                    &old_provider,
+                    [("removed".into(), Default::default())],
+                );
             }
 
             assert!(matches!(named(&config, choice), Ok(Named::NoOneModel(_))));
@@ -459,7 +627,10 @@ mod tests {
                              FROM sessions ORDER BY id",
                     )?,
                     column(
-                        "SELECT session_id || ': ' || summary || ' / ' || metadata_json
+                        "SELECT session_id || ': ' || summary || ' / ' ||
+                               json_extract(metadata_json, '$.source_schema') || ' / ' ||
+                               json_extract(metadata_json, '$.saved_choice') || ' -> ' ||
+                               coalesce(json_extract(metadata_json, '$.model_key'), '-')
                              FROM audit_events WHERE event_kind = 'model_choice_carried'
                              ORDER BY session_id",
                     )?,
@@ -486,19 +657,19 @@ mod tests {
                 "switched-off: house/off / -",
                 "withdrawn: house/discontinued / -",
                 "workflow-worker: alloys/assay / -",
-                "workflow-worker-alias: alloys/assay / -",
+                "workflow-worker-alias: house/small / -",
             ],
             "each session's key, then the choice set aside where it named no one model"
         );
         assert_eq!(
             recorded,
             [
-                r#"by-alias: model alias carried as its catalogue key / {"source_schema":"0.0.2"}"#,
-                r#"by-missing-listing: no model the session was offered had that name / {"source_schema":"0.0.2"}"#,
-                r#"by-no-name: no model the session was offered had that name / {"source_schema":"0.0.2"}"#,
-                r#"by-shared-alias: several models the session was offered had that name / {"source_schema":"0.0.2"}"#,
-                r#"by-topic-alias: model alias carried as its catalogue key / {"source_schema":"0.0.2"}"#,
-                r#"workflow-worker-alias: model alias carried as its catalogue key / {"source_schema":"0.0.2"}"#,
+                "by-alias: model alias carried as its catalogue key / 0.0.2 / quick -> house/small",
+                "by-missing-listing: no model the session was offered had that name / 0.0.2 / codex/removed -> -",
+                "by-no-name: no model the session was offered had that name / 0.0.2 / [REDACTED_SECRET] -> -",
+                "by-shared-alias: several models the session was offered had that name / 0.0.2 / best -> -",
+                "by-topic-alias: model alias carried as its catalogue key / 0.0.2 / quick -> alloys/assay",
+                "workflow-worker-alias: model alias carried as its catalogue key / 0.0.2 / quick -> house/small",
             ],
             "every choice the step rewrote, under its session"
         );

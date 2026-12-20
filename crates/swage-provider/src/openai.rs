@@ -5,6 +5,7 @@
 //! `base_url`.
 
 use std::pin::Pin;
+use swage_protocol::plugin::provider_call::ProviderCallPurpose;
 
 use async_trait::async_trait;
 use futures::Stream;
@@ -616,6 +617,7 @@ impl OpenAiProvider {
         let client = self.make_http_client(false)?;
         let response: ChatCompletionsResponse = client
             .post_json(
+                ProviderCallPurpose::Round,
                 CHAT_COMPLETIONS_PATH,
                 body,
                 |rewritten: Option<bytes::Bytes>| {
@@ -1691,6 +1693,7 @@ impl LlmProvider for OpenAiProvider {
             let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
                 .post_stream(
+                    ProviderCallPurpose::Round,
                     CHAT_COMPLETIONS_PATH,
                     &body,
                     HeaderMap::new(),

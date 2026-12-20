@@ -137,10 +137,7 @@ impl ModelListings {
         };
         match std::fs::read_to_string(&path) {
             Ok(body) => serde_json::from_str(&body).map_err(|error| {
-                problem(format!(
-                    "the saved model listings cannot be read ({error}); each provider's listing \
-                     is read again and the file rewritten"
-                ))
+                problem(format!("the saved model listings cannot be read ({error})"))
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(problem(format!(
