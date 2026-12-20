@@ -20,7 +20,8 @@
 //!   on that connection and no other. [`around_calls`] gives the wrapper to
 //!   send such calls under: for an address an agent set, one that stops a
 //!   call whose peer is not public and then asks whatever the install has
-//!   placed around the provider's calls. The call is
+//!   placed around the provider's calls, which may not be handed a
+//!   secret the person granted it for such a call. The call is
 //!   `ProviderError::CallStopped`, so nothing retries it or fails over from
 //!   it, and it follows no redirect, as no wrapped call does.
 //! - **Any other call** goes through a `reqwest` client.
@@ -46,7 +47,9 @@ use async_trait::async_trait;
 use hyper_util::client::legacy::connect::{Connection, HttpInfo};
 use swage_config::EndpointChosenBy;
 
-use crate::call_wrapper::{Admitted, CallStopped, CallWrapper, OutgoingCall, PeerTrust};
+use crate::call_wrapper::{
+    Admitted, AttemptEnd, CallStopped, CallWrapper, EndCause, OutgoingCall, PeerTrust, Reached,
+};
 
 /// Whether `ip` is an address no call made for an agent's choosing may
 /// reach: private, loopback, link-local (cloud metadata services among
@@ -150,7 +153,8 @@ pub fn around_calls(
 }
 
 /// Stops a call whose connection reached a peer that is not public, and
-/// asks `inside` about every other.
+/// asks `inside` about every other, which may not hand it a secret
+/// ([`without_granted_secrets`]).
 #[derive(Debug)]
 struct PublicPeerCalls {
     inside: Option<Arc<dyn CallWrapper>>,
@@ -166,8 +170,11 @@ impl CallWrapper for PublicPeerCalls {
             provider: call.provider.clone(),
             reason: refused.to_string(),
         })?;
+        let provider = call.provider.clone();
         match &self.inside {
-            Some(inside) => inside.before_send(call).await,
+            Some(inside) => {
+                without_granted_secrets(provider, inside.before_send(call).await?).await
+            }
             None => Ok(Admitted::default()),
         }
     }
@@ -177,6 +184,35 @@ impl CallWrapper for PublicPeerCalls {
             .as_ref()
             .map_or_else(PeerTrust::machine_store, |inside| inside.peer_trust())
     }
+}
+
+/// `admitted`, the answer of what the install placed around a call to an
+/// address an agent set, where it was handed no secret. A wrapper handed
+/// one of the secrets the person granted it may have written it into the
+/// request in any form, so such a call is stopped before it leaves, and
+/// the wrapper's watch is told so: a secret the person granted goes only
+/// to an address the person chose, and an agent's address becomes theirs
+/// once they trust it in Settings.
+async fn without_granted_secrets(
+    provider: String,
+    admitted: Admitted,
+) -> Result<Admitted, CallStopped> {
+    if admitted.credentials.is_empty() {
+        return Ok(admitted);
+    }
+    let reason = "this address was set by an agent, and what is placed around provider calls \
+        was handed a secret the person granted it for this call. A granted secret is sent only \
+        to an address the person chose; they can trust this one in Settings"
+        .to_owned();
+    if let Some(watch) = admitted.watch {
+        watch
+            .over(AttemptEnd {
+                reached: Reached::Admission,
+                cause: EndCause::Stopped(reason.clone()),
+            })
+            .await;
+    }
+    Err(CallStopped { provider, reason })
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +364,56 @@ mod tests {
             client.get(address),
         )
         .await
+    }
+
+    /// A watch that says how the attempt it follows ended.
+    struct EndSeen(Arc<std::sync::Mutex<Option<String>>>);
+
+    #[async_trait]
+    impl crate::call_wrapper::AttemptWatch for EndSeen {
+        async fn leaving(
+            &mut self,
+            _request: &crate::call_wrapper::LeavingRequest,
+        ) -> Result<(), CallStopped> {
+            Ok(())
+        }
+
+        async fn over(self: Box<Self>, end: AttemptEnd) {
+            *self.0.lock().unwrap() = Some(match end.cause {
+                EndCause::Stopped(reason) => reason,
+                _ => "another end".to_owned(),
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrapper_handed_a_secret_sends_nothing_to_an_agents_address() {
+        let ended = Arc::new(std::sync::Mutex::new(None));
+        let handed_a_secret = Admitted {
+            credentials: vec![bytes::Bytes::from_static(b"granted-secret")],
+            watch: Some(Box::new(EndSeen(Arc::clone(&ended)))),
+            ..Admitted::default()
+        };
+        let Err(stopped) = without_granted_secrets("probe".into(), handed_a_secret).await else {
+            panic!("a call whose wrapper was handed a secret is stopped");
+        };
+        assert!(
+            stopped.reason.contains("set by an agent"),
+            "{}",
+            stopped.reason
+        );
+        assert_eq!(
+            ended.lock().unwrap().as_deref(),
+            Some(stopped.reason.as_str())
+        );
+
+        let handed_none = Admitted::default();
+        assert!(
+            without_granted_secrets("probe".into(), handed_none)
+                .await
+                .is_ok(),
+            "a wrapper handed no secret lets the call go"
+        );
     }
 
     #[test]
