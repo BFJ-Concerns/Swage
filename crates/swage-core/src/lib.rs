@@ -54,8 +54,8 @@ pub use dispatch::{DispatchContextComposition, validate_context_assembly_name};
 pub use effort::{EffortControl, ResolvedEffort, resolve_effort};
 pub use error::{
     ApprovalTimeoutPolicy, DelegateCompletionMode, DelegationRequest, GatewayError, HookError,
-    PermissionDeniedReason, ProviderError, QuestionTimer, RuntimeError, SafetyError, SandboxError,
-    SecretError, StorageError, SwageError, ToolError,
+    LocationRequest, PausedCall, PermissionDeniedReason, ProviderError, QuestionTimer,
+    RuntimeError, SafetyError, SandboxError, SecretError, StorageError, SwageError, ToolError,
 };
 pub use journal_hash::{canonical_json_bytes, journal_args_hash};
 pub use message::{

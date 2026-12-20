@@ -37,6 +37,9 @@ pub fn current() -> Option<CancellationToken> {
 }
 
 /// Run `future` as the call `token` withdraws.
-pub async fn within<F: Future>(token: CancellationToken, future: F) -> F::Output {
-    WITHDRAWN.scope(token, future).await
+///
+/// A plain function, not an `async fn`: an `async fn` would keep `future`
+/// among its arguments beside the scope that runs it, and so hold it twice.
+pub fn within<F: Future>(token: CancellationToken, future: F) -> impl Future<Output = F::Output> {
+    WITHDRAWN.scope(token, future)
 }

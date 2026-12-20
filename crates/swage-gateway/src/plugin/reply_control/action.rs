@@ -490,29 +490,33 @@ impl ReplyAction {
                 .await
             };
             let (subject, prompt, timeout_secs, timeout_policy) = match dispatched {
-                Err(swage_core::ToolError::RequiresApproval {
-                    name: gated_name,
-                    arguments: gated_arguments,
-                    subject,
-                    timeout_secs,
-                    timeout_policy,
-                }) if !tool_allowed => {
+                Err(swage_core::ToolError::RequiresApproval { call }) if !tool_allowed => {
+                    let swage_core::PausedCall {
+                        name: gated_name,
+                        arguments: gated_arguments,
+                        subject,
+                        timeout_secs,
+                        timeout_policy,
+                    } = *call;
                     // The approval is of the call as the gates saw it, and
                     // is asked about the subject they gave it.
                     name = gated_name;
                     arguments = gated_arguments;
                     let prompt = format!("Run tool: {name}");
-                    (*subject, prompt, timeout_secs, timeout_policy)
+                    (subject, prompt, timeout_secs, timeout_policy)
                 }
-                Err(swage_core::ToolError::RequiresLocationApproval {
-                    path,
-                    access,
-                    holds,
-                    within_private,
-                    timeout_secs,
-                    timeout_policy,
-                    ..
-                }) if !locations_asked.contains(&path) => {
+                Err(swage_core::ToolError::RequiresLocationApproval { request })
+                    if !locations_asked.contains(&request.path) =>
+                {
+                    let swage_core::LocationRequest {
+                        path,
+                        access,
+                        holds,
+                        within_private,
+                        timeout_secs,
+                        timeout_policy,
+                        ..
+                    } = *request;
                     locations_asked.push(path.clone());
                     // Asked from inside execution, the call came back having
                     // done nothing and waits on the location: a call cut

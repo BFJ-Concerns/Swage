@@ -90,8 +90,10 @@ impl GatewayWebSocket {
             value.set_sensitive(true);
             request.headers_mut().insert("X-Swage-Token", value);
         }
+        // Boxed: the handshake's future is kilobytes, and every way of
+        // opening a socket here awaits this one.
         let (stream, _response) =
-            connect_async(request)
+            Box::pin(connect_async(request))
                 .await
                 .map_err(|e| ClientError::WebSocketFailed {
                     address: address.to_string(),

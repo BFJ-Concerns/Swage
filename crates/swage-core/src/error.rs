@@ -348,44 +348,21 @@ pub enum ToolError {
     /// Returned by the permission check when an allowed tool also appears in
     /// `require_approval`. This is not a retriable error — approval is a distinct
     /// control flow handled by the HITL subsystem.
-    #[error("tool {name} requires approval before execution")]
+    #[error("tool {} requires approval before execution", call.name)]
     RequiresApproval {
-        name: String,
-        /// The arguments of the call the gate paused — the call as the
-        /// dispatcher's gates saw it, which a hook may have rewritten from
-        /// the one the model raised. An approval is of this call, and the
-        /// approved dispatch runs it.
-        arguments: serde_json::Value,
-        /// What the person is asked to allow, and what a remembered answer
-        /// must have allowed for the call to run unasked: the dispatcher
-        /// works it out from the tool and `arguments`. Whoever holds the
-        /// review asks about this subject and never makes one from `name`,
-        /// which stays the registered name for the question's text and for
-        /// dispatching the approved call. Boxed to keep the error small.
-        subject: Box<swage_protocol::client::question::QuestionSubject>,
-        /// Optional timeout in seconds; `None` means wait indefinitely.
-        timeout_secs: Option<u64>,
-        /// Policy applied if the timeout elapses without a decision.
-        timeout_policy: Option<ApprovalTimeoutPolicy>,
+        /// The call the gate paused. Boxed, as every payload of a
+        /// control-flow variant is, so that what a paused call carries never
+        /// widens every `Result<_, ToolError>` in the tree.
+        call: Box<PausedCall>,
     },
 
     /// Tool requested access to a filesystem location that is not currently
     /// granted to this turn.
-    #[error("tool {name} requires {access} approval for location {path}")]
+    #[error("tool {} requires {} approval for location {}", request.name, request.access, request.path)]
     RequiresLocationApproval {
-        name: String,
-        path: String,
-        access: swage_protocol::client::question::LocationAccess,
-        /// What the location holds that a person should know before they
-        /// allow it, in a sentence shown with the question; `None` where it
-        /// is an ordinary directory.
-        holds: Option<String>,
-        /// The deepest private place holding `path`, which an answer given
-        /// for a location outside it does not open; `None` where the path
-        /// lies in no private place.
-        within_private: Option<String>,
-        timeout_secs: Option<u64>,
-        timeout_policy: Option<ApprovalTimeoutPolicy>,
+        /// The location the tool asked to reach. Boxed for the same reason
+        /// as [`ToolError::RequiresApproval`]'s call.
+        request: Box<LocationRequest>,
     },
 
     /// Tool requests delegation to another agent.
@@ -400,6 +377,64 @@ pub enum ToolError {
         /// variant does not widen every `Result<_, ToolError>` in the tree.
         request: Box<DelegationRequest>,
     },
+}
+
+/// A call the dispatcher's approval gate paused, whole: what a person is
+/// asked to allow, and what the approved dispatch runs.
+#[derive(Debug, Clone)]
+pub struct PausedCall {
+    pub name: String,
+    /// The arguments of the call the gate paused — the call as the
+    /// dispatcher's gates saw it, which a hook may have rewritten from
+    /// the one the model raised. An approval is of this call, and the
+    /// approved dispatch runs it.
+    pub arguments: serde_json::Value,
+    /// What the person is asked to allow, and what a remembered answer
+    /// must have allowed for the call to run unasked: the dispatcher
+    /// works it out from the tool and `arguments`. Whoever holds the
+    /// review asks about this subject and never makes one from `name`,
+    /// which stays the registered name for the question's text and for
+    /// dispatching the approved call.
+    pub subject: swage_protocol::client::question::QuestionSubject,
+    /// Optional timeout in seconds; `None` means wait indefinitely.
+    pub timeout_secs: Option<u64>,
+    /// Policy applied if the timeout elapses without a decision.
+    pub timeout_policy: Option<ApprovalTimeoutPolicy>,
+}
+
+/// A filesystem location a tool asked to reach that the turn has not been
+/// granted, and what the person is told about it when asked.
+#[derive(Debug, Clone)]
+pub struct LocationRequest {
+    pub name: String,
+    pub path: String,
+    pub access: swage_protocol::client::question::LocationAccess,
+    /// What the location holds that a person should know before they
+    /// allow it, in a sentence shown with the question; `None` where it
+    /// is an ordinary directory.
+    pub holds: Option<String>,
+    /// The deepest private place holding `path`, which an answer given
+    /// for a location outside it does not open; `None` where the path
+    /// lies in no private place.
+    pub within_private: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub timeout_policy: Option<ApprovalTimeoutPolicy>,
+}
+
+impl From<PausedCall> for ToolError {
+    fn from(call: PausedCall) -> Self {
+        Self::RequiresApproval {
+            call: Box::new(call),
+        }
+    }
+}
+
+impl From<LocationRequest> for ToolError {
+    fn from(request: LocationRequest) -> Self {
+        Self::RequiresLocationApproval {
+            request: Box::new(request),
+        }
+    }
 }
 
 /// Everything the turn loop needs to run a delegated child agent.
@@ -1069,23 +1104,17 @@ mod tests {
 
     #[test]
     fn requires_approval_constructible() {
-        let err = ToolError::RequiresApproval {
+        let err = ToolError::from(PausedCall {
             name: "deploy".to_string(),
             arguments: serde_json::json!({}),
-            subject: Box::new(whole_tool("deploy")),
+            subject: whole_tool("deploy"),
             timeout_secs: Some(300),
             timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
-        };
-        if let ToolError::RequiresApproval {
-            name,
-            timeout_secs,
-            timeout_policy,
-            ..
-        } = &err
-        {
-            assert_eq!(name, "deploy");
-            assert_eq!(*timeout_secs, Some(300));
-            assert_eq!(*timeout_policy, Some(ApprovalTimeoutPolicy::Reject));
+        });
+        if let ToolError::RequiresApproval { call } = &err {
+            assert_eq!(call.name, "deploy");
+            assert_eq!(call.timeout_secs, Some(300));
+            assert_eq!(call.timeout_policy, Some(ApprovalTimeoutPolicy::Reject));
         } else {
             panic!("unexpected variant");
         }
@@ -1093,22 +1122,16 @@ mod tests {
 
     #[test]
     fn requires_approval_optional_fields_none() {
-        let err = ToolError::RequiresApproval {
+        let err = ToolError::from(PausedCall {
             name: "bash".to_string(),
             arguments: serde_json::json!({}),
-            subject: Box::new(whole_tool("bash")),
+            subject: whole_tool("bash"),
             timeout_secs: None,
             timeout_policy: None,
-        };
-        if let ToolError::RequiresApproval {
-            arguments: _,
-            timeout_secs,
-            timeout_policy,
-            ..
-        } = &err
-        {
-            assert!(timeout_secs.is_none());
-            assert!(timeout_policy.is_none());
+        });
+        if let ToolError::RequiresApproval { call } = &err {
+            assert!(call.timeout_secs.is_none());
+            assert!(call.timeout_policy.is_none());
         } else {
             panic!("unexpected variant");
         }
@@ -1116,13 +1139,13 @@ mod tests {
 
     #[test]
     fn requires_approval_is_not_retriable() {
-        let err = ToolError::RequiresApproval {
+        let err = ToolError::from(PausedCall {
             name: "deploy".to_string(),
             arguments: serde_json::json!({}),
-            subject: Box::new(whole_tool("deploy")),
+            subject: whole_tool("deploy"),
             timeout_secs: Some(60),
             timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
-        };
+        });
         assert!(
             !err.is_retriable(),
             "approval is distinct control flow, not retriable"
@@ -1131,13 +1154,13 @@ mod tests {
 
     #[test]
     fn requires_approval_display_includes_tool_name() {
-        let err = ToolError::RequiresApproval {
+        let err = ToolError::from(PausedCall {
             name: "deploy".to_string(),
             arguments: serde_json::json!({}),
-            subject: Box::new(whole_tool("deploy")),
+            subject: whole_tool("deploy"),
             timeout_secs: Some(300),
             timeout_policy: None,
-        };
+        });
         let msg = format!("{err}");
         assert!(msg.contains("deploy"), "display must include tool name");
         assert!(
@@ -1423,37 +1446,37 @@ mod tests {
 
     #[test]
     fn tool_requires_approval_is_not_retriable() {
-        let err = ToolError::RequiresApproval {
+        let err = ToolError::from(PausedCall {
             name: "shell".to_string(),
             arguments: serde_json::json!({}),
-            subject: Box::new(whole_tool("shell")),
+            subject: whole_tool("shell"),
             timeout_secs: None,
             timeout_policy: None,
-        };
+        });
         assert!(!err.is_retriable());
     }
 
     #[test]
     fn tool_requires_approval_with_timeout_is_not_retriable() {
-        let err = ToolError::RequiresApproval {
+        let err = ToolError::from(PausedCall {
             name: "shell".to_string(),
             arguments: serde_json::json!({}),
-            subject: Box::new(whole_tool("shell")),
+            subject: whole_tool("shell"),
             timeout_secs: Some(30),
             timeout_policy: Some(ApprovalTimeoutPolicy::Reject),
-        };
+        });
         assert!(!err.is_retriable());
     }
 
     #[test]
     fn tool_requires_approval_display_includes_name() {
-        let err = ToolError::RequiresApproval {
+        let err = ToolError::from(PausedCall {
             name: "shell".to_string(),
             arguments: serde_json::json!({}),
-            subject: Box::new(whole_tool("shell")),
+            subject: whole_tool("shell"),
             timeout_secs: None,
             timeout_policy: None,
-        };
+        });
         let msg = format!("{err}");
         assert!(
             msg.contains("shell"),
@@ -1464,13 +1487,13 @@ mod tests {
     #[test]
     fn tool_requires_approval_constructible_with_interrupt_policy() {
         // Verify all optional field combinations compile and are constructible.
-        let err = ToolError::RequiresApproval {
+        let err = ToolError::from(PausedCall {
             name: "write_file".to_string(),
             arguments: serde_json::json!({}),
-            subject: Box::new(whole_tool("write_file")),
+            subject: whole_tool("write_file"),
             timeout_secs: Some(60),
             timeout_policy: Some(ApprovalTimeoutPolicy::Interrupt),
-        };
+        });
         let msg = format!("{err}");
         assert!(msg.contains("write_file"));
     }
