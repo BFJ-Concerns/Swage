@@ -9,7 +9,12 @@
 use super::ResourceRoutes;
 
 /// Every resource whose tool is made from its routes.
-pub(super) const RESOURCES: &[ResourceRoutes] = &[super::turn_graph::TURN_GRAPH];
+pub(super) const RESOURCES: &[ResourceRoutes] = &[
+    super::conversation::CONVERSATION,
+    super::topic::TOPIC,
+    super::turn_graph::TURN_GRAPH,
+    super::workflow::WORKFLOW,
+];
 
 /// Routes that change nothing a person changes by hand, each with why: a
 /// client's own plumbing, which no agent acts through.
@@ -22,27 +27,16 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
 
 /// Changing routes no resource here calls. A person can make each of these
 /// changes, so each is owed a resource. Some are open to an agent through a
-/// tool written by hand over the route's service (`topic`,
-/// `security_settings`, `plugin_settings` and others); the rest no agent
+/// tool written by hand over the route's service (`security_settings`,
+/// `plugin_settings`, `surface_write` and others); the rest no agent
 /// reaches.
 #[cfg(test)]
 const WITHOUT_A_RESOURCE: &[&str] = &[
     "create_channel_link_code",
-    "create_topic",
     "set_default_agent",
-    "update_topic",
-    "delete_topic",
-    "relink_topic_workspace",
-    "create_conversation",
-    "create_topic_session",
     "switch_permission_preset",
-    "create_conversation_branch",
-    "abandon_thread",
-    "delete_conversation",
-    "cancel_conversation_turn",
+    "set_conversation_effort",
     "post_workflow_run_event",
-    "cancel_workflow_run",
-    "resume_workflow_run",
     "apply_memory_instruction",
     "install_plugin",
     "remove_plugin",
@@ -54,8 +48,6 @@ const WITHOUT_A_RESOURCE: &[&str] = &[
     "create_surface",
     "delete_library_entry",
     "save_surface_to_library",
-    "add_topic_default_surface",
-    "remove_topic_default_surface",
     "rename_surface",
     "resolve_surface_annotation",
     "write_surface_module",

@@ -33,6 +33,7 @@ use super::{
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
+    material::{MaterialListResponse, MaterialResponse},
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
@@ -63,8 +64,9 @@ use super::{
         UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
     },
     topic::{
-        CreateTopicRequest, DirectoryListing, DirectoryQuery, RelinkWorkspaceAttachmentRequest,
-        SetDefaultAgentRequest, TopicListResponse, TopicResponse, UpdateTopicRequest,
+        CreateTopicRequest, CreateWorkspaceAttachmentRequest, DirectoryListing, DirectoryQuery,
+        RelinkWorkspaceAttachmentRequest, SetDefaultAgentRequest, TopicListResponse, TopicResponse,
+        UpdateTopicRequest, UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse,
         WorkspaceAttachmentResponse,
     },
     turn::{TurnListQuery, TurnListResponse},
@@ -72,6 +74,7 @@ use super::{
     workflow::{
         PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRun,
         WorkflowRunDetailResponse, WorkflowRunListQuery, WorkflowRunListResponse,
+        WorkflowScriptDetail, WorkflowScriptListResponse,
     },
 };
 
@@ -500,6 +503,86 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "list_topic_workspaces",
+            method: Method::Get,
+            path: "/api/topics/{id}/workspaces",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the folders attached to a topic, with each one's access and trust.",
+            request: None,
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<WorkspaceAttachmentListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "attach_topic_workspace",
+            method: Method::Post,
+            path: "/api/topics/{id}/workspaces",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Attach a folder on the gateway's machine to a topic, so its sessions can work in it.",
+            request: schema::<CreateWorkspaceAttachmentRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 201,
+                body: schema::<WorkspaceAttachmentResponse>(),
+            },
+        },
+        Route {
+            operation_id: "update_topic_workspace_trust",
+            method: Method::Put,
+            path: "/api/topics/{topic_id}/workspaces/{workspace_id}/trust",
+            path_parameters: vec![
+                Parameter {
+                    name: "topic_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "workspace_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Trust or stop trusting a folder attached to a topic.",
+            request: schema::<UpdateWorkspaceTrustRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<WorkspaceAttachmentResponse>(),
+            },
+        },
+        Route {
+            operation_id: "detach_topic_workspace",
+            method: Method::Delete,
+            path: "/api/topics/{topic_id}/workspaces/{workspace_id}",
+            path_parameters: vec![
+                Parameter {
+                    name: "topic_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "workspace_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Detach a folder from a topic. The folder itself is left as it is.",
+            request: None,
+            request_optional: false,
+            response: Response {
+                status: 204,
+                body: None,
+            },
+        },
+        Route {
             operation_id: "list_conversations",
             method: Method::Get,
             path: "/api/conversations",
@@ -802,6 +885,40 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "list_workflow_scripts",
+            method: Method::Get,
+            path: "/api/topics/{id}/workflow-scripts",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the workflows a topic's sessions can start by name, without their scripts.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowScriptListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_workflow_script",
+            method: Method::Get,
+            path: "/api/workflow-scripts/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read a saved workflow with the script it runs.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowScriptDetail>(),
+            },
+        },
+        Route {
             operation_id: "list_workflow_runs",
             method: Method::Get,
             path: WORKFLOW_RUN_LIST_PATH,
@@ -884,6 +1001,40 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<WorkflowRun>(),
+            },
+        },
+        Route {
+            operation_id: "list_session_materials",
+            method: Method::Get,
+            path: "/api/sessions/{id}/materials",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List the reference material attached to a conversation, each with its status.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<MaterialListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "archive_material",
+            method: Method::Post,
+            path: "/api/materials/{id}/archive",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Remove attached material from the conversation it was attached to.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<MaterialResponse>(),
             },
         },
         Route {

@@ -161,6 +161,19 @@ impl RouteCaller {
     pub fn agent(&self) -> Option<AgentCaller> {
         self.0
     }
+
+    /// Whether the route is serving an agent calling from `session_id`
+    /// itself, which a route that would end or remove a session refuses:
+    /// a turn cannot outlive the session it runs in.
+    pub fn is_session(&self, session_id: Uuid) -> bool {
+        self.session_id() == Some(session_id)
+    }
+}
+
+impl From<AgentCaller> for RouteCaller {
+    fn from(agent: AgentCaller) -> Self {
+        Self(Some(agent))
+    }
 }
 
 impl<S: Send + Sync> axum::extract::FromRequestParts<S> for RouteCaller {

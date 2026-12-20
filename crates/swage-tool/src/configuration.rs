@@ -37,6 +37,9 @@ const fn resource(kind: &'static str) -> ConfigurationResource {
 
 /// The durable agents a person chooses when starting a session.
 pub const AGENT_DEFINITION: ConfigurationResource = resource("agent_definition");
+/// Conversations: starting, branching, stopping and deleting them, and the
+/// material attached to one.
+pub const CONVERSATION: ConfigurationResource = resource("conversation");
 /// The model providers Settings configures, each with the models it serves.
 pub const MODEL_PROVIDER: ConfigurationResource = resource("model_provider");
 /// The settings sections installed plugins declare.
@@ -55,10 +58,13 @@ pub const TASK_DEFINITION: ConfigurationResource = resource("task_definition");
 pub const TOPIC: ConfigurationResource = resource("topic");
 /// The turn graph: which implementation serves each step of a turn.
 pub const TURN_GRAPH: ConfigurationResource = resource("turn_graph");
+/// Saved workflows as a topic holds them, and the runs Activity shows.
+pub const WORKFLOW: ConfigurationResource = resource("workflow");
 
 /// Every registered configuration resource.
 pub const RESOURCES: &[ConfigurationResource] = &[
     AGENT_DEFINITION,
+    CONVERSATION,
     MODEL_PROVIDER,
     PLUGIN_SETTINGS,
     SCHEDULE,
@@ -68,6 +74,7 @@ pub const RESOURCES: &[ConfigurationResource] = &[
     TASK_DEFINITION,
     TOPIC,
     TURN_GRAPH,
+    WORKFLOW,
 ];
 
 #[cfg(test)]

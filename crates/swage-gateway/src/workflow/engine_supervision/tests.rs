@@ -455,7 +455,12 @@ async fn stop_can_cancel_an_announced_run_before_its_engine_starts() {
         .expect("run announced")
         .unwrap()
         .forget();
-    let stop = cancel_run(State(state.clone()), Path(run.id)).await;
+    let stop = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    )
+    .await;
     pause.release.add_permits(1);
     launch.await.unwrap().expect("launch");
     stop.expect("announced run accepts Stop");
@@ -497,7 +502,12 @@ async fn stop_during_host_drain_is_accepted_and_keeps_the_returned_output() {
         .forget();
     // The run still has work draining, so the Stop is accepted: it halts
     // that work, and the ending stays the one the engine returned.
-    let stop = cancel_run(State(state.clone()), Path(run.id)).await;
+    let stop = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    )
+    .await;
     pause.release.add_permits(1);
     let ended = wait_for_run_state(&storage, run.id, "completed").await;
     assert_eq!(ended.final_output, Some(serde_json::json!("settled")));
@@ -776,9 +786,13 @@ async fn a_stopped_run_whose_ending_fails_to_write_is_ended_and_not_replayed() {
     wait_for_journal_kind(&storage, run.id, "log").await;
     reject_terminal_budget_completion(&storage, "reject_ending", run.id).await;
 
-    crate::workflow::cancellation::cancel_run(State(state.clone()), Path(run.id))
-        .await
-        .expect("Stop is accepted");
+    crate::workflow::cancellation::cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    )
+    .await
+    .expect("Stop is accepted");
     wait_for_update_notice(&mut events, run.id).await;
     let settling = storage.get_workflow_run(run.id).await.unwrap().unwrap();
     assert_eq!(settling.state, "running", "the run is still settling");
@@ -839,9 +853,13 @@ async fn a_stopped_run_the_gateway_stops_before_its_ending_is_written_is_not_rep
         .expect("launch");
     wait_for_journal_kind(&storage, run.id, "log").await;
     reject_terminal_budget_completion(&storage, "reject_ending", run.id).await;
-    crate::workflow::cancellation::cancel_run(State(state.clone()), Path(run.id))
-        .await
-        .expect("Stop is accepted");
+    crate::workflow::cancellation::cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    )
+    .await
+    .expect("Stop is accepted");
     wait_for_update_notice(&mut events, run.id).await;
     state.workflow_shutdown.cancel();
     wait_for_active_workflow_run_release(&state, run.id).await;
@@ -926,9 +944,13 @@ async fn a_settled_outcome_survives_a_failed_ending_write_without_a_replay() {
             .expect("the script settled")
             .unwrap()
             .forget();
-        crate::workflow::cancellation::cancel_run(State(state.clone()), Path(run.id))
-            .await
-            .expect("a Stop while work drains is accepted");
+        crate::workflow::cancellation::cancel_run(
+            State(state.clone()),
+            crate::config_change::RouteCaller::default(),
+            Path(run.id),
+        )
+        .await
+        .expect("a Stop while work drains is accepted");
         let kinds = audit_event_kinds(&storage, run.id).await;
         assert!(kinds.contains(&"drain_stop_requested".to_string()));
         assert!(!kinds.contains(&"cancellation_requested".to_string()));

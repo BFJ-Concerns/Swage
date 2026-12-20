@@ -15975,6 +15975,72 @@
       ],
       "type": "object"
     },
+    "WorkflowScriptDetail": {
+      "description": "One saved workflow with the script it runs: the version a session\nstarting it by name runs now.",
+      "properties": {
+        "argument_contract": {
+          "$ref": "#/$defs/WorkflowArgumentContract"
+        },
+        "carrying_skill": {
+          "description": "The shipped or operator skill that carries this workflow, when it is\nnot an authored row of the topic. A carried workflow is immutable in\nplace; a same-named authored row shadows it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "has_captured_sources_grant": {
+          "description": "Whether this script may read the observations captured by this run.",
+          "type": "boolean"
+        },
+        "has_delivery_grant": {
+          "type": "boolean"
+        },
+        "head_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "topic_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "topic_id",
+        "name",
+        "description",
+        "head_version",
+        "has_delivery_grant",
+        "has_captured_sources_grant",
+        "argument_contract",
+        "created_at",
+        "updated_at",
+        "source"
+      ],
+      "type": "object"
+    },
     "WorkflowScriptListResponse": {
       "properties": {
         "scripts": {
@@ -16938,6 +17004,9 @@
     "workflow_run_status_request": {
       "$ref": "#/$defs/WorkflowRunStatusRequest"
     },
+    "workflow_script_detail": {
+      "$ref": "#/$defs/WorkflowScriptDetail"
+    },
     "workflow_script_list": {
       "$ref": "#/$defs/WorkflowScriptListResponse"
     },
@@ -17091,6 +17160,7 @@
     "create_workflow_script_request",
     "update_workflow_script_request",
     "workflow_script_list",
+    "workflow_script_detail",
     "workflow_argument_contract",
     "start_workflow_run_request",
     "start_inline_workflow_run_request",

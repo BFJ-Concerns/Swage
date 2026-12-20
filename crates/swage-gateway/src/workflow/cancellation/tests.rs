@@ -267,8 +267,14 @@ async fn parked_cancellation_losing_to_a_wake_keeps_the_resumed_runs_account() {
 
     let cancellation_pause = workflow_test_hook::install(run.id);
     let cancellation_state = state.clone();
-    let cancellation =
-        tokio::spawn(async move { cancel_run(State(cancellation_state), Path(run.id)).await });
+    let cancellation = tokio::spawn(async move {
+        cancel_run(
+            State(cancellation_state),
+            crate::config_change::RouteCaller::default(),
+            Path(run.id),
+        )
+        .await
+    });
     cancellation_pause
         .entered
         .acquire()
@@ -383,8 +389,14 @@ async fn parked_cancellation_losing_after_return_withdraws_its_retention_claim()
         workflow_cleanup_test_hook::Point::ParkedCancellationRetained,
     );
     let cancellation_state = state.clone();
-    let cancellation =
-        tokio::spawn(async move { cancel_run(State(cancellation_state), Path(run.id)).await });
+    let cancellation = tokio::spawn(async move {
+        cancel_run(
+            State(cancellation_state),
+            crate::config_change::RouteCaller::default(),
+            Path(run.id),
+        )
+        .await
+    });
     cancellation_start
         .entered
         .acquire()
@@ -518,8 +530,14 @@ async fn stale_parked_cancellation_preserves_a_failed_winner_retention_claim() {
         workflow_cleanup_test_hook::Point::ParkedCancellationRetained,
     );
     let cancellation_state = state.clone();
-    let cancellation =
-        tokio::spawn(async move { cancel_run(State(cancellation_state), Path(run.id)).await });
+    let cancellation = tokio::spawn(async move {
+        cancel_run(
+            State(cancellation_state),
+            crate::config_change::RouteCaller::default(),
+            Path(run.id),
+        )
+        .await
+    });
     cancellation_start
         .entered
         .acquire()
@@ -594,7 +612,14 @@ async fn a_cancellation_that_loses_to_an_answer_leaves_the_resumed_run_alone() {
     let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_CANCELLATION_CLAIM, started.id);
     let cancelling = tokio::spawn({
         let state = state.clone();
-        async move { cancel_run(State(state), Path(started.id)).await }
+        async move {
+            cancel_run(
+                State(state),
+                crate::config_change::RouteCaller::default(),
+                Path(started.id),
+            )
+            .await
+        }
     });
     pause
         .entered
@@ -685,9 +710,13 @@ async fn run_accounts_api_cancellation_retains_source_and_time() {
     .expect("launch");
     opened.notified().await;
     let before = chrono::Utc::now();
-    cancel_run(State(state.clone()), Path(started.id))
-        .await
-        .expect("API cancellation");
+    cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(started.id),
+    )
+    .await
+    .expect("API cancellation");
     wait_for_terminal(&state, started.id).await;
     let result = crate::tool::workflow_run_account::account_for_run(&state, session.id, started.id)
         .await
@@ -738,9 +767,13 @@ async fn stopping_an_interrupted_run_ends_it_without_a_replay() {
         .update_workflow_run_state(run.id, "interrupted", None, None, None)
         .await
         .unwrap();
-    let Json(stopped) = cancel_run(State(state.clone()), Path(run.id))
-        .await
-        .expect("an interrupted run accepts Stop");
+    let Json(stopped) = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    )
+    .await
+    .expect("an interrupted run accepts Stop");
     assert!(matches!(stopped.state, WorkflowRunState::Cancelled));
     let account = terminal_account_of(&storage, run.id).await;
     assert_eq!(account.ending, WorkflowRunEnding::Cancelled);
@@ -764,6 +797,45 @@ async fn stopping_an_interrupted_run_ends_it_without_a_replay() {
             .any(|entry| entry.kind == "log"),
         "the stopped run's script never ran again"
     );
+}
+
+/// A Stop an agent asks for through its granted tool is recorded as that
+/// agent's, in the session it asked from, where a person's says it came
+/// from a client.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_stop_is_recorded_against_its_session() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.unwrap();
+    let (state, _) = scripted_state(&storage, vec![]);
+    let source = "return 'unused';";
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: source_hash(source),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .unwrap();
+    storage
+        .update_workflow_run_state(run.id, "interrupted", None, None, None)
+        .await
+        .unwrap();
+    let session_id = uuid::Uuid::new_v4();
+    let caller = crate::config_change::AgentCaller {
+        tool: "workflow",
+        session_id,
+    };
+    cancel_run(State(state.clone()), caller.into(), Path(run.id))
+        .await
+        .expect("an interrupted run accepts Stop");
+
+    let cancellation = terminal_account_of(&storage, run.id)
+        .await
+        .cancellation
+        .expect("the Stop is recorded");
+    assert_eq!(cancellation.source, "agent request");
+    assert_eq!(cancellation.actor.as_deref(), Some("workflow"));
+    assert_eq!(cancellation.session_id, Some(session_id));
 }
 
 /// A run a Stop was accepted for whose ending was never written — the write
@@ -852,7 +924,11 @@ async fn parked_cancellation_keeps_its_terminal_reading_when_the_caller_drops() 
     wait_for_run_state(&storage, run.id, "parked").await;
     wait_for_active_workflow_run_release(&state, run.id).await;
     let pause = workflow_pause_test_hook::install(PAUSE_AFTER_PARKED_CANCELLATION, run.id);
-    let cancellation = tokio::spawn(cancel_run(State(state.clone()), Path(run.id)));
+    let cancellation = tokio::spawn(cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    ));
     tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
         .await
         .expect("parked cancellation committed")

@@ -35,4 +35,5 @@ pub(super) const TURN_GRAPH: ResourceRoutes = ResourceRoutes {
         "propose_turn_graph",
         "activate_turn_graph_revision",
     ],
+    admits: &[],
 };

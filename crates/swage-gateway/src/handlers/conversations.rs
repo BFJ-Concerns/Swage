@@ -22,6 +22,7 @@ use crate::{
         mask_conversation_detail, mask_conversation_list, mask_recent_sessions, mask_thread_detail,
         typed_response,
     },
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     service::{ConversationResponse, ConversationService, CreateConversationBranchRequest},
     state::AppState,
@@ -196,11 +197,20 @@ pub async fn create_topic_session(
 
 /// `DELETE /api/conversations/:id` — delete a conversation.
 ///
-/// Returns 204 No Content on success, or 404 if not found.
+/// Returns 204 No Content on success, 404 if not found, or 409 where an
+/// agent asks to delete the conversation it is running in.
 pub async fn delete_conversation(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    if caller.is_session(id) {
+        return Err(ApiError::conflict(
+            "This is the conversation you are running in, and it cannot be deleted while it \
+             runs. The person can delete it themselves."
+                .into(),
+        ));
+    }
     // The session's processes stop while the session row still exists, so
     // each stop is recorded against it; then the row goes.
     if state

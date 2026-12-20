@@ -9,6 +9,7 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use uuid::Uuid;
 
 use crate::{
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     service::{
         CreateTopicRequest, CreateWorkspaceAttachmentRequest, RelinkWorkspaceAttachmentRequest,
@@ -34,11 +35,17 @@ pub async fn create_topic(
 /// `GET /api/topics` — list all topics.
 ///
 /// Returns the general settings separately from the selectable topics.
+///
+/// An agent's listing carries no topic's security checks: reading those is a
+/// grant of its own (`security_settings`), which holding this route's does
+/// not give.
 pub async fn list_topics(
     State(state): State<AppState>,
+    caller: RouteCaller,
 ) -> Result<Json<TopicListResponse>, ApiError> {
+    let include_security = caller.agent().is_none();
     Ok(Json(
-        crate::service::topic::list_topics(&state, true).await?,
+        crate::service::topic::list_topics(&state, include_security).await?,
     ))
 }
 
@@ -60,27 +67,38 @@ pub async fn get_topic(
 /// Returns 200 with the updated topic, 404 if not found, or 422/409 on error.
 pub async fn update_topic(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateTopicRequest>,
 ) -> Result<Json<TopicResponse>, ApiError> {
-    let resp = crate::service::topic::update_topic(
-        &state,
-        id,
-        req,
-        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
-    )
-    .await?;
+    let resp = crate::service::topic::update_topic(&state, id, req, caller.config_change()).await?;
     Ok(Json(resp))
 }
 
 /// `DELETE /api/topics/:id` — delete a topic.
 ///
 /// Returns 204 No Content on success, 404 if not found, or 409 if refusing
-/// to delete the general scope.
+/// to delete the general scope, or the topic an agent asking for the
+/// deletion is running in, which would delete its own session.
 pub async fn delete_topic(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    if let Some(session_id) = caller.session_id() {
+        let session = state
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(swage_core::GatewayError::from)?;
+        if session.is_some_and(|session| session.topic_id == id) {
+            return Err(ApiError::conflict(
+                "This conversation is in that topic, and deleting the topic would delete \
+                 the conversation while it runs. The person can delete it themselves."
+                    .into(),
+            ));
+        }
+    }
     crate::plugin::installation::delete_topic(&state, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

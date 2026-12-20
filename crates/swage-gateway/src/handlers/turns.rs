@@ -17,6 +17,7 @@ use swage_protocol::client::{
 
 use crate::{
     answer_masking::{mask_turn_list, mask_turn_poll, mask_turn_submission, typed_response},
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     state::AppState,
 };
@@ -32,11 +33,18 @@ pub use swage_protocol::client::turn::{
 /// none: the conversation socket admits one client, while anyone supervising
 /// the gateway may need to stop the work. Returns 204 once cancellation is
 /// signalled — the turn settles and records its ending on its own — or 409
-/// when nothing is running there.
+/// when nothing is running there, or where an agent asks to stop the
+/// conversation it is running in: its turn ends when it replies.
 pub async fn cancel_conversation_turn(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    if caller.is_session(id) {
+        return Err(ApiError::conflict(
+            "This is the conversation you are running in. To stop, end your reply.".into(),
+        ));
+    }
     crate::turn::cancel_turn(&state, id).await.map_err(|_| {
         ApiError::conflict("Nothing is running in this conversation to stop.".into())
     })?;

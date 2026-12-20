@@ -57,11 +57,14 @@
 //! route's `summary` in the manifest.
 
 mod catalogue;
+mod conversation;
 mod definition;
 mod route_call;
 #[cfg(test)]
 mod tests;
+mod topic;
 mod turn_graph;
+mod workflow;
 
 use std::sync::Arc;
 
@@ -91,6 +94,11 @@ pub(crate) struct ResourceRoutes {
     /// The `operation_id` of each manifest route the resource's screen
     /// calls, readings included.
     pub(crate) operations: &'static [&'static str],
+    /// The operations among them whose change widens what a later turn may
+    /// reach outside its sandbox, as attaching a folder to a topic does. A
+    /// session that asks reviews each such call whether or not this turn is
+    /// sandboxed ([`CallEffect::Admit`]).
+    pub(crate) admits: &'static [&'static str],
 }
 
 /// The tool for one resource.
@@ -99,6 +107,7 @@ pub struct ResourceTool {
     description: String,
     parameters: Value,
     operations: Vec<Route>,
+    admits: &'static [&'static str],
 }
 
 /// The argument naming which operation a call runs.
@@ -145,6 +154,7 @@ impl ResourceTool {
             description: definition::description(resource.about, &operations),
             parameters: definition::parameters(&operations),
             operations,
+            admits: resource.admits,
         }
     }
 
@@ -180,12 +190,14 @@ impl Tool for ResourceTool {
     }
 
     fn effect(&self, params: &Value) -> CallEffect {
-        let reading = params[OPERATION]
-            .as_str()
+        let operation = params[OPERATION].as_str();
+        let reading = operation
             .and_then(|id| self.operation(id))
             .is_some_and(reads);
         if reading || params["explain"] == true {
             CallEffect::Observe
+        } else if operation.is_some_and(|id| self.admits.contains(&id)) {
+            CallEffect::Admit
         } else {
             CallEffect::Act
         }

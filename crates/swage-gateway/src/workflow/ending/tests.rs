@@ -423,9 +423,13 @@ async fn cancelling_a_run_reads_its_in_flight_worker_as_cut_short_not_failed() {
     })
     .await
     .expect("the answered worker completes");
-    cancel_run(State(state.clone()), Path(started.id))
-        .await
-        .expect("cancel the run");
+    cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(started.id),
+    )
+    .await
+    .expect("cancel the run");
     wait_for_terminal(&state, started.id).await;
 
     let account = terminal_account_of(&storage, started.id).await;
@@ -604,10 +608,14 @@ async fn a_worker_the_run_cut_short_reads_cut_short_not_failed() {
         .update_workflow_run_state(run.id, "parked", None, None, None)
         .await
         .expect("park the run");
-    let cancelled = cancel_run(State(state.clone()), Path(run.id))
-        .await
-        .expect("cancel the run")
-        .0;
+    let cancelled = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    )
+    .await
+    .expect("cancel the run")
+    .0;
     assert_eq!(cancelled.state, WorkflowRunState::Cancelled);
 
     let settled = storage
@@ -850,9 +858,13 @@ async fn a_worker_cancelled_mid_round_reads_cut_short_not_failed() {
     round_opened.notified().await;
     wait_for_open_worker_round(&storage).await;
     let cancellation_not_before = chrono::Utc::now();
-    cancel_run(State(state.clone()), Path(run.id))
-        .await
-        .expect("cancel the running run");
+    cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run.id),
+    )
+    .await
+    .expect("cancel the running run");
     wait_for_terminal(&state, run.id).await;
     wait_for_worker_turn_cancelled(&storage).await;
 
