@@ -11,7 +11,9 @@ pub use message_attachments::mask_message_attachments;
 pub mod fixtures;
 pub mod model;
 mod session_selection;
-pub use session_selection::{DelegatedSelection, SelectionReason, VariantDecision};
+pub use session_selection::{
+    DelegatedModelSource, DelegatedSelection, SelectionReason, VariantDecision,
+};
 pub mod sqlite;
 pub mod store;
 pub mod turn_input_account;

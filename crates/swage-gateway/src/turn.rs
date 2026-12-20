@@ -53,6 +53,7 @@ pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 mod configuration;
 mod context;
 mod context_selection;
+mod delegated_model;
 mod delegation;
 mod detached_delivery;
 mod dispatcher;
@@ -77,6 +78,9 @@ pub(crate) use workspace::expand_require_approval_entries;
 pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
+pub(crate) use delegated_model::{
+    ChildModelRequest, agent_names_its_model, conversation_model, settle_child_model,
+};
 pub(crate) use delegation::*;
 pub(crate) use detached_delivery::ThreadDeliveries;
 use detached_delivery::{DeliveryPoint, deliver_detached_results};
@@ -91,7 +95,7 @@ pub(crate) use provider_record::*;
 pub(crate) use runtime_launch::effort_capability_for_model;
 use runtime_launch::{RuntimeLaunch, launch_turn_runtime};
 pub(crate) use runtime_launch::{
-    model_output_limit, requested_effort, served_effort, settle_output_limit,
+    model_output_limit, requested_effort, resolve_turn_effort, served_effort, settle_output_limit,
 };
 use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,

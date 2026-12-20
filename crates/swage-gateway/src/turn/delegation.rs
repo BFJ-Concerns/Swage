@@ -1463,12 +1463,17 @@ impl DelegationHandler for GatewayDelegationHandler {
             })
             .transpose()?;
         let mut prompt_decision = None;
+        let mut task_names_model = false;
         let mut target_resolved = match task_definition.as_deref() {
             Some(id) => {
                 let mut definition =
                     crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
                         .await
                         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                task_names_model = definition
+                    .model_id
+                    .as_deref()
+                    .is_some_and(|model| !model.trim().is_empty());
                 if fixed_selection.is_some() {
                     // The permissions still resolve on every call; the child's
                     // model and prompt choice belong to its creation record.
@@ -1502,6 +1507,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         }
         let retain_effort = fixed_selection.is_some();
+        let mut conversation_effort = None;
         let mut selection = match fixed_selection {
             Some(selection) => {
                 if !selection.model_key.is_empty() {
@@ -1526,6 +1532,33 @@ impl DelegationHandler for GatewayDelegationHandler {
                 selection
             }
             None => {
+                let agent_names_model = super::agent_names_its_model(
+                    &self.state,
+                    &topic.location(),
+                    target_agent_id,
+                    topic_id,
+                )
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                let sender_session = self
+                    .state
+                    .storage
+                    .get_session(sender_session_id)
+                    .await?
+                    .ok_or(AgentError::SessionNotFound(sender_session_id))?;
+                let conversation = super::conversation_model(&self.state, &sender_session)
+                    .await
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                let (model_source, effort) = super::settle_child_model(
+                    &mut target_resolved,
+                    super::ChildModelRequest {
+                        task_names_model,
+                        light: false,
+                    },
+                    agent_names_model,
+                    conversation,
+                );
+                conversation_effort = effort;
                 super::ensure_some_model_offered(
                     &target_resolved.models,
                     &format!("delegated agent '{target_agent_id}'"),
@@ -1561,6 +1594,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     model,
                     effort: None,
                     prompt: prompt_decision,
+                    model_source: Some(model_source),
                 }
             }
         };
@@ -1583,7 +1617,17 @@ impl DelegationHandler for GatewayDelegationHandler {
         let child_provider =
             crate::startup::selected_model_provider(&self.state, &target_resolved).await;
         if !retain_effort {
-            selection.effort = default_delegated_effort(&target_resolved, child_provider.as_ref());
+            // A child on its conversation's model starts at the effort the
+            // conversation chose for it, where it chose one.
+            selection.effort = match conversation_effort {
+                Some(requested) => Some(super::runtime_launch::resolve_turn_effort(
+                    &target_resolved,
+                    &target_resolved.models.default,
+                    Some(child_provider.as_ref()),
+                    requested,
+                )),
+                None => default_delegated_effort(&target_resolved, child_provider.as_ref()),
+            };
         }
         resolve_requested_skills_for_agent(
             &topic.location(),
@@ -2761,6 +2805,8 @@ mod settlement_tests {
     }
 }
 
+#[cfg(test)]
+mod child_model_tests;
 #[cfg(test)]
 mod child_run_tests;
 #[cfg(test)]
