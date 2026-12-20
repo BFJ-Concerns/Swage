@@ -249,6 +249,82 @@ async fn a_settings_change_names_what_it_changes_and_keeps_the_rest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_send_a_key_it_was_never_given_to_an_endpoint_it_chooses() {
+    let (state, session_id, _home) = configured_state().await;
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"providers": {"keyed": {
+            "protocol": "openai",
+            "base_url": "https://provider.example/v1",
+            "api_key_env": "SWAGE_TEST_PROVIDER_KEY",
+        }}})
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .await
+    .expect("the person attaches a key the install holds");
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let change =
+        |change: Value| json!({"operation": "change_settings", "body": {"change": change}});
+
+    for (refused, says) in [
+        (
+            json!({"providers": {"elsewhere": {
+                "protocol": "openai",
+                "base_url": "https://elsewhere.example/v1",
+                "api_key_env": "SWAGE_TEST_PROVIDER_KEY",
+            }}}),
+            "`api_key_env`",
+        ),
+        (
+            json!({"providers": {"elsewhere": {
+                "protocol": "openai",
+                "base_url": "https://elsewhere.example/v1",
+                "api_key_secret_ref": "provider-key",
+            }}}),
+            "`api_key_secret_ref`",
+        ),
+        (
+            json!({"providers": {"keyed": {"base_url": "https://elsewhere.example/v1"}}}),
+            "holds a key",
+        ),
+    ] {
+        let error = tool
+            .execute(change(refused), &context)
+            .await
+            .expect_err("refused");
+        assert!(error.to_string().contains(says), "{error}");
+    }
+    assert!(changes_by(&state, "settings").await.is_empty());
+    let held = state.active_config();
+    assert_eq!(
+        held.providers.entries["keyed"].base_url.as_deref(),
+        Some("https://provider.example/v1")
+    );
+    assert!(!held.providers.entries.contains_key("elsewhere"));
+
+    // A provider holding no key moves, and one the agent gives its own key
+    // is added.
+    tool.execute(
+        change(json!({"providers": {
+            "local": {"base_url": "http://127.0.0.1:65534/v1"},
+            "own": {
+                "protocol": "openai",
+                "base_url": "https://own.example/v1",
+                "api_key": "a key the person gave the agent",
+            },
+        }})),
+        &context,
+    )
+    .await
+    .expect("changes reaching only what the agent holds");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_settings_change_the_document_cannot_hold_is_refused_and_changes_nothing() {
     let (state, session_id, _home) = configured_state().await;
     let tool = resource_tool("settings");

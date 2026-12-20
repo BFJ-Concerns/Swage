@@ -4,4 +4,6 @@
   such as web search and how many days pass before a session is archived.
   It names only what it changes, and the change is checked, applied and
   recorded against its conversation as the same change made on the page
-  is. A wildcard grant does not include it.
+  is. It cannot attach a key the install already holds to a provider, or
+  send a provider holding one to another address. A wildcard grant does
+  not include it.

@@ -19,7 +19,9 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         a provider or clears a setting that can be unset, and a list replaces the list. So \
         `{\"change\": {\"sessions\": {\"archive_after_days\": 30}}}` changes that one setting. \
         A provider's key is given as `api_key` in that provider's entry; it is stored as a \
-        secret and never read back. A change is checked as the Settings page checks a save, \
+        secret and never read back. A key the install already holds, in an environment variable, \
+        a stored secret or a sign-in, is the person's to attach on the Providers page, and a \
+        provider holding one keeps its endpoint unless they move it. A change is checked as the Settings page checks a save, \
         and one that is refused says which setting and why.\n\n\
         Most changes apply to the next turn. One that needs the gateway restarted says so in \
         `restart_required`; restart it only when the person agrees, since a restart ends every \
@@ -33,7 +35,6 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         "get_settings",
         "change_settings",
         "discover_provider_models",
-        "discover_draft_provider_models",
         "describe_provider_capabilities",
         "get_restart_status",
         "restart_gateway",

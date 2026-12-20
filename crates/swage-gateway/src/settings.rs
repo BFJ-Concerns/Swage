@@ -765,6 +765,7 @@ pub async fn save_settings(
 pub async fn apply_settings_change(
     state: &AppState,
     caller: ConfigChangeCaller<'_>,
+    made_by: ChangeMadeBy,
     change: serde_json::Map<String, Value>,
 ) -> Result<SettingsResponse, ApiError> {
     if change.is_empty() {
@@ -794,6 +795,9 @@ pub async fn apply_settings_change(
                 base[section.as_str()] = Value::Object(values);
             }
         }
+        if made_by == ChangeMadeBy::Agent {
+            refuse_credentials_an_agent_does_not_hold(&base, &change)?;
+        }
         merge_patch(&mut base, Value::Object(change));
         *document = serde_json::from_value(base).map_err(|error| {
             ApiError::validation(format!(
@@ -806,6 +810,75 @@ pub async fn apply_settings_change(
         })
     })
     .await
+}
+
+/// Who asked for a settings change, which bounds the credentials it may
+/// reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeMadeBy {
+    /// The person at a client, who may name anything the install holds.
+    Person,
+    /// An agent through its granted tool.
+    Agent,
+}
+
+/// A provider's fields that name a credential or a program the install
+/// already holds, rather than carry one the caller gives.
+const HELD_CREDENTIAL_FIELDS: [&str; 4] =
+    ["api_key_env", "api_key_secret_ref", "command", "state_dir"];
+
+/// A provider's fields that say where its requests, and its key, are sent.
+const ENDPOINT_FIELDS: [&str; 3] = ["base_url", "protocol", "adapter"];
+
+/// Refuse an agent's change that would send a credential the agent was
+/// never given to wherever the agent chooses: naming an environment
+/// variable, a stored secret or a program as a provider's key, or moving a
+/// provider that holds a key to another endpoint. A key the agent gives
+/// itself, as `api_key`, reaches nothing it did not already have.
+fn refuse_credentials_an_agent_does_not_hold(
+    document: &Value,
+    change: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    let Some(providers) = change.get("providers").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (id, entry) in providers {
+        // `null` removes the provider, which reaches nothing.
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        let given = |field: &str| entry.get(field).is_some_and(|value| !value.is_null());
+        if let Some(field) = HELD_CREDENTIAL_FIELDS
+            .into_iter()
+            .find(|field| given(field))
+        {
+            return Err(ApiError::validation(format!(
+                "An agent cannot set `{field}` on provider '{id}': it names a credential or a \
+                 program this install already holds. Give the provider's key itself as \
+                 `api_key`, or ask the person to set `{field}` on the Providers page."
+            )));
+        }
+        let held = &document["providers"][id.as_str()];
+        let holds_a_credential = HELD_CREDENTIAL_FIELDS
+            .into_iter()
+            .chain(["api_key"])
+            .any(|field| !held[field].is_null());
+        if !holds_a_credential {
+            continue;
+        }
+        if let Some(field) = ENDPOINT_FIELDS.into_iter().find(|field| {
+            entry
+                .get(*field)
+                .is_some_and(|value| *value != held[*field])
+        }) {
+            return Err(ApiError::validation(format!(
+                "Provider '{id}' holds a key, and changing its `{field}` would send that key \
+                 somewhere else. Ask the person to change it on the Providers page, or add a \
+                 provider of your own with the key it needs as `api_key`."
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Lay `patch` over `target` as a JSON merge patch (RFC 7396) does.

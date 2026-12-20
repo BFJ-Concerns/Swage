@@ -90,6 +90,10 @@ const WITHOUT_A_RESOURCE: &[&str] = &[
     "forget_remembered_answer",
     "start_provider_sign_in",
     "sign_out_provider",
+    // A draft provider names its key by environment variable or stored
+    // secret, and its endpoint by URL, so listing its models would send a
+    // credential the agent was never given wherever it chose.
+    "discover_draft_provider_models",
 ];
 
 #[cfg(test)]
