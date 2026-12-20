@@ -486,10 +486,12 @@ async fn an_address_an_agent_sets_stays_its_own_until_the_person_names_it() {
 }
 
 /// A provider an agent adds beside the person's own on this machine is
-/// reached as theirs is, yet stays the agent's: Settings offers it to be
-/// trusted, and until then no plugin hands it a secret the person granted.
+/// classed as the agent's at the person's host and port, and Settings
+/// offers it to be trusted. What that class withholds is shown where each
+/// is withheld: `endpoint_reach`'s tests for what stands around a call,
+/// and the plugin provider's for its adapter.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_address_an_agent_sets_beside_the_persons_own_stays_the_agents() {
+async fn an_address_an_agent_sets_beside_the_persons_own_is_classed_the_agents() {
     use swage_config::EndpointChosenBy;
 
     let (state, session_id, _home) = configured_state().await;
@@ -517,6 +519,79 @@ async fn an_address_an_agent_sets_beside_the_persons_own_stays_the_agents() {
         ["providers.beside.base_url"],
         "the person's Settings page is told"
     );
+}
+
+/// Speech follows who chose its provider's address: a save that only
+/// changes who chose it, the person trusting an agent's address, rebuilds
+/// the voice provider as a change of address does.
+#[tokio::test(flavor = "multi_thread")]
+async fn speech_follows_the_person_trusting_an_agents_address() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let spoken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&spoken);
+    let app = axum::Router::new().route(
+        "/v2/audio/speech",
+        axum::routing::post(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { axum::body::Bytes::from_static(b"audio") }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (state, session_id, _home) = configured_state().await;
+    let person = |change: Value| {
+        crate::settings::apply_settings_change(
+            &state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::ChangeMadeBy::Person,
+            change.as_object().unwrap().clone(),
+        )
+    };
+    person(json!({
+        "providers": {"local": {"base_url": format!("{origin}/v1")}},
+        "voice": {"speech_model": "speaker"},
+    }))
+    .await
+    .expect("the person's speech provider on this machine");
+    let speak = || async {
+        state
+            .active_voice_provider()
+            .synthesise(swage_provider::SpeechRequest {
+                text: "hello".into(),
+                voice: None,
+                format: None,
+            })
+            .await
+    };
+
+    // An agent moves the provider within the person's host and port; no
+    // address of the person's is left there, so the agent's is guarded.
+    let moved = format!("{origin}/v2");
+    resource_tool("settings")
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {
+                "providers": {"local": {"base_url": moved}},
+            }}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("an agent moves the provider within its origin");
+    let refused = speak().await.expect_err("speech at an agent's address on this machine");
+    assert!(refused.to_string().contains("set by an agent"), "{refused}");
+    assert_eq!(spoken.load(Ordering::SeqCst), 0);
+
+    // The person trusts the address as it stands: only the record changes.
+    person(json!({"providers": {"local": {"base_url": moved}}}))
+        .await
+        .expect("the person trusts the agent's address");
+    speak()
+        .await
+        .expect("speech reaches the address the person trusted");
+    assert_eq!(spoken.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

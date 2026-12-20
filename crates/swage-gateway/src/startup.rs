@@ -4208,7 +4208,8 @@ mod tests {
     }
 
     /// A provider whose address an agent set is sent nothing where that
-    /// address leads to a private peer, for a model turn or for speech,
+    /// address leads to a private peer, for a model turn, a pinned or a
+    /// judge's completion, or speech,
     /// while the person's provider on this machine answers.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agents_provider_address_reaches_no_private_peer() {
@@ -4279,6 +4280,30 @@ mod tests {
             .await
             .expect_err("an agent's address leads to this machine");
         assert!(refused.to_string().contains("set by an agent"), "{refused}");
+        // A completion pinned to the agent's entry, as a plugin asks for one
+        // by name, and one for an entry other than the default, as the
+        // request judge's is, are refused the same.
+        let route = swage_config::resolve_provider_route(
+            &config.models,
+            &config.providers,
+            Some("via-agent"),
+        )
+        .unwrap();
+        let pinned = pinned_completion_provider(&state, &config, route)
+            .await
+            .expect("the pinned provider is built")
+            .complete(selected_model_request("served-model"))
+            .await
+            .expect_err("a pinned completion at an agent's address on this machine");
+        assert!(pinned.to_string().contains("set by an agent"), "{pinned}");
+        let mut judged = config.clone();
+        judged.models.default = "via-own".into();
+        let judge = catalogue_entry_provider(&state, &judged, "via-agent")
+            .await
+            .complete(selected_model_request("served-model"))
+            .await
+            .expect_err("a judge's completion at an agent's address on this machine");
+        assert!(judge.to_string().contains("set by an agent"), "{judge}");
         let speech = create_voice_provider(&config, &keys, storage.as_ref(), None)
             .await
             .synthesise(swage_provider::SpeechRequest {

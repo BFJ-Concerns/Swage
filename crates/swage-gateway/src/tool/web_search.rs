@@ -489,16 +489,23 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let tool = |chosen_by| WebSearchTool {
-            max_output_bytes: 100_000,
-            chosen_by,
-            provider_config: Some(SearchProviderConfig {
+        // The tool as the gateway registers it, from a configuration whose
+        // record says whether an agent set the backend's address.
+        let tool = |agent_set: bool| {
+            let mut config = swage_config::ResolvedConfig::default();
+            config.runtime.tools.search = Some(SearchProviderConfig {
                 provider_type: SearchBackend::SearxNg,
                 base_url: base_url.clone(),
-            }),
+            });
+            if agent_set {
+                config
+                    .agent_set_endpoints
+                    .agent_set(swage_config::SEARCH_ADDRESS_SETTING, base_url.clone());
+            }
+            WebSearchTool::for_config(&config)
         };
 
-        let refused = tool(swage_config::EndpointChosenBy::Agent)
+        let refused = tool(true)
             .execute(json!({"query": "test"}), &ctx())
             .await
             .unwrap_err();
@@ -509,7 +516,7 @@ mod tests {
             ToolExecution::refused()
         );
 
-        tool(swage_config::EndpointChosenBy::Person)
+        tool(false)
             .execute(json!({"query": "test"}), &ctx())
             .await
             .expect("the person's local backend answers");
