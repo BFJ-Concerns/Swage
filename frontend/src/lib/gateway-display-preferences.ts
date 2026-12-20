@@ -1,6 +1,8 @@
 import { changeSettings, getSettings } from "./protocol/client";
 import type { DisplayConfig } from "./protocol/DisplayConfig";
 import {
+  announceDisplayPreferences,
+  DISPLAY_PREFERENCES_KEY,
   readDisplayPreferences,
   writeDisplayPreferences,
   type DisplayPreferences,
@@ -25,13 +27,15 @@ export function withGatewayChoices(
 }
 
 /**
- * Draw `preferences` in this browser at once, then have the gateway hold
- * them, so that every browser the person uses follows. Rejects with the
- * gateway's reason where it could not hold them.
+ * Draw `change` in this browser at once, then have the gateway hold the
+ * choices it names, so that every browser the person uses follows. Only
+ * those choices are sent: a tab drawing an older choice the gateway since
+ * changed leaves it as it is. Rejects with the gateway's reason where it
+ * could not hold them.
  */
-export async function saveDisplayPreferences(preferences: DisplayPreferences): Promise<void> {
-  writeDisplayPreferences(preferences);
-  await changeSettings({ change: { display: { ...preferences } } });
+export async function saveDisplayPreferences(change: Partial<DisplayPreferences>): Promise<void> {
+  writeDisplayPreferences({ ...readDisplayPreferences(), ...change });
+  await changeSettings({ change: { display: { ...change } } });
 }
 
 const SETTINGS_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["settings_changed", "lagged"]);
@@ -39,8 +43,11 @@ const SETTINGS_SIGNALS: ReadonlySet<ServerEvent["type"]> = new Set(["settings_ch
 /**
  * Draw what the gateway holds now, and again whenever its settings change,
  * as when an agent the person allows changes them. Where the settings
- * cannot be read, this browser keeps drawing as it did. Returns the
- * function that stops following.
+ * cannot be read, this browser keeps drawing as it did. Tabs of one browser
+ * share what it stores, so each draws the stored choices again whenever
+ * another tab stores them: a tab that finds the gateway's choices already
+ * stored has nothing left to store, and draws them all the same. Returns
+ * the function that stops following.
  */
 export function followGatewayDisplayPreferences(
   watch: typeof watchGatewaySignals = watchGatewaySignals,
@@ -55,8 +62,19 @@ export function followGatewayDisplayPreferences(
     }
     const own = readDisplayPreferences();
     const next = withGatewayChoices(own, held);
-    if (JSON.stringify(next) !== JSON.stringify(own)) writeDisplayPreferences(next);
+    if (JSON.stringify(next) === JSON.stringify(own)) announceDisplayPreferences(next);
+    else writeDisplayPreferences(next);
   }
+  const storedElsewhere = (event: StorageEvent) => {
+    if (event.key === DISPLAY_PREFERENCES_KEY || event.key === null) {
+      announceDisplayPreferences(readDisplayPreferences());
+    }
+  };
+  window.addEventListener("storage", storedElsewhere);
   void follow();
-  return watch(SETTINGS_SIGNALS, follow);
+  const stopWatching = watch(SETTINGS_SIGNALS, follow);
+  return () => {
+    stopWatching();
+    window.removeEventListener("storage", storedElsewhere);
+  };
 }

@@ -10,6 +10,7 @@ import * as client from "../protocol/client";
 import {
   DEFAULT_DISPLAY_PREFERENCES,
   DISPLAY_PREFERENCES_CHANGED,
+  DISPLAY_PREFERENCES_KEY,
   readDisplayPreferences,
   writeDisplayPreferences,
   type DisplayPreferences,
@@ -40,14 +41,41 @@ describe("display preferences the gateway holds", () => {
     expect(withGatewayChoices(own, undefined)).toEqual(own);
   });
 
-  it("draws a change here at once and has the gateway hold every choice", async () => {
+  it("draws a change here at once and has the gateway hold only the choice changed", async () => {
     vi.mocked(client.changeSettings).mockResolvedValue({} as SettingsResponse);
-    const next: DisplayPreferences = { ...DEFAULT_DISPLAY_PREFERENCES, motion: "off" };
+    writeDisplayPreferences({ ...DEFAULT_DISPLAY_PREFERENCES, theme: "light" });
 
-    await saveDisplayPreferences(next);
+    await saveDisplayPreferences({ motion: "off" });
 
-    expect(readDisplayPreferences().motion).toBe("off");
-    expect(client.changeSettings).toHaveBeenCalledWith({ change: { display: next } });
+    expect(readDisplayPreferences()).toMatchObject({ theme: "light", motion: "off" });
+    expect(client.changeSettings).toHaveBeenCalledWith({ change: { display: { motion: "off" } } });
+  });
+
+  it("redraws a second tab of the browser once the first stores the gateway's choices", async () => {
+    // Two tabs share one store; the first has already stored the agent's change.
+    writeDisplayPreferences({ ...DEFAULT_DISPLAY_PREFERENCES, text_size: "largest" });
+    vi.mocked(client.getSettings).mockResolvedValue(settingsHolding({ text_size: "largest" }));
+    const drawn: DisplayPreferences[] = [];
+    const record = (event: Event) => drawn.push((event as CustomEvent<DisplayPreferences>).detail);
+    window.addEventListener(DISPLAY_PREFERENCES_CHANGED, record);
+    const stop = followGatewayDisplayPreferences(() => () => {});
+
+    // The second tab finds nothing left to store and draws the choice all the same.
+    await vi.waitFor(() => expect(drawn).toHaveLength(1));
+    expect(drawn[0].text_size).toBe("largest");
+
+    // Another tab stores a choice: this one draws it.
+    window.localStorage.setItem(
+      DISPLAY_PREFERENCES_KEY,
+      JSON.stringify({ ...DEFAULT_DISPLAY_PREFERENCES, text_size: "larger" }),
+    );
+    window.dispatchEvent(new StorageEvent("storage", { key: DISPLAY_PREFERENCES_KEY }));
+    expect(drawn[1].text_size).toBe("larger");
+
+    stop();
+    window.dispatchEvent(new StorageEvent("storage", { key: DISPLAY_PREFERENCES_KEY }));
+    expect(drawn).toHaveLength(2);
+    window.removeEventListener(DISPLAY_PREFERENCES_CHANGED, record);
   });
 
   it("follows what the gateway holds at start and after each settings signal", async () => {

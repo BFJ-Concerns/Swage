@@ -80,7 +80,11 @@ export function writeDisplayPreferences(preferences: DisplayPreferences): void {
     localStorage.setItem(DISPLAY_PREFERENCES_KEY, JSON.stringify(preferences));
     localStorage.setItem(LEGACY_THEME_KEY, preferences.theme);
   }
+  announceDisplayPreferences(preferences);
+}
 
+/** Has everything that draws this page draw `preferences`, storing nothing. */
+export function announceDisplayPreferences(preferences: DisplayPreferences): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(
       new CustomEvent<DisplayPreferences>(DISPLAY_PREFERENCES_CHANGED, {

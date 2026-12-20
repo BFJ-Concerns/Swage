@@ -27,10 +27,12 @@
     return () => window.removeEventListener(DISPLAY_PREFERENCES_CHANGED, follow);
   });
 
-  function save(next: DisplayPreferences): void {
-    preferences = next;
+  // Only the choices changed here are sent, so one this tab draws from
+  // before another tab or an agent changed it is left as the gateway holds it.
+  function save(change: Partial<DisplayPreferences>): void {
+    preferences = { ...preferences, ...change };
     failure = null;
-    saveDisplayPreferences(next).catch((error: unknown) => {
+    saveDisplayPreferences(change).catch((error: unknown) => {
       failure = `Applied in this browser only; the gateway did not keep it: ${
         error instanceof Error ? error.message : "it could not be reached"
       }`;
@@ -57,16 +59,16 @@
   });
 
   function set<K extends keyof DisplayPreferences>(key: K, value: DisplayPreferences[K]): void {
-    save({ ...preferences, [key]: value });
+    save({ [key]: value });
   }
 
   const ACCESSIBILITY_KEYS = ["motion", "background_field", "contrast", "text_size", "text_spacing", "link_underlines"] as const;
   const changed = $derived(ACCESSIBILITY_KEYS.some((key) => preferences[key] !== DEFAULT_DISPLAY_PREFERENCES[key]));
 
   function reset(): void {
-    const next = { ...preferences };
-    for (const key of ACCESSIBILITY_KEYS) (next[key] as string) = DEFAULT_DISPLAY_PREFERENCES[key];
-    save(next);
+    const defaults: Partial<DisplayPreferences> = {};
+    for (const key of ACCESSIBILITY_KEYS) (defaults[key] as string) = DEFAULT_DISPLAY_PREFERENCES[key];
+    save(defaults);
   }
 
   const movementOff = $derived(preferences.motion === "off" || (preferences.motion === "system" && systemReducesMotion));
