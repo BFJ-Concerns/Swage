@@ -19,7 +19,8 @@ use crate::state::AppState;
 /// data root `root`, as a store a release made is carried: the release's
 /// SHA-256 and this build's SHA-384, of the files a skill there will run
 /// from. A shipped skill runs from the files this build restores at start,
-/// so its digests are of those, whatever the data root's copy holds now.
+/// so its digests are of those, with the modes start gives them in this data
+/// root, whatever the data root's copy holds now.
 ///
 /// `Ok(None)` where no bundle is there to be run: the skill is gone, or its
 /// tree is one no answer can cover. A failure to read files that are there
@@ -35,9 +36,17 @@ pub(crate) fn bundle_digests_as_carried(
     let Some(skill) = crate::shipped_skills::find_by_name(name) else {
         return Ok(None);
     };
-    let restored = tempfile::tempdir().map_err(|error| {
-        format!("the files of shipped skill {name} could not be laid out to compare: {error}")
-    })?;
+    // A file's mode is part of the digest, and a file takes its mode from
+    // the directory it is made in as well as the process: the data root's
+    // default permissions may differ from those of the system's temporary
+    // directory. So the files are laid out, for as long as the comparison
+    // takes, in the directory start makes the projection in.
+    let restored = tempfile::Builder::new()
+        .prefix(".carried-skill-")
+        .tempdir_in(crate::shipped_skill_projection::made_in(root))
+        .map_err(|error| {
+            format!("the files of shipped skill {name} could not be laid out to compare: {error}")
+        })?;
     let directory = restored.path().join(name);
     crate::shipped_skill_projection::project(skill, &directory).map_err(|error| {
         format!("the files of shipped skill {name} could not be laid out to compare: {error}")
@@ -379,6 +388,80 @@ mod tests {
                 Path::new("generated/shipped-skills/no-such-skill")
             ),
             Ok(None)
+        );
+    }
+
+    /// Give `directory` a default ACL under which what is made in it is
+    /// its owner's alone, as `setfacl -d -m u::rwx,g::-,o::-` would.
+    /// `false` where the filesystem keeps no ACLs.
+    fn give_owner_only_default_acl(directory: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for (tag, permissions) in [(0x01_u16, 7_u16), (0x04, 0), (0x20, 0)] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(permissions.to_le_bytes());
+            acl.extend(u32::MAX.to_le_bytes());
+        }
+        let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).unwrap();
+        // SAFETY: both strings are NUL-terminated and `acl` outlives the call.
+        unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                c"system.posix_acl_default".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            ) == 0
+        }
+    }
+
+    /// Where the data root's directories give the files made in them other
+    /// modes than the system's temporary directory does, a shipped skill
+    /// is still digested with the modes start gives its files there, so an
+    /// unchanged one keeps its answer.
+    #[tokio::test]
+    async fn a_shipped_skill_is_digested_with_the_modes_its_data_root_gives() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        if !give_owner_only_default_acl(root.path()) {
+            eprintln!("skipped: the temporary directory's filesystem keeps no ACLs");
+            return;
+        }
+        crate::shipped_skill_projection::regenerate(root.path())
+            .await
+            .unwrap();
+        let relative = Path::new("generated/shipped-skills/commission");
+        let projected = root.path().join(relative);
+        assert_eq!(
+            fs::metadata(projected.join("SKILL.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0,
+            "the data root's default ACL reaches the projection"
+        );
+        let restored = bundle::release_and_current(root.path(), &projected)
+            .map(
+                |(release, current)| swage_storage::sqlite::SkillBundleDigests { release, current },
+            )
+            .unwrap();
+
+        assert_eq!(
+            bundle_digests_as_carried(root.path(), relative),
+            Ok(Some(restored.clone()))
+        );
+        fs::remove_dir_all(root.path().join("generated")).unwrap();
+        assert_eq!(
+            bundle_digests_as_carried(root.path(), relative),
+            Ok(Some(restored))
+        );
+        assert_eq!(
+            fs::read_dir(root.path()).unwrap().count(),
+            0,
+            "the comparison leaves nothing behind in the data root"
         );
     }
 

@@ -10,6 +10,22 @@ pub(crate) fn root(data_root: &Path) -> PathBuf {
     data_root.join(PROJECTION_DIR)
 }
 
+/// The directory the projection is made in when start restores it: the
+/// projection's parent where it is a directory, and otherwise the data root,
+/// in which start makes that parent. A file made beneath it takes the modes
+/// the projection's files take.
+pub(crate) fn made_in(data_root: &Path) -> PathBuf {
+    let parent = root(data_root)
+        .parent()
+        .expect("the projection lies beneath the data root")
+        .to_owned();
+    if std::fs::metadata(&parent).is_ok_and(|metadata| metadata.is_dir()) {
+        parent
+    } else {
+        data_root.to_owned()
+    }
+}
+
 pub(crate) fn skill_dir(data_root: &Path, skill_name: &str) -> PathBuf {
     root(data_root).join(skill_name)
 }
