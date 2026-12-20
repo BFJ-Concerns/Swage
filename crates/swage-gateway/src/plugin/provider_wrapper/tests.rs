@@ -1166,6 +1166,13 @@ async fn a_rewrite_the_transport_refuses_is_recorded_with_its_stop() {
     let rewritten = events(&storage, super::PROPOSED_EVENT).await;
     assert_eq!(rewritten.len(), 1, "{rewritten:?}");
     assert!(rewritten[0].metadata["body"].is_null(), "{rewritten:?}");
+    // The refused rewrite keeps what the wrapper was told when it decided.
+    assert!(
+        rewritten[0].metadata["connection"]["address"]
+            .as_str()
+            .is_some_and(|address| address.starts_with("127.0.0.1:")),
+        "{rewritten:?}"
+    );
     let stopped = events(&storage, STOPPED_EVENT).await;
     assert_eq!(stopped.len(), 1, "{stopped:?}");
     assert_eq!(stopped[0].entity_id, "key-setting-calls");
@@ -2735,7 +2742,7 @@ async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_i
     assert_eq!(recorded, ["fresh", "kept", "slow", "kept"]);
 }
 
-/// Declares a source kept for two seconds, one kept for one, and one read
+/// Declares a source kept for five seconds, one kept for two, and one read
 /// for every call, and refuses every call with the ages it was handed.
 const CASCADED: (&str, &str) = (
     r#"
@@ -2748,11 +2755,11 @@ const CASCADED: (&str, &str) = (
     [[provides.provider_wrappers.evidence]]
     name = "first"
     path = "/first"
-    max_age_seconds = 2
+    max_age_seconds = 5
     [[provides.provider_wrappers.evidence]]
     name = "second"
     path = "/second"
-    max_age_seconds = 1
+    max_age_seconds = 2
     [[provides.provider_wrappers.evidence]]
     name = "third"
     path = "/third"
@@ -2778,7 +2785,7 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
             if slow.load(Ordering::SeqCst) && (path == "/second" || path == "/third") {
-                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(3_000)).await;
             }
             path
         }
@@ -2811,9 +2818,10 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     reads.lock().unwrap().clear();
     slow.store(true, Ordering::SeqCst);
 
-    // The second is handed both kept, then reads `third` for 1.5 s, which
-    // outlives `second`; reading `second` again for 1.5 s outlives
-    // `first`, which is checked before `second` and is read again too.
+    // The second is handed both kept, then reads `third` for 3 s, which
+    // outlives `second`'s 2 s and not `first`'s 5 s; reading `second` again
+    // for 3 s more outlives `first`, which is checked before `second` and is
+    // read again too. Each of these holds with a second to spare.
     let reason = reason(
         state
             .active_provider()
@@ -2832,8 +2840,8 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     assert_eq!((age("first"), age("second")), (0, 0), "{reason}");
 }
 
-/// Declares two sources kept for a second and one read for every call, and
-/// refuses every call with the ages it was handed.
+/// Declares two sources kept for two seconds and one read for every call,
+/// and refuses every call with the ages it was handed.
 const OUTRUN: (&str, &str) = (
     r#"
     name = "outrun-calls"
@@ -2845,11 +2853,11 @@ const OUTRUN: (&str, &str) = (
     [[provides.provider_wrappers.evidence]]
     name = "one"
     path = "/one"
-    max_age_seconds = 1
+    max_age_seconds = 2
     [[provides.provider_wrappers.evidence]]
     name = "two"
     path = "/two"
-    max_age_seconds = 1
+    max_age_seconds = 2
     [[provides.provider_wrappers.evidence]]
     name = "every"
     path = "/every"
@@ -2875,7 +2883,7 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
             if slow.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(3_000)).await;
             }
             // Each read answers otherwise, so a record can name which.
             let count = reads.lock().unwrap().len();
@@ -2907,9 +2915,10 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
     reads.lock().unwrap().clear();
     slow.store(true, Ordering::SeqCst);
 
-    // Every read now takes longer than either kept answer's second, so each
-    // read again outlives the other. Each is read again once, and the one
-    // read first is handed on with the age the second's read gave it.
+    // Every read now takes 3 s, a second longer than either kept answer's
+    // two, so each read again outlives the other. Each is read again once,
+    // and the one read first is handed on with the age the second's read
+    // gave it, 3 s, a second short of 4.
     let reason = refused().await;
     assert_eq!(*reads.lock().unwrap(), ["/every", "/one", "/two"]);
     let age = |name: &str| -> u64 {
@@ -2919,7 +2928,7 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
             .and_then(|age| age.parse().ok())
             .unwrap_or_else(|| panic!("{reason}"))
     };
-    assert_eq!((age("one"), age("two")), (1, 0), "{reason}");
+    assert_eq!((age("one"), age("two")), (3, 0), "{reason}");
     // The refusal names the reads made again, not the kept ones they
     // replaced.
     let read = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
