@@ -617,7 +617,11 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
                     .unwrap_or(ds.run_history_max_per_schedule),
             }
         },
-        runtime: partial.runtime.resolve(),
+        runtime: {
+            let mut runtime = partial.runtime.resolve();
+            runtime.tools.permissions.carry_shipped_bundles();
+            runtime
+        },
         // Instructions are assembled separately by the instructions module
         instructions: String::new(),
         instruction_sources: Vec::new(),
@@ -1197,6 +1201,30 @@ mod tests {
             resolved.runtime.tools.permissions.bundles["write"],
             vec!["file_write".to_string()],
         );
+    }
+
+    /// A `configuration` bundle a 0.0.7 Settings save wrote loads with the
+    /// tools a fresh install's has, so an agent granted it can make the
+    /// changes Settings makes.
+    #[test]
+    fn a_configuration_bundle_saved_by_the_latest_release_grants_what_a_fresh_one_does() {
+        let saved = partial(
+            "[tools.bundles]\nconfiguration = [\n    \"agent_definition\",\n    \"model_provider\",\n    \"topic\",\n    \"security_settings\",\n]\n",
+        );
+        let upgraded = resolve(saved);
+        let fresh = resolve(PartialConfig::default());
+        assert_eq!(
+            upgraded.runtime.tools.permissions.bundles["configuration"],
+            fresh.runtime.tools.permissions.bundles["configuration"],
+        );
+        for granted in ["settings", "skill", "channel", "turn_graph"] {
+            assert!(
+                upgraded.runtime.tools.permissions.bundles["configuration"]
+                    .iter()
+                    .any(|tool| tool == granted),
+                "{granted}"
+            );
+        }
     }
 
     #[test]
