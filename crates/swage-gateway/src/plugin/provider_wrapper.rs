@@ -313,6 +313,17 @@ impl PluginService {
     pub(crate) fn placement_problem(&self, placed: &PlacedWrapper) -> Option<String> {
         Self::placed_wrapper(&self.read(), placed).err()
     }
+
+    /// What `placed` declares it is to be handed of each provider's
+    /// endpoint; nothing where the placement cannot be met.
+    pub(crate) fn placed_evidence(
+        &self,
+        placed: &PlacedWrapper,
+    ) -> Vec<swage_plugin::EvidenceDeclaration> {
+        Self::placed_wrapper(&self.read(), placed)
+            .map(|wrapper| wrapper.evidence)
+            .unwrap_or_default()
+    }
 }
 
 impl WrapperServing {

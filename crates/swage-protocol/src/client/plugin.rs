@@ -410,6 +410,25 @@ pub struct PlacedProviderWrapper {
     /// Why the placement cannot be met now, so every provider call is
     /// stopped; absent while the wrapper is serving.
     pub problem: Option<String>,
+    /// What the gateway reads from each provider's endpoint for this
+    /// wrapper before it decides on a call, as the placed revision
+    /// declares it; empty where it declares nothing or cannot be met.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub evidence: Vec<PlacedWrapperEvidence>,
+}
+
+/// One path a placed wrapper declares, read from the endpoint of every
+/// call it stands around and handed to it under `name`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct PlacedWrapperEvidence {
+    pub name: String,
+    /// The path read, with any query, on the call's own endpoint.
+    pub path: String,
+    /// How long an answer is handed on to later calls that reach the same
+    /// peer; zero where the path is read afresh for every call.
+    #[ts(type = "number")]
+    pub max_age_seconds: u64,
 }
 
 /// A turn-graph placement a plugin's manifest declares (its `[graph]`

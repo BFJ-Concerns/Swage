@@ -7,4 +7,5 @@
   and hands the wrapper the answer. A request the wrapper lets go then
   leaves on that connection and on no other, so a wrapper can refuse a
   provider whose attestation evidence is missing, stale or bound to
-  another connection.
+  another connection. **Settings → Providers** lists beside each placed
+  wrapper the paths it has read from every provider.
