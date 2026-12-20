@@ -190,7 +190,9 @@ pub(crate) struct ReportedUsage {
 
 impl ReportedUsage {
     /// The part of `reported` not yet sent, or `None` when nothing grew
-    /// after the first report.
+    /// after the first report and the report says no cache count the
+    /// earlier ones left out: a count first said as zero is sent, so that
+    /// the caller knows the provider reported it.
     pub(crate) fn growth(
         &mut self,
         reported: swage_core::TokenUsage,
@@ -203,6 +205,18 @@ impl ReportedUsage {
         }
         let first = self.sent.is_none();
         let sent = self.sent.get_or_insert_with(Default::default);
+        let newly_said =
+            |reported: Option<u32>, sent: Option<u32>| reported.is_some() && sent.is_none();
+        let cache_said = newly_said(
+            reported.cache_read_input_tokens,
+            sent.cache_read_input_tokens,
+        ) || newly_said(
+            reported.cache_write_input_tokens,
+            sent.cache_write_input_tokens,
+        ) || newly_said(
+            reported.cache_write_long_input_tokens,
+            sent.cache_write_long_input_tokens,
+        );
         let growth = swage_core::TokenUsage::new(
             reported.input_tokens.saturating_sub(sent.input_tokens),
             reported.output_tokens.saturating_sub(sent.output_tokens),
@@ -233,7 +247,7 @@ impl ReportedUsage {
         ]
         .into_iter()
         .any(|count| count.is_some_and(|count| count > 0));
-        (first || growth.input_tokens > 0 || growth.output_tokens > 0 || cache_grew)
+        (first || growth.input_tokens > 0 || growth.output_tokens > 0 || cache_grew || cache_said)
             .then_some(growth)
     }
 }
@@ -1047,6 +1061,30 @@ impl LlmProvider for Arc<dyn LlmProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream that first reports its totals without a cache count and
+    /// then repeats them with the count at zero sends the zero, so the
+    /// call's record holds a reported miss rather than nothing said.
+    #[test]
+    fn a_cache_count_first_said_as_zero_is_sent() {
+        let mut usage = ReportedUsage::default();
+        let totals = swage_core::TokenUsage::new(900, 10);
+        assert_eq!(usage.growth(totals.clone()), Some(totals.clone()));
+        assert_eq!(
+            usage.growth(totals.clone().with_cache(Some(0), None, None)),
+            Some(swage_core::TokenUsage::new(0, 0).with_cache(Some(0), None, None))
+        );
+        assert_eq!(
+            usage.growth(totals.clone().with_cache(Some(0), None, None)),
+            None,
+            "a zero said again is nothing new"
+        );
+        assert_eq!(
+            usage.growth(totals.with_cache(Some(0), Some(0), None)),
+            Some(swage_core::TokenUsage::new(0, 0).with_cache(Some(0), Some(0), None)),
+            "a write count said for the first time"
+        );
+    }
 
     #[test]
     fn whitespace_delta_does_not_commit_the_attempt() {
