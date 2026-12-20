@@ -2540,7 +2540,18 @@ impl Agent {
                         return Err(error);
                     }
 
-                    if !self.config.approval_prompts_enabled && is_error {
+                    // The same call failing again and again ends the turn at
+                    // the bound, saying what failed. A call refused before it
+                    // ran counts in every turn: nothing it changes can make
+                    // the same arguments pass, and a person watching cannot
+                    // tell a model correcting itself from one that will
+                    // never stop. A call that ran and failed counts only in
+                    // a turn nobody attends, since a command that fails, a
+                    // test run among them, can fairly be run again once the
+                    // work it checks has changed.
+                    let refused = dispatch_result.execution.outcome
+                        == swage_protocol::client::conversation::ToolOutcome::Refused;
+                    if is_error && (refused || !self.config.approval_prompts_enabled) {
                         let identity = (
                             call.name.clone(),
                             serde_json::to_string(&call.arguments).expect("JSON arguments"),
@@ -2548,11 +2559,14 @@ impl Agent {
                         let failures = identical_failures.entry(identity).or_default();
                         *failures += 1;
                         if *failures >= self.config.max_identical_tool_failures.clamp(1, 100) {
-                            let reason = format!(
-                                "Repeated failing tool call '{}': {}",
-                                call.name, safe_result
-                            );
-                            return Err(AgentError::RepeatedToolFailure(reason));
+                            return Err(AgentError::RepeatedToolFailure(
+                                repeated_tool_failure_reason(
+                                    &call.name,
+                                    *failures,
+                                    refused,
+                                    &safe_result,
+                                ),
+                            ));
                         }
                     }
 
@@ -3790,6 +3804,26 @@ fn tool_dispatch_result(
             result.execution = error.execution();
             Ok(result)
         }
+    }
+}
+
+/// What a turn ended by the same call failing again and again tells the
+/// person: which tool, how many times, whether it ran, and the last answer
+/// it gave.
+fn repeated_tool_failure_reason(tool: &str, times: u32, refused: bool, last: &str) -> String {
+    let times = match times {
+        1 => "once".to_owned(),
+        2 => "twice".to_owned(),
+        n => format!("{n} times"),
+    };
+    if refused {
+        format!(
+            "Stopped after `{tool}` was refused {times} for the same arguments without running. The last refusal: {last}"
+        )
+    } else {
+        format!(
+            "Stopped after `{tool}` failed {times} with the same arguments. The last failure: {last}"
+        )
     }
 }
 

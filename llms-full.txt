@@ -3554,6 +3554,14 @@ is what the conversation shows after a reload. `MessageView` has no
 `incomplete_reason` field — the cause is in the platform message's content.
 The partial text the model produced is retained on the assistant message.
 
+The agent loop ends a turn as `Failed` (`AgentError::RepeatedToolFailure`)
+once one call, the same tool with the same arguments, has failed
+`tools.max_identical_failures` times (default 3, from 1 to 100). A call
+refused without running (`ToolOutcome::Refused`) counts in every turn; a
+call that ran and failed counts only where approval prompts are off, an
+unattended turn. The failure message names the tool, how many times, and
+the last result the model was given.
+
 A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. A `MessageView` carries its
 reply text, readable reasoning and tool calls as `parts` in arrival order.
