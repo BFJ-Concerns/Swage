@@ -240,7 +240,11 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
 /// whether reasoning is mandatory.
 fn levels(value: Option<&Value>) -> Vec<Effort> {
     let mut levels = Vec::new();
-    for name in strings(value).unwrap_or_default() {
+    let names = match value {
+        Some(Value::String(list)) => list.split(',').map(str::to_owned).collect(),
+        _ => strings(value).unwrap_or_default(),
+    };
+    for name in names {
         match effort(&name) {
             Some(Effort::Off) | None => {}
             Some(level) if !levels.contains(&level) => levels.push(level),
@@ -484,6 +488,20 @@ mod tests {
             let model = only(json!({"data": [{"id": "w", "swage": block}]}));
             assert!(model.listed.is_empty(), "{block}");
         }
+    }
+
+    #[test]
+    fn supported_efforts_accepts_comma_separated_names() {
+        let model = only(json!({"data": [{"id": "x", "reasoning": {
+            "supported_efforts": "low, HIGH, low, unknown"
+        }}]}));
+        assert_eq!(
+            model.listed.effort,
+            Some(EffortCapability::Levels {
+                levels: vec![Effort::Low, Effort::High],
+                can_disable: true
+            })
+        );
     }
 
     /// llama-swap's own listing gives a model's capabilities in OpenRouter's
