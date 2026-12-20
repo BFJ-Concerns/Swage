@@ -355,19 +355,20 @@ impl PromptCacheLedger {
     /// Judge `call` against the earlier requests of its conversation, and
     /// keep it for the requests after it.
     pub(crate) fn judge(&self, call: CallToJudge) -> Judgement {
+        let usage = with_writes_counted(call.usage);
         let (Some(scope), Some(opening)) = (call.scope, call.opening) else {
-            return Judgement::alone(&call.usage);
+            return Judgement::alone(&usage);
         };
         let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
         let earlier: Vec<&Earlier> = scopes.get(&scope).into_iter().flatten().rev().collect();
-        let judgement = judged_against(&earlier, &opening, call.sent_at, &call.usage);
+        let judgement = judged_against(&earlier, &opening, call.sent_at, &usage);
         let kept = Earlier {
             sent_at: call.sent_at,
             opening,
             input_tokens: call.input_tokens,
-            cached: cached(&call.usage),
+            cached: cached(&usage),
             kept_fresh: kept_fresh(
-                &call.usage,
+                &usage,
                 call.input_tokens,
                 judgement.verdict == PromptCacheVerdict::Served,
             ),
@@ -409,6 +410,18 @@ fn cached(usage: &TokenUsage) -> Cached {
         (_, Some(_)) => Cached::No,
         _ => Cached::Unknown,
     }
+}
+
+/// `usage` with a write count of none where it left the count out under
+/// terms that say a read leaves the cache's lifetime alone. Only a write
+/// restarts such a cache's lifetime, so a call that left its write count
+/// out is judged as one that reported writing none: whatever it read, it
+/// restarted nothing.
+fn with_writes_counted(mut usage: TokenUsage) -> TokenUsage {
+    if usage.cache_lifetime_renewed_by_reads == Some(false) {
+        usage.cache_write_input_tokens.get_or_insert(0);
+    }
+    usage
 }
 
 /// How much of a call's prompt it is known to have left fresh in the

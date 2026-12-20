@@ -447,6 +447,55 @@ fn as_strs(messages: &[String]) -> Vec<&str> {
     messages.iter().map(String::as_str).collect()
 }
 
+/// Under the same terms, a fork that read the whole cache and left its
+/// write count out restarted nothing, as one reporting a write of none
+/// did not: the call six minutes after the write that reads nothing finds
+/// the cache lapsed, timed from the write, whichever the fork reported.
+#[test]
+fn a_read_without_a_write_count_keeps_a_lifetime_reads_do_not_renew() {
+    let ledger = PromptCacheLedger::default();
+    let start = Utc::now();
+    let mut judged = Vec::new();
+    for fork_writes in [None, Some(0)] {
+        let session = Uuid::new_v4();
+        ledger.judge(call(
+            session,
+            start,
+            &body("s", &["hello", "hi", "again"]),
+            five_minutes(30_000, 0, 30_000, false),
+        ));
+        let fork = ledger.judge(call(
+            session,
+            start + chrono::Duration::minutes(4),
+            &body("s", &["hello", "hi", "again", "answer", "write memory"]),
+            TokenUsage::new(30_100, 10)
+                .with_cache(Some(30_000), fork_writes, None)
+                .with_lifetime_renewed_by_reads(Some(false)),
+        ));
+        assert_eq!(fork.verdict, PromptCacheVerdict::Served);
+        let turn = ledger.judge(call(
+            session,
+            start + chrono::Duration::minutes(6),
+            &body("s", &["hello", "hi", "again", "answer", "and then"]),
+            TokenUsage::new(30_100, 10)
+                .with_cache(Some(0), None, None)
+                .with_lifetime_renewed_by_reads(Some(false)),
+        ));
+        assert_eq!(
+            turn.verdict,
+            PromptCacheVerdict::Lapsed,
+            "fork writes {fork_writes:?}"
+        );
+        assert_eq!(turn.wait_ms, Some(6 * 60 * 1000));
+        assert_eq!(turn.stated_lifetime_seconds, Some(300));
+        judged.push((fork, turn));
+    }
+    assert_eq!(
+        judged[0], judged[1],
+        "an absent write count and one of none"
+    );
+}
+
 /// A fork that makes many calls, each reading the one before it whole and
 /// so the conversation's request too, leaves that request for the
 /// conversation's next turn to be held to, timed from the fork's last
