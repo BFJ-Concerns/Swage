@@ -7,7 +7,7 @@ use swage_storage::store::{AgentDefinitionStore, SessionStore};
 use super::test_support::{DelegationBoundsFixture, delegation_answer, delegation_bounds_state};
 use super::*;
 
-/// Two models on one provider, which the fixture's capturing provider
+/// Three models on one provider, which the fixture's capturing provider
 /// serves, so a child's request shows the model it was sent to.
 fn two_model_config() -> swage_config::ResolvedConfig {
     let mut config = swage_config::ResolvedConfig::default();
@@ -24,6 +24,7 @@ fn two_model_config() -> swage_config::ResolvedConfig {
     for (key, model_id) in [
         ("install-default", "gpt-5.6-sol"),
         ("conversation", "gpt-5.6-terra"),
+        ("light", "gpt-5.6-luna"),
     ] {
         config.models.entries.insert(
             key.into(),
@@ -40,6 +41,13 @@ fn two_model_config() -> swage_config::ResolvedConfig {
 }
 
 async fn delegate_to_a(fixture: &DelegationBoundsFixture) -> swage_storage::model::Session {
+    delegate_to_a_marked(fixture, false).await
+}
+
+async fn delegate_to_a_marked(
+    fixture: &DelegationBoundsFixture,
+    light_work: bool,
+) -> swage_storage::model::Session {
     let result = GatewayDelegationHandler::new(fixture.state.clone())
         .handle_delegation(
             "a",
@@ -57,6 +65,7 @@ async fn delegate_to_a(fixture: &DelegationBoundsFixture) -> swage_storage::mode
             fixture.topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            light_work,
         )
         .await;
     fixture
@@ -147,6 +156,7 @@ async fn a_model_named_in_the_childs_definition_wins_over_its_conversations() {
     fixture
         .storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "a".into(),
             topic_id: Some(fixture.topic),
             display_name: "a".into(),
@@ -202,6 +212,83 @@ async fn a_model_named_in_the_childs_own_configuration_wins_over_its_conversatio
     let selection = child.delegated_selection.expect("selection");
     assert_eq!(selection.model_key, "install-default");
     assert_eq!(selection.model_source, Some(DelegatedModelSource::Named));
+}
+
+/// A conversation on one model, whose installation names a Light work
+/// model.
+async fn conversation_with_a_light_work_model() -> DelegationBoundsFixture {
+    let mut config = two_model_config();
+    config.models.light = "light".into();
+    let fixture = delegation_bounds_state(vec![delegation_answer()], config.clone()).await;
+    write_installation_config(&fixture, config);
+    let parent = parent_session(&fixture).await;
+    fixture
+        .storage
+        .set_session_selected_model(parent, Some("conversation".into()))
+        .await
+        .unwrap();
+    fixture
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_the_delegating_call_marks_light_runs_on_the_light_work_model() {
+    let fixture = conversation_with_a_light_work_model().await;
+
+    let child = delegate_to_a_marked(&fixture, true).await;
+
+    let selection = child.delegated_selection.expect("selection");
+    assert_eq!(selection.model_key, "light");
+    assert_eq!(
+        selection.model_source,
+        Some(DelegatedModelSource::LightWork)
+    );
+    assert_eq!(
+        fixture.captured.lock().unwrap()[0].model.as_deref(),
+        Some("gpt-5.6-luna")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_whose_definition_marks_its_work_light_runs_on_the_light_work_model() {
+    let fixture = conversation_with_a_light_work_model().await;
+    fixture
+        .storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: true,
+            id: "a".into(),
+            topic_id: Some(fixture.topic),
+            display_name: "a".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: Some(serde_json::json!({
+                "allow": ["delegate"], "deny": [], "bundles": {}, "require_approval": []
+            })),
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+
+    let child = delegate_to_a(&fixture).await;
+
+    let selection = child.delegated_selection.expect("selection");
+    assert_eq!(selection.model_key, "light");
+    assert_eq!(
+        selection.model_source,
+        Some(DelegatedModelSource::LightWork)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unmarked_work_stays_on_the_conversations_model_beside_a_light_work_model() {
+    let fixture = conversation_with_a_light_work_model().await;
+
+    let child = delegate_to_a(&fixture).await;
+
+    let selection = child.delegated_selection.expect("selection");
+    assert_eq!(selection.model_key, "conversation");
 }
 
 fn catalogue_with(keys: &[&str], default: &str, light: &str) -> swage_config::ResolvedConfig {

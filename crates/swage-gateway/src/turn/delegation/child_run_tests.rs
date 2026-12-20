@@ -167,6 +167,7 @@ async fn assert_delegation_to_fails_before_child_creation(
             topic_id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
     {
@@ -198,6 +199,7 @@ async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
     let topic = storage.general_scope().await.expect("default topic");
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "agent-b".into(),
             topic_id: Some(topic.id),
             display_name: "Agent B".into(),
@@ -263,6 +265,7 @@ async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await;
     let error = result
@@ -379,6 +382,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
     .expect("create root thread");
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "gateway".into(),
             topic_id: Some(topic.id),
             display_name: "Gateway".into(),
@@ -396,6 +400,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .expect("store dispatching agent definition");
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "upstream".into(),
             topic_id: Some(topic.id),
             display_name: "Upstream".into(),
@@ -413,6 +418,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .expect("store inherited dispatch-bound definition");
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "agent-b".into(),
             topic_id: Some(topic.id),
             display_name: "Agent B".into(),
@@ -1126,6 +1132,7 @@ async fn delegated_child_snapshot_records_exact_non_empty_effective_tool_grant()
     .expect("create root thread");
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "agent-a".into(),
             topic_id: Some(topic.id),
             display_name: "Agent A".into(),
@@ -1144,6 +1151,7 @@ async fn delegated_child_snapshot_records_exact_non_empty_effective_tool_grant()
         .expect("store dispatching agent definition");
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "agent-b".into(),
             topic_id: Some(topic.id),
             display_name: "Agent B".into(),
@@ -1355,6 +1363,7 @@ async fn workflow_call_tool_bound_survives_delegation_and_child_continuation() {
     for agent_id in ["agent-a", "agent-b"] {
         storage
             .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                light_work: false,
                 id: agent_id.into(),
                 topic_id: Some(topic.id),
                 display_name: agent_id.into(),
@@ -1419,6 +1428,7 @@ async fn workflow_call_tool_bound_survives_delegation_and_child_continuation() {
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .expect("workflow-bounded delegation should complete");
@@ -1510,6 +1520,7 @@ async fn delegated_skill_selection_is_carried_by_the_composition_once() {
         .expect("parent turn");
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "agent-b".into(),
             topic_id: Some(topic.id),
             display_name: "Agent B".into(),
@@ -1560,6 +1571,7 @@ async fn delegated_skill_selection_is_carried_by_the_composition_once() {
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Detach,
+            false,
         )
         .await
         .expect("detached delegation should start");
@@ -1847,6 +1859,7 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
     for agent_id in ["agent-a", "agent-b"] {
         storage
             .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                light_work: false,
                 id: agent_id.into(),
                 topic_id: Some(topic.id),
                 display_name: agent_id.into(),
@@ -1941,6 +1954,7 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
                     topic.id,
                     CancellationToken::new(),
                     DelegateCompletionMode::Wait,
+                    false,
                 )
                 .await
                 .expect("delegation should complete");

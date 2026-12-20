@@ -1332,6 +1332,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         topic_id: Uuid,
         cancel_token: CancellationToken,
         completion_mode: DelegateCompletionMode,
+        light_work: bool,
     ) -> Result<DelegationOutcome, AgentError> {
         let topic = self.state.topic_store.get(topic_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegation topic {topic_id} no longer exists"))
@@ -1532,7 +1533,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 selection
             }
             None => {
-                let agent_names_model = super::agent_names_its_model(
+                let agent_choice = super::agent_model_choice(
                     &self.state,
                     &topic.location(),
                     target_agent_id,
@@ -1553,9 +1554,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                     &mut target_resolved,
                     super::ChildModelRequest {
                         task_names_model,
-                        light: false,
+                        light: light_work || agent_choice.light_work,
                     },
-                    agent_names_model,
+                    agent_choice.names_model,
                     conversation,
                 );
                 conversation_effort = effort;

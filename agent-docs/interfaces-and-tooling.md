@@ -2587,7 +2587,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). Its model comes from `settle_child_model` (`turn/delegated_model.rs`): a model named for the work, else the Light work model where `light_work` is set on the call or the agent's definition and one is offered, else the conversation's model with the effort it chose. A continued named child keeps its first selection and does not read `light_work`. |
 
 ### External
 

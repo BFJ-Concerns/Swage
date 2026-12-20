@@ -1231,6 +1231,10 @@ pub struct AgentDefinition {
     pub output_schema: Option<serde_json::Value>,
     /// Definition-specific validation retry limit.
     pub output_max_retries: Option<u32>,
+    /// The agent's work is light: a session another agent delegates to it
+    /// runs on the Light work model where one is chosen and no model is
+    /// named for it.
+    pub light_work: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1251,6 +1255,8 @@ pub struct NewAgentDefinition {
     pub skills: Vec<String>,
     pub output_schema: Option<serde_json::Value>,
     pub output_max_retries: Option<u32>,
+    #[serde(default)]
+    pub light_work: bool,
 }
 
 /// A durable named work contract resolved when a child is dispatched.

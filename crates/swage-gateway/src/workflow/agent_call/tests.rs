@@ -3036,6 +3036,7 @@ async fn a_workflow_with_a_withdrawn_agent_model_uses_only_a_declared_fallback()
         fallback_test_state(vec![scripted_text_output("fallback answer")]).await;
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "reviewer".into(),
             topic_id: Some(topic_id),
             display_name: "Reviewer".into(),
@@ -3526,6 +3527,7 @@ async fn session_agent_names_cover_platform_and_topic_definitions() {
     for (topic_id, name) in [(first.id, "First reader"), (second.id, "Second reader")] {
         storage
             .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                light_work: false,
                 id: "shared-reader".into(),
                 topic_id: Some(topic_id),
                 display_name: name.into(),
@@ -3789,6 +3791,7 @@ async fn a_caught_named_agent_refusal_replays_after_definition_creation() {
         if install_definition {
             storage
                 .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    light_work: false,
                     id: "created-later".into(),
                     topic_id: Some(topic_id),
                     display_name: "Created later".into(),
@@ -3881,6 +3884,7 @@ async fn assert_named_call_replays_after_definition_deletion(source: &str) {
         fallback_test_state(vec![scripted_text_output("recorded work")]).await;
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "replay-worker".into(),
             topic_id: Some(topic_id),
             display_name: "Replay worker".into(),

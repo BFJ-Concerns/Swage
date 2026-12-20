@@ -1107,6 +1107,7 @@ async fn output_limit_marks_a_delegated_reply_and_parent_event_incomplete() {
     .await;
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "researcher".into(),
             topic_id: None,
             display_name: "Researcher".into(),
@@ -1204,6 +1205,7 @@ async fn output_limit_marks_the_detached_child_and_parent_notice_incomplete() {
     .await;
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "researcher".into(),
             topic_id: None,
             display_name: "Researcher".into(),
@@ -1381,6 +1383,7 @@ async fn stopping_an_open_delegated_child_settles_its_rendered_view() {
     .await;
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "researcher".into(),
             topic_id: None,
             display_name: "Researcher".into(),

@@ -100,6 +100,16 @@ fn given_strings(params: &Value, key: &str) -> Result<Given<Vec<String>>, ToolEr
     }
 }
 
+/// A boolean argument, `None` where it is left out. Null is refused: the
+/// mark is removed with false.
+fn given_bool(params: &Value, key: &str) -> Result<Option<bool>, ToolError> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(other) => Err(invalid(format!("{key} must be true or false, got {other}"))),
+    }
+}
+
 fn given_u32(params: &Value, key: &str) -> Result<Given<u32>, ToolError> {
     match params.get(key) {
         None => Ok(Given::Absent),
@@ -489,6 +499,7 @@ impl Tool for AgentDefinitionTool {
                     )));
                 }
                 let definition = NewAgentDefinition {
+                    light_work: given_bool(&params, "light_work")?.unwrap_or(false),
                     id,
                     topic_id,
                     display_name: required(given_string(&params, "display_name")?, "display_name")?,
@@ -519,6 +530,7 @@ impl Tool for AgentDefinitionTool {
                     )));
                 };
                 let definition = NewAgentDefinition {
+                    light_work: given_bool(&params, "light_work")?.unwrap_or(current.light_work),
                     id,
                     topic_id,
                     display_name: replaced(
@@ -804,6 +816,49 @@ mod tests {
             "Grey heron"
         );
         assert!(deletion.metadata["new_state"].is_null());
+    }
+
+    /// The light work mark is set on create, kept by an update that does
+    /// not mention it, removed by false, and never cleared by null.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_light_work_mark_is_set_kept_and_removed() {
+        let (ctx, _state, _storage, _) = session_ctx().await;
+        let tool = AgentDefinitionTool;
+
+        let mut call = heron(None);
+        call["light_work"] = json!(true);
+        let created = tool.execute(call, &ctx).await.expect("create");
+        assert_eq!(created["definition"]["light_work"], true);
+
+        let renamed = tool
+            .execute(
+                json!({"action": "update", "id": "heron", "display_name": "Grey heron"}),
+                &ctx,
+            )
+            .await
+            .expect("update keeps what it is not given");
+        assert_eq!(renamed["definition"]["light_work"], true);
+
+        let refused_null = tool
+            .execute(
+                json!({"action": "update", "id": "heron", "light_work": null}),
+                &ctx,
+            )
+            .await
+            .expect_err("null is not a way to remove the mark");
+        assert!(
+            matches!(refused(&refused_null), ToolError::InvalidParameters { message, .. } if message.contains("light_work")),
+            "{refused_null}"
+        );
+
+        let unmarked = tool
+            .execute(
+                json!({"action": "update", "id": "heron", "light_work": false}),
+                &ctx,
+            )
+            .await
+            .expect("false removes the mark");
+        assert_eq!(unmarked["definition"]["light_work"], false);
     }
 
     /// `create` never overwrites and `update` never creates: each says which

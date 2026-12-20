@@ -1931,6 +1931,7 @@ mod permission_tests {
         let fixture = fixture_for_agent("reader", |storage| async move {
             storage
                 .upsert_agent_definition(NewAgentDefinition {
+                    light_work: false,
                     id: "reader".into(),
                     topic_id: None,
                     display_name: "Reader".into(),

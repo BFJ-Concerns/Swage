@@ -984,6 +984,7 @@ async fn external_delegate_served_by(
         SecondEntrySelection::DurableDefinition => {
             storage
                 .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    light_work: false,
                     id: "routed".into(),
                     topic_id: None,
                     display_name: "Routed".into(),
@@ -1201,6 +1202,7 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
     let topic = storage.general_scope().await.unwrap();
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "child".into(),
             topic_id: Some(topic.id),
             display_name: "Child".into(),

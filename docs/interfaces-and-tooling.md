@@ -2014,7 +2014,9 @@ granted (see [Settings memory view](#settings-memory-view)).
 **Delegation** — `delegate` dispatches a child turn to a named agent:
 **Assistant** or a selectable definition visible in the session's
 scope. The child also runs under that agent's configuration files, where
-it has any.
+it has any. It runs on the conversation's model unless its agent names one.
+The call or the agent's definition can mark the work light, so that it runs
+on the Light work model chosen in **Settings → Providers**.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that

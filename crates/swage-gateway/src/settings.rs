@@ -388,6 +388,23 @@ impl SettingsAudit<'_> {
                         None => "Redacted URL details changed".to_owned(),
                     });
                 }
+                // A provider that gains or loses the Light work model shows
+                // it on both sides, as it does the default model.
+                let serves = |settings: &SettingsResponse, key: &str| {
+                    settings
+                        .models
+                        .get(key)
+                        .is_some_and(|model| model.provider_id == id)
+                };
+                if self.before.light_model != self.after.light_model
+                    && (serves(self.before, &self.before.light_model)
+                        || serves(self.after, &self.after.light_model))
+                {
+                    let prior = prior.get_or_insert_with(|| json!({}));
+                    prior["light_model"] = json!(self.before.light_model);
+                    let new = new.get_or_insert_with(|| json!({}));
+                    new["light_model"] = json!(self.after.light_model);
+                }
                 (
                     swage_tool::configuration::MODEL_PROVIDER.kind(),
                     id,
@@ -2819,6 +2836,7 @@ mod tests {
         for (id, topic_id) in [("global-agent", None), ("topic-agent", Some(topic.id))] {
             storage
                 .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    light_work: false,
                     id: id.into(),
                     topic_id,
                     display_name: id.into(),

@@ -463,6 +463,9 @@ pub struct DelegationRequest {
     pub composition: Box<crate::DispatchContextComposition>,
     /// Whether the parent turn should wait for the child result.
     pub completion_mode: DelegateCompletionMode,
+    /// The work is marked light: a new child runs on the Light work model
+    /// where one is chosen and nothing names a model for it.
+    pub light_work: bool,
 }
 
 impl std::fmt::Display for PermissionDeniedReason {

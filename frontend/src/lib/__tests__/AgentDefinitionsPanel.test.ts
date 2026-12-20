@@ -54,6 +54,7 @@ describe("AgentDefinitionsPanel", () => {
       skills: ["citations", "analysis"],
       output_schema: { type: "object", required: ["answer"] },
       output_max_retries: 4,
+      light_work: true,
     });
     const definitions = [
       makeAgentDefinition("gateway", "built_in", { display_name: "Standard assistant" }),
@@ -91,6 +92,7 @@ describe("AgentDefinitionsPanel", () => {
       ["What it is for", "Researches historical claims."],
       ["Instructions", "Use primary sources."],
       ["Model", "research/model"],
+      ["Work", "Marked light, but its own model wins"],
       ["Tool permissions", JSON.stringify({ allow: ["web_search"] }, null, 2)],
       ["Skills", "citations, analysis"],
       ["Output schema", JSON.stringify({ type: "object", required: ["answer"] }, null, 2)],
@@ -111,7 +113,7 @@ describe("AgentDefinitionsPanel", () => {
     if (!detail) throw new Error("Expected the first agent's configuration");
     expect(configurationFacts(detail)).toEqual([
       ["Instructions", "None of its own"],
-      ["Model", "The default model"],
+      ["Model", "None of its own: the default model, or when delegated the conversation's"],
       ["Tool permissions", "The install's own"],
       ["Skills", "None"],
       ["Output schema", "None"],

@@ -411,6 +411,7 @@ pub(crate) async fn register_test_agent(
 ) {
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: agent_id.into(),
             topic_id: None,
             display_name: agent_id.into(),

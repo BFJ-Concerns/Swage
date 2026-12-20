@@ -406,6 +406,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
             let config = crate::turn::configuration::apply_agent_definition(
                 config,
                 &swage_storage::NewAgentDefinition {
+                    light_work: false,
                     id: "test-agent".into(),
                     topic_id: None,
                     display_name: "Test agent".into(),

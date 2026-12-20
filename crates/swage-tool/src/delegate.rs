@@ -187,6 +187,16 @@ impl Tool for DelegateTool {
                 }
             })?;
         let completion_mode = parse_completion_mode(params.get("completion_mode"))?;
+        let light_work = match params.get("light_work") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(light)) => *light,
+            Some(other) => {
+                return Err(ToolError::InvalidParameters {
+                    name: DELEGATE_TOOL_NAME.to_string(),
+                    message: format!("light_work must be true or false, got {other}"),
+                });
+            }
+        };
 
         // Signal the agent turn loop to handle delegation.
         Err(ToolError::RequiresDelegation {
@@ -201,6 +211,7 @@ impl Tool for DelegateTool {
                 child,
                 composition: Box::new(composition),
                 completion_mode,
+                light_work,
             }),
         })
     }
@@ -246,9 +257,37 @@ mod tests {
                 assert_eq!(request.target_agent_id, "reviewer");
                 assert_eq!(request.task, "Review this code for correctness");
                 assert_eq!(request.completion_mode, DelegateCompletionMode::Wait);
+                assert!(!request.light_work, "work is not light unless marked");
             }
             other => panic!("expected RequiresDelegation, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn delegate_tool_carries_the_light_work_mark_and_refuses_a_non_boolean() {
+        let tool = DelegateTool;
+        let ctx = MockToolContext::new("test-agent", "session-1");
+        let marked = tool
+            .execute(
+                json!({"target_agent": "reviewer", "task": "Count the files", "light_work": true}),
+                &ctx,
+            )
+            .await;
+        match marked.unwrap_err() {
+            ToolError::RequiresDelegation { request } => assert!(request.light_work),
+            other => panic!("expected RequiresDelegation, got: {other:?}"),
+        }
+
+        let refused = tool
+            .execute(
+                json!({"target_agent": "reviewer", "task": "Count the files", "light_work": "yes"}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(
+            refused.unwrap_err(),
+            ToolError::InvalidParameters { message, .. } if message.contains("light_work")
+        ));
     }
 
     #[tokio::test]

@@ -83,36 +83,54 @@ pub(crate) async fn conversation_model(
         }))
 }
 
-/// Whether a person named a model for `agent_id` itself: in its agent
-/// definition, or as the default of its own agent configuration. A model
-/// the topic or the installation names is the Default, which decides what
-/// a new conversation opens on and nothing a conversation sets going.
-pub(crate) async fn agent_names_its_model(
+/// What an agent's own settings say of the model its delegated work runs
+/// on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AgentModelChoice {
+    /// A person named a model for the agent itself: in its agent
+    /// definition, or as the default of its own agent configuration. A
+    /// model the topic or the installation names is the Default, which
+    /// decides what a new conversation opens on and nothing a conversation
+    /// sets going.
+    pub(crate) names_model: bool,
+    /// The agent's definition marks its work light.
+    pub(crate) light_work: bool,
+}
+
+/// What `agent_id`'s definition and agent configuration say of the model
+/// its delegated work runs on.
+pub(crate) async fn agent_model_choice(
     state: &AppState,
     scope: &ScopeLocation,
     agent_id: &str,
     topic_id: Uuid,
-) -> Result<bool, GatewayError> {
+) -> Result<AgentModelChoice, GatewayError> {
     let definition = crate::service::resolve_effective_agent_definition(
         state.storage.as_ref(),
         agent_id,
         topic_id,
     )
-    .await?;
-    if definition.is_some_and(|resolved| {
-        resolved
-            .definition
+    .await?
+    .map(|resolved| resolved.definition);
+    let light_work = definition
+        .as_ref()
+        .is_some_and(|definition| definition.light_work);
+    if definition.is_some_and(|definition| {
+        definition
             .model_id
             .is_some_and(|model| !model.trim().is_empty())
     }) {
-        return Ok(true);
+        return Ok(AgentModelChoice {
+            names_model: true,
+            light_work,
+        });
     }
     let layer = scope
         .agent_dir(&state.config_root, agent_id)
         .join("config.toml");
     // A layer that fails to load has already refused the agent's
     // configuration; this reads only whether one that loads names a model.
-    let named =
+    let names_model =
         swage_config::resolve::load_config_layer(&layer, &swage_config::HierarchyLevel::Agent)
             .ok()
             .flatten()
@@ -121,7 +139,10 @@ pub(crate) async fn agent_names_its_model(
                 models.default.is_some_and(|key| !key.trim().is_empty())
                     || models.default_model_id.is_some()
             });
-    Ok(named)
+    Ok(AgentModelChoice {
+        names_model,
+        light_work,
+    })
 }
 
 /// Settle the default of `config`, the child's configuration, to the model

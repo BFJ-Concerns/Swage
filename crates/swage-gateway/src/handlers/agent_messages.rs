@@ -194,7 +194,7 @@ async fn execute_external_delegate_message(
             .map_err(|error| ApiError::internal(error.to_string()))?,
         None => None,
     };
-    let agent_names_model = crate::turn::agent_names_its_model(
+    let agent_choice = crate::turn::agent_model_choice(
         &state,
         &topic.location(),
         &delegate_msg.recipient_agent_id,
@@ -215,8 +215,11 @@ async fn execute_external_delegate_message(
         .map_err(|error| ApiError::internal(error.to_string()))?;
         let (_, conversation_effort) = crate::turn::settle_child_model(
             &mut target_resolved,
-            crate::turn::ChildModelRequest::default(),
-            agent_names_model,
+            crate::turn::ChildModelRequest {
+                task_names_model: false,
+                light: agent_choice.light_work,
+            },
+            agent_choice.names_model,
             conversation,
         );
         if !target_resolved.models.default.is_empty() {

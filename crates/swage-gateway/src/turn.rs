@@ -79,7 +79,7 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
 pub(crate) use delegated_model::{
-    ChildModelRequest, agent_names_its_model, conversation_model, settle_child_model,
+    ChildModelRequest, agent_model_choice, conversation_model, settle_child_model,
 };
 pub(crate) use delegation::*;
 pub(crate) use detached_delivery::ThreadDeliveries;
@@ -2695,6 +2695,7 @@ mod output_scratch_regressions {
         if delegated {
             storage
                 .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    light_work: false,
                     id: "artifact-worker".into(),
                     topic_id: Some(topic.id),
                     display_name: "Artifact Worker".into(),
