@@ -222,15 +222,23 @@ fn as_blocks(value: &Value) -> Value {
     }
 }
 
+/// Fields that carry what a tool was given or takes, compared as sent:
+/// a key in them is the tool's, never a cache marker.
+const TOOL_PAYLOADS: [&str; 4] = ["input", "arguments", "input_schema", "parameters"];
+
 /// `value` without its cache markers, and with any message's plain string
-/// content as the text block it stands for.
+/// content as the text block it stands for. A marker is a `cache_control`
+/// beside a block's `type`; anything inside a tool's payload is left as
+/// sent.
 fn normalised(value: &Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(key, _)| key.as_str() != "cache_control")
+                .filter(|(key, _)| key.as_str() != "cache_control" || !map.contains_key("type"))
                 .map(|(key, value)| {
-                    let value = if key == "content" {
+                    let value = if TOOL_PAYLOADS.contains(&key.as_str()) {
+                        value.clone()
+                    } else if key == "content" {
                         as_blocks(value)
                     } else {
                         normalised(value)

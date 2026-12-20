@@ -53,6 +53,42 @@ fn an_opening_ignores_cache_markers_and_the_form_of_its_text() {
     assert_eq!(RequestOpening::of(&plain), RequestOpening::of(&marked));
 }
 
+/// A key named `cache_control` in what a tool was given is the tool's, not
+/// a cache marker: a call sending it otherwise opens otherwise.
+#[test]
+fn a_tools_own_cache_control_argument_is_part_of_the_opening() {
+    let with_input = |value: &str| {
+        let mut body = body("s", &["hello"]);
+        body["messages"] = serde_json::json!([
+            { "role": "user", "content": "fetch it" },
+            { "role": "assistant", "content": [{
+                "type": "tool_use",
+                "id": "t1",
+                "name": "fetch",
+                "input": { "cache_control": value },
+                "cache_control": { "type": "ephemeral" }
+            }] }
+        ]);
+        RequestOpening::of(&body)
+    };
+    assert_ne!(with_input("no-cache"), with_input("max-age=3600"));
+    let mut plain = body("s", &["hello"]);
+    plain["messages"] = serde_json::json!([
+        { "role": "user", "content": "fetch it" },
+        { "role": "assistant", "content": [{
+            "type": "tool_use",
+            "id": "t1",
+            "name": "fetch",
+            "input": { "cache_control": "no-cache" }
+        }] }
+    ]);
+    assert_eq!(
+        RequestOpening::of(&plain),
+        with_input("no-cache"),
+        "the block's own marker is still set aside"
+    );
+}
+
 /// A conversation's next turn opens as its last request did, and the cache
 /// that request wrote serves it; one that served nothing is a miss.
 #[test]
