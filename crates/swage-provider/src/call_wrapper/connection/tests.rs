@@ -433,6 +433,98 @@ async fn answering_with(length: usize) -> reqwest::Url {
     url
 }
 
+/// A peer on loopback that answers each request on a connection `after`
+/// the request arrives, by the runtime's clock, saying on `arrived` when
+/// each does.
+async fn answering_after(
+    after: std::time::Duration,
+) -> (reqwest::Url, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = reqwest::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let arrived = arrived.clone();
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line != "\r\n" {
+                        continue;
+                    }
+                    let _ = arrived.send(());
+                    tokio::time::sleep(after).await;
+                    let reply = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nevidence";
+                    if socket.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, arrivals)
+}
+
+/// The runtime's clock stands still and moves only as the test moves it:
+/// a task that is always ready keeps the runtime from moving it to the
+/// next timer by itself, as a paused runtime with nothing to run does.
+#[tokio::test(start_paused = true)]
+async fn an_answer_within_ten_seconds_is_read_and_a_later_one_is_not() {
+    let busy = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    // Read `/evidence` from a peer answering `after` the request arrives,
+    // moving the clock on by `moved` once it has.
+    let read_after = |after: std::time::Duration, moved: std::time::Duration| async move {
+        let (url, mut arrivals) = answering_after(after).await;
+        let connection = super::HeldConnection::open(&url, &PeerTrust::for_address(url.as_str()))
+            .await
+            .unwrap();
+        let read = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            let read = connection.read("/evidence").await;
+            (read, started.elapsed())
+        });
+        arrivals.recv().await.expect("the request arrives");
+        tokio::time::advance(moved).await;
+        // A read still waiting is let have its answer, so that a limit
+        // longer than the test allows fails the test rather than hold it.
+        for _ in 0..1_000 {
+            if read.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        if !read.is_finished() {
+            tokio::time::advance(after).await;
+        }
+        read.await.unwrap()
+    };
+
+    let (read, _) = read_after(
+        std::time::Duration::from_millis(9_900),
+        std::time::Duration::from_millis(9_900),
+    )
+    .await;
+    assert_eq!(read.expect("read within ten seconds").body, "evidence");
+
+    let (read, waited) = read_after(
+        std::time::Duration::from_millis(10_100),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    let error = read.expect_err("not read after ten");
+    assert_eq!(error.stage, ConnectionStage::Evidence, "{error}");
+    assert_eq!(waited, std::time::Duration::from_secs(10));
+    busy.abort();
+}
+
 #[tokio::test]
 async fn an_answer_up_to_a_mebibyte_is_read_and_a_longer_one_is_not() {
     const MEBIBYTE: usize = 1024 * 1024;
