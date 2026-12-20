@@ -4021,7 +4021,9 @@ and a nested call running when the program is stopped is stopped too,
 keeping its output on its own record. A long printout is saved at
 `stdout_artifact_path` as the bytes the program wrote, with a
 `follow_up` to read the rest unless it is not plain text: a NUL byte
-anywhere, or text `file_read` would refuse.
+anywhere, or text `file_read` would refuse. A printout holding bytes
+that are not UTF-8, however short, shows them replaced in `output`, sets
+`stdout_not_utf8`, and is saved exactly at `stdout_artifact_path`.
 The Python `swage` functions take the direct tools’ optional arguments
 by name, including `justification` for file operations. A failed nested
 call raises `swage.ToolError`, whose `result` holds any returned data.
@@ -4268,7 +4270,10 @@ collected, as when a process outside the group holds it open, sets
 repeating. A truncated text stream saved at `stdout_artifact_path` or
 `stderr_artifact_path` has a `stdout_follow_up` or `stderr_follow_up` call
 to `file_read`. A stream that is not plain text — a NUL byte anywhere, or
-text `file_read` would refuse — keeps its path without a follow-up.
+text `file_read` would refuse — keeps its path without a follow-up. A
+stream holding bytes that are not UTF-8, however short, shows them
+replaced in `output`, sets `stdout_not_utf8` or `stderr_not_utf8`, and is
+saved exactly at its artifact path.
 If saving fails, `stdout_artifact_error` or `stderr_artifact_error` says why.
 
 ### Workspace tool output

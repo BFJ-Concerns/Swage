@@ -87,7 +87,9 @@ impl Tool for PythonExecuteTool {
          it for the rest, and do not run the program again to get it. A saved printout with \
          no `follow_up` is not plain text: it holds a NUL byte, or is not text as `file_read` \
          judges one. It is saved as the bytes the program wrote and stays at its path for a \
-         `shell` command to examine.\n\n\
+         `shell` command to examine. A printout holding bytes that are not UTF-8 shows them \
+         replaced in `output` and is marked `stdout_not_utf8`, however short it is; its exact \
+         bytes are saved at `stdout_artifact_path`.\n\n\
          The program starts in the session's working directory \
          and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
          can change files under the working directory and little outside it, and it reaches \
@@ -390,6 +392,50 @@ mod tests {
                 .join(page["stdout_artifact_path"].as_str().unwrap());
             assert_eq!(std::fs::read(path).unwrap(), printed);
         }
+    }
+
+    /// A short printout that is not UTF-8 is returned with its bytes
+    /// replaced, said to be so, and saved as the bytes written; a
+    /// character split between two reads is not mistaken for one.
+    #[tokio::test]
+    async fn a_short_printout_that_is_not_utf8_is_saved_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        let page = program_result(
+            captured(&ctx, b"ok \xff", 100).await,
+            swage_python::PythonExecutionResult::default(),
+            100,
+        )
+        .await;
+        assert_eq!(page["output"], "ok \u{fffd}");
+        assert_eq!(page["stdout_not_utf8"], true);
+        let path = dir
+            .path()
+            .join(page["stdout_artifact_path"].as_str().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), b"ok \xff");
+
+        let mut split = Capture::leading(100);
+        split
+            .read(
+                &ctx,
+                tokio::io::AsyncReadExt::chain(&b"caf\xc3"[..], &b"\xa9"[..]),
+                "python-stdout.txt",
+            )
+            .await
+            .unwrap();
+        let page = program_result(split, swage_python::PythonExecutionResult::default(), 100).await;
+        assert_eq!(page["output"], "café");
+        assert!(page.get("stdout_not_utf8").is_none(), "{page}");
+        assert!(page.get("stdout_artifact_path").is_none(), "{page}");
+
+        // A character the printout's end cuts off is not UTF-8 either.
+        let page = program_result(
+            captured(&ctx, b"caf\xc3", 100).await,
+            swage_python::PythonExecutionResult::default(),
+            100,
+        )
+        .await;
+        assert_eq!(page["stdout_not_utf8"], true);
     }
 
     #[tokio::test]

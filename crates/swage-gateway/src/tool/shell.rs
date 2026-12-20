@@ -95,7 +95,10 @@ impl Tool for ShellTool {
          text, `stdout_follow_up` or `stderr_follow_up` gives the `file_read` call that reads \
          it: use it to see what was left out, without running the command again. A saved \
          stream with no follow-up is not plain text: it holds a NUL byte, or is not text as \
-         `file_read` judges one. It stays at its path for a later command to examine."
+         `file_read` judges one. It stays at its path for a later command to examine. A \
+         stream holding bytes that are not UTF-8 shows them replaced in `output` and is \
+         marked `stdout_not_utf8` or `stderr_not_utf8`, however short it is; its exact bytes \
+         are saved at its artifact path."
     }
 
     fn execution_outcome(
@@ -801,6 +804,26 @@ mod tests {
                 .is_some_and(|reason| reason.contains("outside its process group")),
             "{result}"
         );
+    }
+
+    /// A short stream that is not UTF-8 is returned with its bytes
+    /// replaced, said to be so, and saved as the bytes written.
+    #[tokio::test]
+    async fn a_short_stream_that_is_not_utf8_is_saved_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = tool(5)
+            .execute(
+                json!({"command": "printf 'a\\377'; printf 'b\\376' >&2; exit 1"}),
+                &ctx_in_dir_with_ids(&dir),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["exit_code"], 1);
+        for (stream, bytes) in [("stdout", b"a\xff"), ("stderr", b"b\xfe")] {
+            assert_eq!(result[format!("{stream}_not_utf8")], true, "{result}");
+            let path = result[format!("{stream}_artifact_path")].as_str().unwrap();
+            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bytes);
+        }
     }
 
     /// A command whose output was all collected has no such mark.

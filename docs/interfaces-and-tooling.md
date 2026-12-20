@@ -2017,7 +2017,9 @@ so results may shift if the source changes. For HTML, use the saved raw
 body. Python saves a long printout, as the bytes the program wrote, and
 offers a file read for the rest when it is text. That read needs the usual
 `file_read` grant. For output that is not plain text, Python and shell
-report the path of the saved file so a command can inspect it.
+report the path of the saved file so a command can inspect it. Output
+holding bytes that are not UTF-8 is shown with those bytes replaced and
+is saved exactly, however short it is.
 
 ### Workspace tool output
 
