@@ -1,5 +1,6 @@
-//! The operator's memory: pages the platform's curator writes from what the
-//! operator stated, indexed one line each.
+//! The operator's memory: pages holding what the operator stated, indexed
+//! one line each. The platform's curator writes most of them; the agent a
+//! person is talking to can change one when it means to.
 //!
 //! Memory is a set of markdown entries under a scope's data directory —
 //! `<root>/general/memory/` for general memory (the profile, interests,
@@ -18,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use swage_core::ScopeLocation;
 
-/// The one agent definition that may write memory: the platform's curator.
-/// Every other definition is offered reading alone.
+/// The platform's curator: the agent definition that holds `memory_write`,
+/// the tool that replaces an entry whole.
 pub const MEMORY_CURATOR_AGENT_ID: &str = "memory-curator";
 
 /// The general-memory entry carried whole into every turn: the operator's
@@ -238,7 +239,8 @@ pub async fn read_entry(
 }
 
 /// Write an entry whole — its summary line and body — creating it or
-/// replacing what was there. The curator's route; nothing else writes.
+/// replacing what was there. Every tool that changes an entry's text
+/// writes through here.
 pub async fn write_entry(
     root: &Path,
     scope_location: &ScopeLocation,

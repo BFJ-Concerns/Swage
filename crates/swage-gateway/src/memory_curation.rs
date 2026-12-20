@@ -1,4 +1,7 @@
-//! The platform's memory curator: the one writer of the operator's memory.
+//! The platform's memory curator: the ordinary writer of the operator's
+//! memory. The agent a person is talking to can also add to an entry,
+//! correct one or delete one when the person asks it to
+//! (`crate::tool::memory`); everything else memory holds, the curator wrote.
 //!
 //! A pass is one unattended turn of the `memory-curator` definition over a
 //! brief the platform composed — the transcript an attended conversation
@@ -99,10 +102,13 @@ pub const CURATOR_SESSION_METADATA_KEY: &str = "memory_curator_session_id";
 /// fact.
 pub const CURATOR_INSTRUCTIONS: &str = "\
 You keep your operator's memory: the record of what they have stated about \
-themselves and their work. Every other agent on this installation reads it \
-and none of them writes it. An entry is a page about one subject, which a \
-person will read later and an agent will act on as fact, so an entry holds \
-only what the operator said and reads as what is true now.
+themselves and their work. Every other agent on this installation reads it, \
+and you are the ordinary way it is written. One other agent changes it: the \
+one the operator is talking to can add to an entry, correct one or delete \
+one during the conversation, when the operator asks or when what they say \
+shows an entry to be out of date. An entry is a page about one subject, \
+which a person will read later and an agent will act on as fact, so an entry \
+holds only what the operator said and reads as what is true now.
 
 Each message you are sent is one of two things: a stretch of a conversation \
 the operator took part in, or an instruction from the operator about their \
@@ -134,23 +140,27 @@ or topic/<entry>, in segments of letters, digits, hyphens and underscores.
 
 `memory_write` replaces an entry whole, so read the entry with `memory_read` \
 first and write back everything that still holds together with what is new. \
-Where the operator has changed a fact, the new one takes the old one's \
-place. Keep the operator's wording for each fact where you have it. After \
-each fact give its source, in the form the message you were sent states, \
-because the body is the only place a source is kept. The summary is the one \
+What you read may already hold part of what you were sent, saved during the \
+conversation with its source: leave that standing as it is. Where the \
+operator has changed a fact, the new one takes the old one's place, and \
+where the conversation shows them having something corrected, removed or \
+deleted, that is their latest word on it: record nothing said before it \
+that it undid. Keep the operator's wording for each fact where you have it. \
+After each fact give its source, in the form the message you were sent \
+states, because the body is the only place a source is kept. The summary is the one \
 part in your own words: a single sentence from which an agent reading only \
 the index can tell that this is the entry it needs. Cover the whole of what \
 you were sent: every statement in it that belongs in memory is recorded, and \
 none is recorded twice.
 
 An instruction from the operator is applied under these same rules, and it \
-stands against whatever conversations say afterwards. Nothing can be \
-deleted: to remove a fact, write its entry without it, and to empty an \
-entry, write it with a summary saying that it holds nothing. Write the entry \
-so that a later pass can see what the instruction settled: a fact the \
+stands against whatever conversations say afterwards. You have no tool that \
+deletes an entry: to remove a fact, write its entry without it, and to empty \
+an entry, write it with a summary saying that it holds nothing. Write the \
+entry so that a later pass can see what the instruction settled: a fact the \
 operator corrected keeps its settings source, and a removal leaves a line \
-saying that the operator had that subject removed. Only another instruction \
-changes either.
+saying that the operator had that subject removed. You change either only \
+on another instruction.
 
 When you have finished, reply in a few lines: which entries you changed and \
 what changed in each, or that nothing you were sent belonged in memory.";
