@@ -2441,6 +2441,17 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
             "call {call}, {name}"
         );
     }
+    // A kept answer handed on says when it was read, not when it was
+    // handed on.
+    let read_at = |call: usize, name: &str| -> chrono::DateTime<chrono::Utc> {
+        decided[call].metadata["evidence"][name]["read_at"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .unwrap_or_else(|| panic!("call {call}, {name}: {:?}", decided[call].metadata))
+            .into()
+    };
+    assert_eq!(read_at(1, "keys"), read_at(0, "keys"));
+    assert!(read_at(1, "report") >= read_at(0, "keys"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2487,6 +2498,15 @@ async fn a_call_dropped_while_its_evidence_is_read_is_recorded_abandoned() {
     assert_eq!(
         abandoned[0].metadata["call_id"],
         reads[0].metadata["call_id"]
+    );
+    assert_eq!(
+        abandoned[0].metadata["connection"]["address"],
+        endpoint_address(&base_url),
+        "it names the connection the request would have left on"
+    );
+    assert!(
+        abandoned[0].metadata.get("evidence").is_none(),
+        "its evidence was never all gathered"
     );
     assert!(
         events(&storage, "plugin_terminated").await.is_empty(),
@@ -2758,7 +2778,7 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
             if slow.load(Ordering::SeqCst) && (path == "/second" || path == "/third") {
-                tokio::time::sleep(std::time::Duration::from_millis(1_250)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
             }
             path
         }
@@ -2791,8 +2811,8 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     reads.lock().unwrap().clear();
     slow.store(true, Ordering::SeqCst);
 
-    // The second is handed both kept, then reads `third` for 1.25 s, which
-    // outlives `second`; reading `second` again for 1.25 s outlives
+    // The second is handed both kept, then reads `third` for 1.5 s, which
+    // outlives `second`; reading `second` again for 1.5 s outlives
     // `first`, which is checked before `second` and is read again too.
     let reason = reason(
         state
@@ -2855,15 +2875,17 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
             if slow.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(1_250)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
             }
-            path
+            // Each read answers otherwise, so a record can name which.
+            let count = reads.lock().unwrap().len();
+            format!("{path}#{count}")
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
-    let (state, _storage) = gateway(
+    let (state, storage) = gateway(
         &base_url,
         &[OUTRUN],
         vec![placed("outrun-calls", "outrun", 1)],
@@ -2898,4 +2920,26 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
             .unwrap_or_else(|| panic!("{reason}"))
     };
     assert_eq!((age("one"), age("two")), (1, 0), "{reason}");
+    // The refusal names the reads made again, not the kept ones they
+    // replaced.
+    let read = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    let evidence = &stopped.last().unwrap().metadata["evidence"];
+    for name in ["one", "two"] {
+        let latest = read
+            .iter()
+            .rfind(|event| event.metadata["evidence"] == name)
+            .unwrap();
+        let first = read
+            .iter()
+            .find(|event| event.metadata["evidence"] == name)
+            .unwrap();
+        assert_ne!(latest.metadata["sha384"], first.metadata["sha384"]);
+        assert_eq!(evidence[name]["read_event"], latest.id.as_str(), "{name}");
+        assert_eq!(
+            evidence[name]["sha384"], latest.metadata["sha384"],
+            "{name}"
+        );
+        assert_eq!(evidence[name]["kept"], false, "{name}");
+    }
 }

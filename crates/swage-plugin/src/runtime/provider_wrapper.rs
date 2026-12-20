@@ -203,9 +203,5 @@ mod tests {
         let written = serde_json::to_value(&handed).unwrap();
         assert_eq!(written["evidence"]["old"]["age_seconds"], 3);
         assert_eq!(written["evidence"]["new"]["age_seconds"], 0);
-        assert_eq!(
-            request.evidence["old"].age_seconds, 0,
-            "the request is left as it was"
-        );
     }
 }

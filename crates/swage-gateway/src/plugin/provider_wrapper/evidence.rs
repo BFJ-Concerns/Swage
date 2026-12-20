@@ -372,6 +372,21 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_read_later_replaces_one_read_earlier() {
+        let kept = KeptEvidence::default();
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_millis(5);
+        let keeps = Duration::from_secs(60);
+        kept.keep(source(), &answer("older", earlier), keeps);
+        kept.keep(source(), &answer("newer", later), keeps);
+        let answer = kept.kept(&source()).expect("held");
+        assert_eq!(
+            (answer.published.body.as_ref(), answer.read),
+            (b"newer".as_ref(), later)
+        );
+    }
+
+    #[test]
     fn an_answer_read_earlier_does_not_replace_one_read_later() {
         let kept = KeptEvidence::default();
         let earlier = Instant::now();
