@@ -162,7 +162,14 @@ async fn submit_person_turn(
     // conversation's, and waits holding the key it was sent for, so a later
     // message's choice does not move it.
     if let Some(choice) = input.model_choice.take() {
-        match crate::conversation_model::select(state, session_id, &choice).await {
+        match crate::conversation_model::select(
+            state,
+            session_id,
+            &choice,
+            crate::config_change::ConfigChangeCaller::MODEL_CHOICE,
+        )
+        .await
+        {
             Ok(key) => input.model_choice = Some(key),
             Err(error) => return send_failed(error),
         }

@@ -163,10 +163,13 @@ pub async fn set_conversation_effort(
 /// sent; a running turn keeps the model it began on.
 pub async fn set_conversation_model(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
     Json(request): Json<SetConversationModelRequest>,
 ) -> Result<Json<ConversationModelResponse>, ApiError> {
-    let model = crate::conversation_model::select(&state, id, request.model.trim()).await?;
+    let model =
+        crate::conversation_model::select(&state, id, request.model.trim(), caller.config_change())
+            .await?;
     Ok(Json(ConversationModelResponse { model }))
 }
 
