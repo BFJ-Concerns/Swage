@@ -590,3 +590,87 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["code"], "validation_error");
 }
+
+fn prompt_cache_observation(
+    days_ago: i64,
+    verdict: swage_protocol::hosting::PromptCacheVerdict,
+    changed_at: Option<&str>,
+    cache_read_tokens: u32,
+) -> swage_storage::PromptCacheObservation {
+    swage_storage::PromptCacheObservation {
+        completion_id: Uuid::new_v4(),
+        observed_at: chrono::Utc::now() - chrono::Duration::days(days_ago),
+        provider_id: "anthropic".into(),
+        model: "claude-test".into(),
+        session_id: None,
+        turn_id: None,
+        input_tokens: 4_000,
+        cache_read_tokens: Some(cache_read_tokens),
+        cache_write_tokens: Some(200),
+        cache_write_hour_tokens: Some(200),
+        verdict,
+        changed_at: changed_at.map(str::to_owned),
+        wait_ms: Some(90_000),
+        expected_tokens: Some(3_800),
+        stated_lifetime_seconds: Some(3_600),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_prompt_cache_reads_the_record_by_provider_and_model() {
+    use swage_protocol::hosting::PromptCacheVerdict;
+    use swage_storage::store::AuditStore;
+
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    for observation in [
+        prompt_cache_observation(1, PromptCacheVerdict::Served, None, 3_800),
+        prompt_cache_observation(2, PromptCacheVerdict::Changed, Some("system"), 0),
+        prompt_cache_observation(20, PromptCacheVerdict::Served, None, 3_800),
+    ] {
+        storage
+            .record_prompt_cache_observation(observation)
+            .await
+            .unwrap();
+    }
+    let router = build_router(test_state(Arc::clone(&storage)));
+
+    let (status, body) = get_json(&router, "/api/operator/prompt-cache?days=7").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let models = body["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1, "{body}");
+    let record = &models[0];
+    assert_eq!(record["provider_id"], "anthropic");
+    assert_eq!(record["model"], "claude-test");
+    assert_eq!(record["calls"], 2);
+    assert_eq!(record["cache_read_tokens"], 3_800);
+    let count = |verdict: &str| {
+        record["verdicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|count| count["verdict"] == verdict)
+            .map_or(0, |count| count["calls"].as_u64().unwrap())
+    };
+    assert_eq!(count("served"), 1);
+    assert_eq!(count("changed"), 1);
+    assert_eq!(
+        record["changes"],
+        json!([{"changed_at": "system", "calls": 1}])
+    );
+
+    let (status, body) = get_json(&router, "/api/operator/prompt-cache").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["models"][0]["calls"], 3, "thirty days by default");
+
+    let (status, body) = get_json(
+        &router,
+        &format!("/api/operator/prompt-cache?days={}", u32::MAX),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["models"][0]["calls"], 3);
+
+    let (status, body) = get_json(&router, "/api/operator/prompt-cache?days=soon").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "validation_error");
+}

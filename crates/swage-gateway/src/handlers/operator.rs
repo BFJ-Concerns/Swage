@@ -1,5 +1,6 @@
 //! The operator's read of the gateway (`/api/operator`): the overview,
-//! configuration history, audit events, search, usage and supervised runs.
+//! configuration history, audit events, search, usage, the record of
+//! prompt-cache use and supervised runs.
 
 use axum::extract::{Query, State, rejection::QueryRejection};
 use uuid::Uuid;
@@ -55,6 +56,16 @@ pub async fn operator_usage(
 ) -> Result<Json<OperatorUsageResponse>, ApiError> {
     let Query(query) = query.map_err(|error| ApiError::validation(error.body_text()))?;
     Ok(Json(crate::audit::operator_usage(&state, query).await?))
+}
+
+/// `GET /api/operator/prompt-cache` — the record of prompt-cache use by
+/// provider and model over the last `days` days.
+pub async fn operator_prompt_cache(
+    State(state): State<AppState>,
+    query: Result<Query<swage_protocol::hosting::PromptCacheRecordQuery>, QueryRejection>,
+) -> Result<Json<swage_protocol::hosting::PromptCacheRecordResponse>, ApiError> {
+    let Query(query) = query.map_err(|error| ApiError::validation(error.body_text()))?;
+    Ok(Json(crate::prompt_cache::record(&state, query).await?))
 }
 
 /// `GET /api/operator/runs` — inspect live and historical run supervision.
