@@ -131,16 +131,16 @@ files or a folder in the composer as material for the conversation (which
 is not the same as attaching a workspace folder in Settings). Either action
 creates the conversation with the selected agent and opens it. To use
 another agent once a conversation has started, open a new draft with
-**+ New conversation** and choose the agent there. The conversation shows which agent it runs under. Images stay
-in the draft until you send. **+ New topic** creates a topic before you
-start a session.
+**New session** at the top of the Sessions list and choose the agent
+there. The conversation shows which agent it runs under. Images stay in
+the draft until you send. To start in a topic that does not exist yet,
+choose **New topic…** in the draft's topic menu.
 
 If only the shipped default is available (a fresh install with no
 operator-authored definitions), the picker has one entry and the choice is
 automatic.
 
-**+ New conversation** in the conversation list, or **+ New** in the
-channel's session bar, opens a draft in the same scope.
+**New session** in the Sessions list opens a draft in the same scope.
 
 [Agents and permissions](agents-and-permissions.md#what-agents-are-available)
 covers what the registry contains and how topic-scoped definitions shadow
