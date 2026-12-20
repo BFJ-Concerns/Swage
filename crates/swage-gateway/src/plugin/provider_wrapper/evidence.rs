@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sha2::{Digest as _, Sha384};
+use swage_plugin::EvidenceClock;
 use swage_protocol::plugin::provider_call::ProviderEvidence;
 use swage_provider::{HeldConnection, Published};
 
@@ -47,9 +48,12 @@ use super::{CallRecord, ServingWrapper, audit_failure, call_bytes, described, te
 pub(crate) const EVIDENCE_READ_EVENT: &str = "provider_evidence_read";
 
 /// The answers the gateway holds to hand on, each until its declaration's
-/// age is up.
+/// age is up by `clock`.
 #[derive(Default)]
-pub(super) struct KeptEvidence(Mutex<HashMap<Source, Kept>>);
+pub(super) struct KeptEvidence {
+    held: Mutex<HashMap<Source, Kept>>,
+    clock: EvidenceClock,
+}
 
 /// One declared source as one wrapper reads it from one peer.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -98,6 +102,8 @@ struct ReadRecord {
 pub(super) struct Gathered {
     pub(super) evidence: BTreeMap<String, ProviderEvidence>,
     pub(super) read: BTreeMap<String, Instant>,
+    /// The clock `read` was taken from.
+    pub(super) clock: EvidenceClock,
     /// For each source, the read its answer came from and whether it was
     /// kept from an earlier call, as a record of the wrapper's decision
     /// holds it.
@@ -105,6 +111,14 @@ pub(super) struct Gathered {
 }
 
 impl KeptEvidence {
+    /// Nothing kept yet, with ages told by `clock`.
+    pub(super) fn told_by(clock: EvidenceClock) -> Self {
+        Self {
+            held: Mutex::default(),
+            clock,
+        }
+    }
+
     /// What `wrapper`'s `request` handler is handed for the call `record`
     /// describes, whose request leaves on `connection`: an answer for
     /// every source the wrapper declares, or why the call is stopped.
@@ -142,9 +156,10 @@ impl KeptEvidence {
         while let Some(declared) = wrapper.evidence.iter().find(|declared| {
             let keeps = Duration::from_secs(declared.max_age_seconds);
             !read_again.contains(&declared.name)
-                && answers
-                    .get(&declared.name)
-                    .is_some_and(|(answer, _)| !keeps.is_zero() && answer.read.elapsed() >= keeps)
+                && answers.get(&declared.name).is_some_and(|(answer, _)| {
+                    !keeps.is_zero()
+                        && self.clock.now().saturating_duration_since(answer.read) >= keeps
+                })
         }) {
             let source = source(wrapper, declared, connection, record);
             let answer = self
@@ -156,6 +171,7 @@ impl KeptEvidence {
         let mut gathered = Gathered {
             evidence: BTreeMap::new(),
             read: BTreeMap::new(),
+            clock: self.clock.clone(),
             origins: serde_json::Map::new(),
         };
         for declared in &wrapper.evidence {
@@ -219,7 +235,7 @@ impl KeptEvidence {
                 record.scope.provider
             )
         })?;
-        let arrived = Instant::now();
+        let arrived = self.clock.now();
         let read_at = chrono::Utc::now();
         let sha384 = Sha384::digest(&published.body)
             .iter()
@@ -272,8 +288,8 @@ impl KeptEvidence {
 
     /// The answer held for `source`, while its age is not up.
     fn kept(&self, source: &Source) -> Option<Answer> {
-        let now = Instant::now();
-        self.0
+        let now = self.clock.now();
+        self.held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(source)
@@ -288,7 +304,7 @@ impl KeptEvidence {
     /// stops.
     fn keep(&self, source: Source, answer: &Answer, keeps: Duration) {
         let read = answer.read;
-        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         held.retain(|_, kept| kept.until.is_none_or(|until| read < until));
         if held
             .get(&source)

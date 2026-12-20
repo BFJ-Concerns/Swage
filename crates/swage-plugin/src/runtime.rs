@@ -15,7 +15,7 @@
 
 mod provider;
 mod provider_wrapper;
-pub use provider_wrapper::HandedRequest;
+pub use provider_wrapper::{EvidenceClock, HandedRequest};
 
 use std::sync::{Arc, Mutex};
 

@@ -131,6 +131,8 @@ pub(crate) const ABANDONED_EVENT: &str = "provider_call_abandoned";
 pub(crate) struct InstallCallWrapper {
     placement: Vec<PlacedWrapper>,
     serving: OnceLock<WrapperServing>,
+    /// The clock the ages of the evidence handed to wrappers are told by.
+    evidence_clock: swage_plugin::EvidenceClock,
 }
 
 /// What the placed wrappers are served from.
@@ -162,6 +164,7 @@ impl InstallCallWrapper {
             Arc::new(Self {
                 placement: placement.wrappers,
                 serving: OnceLock::new(),
+                evidence_clock: swage_plugin::EvidenceClock::default(),
             })
         })
     }
@@ -177,8 +180,20 @@ impl InstallCallWrapper {
             config: Arc::clone(&state.runtime_config),
             root: state.config_root.clone(),
             topics: Arc::clone(&state.topic_store),
-            evidence: evidence::KeptEvidence::default(),
+            evidence: evidence::KeptEvidence::told_by(self.evidence_clock.clone()),
         });
+    }
+
+    /// This wrapper, not yet served, with evidence ages told by `clock`.
+    #[cfg(test)]
+    pub(crate) fn telling_ages_by(
+        self: Arc<Self>,
+        clock: swage_plugin::EvidenceClock,
+    ) -> Arc<Self> {
+        let mut unserved = Arc::into_inner(self).expect("a wrapper nothing else holds yet");
+        assert!(unserved.serving.get().is_none(), "a wrapper not yet served");
+        unserved.evidence_clock = clock;
+        Arc::new(unserved)
     }
 
     /// The wrappers placed, in the order a request passes them.
@@ -755,6 +770,7 @@ impl CallWrapper for InstallCallWrapper {
                     &swage_plugin::HandedRequest {
                         request: &request,
                         evidence_read: gathered.read,
+                        clock: gathered.clock,
                     },
                     Some(host),
                     entered,

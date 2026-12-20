@@ -10,6 +10,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use swage_config::{PlacedWrapper, ProviderCallPlacement};
 use swage_core::{ChatMessage, CompletionRequest, ProviderError, Role, StreamChunk};
+use swage_plugin::EvidenceClock;
 use swage_storage::SqliteStorage;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, NewTopic, TurnState};
@@ -240,6 +241,17 @@ async fn gateway(
     packages: &[(&str, &str)],
     placement: Vec<PlacedWrapper>,
 ) -> (AppState, Arc<SqliteStorage>) {
+    gateway_telling_ages_by(base_url, packages, placement, EvidenceClock::default()).await
+}
+
+/// [`gateway`], with the ages of the evidence its wrappers are handed told
+/// by `clock`.
+async fn gateway_telling_ages_by(
+    base_url: &str,
+    packages: &[(&str, &str)],
+    placement: Vec<PlacedWrapper>,
+    clock: EvidenceClock,
+) -> (AppState, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let config = config(base_url);
     let mut state = AppState::for_test(
@@ -265,7 +277,8 @@ async fn gateway(
         InstallCallWrapper::for_placement(ProviderCallPlacement {
             wrappers: placement,
         })
-        .expect("a placement"),
+        .expect("a placement")
+        .telling_ages_by(clock),
     );
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     state.replace_provider(crate::startup::create_state_provider(&state, &config, &keys).await);
@@ -2291,10 +2304,12 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
     use sha2::Digest as _;
     let seen = Arc::new(Mutex::new(SeenOnConnections::default()));
     let (base_url, endpoint) = spawn_evidence_endpoint(Arc::clone(&seen), false).await;
-    let (state, storage) = gateway(
+    let clock = EvidenceClock::moved_by_hand();
+    let (state, storage) = gateway_telling_ages_by(
         &base_url,
         &[EVIDENCED],
         vec![placed("evidenced-calls", "evidenced", 1)],
+        clock.clone(),
     )
     .await;
     // The provider has a key, which its requests carry and its evidence
@@ -2328,6 +2343,7 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     state.replace_provider(crate::startup::create_state_provider(&state, &keyed, &keys).await);
 
+    // The second call is made 7 s after the first.
     for _ in 0..2 {
         let whole = state
             .active_provider()
@@ -2335,6 +2351,7 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
             .await
             .expect("the wrapped call completes");
         assert_eq!(whole.content, "hello");
+        clock.move_on(std::time::Duration::from_secs(7));
     }
 
     let requests = std::mem::take(&mut seen.lock().unwrap().requests);
@@ -2382,15 +2399,9 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
         assert_eq!(headers["x-peer"], endpoint.to_string());
         assert_eq!(headers["x-tls"], "null");
     }
+    // The kept answer is handed on as old as the first call's read of it.
     let (.., second_request_headers) = &requests[4];
-    assert!(
-        second_request_headers["x-keys-age"]
-            .to_str()
-            .unwrap()
-            .parse::<u64>()
-            .unwrap()
-            < 300
-    );
+    assert_eq!(second_request_headers["x-keys-age"], "7");
 
     let reads = events(&storage, super::evidence::EVIDENCE_READ_EVENT).await;
     let read: Vec<_> = reads
@@ -2694,14 +2705,16 @@ const AGED: (&str, &str) = (
 async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_is_read_again() {
     use axum::extract::Request;
     let reads = Arc::new(Mutex::new(Vec::<String>::new()));
-    let kept_reads = Arc::clone(&reads);
+    let clock = EvidenceClock::moved_by_hand();
+    let (kept_reads, kept_clock) = (Arc::clone(&reads), clock.clone());
     let endpoint = Router::new().fallback(move |request: Request| {
-        let reads = Arc::clone(&kept_reads);
+        let (reads, clock) = (Arc::clone(&kept_reads), kept_clock.clone());
         async move {
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
+            // The slow read is one the clock moves on 3 s during.
             if path == "/slow" {
-                tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+                clock.move_on(std::time::Duration::from_secs(3));
             }
             path
         }
@@ -2709,7 +2722,13 @@ async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_i
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
-    let (state, storage) = gateway(&base_url, &[AGED], vec![placed("aged-calls", "aged", 1)]).await;
+    let (state, storage) = gateway_telling_ages_by(
+        &base_url,
+        &[AGED],
+        vec![placed("aged-calls", "aged", 1)],
+        clock,
+    )
+    .await;
 
     let error = state
         .active_provider()
@@ -2728,8 +2747,11 @@ async fn an_answers_age_is_taken_as_the_handler_is_entered_and_an_outlived_one_i
             .and_then(|age| age.parse().ok())
             .unwrap_or_else(|| panic!("{reason}"))
     };
-    assert!(age("fresh") >= 2, "{reason}");
-    assert_eq!((age("kept"), age("slow")), (0, 0), "{reason}");
+    assert_eq!(
+        (age("fresh"), age("kept"), age("slow")),
+        (3, 0, 0),
+        "{reason}"
+    );
     assert_eq!(
         *reads.lock().unwrap(),
         ["/fresh", "/kept", "/slow", "/kept"]
@@ -2778,14 +2800,21 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     use std::sync::atomic::{AtomicBool, Ordering};
     let reads = Arc::new(Mutex::new(Vec::<String>::new()));
     let slow = Arc::new(AtomicBool::new(false));
-    let (kept_reads, kept_slow) = (Arc::clone(&reads), Arc::clone(&slow));
+    let clock = EvidenceClock::moved_by_hand();
+    let (kept_reads, kept_slow, kept_clock) =
+        (Arc::clone(&reads), Arc::clone(&slow), clock.clone());
     let endpoint = Router::new().fallback(move |request: Request| {
-        let (reads, slow) = (Arc::clone(&kept_reads), Arc::clone(&kept_slow));
+        let (reads, slow, clock) = (
+            Arc::clone(&kept_reads),
+            Arc::clone(&kept_slow),
+            kept_clock.clone(),
+        );
         async move {
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
+            // A slow read is one the clock moves on 3 s during.
             if slow.load(Ordering::SeqCst) && (path == "/second" || path == "/third") {
-                tokio::time::sleep(std::time::Duration::from_millis(3_000)).await;
+                clock.move_on(std::time::Duration::from_secs(3));
             }
             path
         }
@@ -2793,10 +2822,11 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
-    let (state, _storage) = gateway(
+    let (state, _storage) = gateway_telling_ages_by(
         &base_url,
         &[CASCADED],
         vec![placed("cascaded-calls", "cascaded", 1)],
+        clock,
     )
     .await;
     let reason = |error: ProviderError| -> String {
@@ -2821,7 +2851,7 @@ async fn a_kept_answer_outlived_while_another_is_read_again_is_read_again_too() 
     // The second is handed both kept, then reads `third` for 3 s, which
     // outlives `second`'s 2 s and not `first`'s 5 s; reading `second` again
     // for 3 s more outlives `first`, which is checked before `second` and is
-    // read again too. Each of these holds with a second to spare.
+    // read again too. The clock moves only as the reads move it.
     let reason = reason(
         state
             .active_provider()
@@ -2876,14 +2906,21 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
     use std::sync::atomic::{AtomicBool, Ordering};
     let reads = Arc::new(Mutex::new(Vec::<String>::new()));
     let slow = Arc::new(AtomicBool::new(false));
-    let (kept_reads, kept_slow) = (Arc::clone(&reads), Arc::clone(&slow));
+    let clock = EvidenceClock::moved_by_hand();
+    let (kept_reads, kept_slow, kept_clock) =
+        (Arc::clone(&reads), Arc::clone(&slow), clock.clone());
     let endpoint = Router::new().fallback(move |request: Request| {
-        let (reads, slow) = (Arc::clone(&kept_reads), Arc::clone(&kept_slow));
+        let (reads, slow, clock) = (
+            Arc::clone(&kept_reads),
+            Arc::clone(&kept_slow),
+            kept_clock.clone(),
+        );
         async move {
             let path = request.uri().path().to_owned();
             reads.lock().unwrap().push(path.clone());
+            // A slow read is one the clock moves on 3 s during.
             if slow.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(3_000)).await;
+                clock.move_on(std::time::Duration::from_secs(3));
             }
             // Each read answers otherwise, so a record can name which.
             let count = reads.lock().unwrap().len();
@@ -2893,10 +2930,11 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
-    let (state, storage) = gateway(
+    let (state, storage) = gateway_telling_ages_by(
         &base_url,
         &[OUTRUN],
         vec![placed("outrun-calls", "outrun", 1)],
+        clock,
     )
     .await;
     let refused = || async {
@@ -2918,7 +2956,7 @@ async fn answers_whose_reads_outrun_their_ages_are_read_again_once_and_handed_on
     // Every read now takes 3 s, a second longer than either kept answer's
     // two, so each read again outlives the other. Each is read again once,
     // and the one read first is handed on with the age the second's read
-    // gave it, 3 s, a second short of 4.
+    // gave it, 3 s.
     let reason = refused().await;
     assert_eq!(*reads.lock().unwrap(), ["/every", "/one", "/two"]);
     let age = |name: &str| -> u64 {
