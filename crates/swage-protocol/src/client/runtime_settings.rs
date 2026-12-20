@@ -200,6 +200,39 @@ pub fn general_save_fields()
     &FIELDS
 }
 
+/// The path, section by section, of each setting that names a program the
+/// gateway runs on its own host, outside any turn's sandbox: a field marked
+/// `x-settings-host-program` in its section, such as the Python
+/// interpreter or the browser executable.
+pub fn host_program_fields() -> &'static [Vec<String>] {
+    static FIELDS: std::sync::LazyLock<Vec<Vec<String>>> = std::sync::LazyLock::new(|| {
+        let schema = schemars::generate::SchemaSettings::draft2020_12()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<RuntimeSettings>()
+            .to_value();
+        let mut fields = Vec::new();
+        marked_host_programs(&schema, &mut Vec::new(), &mut fields);
+        fields
+    });
+    &FIELDS
+}
+
+fn marked_host_programs(
+    schema: &serde_json::Value,
+    path: &mut Vec<String>,
+    found: &mut Vec<Vec<String>>,
+) {
+    if schema.get("x-settings-host-program") == Some(&serde_json::Value::Bool(true)) {
+        found.push(path.clone());
+    }
+    for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+        path.push(name.clone());
+        marked_host_programs(property, path, found);
+        path.pop();
+    }
+}
+
 /// The longest idle wait before a memory curation pass, in minutes: a week.
 pub const MAX_CURATOR_IDLE_MINUTES: u64 = 10_080;
 
@@ -727,6 +760,22 @@ mod tests {
         assert!(
             !fields["tools"].contains("require_approval"),
             "approvals are Security's"
+        );
+    }
+
+    #[test]
+    fn the_settings_naming_a_host_program_are_the_browser_and_the_interpreter() {
+        let path = |path: &[&str]| {
+            path.iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            super::host_program_fields(),
+            [
+                path(&["tools", "browser", "binary_path"]),
+                path(&["tools", "python_execute", "runtime_path"]),
+            ]
         );
     }
 

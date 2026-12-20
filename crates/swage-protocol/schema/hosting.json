@@ -416,7 +416,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-settings-host-program": true
         },
         "max_snapshot_bytes": {
           "description": "Most bytes of a page snapshot returned to the model.",
@@ -1921,7 +1922,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-settings-host-program": true
         },
         "runtime_policy": {
           "$ref": "#/$defs/PythonRuntimePolicy",

@@ -161,8 +161,10 @@ document through `change_settings` (`POST /api/settings/changes`), a JSON
 merge patch over the document a save takes, laid over it under the
 configuration write lock; a runtime section the patch names is first filled
 with its running general-save fields (`general_save_fields`), so naming one
-setting keeps the rest of its section. From an agent, the handler refuses a
-provider entry naming `api_key_env`, `api_key_secret_ref`, `command` or
+setting keeps the rest of its section. From an agent, the handler refuses a setting marked
+`x-settings-host-program` (`runtime_settings::host_program_fields`: the
+Python `runtime_path` and the browser `binary_path`, programs the gateway
+runs outside any sandbox), a provider entry naming `api_key_env`, `api_key_secret_ref`, `command` or
 `state_dir`, and a change to `base_url`, `protocol` or `adapter` on a
 provider that holds any of those or a key; draft-provider model discovery is
 not one of its operations. A key reaches an endpoint the agent chooses only

@@ -719,7 +719,8 @@ export const settingsControls = [
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "x-settings-host-program": true
           },
           "max_snapshot_bytes": {
             "description": "Most bytes of a page snapshot returned to the model.",
@@ -812,7 +813,8 @@ export const settingsControls = [
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "x-settings-host-program": true
           },
           "runtime_policy": {
             "description": "Where the interpreter is found.",

@@ -6,5 +6,6 @@
   recorded against its conversation as the same change made on the page
   is. It reads a provider's address by its origin alone and its key only
   as whether there is one. It cannot attach a key the install already
-  holds to a provider, or send a provider holding one to another address.
-  A wildcard grant does not include it.
+  holds to a provider, send a provider holding one to another address, or
+  choose the Python interpreter or browser the gateway runs. A wildcard
+  grant does not include it.

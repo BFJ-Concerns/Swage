@@ -809,7 +809,7 @@ pub async fn apply_settings_change(
             }
         }
         if made_by == ChangeMadeBy::Agent {
-            refuse_credentials_an_agent_does_not_hold(&base, &change)?;
+            refuse_what_an_agent_may_not_reach(&base, &change)?;
         }
         merge_patch(&mut base, Value::Object(change));
         *document = serde_json::from_value(base).map_err(|error| {
@@ -842,6 +842,32 @@ const HELD_CREDENTIAL_FIELDS: [&str; 4] =
 
 /// A provider's fields that say where its requests, and its key, are sent.
 const ENDPOINT_FIELDS: [&str; 3] = ["base_url", "protocol", "adapter"];
+
+/// Refuse an agent's change that would reach beyond what the agent holds:
+/// a setting naming a program the gateway runs on its host, outside any
+/// turn's sandbox ([`host_program_fields`]), or a credential the agent was
+/// never given sent wherever it chooses.
+fn refuse_what_an_agent_may_not_reach(
+    document: &Value,
+    change: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    for path in swage_protocol::client::runtime_settings::host_program_fields() {
+        let (field, sections) = path.split_last().expect("a setting has a name");
+        let given = sections
+            .iter()
+            .try_fold(change, |level, section| level.get(section)?.as_object())
+            .and_then(|section| section.get(field))
+            .is_some_and(|value| !value.is_null());
+        if given {
+            return Err(ApiError::validation(format!(
+                "An agent cannot set `{}`: it names a program the gateway runs on its own \
+                 host, outside any sandbox. Ask the person to set it on the Settings page.",
+                path.join(".")
+            )));
+        }
+    }
+    refuse_credentials_an_agent_does_not_hold(document, change)
+}
 
 /// Refuse an agent's change that would send a credential the agent was
 /// never given to wherever the agent chooses: naming an environment

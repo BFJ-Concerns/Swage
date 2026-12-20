@@ -264,7 +264,7 @@ async fn a_settings_change_names_what_it_changes_and_keeps_the_rest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_cannot_send_a_key_it_was_never_given_to_an_endpoint_it_chooses() {
+async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
     let (state, session_id, _home) = configured_state().await;
     crate::settings::apply_settings_change(
         &state,
@@ -307,6 +307,14 @@ async fn an_agent_cannot_send_a_key_it_was_never_given_to_an_endpoint_it_chooses
             json!({"providers": {"keyed": {"base_url": "https://elsewhere.example/v1"}}}),
             "holds a key",
         ),
+        (
+            json!({"tools": {"python_execute": {"runtime_path": "/workspace/python"}}}),
+            "`tools.python_execute.runtime_path`",
+        ),
+        (
+            json!({"tools": {"browser": {"binary_path": "/workspace/browser"}}}),
+            "`tools.browser.binary_path`",
+        ),
     ] {
         let error = tool
             .execute(change(refused), &context)
@@ -321,6 +329,8 @@ async fn an_agent_cannot_send_a_key_it_was_never_given_to_an_endpoint_it_chooses
         Some("https://provider.example/v1")
     );
     assert!(!held.providers.entries.contains_key("elsewhere"));
+    assert!(held.runtime.tools.python_execute.runtime_path.is_none());
+    assert!(held.runtime.tools.browser.binary_path.is_none());
 
     // A provider holding no key moves, and one the agent gives its own key
     // is added.

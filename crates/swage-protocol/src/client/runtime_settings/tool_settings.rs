@@ -92,6 +92,7 @@ crate::settings_section! {
         /// Where the interpreter is found.
         runtime_policy: PythonRuntimePolicy = PythonRuntimePolicy::BundledThenSystem,
         /// An interpreter to use in place of the one the policy finds.
+        #[schemars(extend("x-settings-host-program" = true))]
         runtime_path: Option<String> = None,
     }
     problems(section) {
@@ -140,6 +141,7 @@ crate::settings_section! {
     /// The gateway-hosted browser.
     section "tools.browser" as BrowserToolConfig / PartialBrowserToolConfig {
         /// The browser executable. Unset, the gateway looks for one.
+        #[schemars(extend("x-settings-host-program" = true))]
         binary_path: Option<String> = None,
         /// Seconds an idle page is kept open.
         #[ts(type = "number")]
