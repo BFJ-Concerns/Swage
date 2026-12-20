@@ -85,8 +85,8 @@ impl Tool for PythonExecuteTool {
          `stdout_artifact_path`, when present, names the file holding all of it. Where that \
          file is text, `follow_up` is the `file_read` call that carries on from the cut: use \
          it for the rest, and do not run the program again to get it. A saved printout with \
-         no `follow_up` is not plain text: it holds a NUL byte, or is not text as `file_read` \
-         judges one. It is saved as the bytes the program wrote and stays at its path for a \
+         no `follow_up` is not plain text: it holds bytes that are not UTF-8 or a NUL byte, \
+         or is not text as `file_read` judges one. It is saved as the bytes the program wrote and stays at its path for a \
          `shell` command to examine. A printout holding bytes that are not UTF-8 shows them \
          replaced in `output` and is marked `stdout_not_utf8`, however short it is; its exact \
          bytes are saved at `stdout_artifact_path`.\n\n\

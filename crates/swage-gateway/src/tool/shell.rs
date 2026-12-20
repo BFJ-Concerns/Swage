@@ -94,8 +94,8 @@ impl Tool for ShellTool {
          present, names the file holding everything that stream wrote. Where that file is \
          text, `stdout_follow_up` or `stderr_follow_up` gives the `file_read` call that reads \
          it: use it to see what was left out, without running the command again. A saved \
-         stream with no follow-up is not plain text: it holds a NUL byte, or is not text as \
-         `file_read` judges one. It stays at its path for a later command to examine. A \
+         stream with no follow-up is not plain text: it holds bytes that are not UTF-8 or a \
+         NUL byte, or is not text as `file_read` judges one. It stays at its path for a later command to examine. A \
          stream holding bytes that are not UTF-8 shows them replaced in `output` and is \
          marked `stdout_not_utf8` or `stderr_not_utf8`, however short it is; its exact bytes \
          are saved at its artifact path."
