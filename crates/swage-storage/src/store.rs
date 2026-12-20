@@ -681,12 +681,15 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError>;
     async fn list_secrets(&self) -> Result<Vec<SecretRecord>, StorageError>;
     async fn get_secret(&self, id: Uuid) -> Result<Option<SecretRecord>, StorageError>;
+    /// Replace a secret's value, where it is read from and its metadata, and
+    /// record `owner_kind` as its owner, in one write.
     async fn update_secret_value(
         &self,
         id: Uuid,
         value: Option<String>,
         external_reference: Option<String>,
         metadata: serde_json::Value,
+        owner_kind: &str,
     ) -> Result<SecretRecord, StorageError>;
     async fn revoke_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
     async fn restore_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
@@ -3181,6 +3184,7 @@ mod tests {
             _: Option<String>,
             _: Option<String>,
             _: serde_json::Value,
+            _: &str,
         ) -> Result<SecretRecord, StorageError> {
             unimplemented!()
         }
@@ -4751,6 +4755,7 @@ mod tests {
                 Some("rotated".into()),
                 None,
                 serde_json::json!({}),
+                "operator",
             ));
             std::mem::drop(t.revoke_secret(id));
             std::mem::drop(t.restore_secret(id));

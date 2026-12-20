@@ -62,6 +62,10 @@ pub struct SecretManager {
 /// it is the only kind an agent may hand on, as by granting it to a plugin.
 pub const AGENT_OWNER: &str = "agent";
 
+/// The owner a secret an agent stored is recorded under once someone other
+/// than an agent gives it a new value.
+pub const PERSON_OWNER: &str = "operator";
+
 #[derive(Debug, Clone)]
 pub struct ResolvedSecret {
     pub record: SecretRecord,
@@ -167,9 +171,11 @@ fn secret_event(
 }
 
 /// Whether an agent may hand a secret's value on, as by granting it to a
-/// plugin: only where the value is one the agent already had, a managed
-/// secret an agent stored. Anything else would give the agent's choice of
-/// recipient a credential the agent was never given.
+/// plugin: only where the value is one an agent already had, a managed
+/// secret an agent stored whose value no one else has since replaced
+/// (`rotate_secret` makes such a secret [`PERSON_OWNER`]'s). Anything else
+/// would give the agent's choice of recipient a credential the agent was
+/// never given.
 pub(crate) fn an_agent_may_hand_on(record: &SecretRecord) -> bool {
     record.backend_kind == MANAGED_BACKEND && record.owner_kind == AGENT_OWNER
 }
@@ -344,6 +350,17 @@ impl SecretManager {
         let metadata = request
             .metadata
             .unwrap_or_else(|| existing.metadata.clone());
+        // A value an agent no longer knows is no longer one it may hand on
+        // (`an_agent_may_hand_on`): once anyone else gives an agent's secret
+        // a new value, the secret is the person's.
+        let owner_kind = if existing.owner_kind == AGENT_OWNER
+            && request.value.is_some()
+            && !self.caller.made_by_an_agent()
+        {
+            PERSON_OWNER
+        } else {
+            existing.owner_kind.as_str()
+        };
         let rotated = self
             .storage
             .update_secret_value(
@@ -354,6 +371,7 @@ impl SecretManager {
                     .clone()
                     .or_else(|| existing.external_reference.clone()),
                 metadata,
+                owner_kind,
             )
             .await
             .map_err(GatewayError::Storage)?;

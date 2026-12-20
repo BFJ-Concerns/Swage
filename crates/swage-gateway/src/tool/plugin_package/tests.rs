@@ -733,6 +733,7 @@ async fn stored_secret(state: &AppState, name: &str, owner_kind: &str) -> Uuid {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_grants_a_plugin_only_a_secret_an_agent_stored() {
+    let _key = crate::secret::tests::with_secret_env().await;
     let fixture = fixture().await;
     let dir = fixture.package();
     std::fs::write(
@@ -789,6 +790,30 @@ async fn an_agent_grants_a_plugin_only_a_secret_an_agent_stored() {
     assert_eq!(
         revoked["plugin"]["secrets"][0]["granted_secret_id"],
         Value::Null
+    );
+
+    // Once the person gives the agent's secret a value of their own, the
+    // agent cannot grant it again.
+    fixture
+        .state
+        .secret_manager
+        .rotate_secret(
+            agents,
+            crate::secret::RotateSecretRequest {
+                value: Some("the-persons-value".into()),
+                external_reference: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap();
+    let refused = fixture
+        .call(fixture.in_topic, grant(agents))
+        .await
+        .expect_err("the person's value is theirs to grant");
+    assert!(
+        refused.to_string().contains("person's to grant"),
+        "{refused}"
     );
 
     let events = fixture.plugin_events(fixture.in_topic).await;

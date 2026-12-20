@@ -8,6 +8,7 @@ use crate::secret::{AGENT_OWNER, CreateSecretRequest, MANAGED_BACKEND};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_captures_an_export_and_reads_only_its_summary() {
+    let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id) = sqlite_state_with_session().await;
     state
         .secret_manager

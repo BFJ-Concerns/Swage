@@ -35,6 +35,7 @@ fn no_wildcard_grants_the_secrets() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_secret_an_agent_stores_is_its_own_and_recorded_against_its_session() {
+    let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id) = sqlite_state_with_session().await;
     let tool = resource_tool("secret");
     let context = context(&state, session_id);
@@ -81,6 +82,7 @@ async fn a_secret_an_agent_stores_is_its_own_and_recorded_against_its_session() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_cannot_store_a_secret_it_does_not_give_or_own() {
+    let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id) = sqlite_state_with_session().await;
     let tool = resource_tool("secret");
     let context = context(&state, session_id);
@@ -110,6 +112,7 @@ async fn an_agent_cannot_store_a_secret_it_does_not_give_or_own() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_does_not_change_where_a_secret_is_read_from() {
+    let _key = crate::secret::tests::with_secret_env().await;
     let (state, session_id) = sqlite_state_with_session().await;
     let tool = resource_tool("secret");
     let context = context(&state, session_id);
@@ -152,4 +155,44 @@ async fn an_agent_does_not_change_where_a_secret_is_read_from() {
         kept.external_reference.as_deref(),
         Some(file.path().display().to_string().as_str())
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_an_agent_stored_is_the_persons_once_the_person_replaces_its_value() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = sqlite_state_with_session().await;
+    let tool = resource_tool("secret");
+    let context = context(&state, session_id);
+    let stored = tool
+        .execute(creation(MANAGED_BACKEND, AGENT_OWNER), &context)
+        .await
+        .expect("stored");
+    let id: uuid::Uuid = stored["id"].as_str().unwrap().parse().unwrap();
+
+    // An agent's own new value keeps it the agent's.
+    tool.execute(
+        json!({"operation": "rotate_secret", "path": {"id": id}, "body": {"value": "another-agent-value"}}),
+        &context,
+    )
+    .await
+    .unwrap();
+    let kept = state.storage.get_secret(id).await.unwrap().unwrap();
+    assert!(crate::secret::an_agent_may_hand_on(&kept));
+
+    // The person's value is one no agent was given.
+    state
+        .secret_manager
+        .rotate_secret(
+            id,
+            crate::secret::RotateSecretRequest {
+                value: Some("the-persons-value".into()),
+                external_reference: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap();
+    let replaced = state.storage.get_secret(id).await.unwrap().unwrap();
+    assert_eq!(replaced.owner_kind, crate::secret::PERSON_OWNER);
+    assert!(!crate::secret::an_agent_may_hand_on(&replaced));
 }

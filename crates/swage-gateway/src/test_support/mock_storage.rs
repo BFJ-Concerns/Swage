@@ -5436,6 +5436,7 @@ impl swage_storage::store::SecretStore for MockStorage {
         value: Option<String>,
         external_reference: Option<String>,
         metadata: serde_json::Value,
+        owner_kind: &str,
     ) -> Result<swage_storage::SecretRecord, StorageError> {
         let mut db = self.db.lock().await;
         if let Some(value) = value {
@@ -5450,6 +5451,7 @@ impl swage_storage::store::SecretStore for MockStorage {
             })?;
         record.external_reference = external_reference;
         record.metadata = metadata;
+        owner_kind.clone_into(&mut record.owner_kind);
         record.updated_at = chrono::Utc::now();
         Ok(record.clone())
     }
