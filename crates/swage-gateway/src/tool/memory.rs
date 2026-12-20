@@ -1,21 +1,49 @@
-//! The two memory tools: `memory_read`, offered to every session, and
-//! `memory_write`, held by the platform's curator alone.
+//! The memory tools.
 //!
-//! Both resolve the calling session's scope on the gateway host and address
-//! entries by the reference the index spells (`general/people/alice`,
-//! `topic/conventions`). A conversing agent reads what the curator recorded;
-//! it is never offered a way to write, so the write tool declares its holder
-//! and the per-turn dispatcher withholds it from every other agent.
+//! `memory_read` is offered to every session. `memory_write` replaces an
+//! entry whole and is held by the platform's curator alone, the ordinary way
+//! memory is written. `memory_save`, `memory_edit` and `memory_delete` are
+//! for the agent a person is talking to, for the times it means to change
+//! memory itself: each changes only what its call names — a save adds and
+//! keeps what was there, an edit replaces one quoted passage, a delete takes
+//! one entry — so a call made in the middle of other work cannot lose what
+//! it did not mention. They declare themselves a person's conversation's
+//! alone (`Tool::person_conversation_only`): memory holds what the operator
+//! stated, and a delegated child, a workflow worker or a scheduled run
+//! hears a brief, never the operator.
+//!
+//! All five resolve the calling session's scope on the gateway host and
+//! address entries by the reference the index spells
+//! (`general/people/alice`, `topic/conventions`). Every change goes into the
+//! unified record through [`record_entry_change`], and what a change made
+//! in conversation adds to an entry is cited to the operator message it
+//! came from ([`conversation_source`]), as the curator cites what it writes.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use swage_core::ToolError;
+use swage_core::{ScopeLocation, ToolError};
+use swage_storage::{MessageHistory, MessageOrigin};
 use swage_tool::context::ToolContext;
 
 use crate::memory::{
-    MEMORY_CURATOR_AGENT_ID, MemoryReference, read_entry, scope_location_for, write_entry,
+    MEMORY_CURATOR_AGENT_ID, MemoryEntry, MemoryReference, read_entry, scope_location_for,
+    write_entry,
 };
+use crate::state::AppState;
 use crate::tool::Tool;
+
+use super::exact_text_replacement::{ReplacementError, replace_exact_text};
+
+/// The tools' names, as the standing memory text names them and the context
+/// assembly asks after them.
+pub(crate) use swage_context::memory::{
+    DELETE_TOOL as MEMORY_DELETE_TOOL, EDIT_TOOL as MEMORY_EDIT_TOOL,
+    READ_TOOL as MEMORY_READ_TOOL, SAVE_TOOL as MEMORY_SAVE_TOOL, WRITE_TOOL as MEMORY_WRITE_TOOL,
+};
+
+/// The record's kind for a change that leaves the entry holding text,
+/// whichever tool made it; the record's `tool` says which.
+const ENTRY_WRITTEN: &str = "memory_entry_written";
 
 fn invalid(tool: &str, message: impl Into<String>) -> ToolError {
     ToolError::InvalidParameters {
@@ -31,6 +59,13 @@ fn failed(tool: &str, message: impl std::fmt::Display) -> ToolError {
     }
 }
 
+/// A failure met while looking, before any change: the caller is told the
+/// call failed and that memory is as it was, as `file_edit` tells of a
+/// passage it did not find.
+fn unchanged(tool: &str, message: impl std::fmt::Display) -> ToolError {
+    failed(tool, format!("{message}. Nothing was changed.")).after_execution()
+}
+
 fn required_str<'a>(tool: &str, params: &'a Value, key: &str) -> Result<&'a str, ToolError> {
     params[key]
         .as_str()
@@ -38,28 +73,198 @@ fn required_str<'a>(tool: &str, params: &'a Value, key: &str) -> Result<&'a str,
         .ok_or_else(|| invalid(tool, format!("Missing required argument: {key}")))
 }
 
-/// The calling session's scope and the config root the store lives under.
-async fn session_memory_scope(
+/// A summary is one line: it is the entry's line in the index.
+fn single_line_summary<'a>(tool: &str, summary: &'a str) -> Result<&'a str, ToolError> {
+    if summary.contains('\n') {
+        return Err(invalid(tool, "summary must be a single line"));
+    }
+    Ok(summary)
+}
+
+/// The summary a call gives for an entry it adds to or edits, when it gives
+/// one: left out or blank, the entry keeps the summary it has.
+fn replacement_summary<'a>(tool: &str, params: &'a Value) -> Result<Option<&'a str>, ToolError> {
+    params["summary"]
+        .as_str()
+        .filter(|summary| !summary.trim().is_empty())
+        .map(|summary| single_line_summary(tool, summary))
+        .transpose()
+}
+
+/// The entry a call names, resolved for the calling session: its reference,
+/// the store its scope lives in, and the gateway state that reaches both
+/// the store and the record.
+struct EntryTarget<'ctx> {
+    state: &'ctx AppState,
+    reference: MemoryReference,
+    location: ScopeLocation,
+}
+
+impl<'ctx> EntryTarget<'ctx> {
+    /// Resolve the call's `reference` against the calling session's scope.
+    async fn resolve(
+        tool: &str,
+        params: &Value,
+        ctx: &'ctx dyn ToolContext,
+    ) -> Result<Self, ToolError> {
+        let reference = MemoryReference::parse(required_str(tool, params, "reference")?)
+            .map_err(|error| invalid(tool, error.to_string()))?;
+        let state = super::require_gateway_state(
+            ctx,
+            tool,
+            format!("{tool} runs on the gateway host, inside a session"),
+        )?;
+        let (_, session_scope, _) = super::knowledge::session_topic(tool, state, ctx).await?;
+        let location = scope_location_for(&reference, &session_scope)
+            .map_err(|error| invalid(tool, error.to_string()))?;
+        Ok(Self {
+            state,
+            reference,
+            location,
+        })
+    }
+
+    async fn read(&self) -> Result<Option<MemoryEntry>, crate::memory::MemoryError> {
+        read_entry(&self.state.config_root, &self.location, &self.reference).await
+    }
+
+    /// The entry as it stands before a change to it. A store that cannot be
+    /// read fails the call with its answer known: nothing was changed.
+    async fn read_before_change(&self, tool: &str) -> Result<Option<MemoryEntry>, ToolError> {
+        self.read().await.map_err(|error| unchanged(tool, error))
+    }
+
+    async fn write(&self, tool: &str, summary: &str, body: &str) -> Result<(), ToolError> {
+        write_entry(
+            &self.state.config_root,
+            &self.location,
+            &self.reference,
+            summary,
+            body,
+        )
+        .await
+        .map_err(|error| failed(tool, error))
+    }
+}
+
+/// Put one change to an entry into the unified record: which entry, from
+/// which session, by which agent, through which tool. `event_kind` says
+/// what became of the entry, `outcome` is the same in a word for the
+/// record's summary line (`written`, `added to`), and `detail` is what the
+/// change left, merged into the record's metadata.
+///
+/// A change that cannot be recorded is a loud failure, never a silent one:
+/// the entry stands as changed and the error says so, marked as coming
+/// after the work so that the caller does not make the change again.
+async fn record_entry_change(
     tool: &str,
+    target: &EntryTarget<'_>,
     ctx: &dyn ToolContext,
-) -> Result<(std::path::PathBuf, swage_core::ScopeLocation), ToolError> {
-    let state = super::require_gateway_state(
-        ctx,
-        tool,
-        format!("{tool} runs on the gateway host, inside a session"),
-    )?;
-    let (_, scope, _) = super::knowledge::session_topic(tool, state, ctx).await?;
-    Ok((state.config_root.clone(), scope))
+    event_kind: &str,
+    outcome: &str,
+    detail: Value,
+) -> Result<(), ToolError> {
+    let reference = target.reference.to_string();
+    let mut metadata = json!({
+        "reference": reference,
+        "scope": target.reference.scope.label(),
+        "agent_id": ctx.agent_id(),
+        "tool": tool,
+    });
+    if let (Some(metadata), Value::Object(detail)) = (metadata.as_object_mut(), detail) {
+        metadata.extend(detail);
+    }
+    target
+        .state
+        .storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: ctx.session_id().parse::<uuid::Uuid>().ok(),
+            entity_kind: "memory_entry".into(),
+            entity_id: reference.clone(),
+            event_kind: event_kind.into(),
+            summary: format!("memory entry {reference} {outcome}"),
+            metadata,
+        })
+        .await
+        .map_err(|error| {
+            failed(
+                tool,
+                format!("the entry was {outcome} but its record could not be: {error}"),
+            )
+            .after_execution()
+        })?;
+    Ok(())
+}
+
+/// The source a change made in conversation is cited to: the operator
+/// message the calling turn answers, in the form the curator's briefs give
+/// and the Memory view links — `(conversation <id>, message <position>)`,
+/// with the branch's thread between them where the turn runs on a branch.
+/// A call outside a turn, and a thread no operator has spoken on, cite the
+/// conversation alone.
+///
+/// The tool writes the source because the model cannot: it is never shown
+/// its conversation's id or a message's position, and the body is the only
+/// place a source is kept.
+async fn conversation_source(
+    tool: &str,
+    state: &AppState,
+    ctx: &dyn ToolContext,
+) -> Result<String, ToolError> {
+    let conversation = ctx.session_id();
+    let unread = |error: swage_core::StorageError| {
+        unchanged(
+            tool,
+            format!("the message this change comes from could not be read: {error}"),
+        )
+    };
+    let turn = match ctx.turn_id() {
+        Some(turn_id) => state.storage.get_turn(turn_id).await.map_err(unread)?,
+        None => None,
+    };
+    let Some(turn) = turn else {
+        return Ok(format!("(conversation {conversation})"));
+    };
+    let stated_at = state
+        .storage
+        .list_messages_by_thread(turn.thread_id)
+        .await
+        .map_err(unread)?
+        .into_iter()
+        .rev()
+        .find(|message| {
+            matches!(message.origin, MessageOrigin::User)
+                && message.history != MessageHistory::TranscriptOnly
+        })
+        .map(|message| message.position);
+    let Some(position) = stated_at else {
+        return Ok(format!("(conversation {conversation})"));
+    };
+    let on_branch = match conversation.parse::<uuid::Uuid>() {
+        Ok(session_id) => swage_storage::store::ThreadStore::list_branches_by_session(
+            state.storage.as_ref(),
+            session_id,
+        )
+        .await
+        .map_err(unread)?
+        .iter()
+        .any(|branch| branch.child_thread_id == turn.thread_id),
+        Err(_) => false,
+    };
+    Ok(if on_branch {
+        format!(
+            "(conversation {conversation}, branch {}, message {position})",
+            turn.thread_id
+        )
+    } else {
+        format!("(conversation {conversation}, message {position})")
+    })
 }
 
 // ---------------------------------------------------------------------------
 // memory_read
 // ---------------------------------------------------------------------------
-
-/// The read tool's name, as the standing memory text names it and the
-/// context assembly asks after it.
-pub(crate) const MEMORY_READ_TOOL: &str = "memory_read";
-pub(crate) const MEMORY_WRITE_TOOL: &str = "memory_write";
 
 pub struct MemoryReadTool;
 
@@ -102,20 +307,16 @@ impl Tool for MemoryReadTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let tool = self.name();
-        let reference = MemoryReference::parse(required_str(tool, &params, "reference")?)
-            .map_err(|error| invalid(tool, error.to_string()))?;
-        let (root, session_scope) = session_memory_scope(tool, ctx).await?;
-        let location = scope_location_for(&reference, &session_scope)
-            .map_err(|error| invalid(tool, error.to_string()))?;
-        match read_entry(&root, &location, &reference).await {
+        let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        match target.read().await {
             Ok(Some(entry)) => Ok(json!({
-                "reference": reference.to_string(),
+                "reference": target.reference.to_string(),
                 "summary": entry.summary,
                 "body": entry.body,
             })),
             Ok(None) => Err(failed(
                 tool,
-                format!("no memory entry is recorded at '{reference}'"),
+                format!("no memory entry is recorded at '{}'", target.reference),
             )),
             Err(error) => Err(failed(tool, error)),
         }
@@ -176,54 +377,318 @@ impl Tool for MemoryWriteTool {
 
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let tool = self.name();
-        let reference = MemoryReference::parse(required_str(tool, &params, "reference")?)
-            .map_err(|error| invalid(tool, error.to_string()))?;
-        let summary = required_str(tool, &params, "summary")?;
+        let summary = single_line_summary(tool, required_str(tool, &params, "summary")?)?;
         let body = required_str(tool, &params, "body")?;
-        if summary.contains('\n') {
-            return Err(invalid(tool, "summary must be a single line"));
-        }
-        let (root, session_scope) = session_memory_scope(tool, ctx).await?;
-        let location = scope_location_for(&reference, &session_scope)
-            .map_err(|error| invalid(tool, error.to_string()))?;
-        write_entry(&root, &location, &reference, summary, body)
-            .await
-            .map_err(|error| failed(tool, error))?;
-        // Every page change is in the unified record: which page, from which
-        // session, by which agent. A write that cannot be recorded is a loud
-        // failure, not a silent one — the page stands and the result says so.
-        let state =
-            super::require_gateway_state(ctx, tool, "memory_write runs on the gateway host")?;
-        let session_id = ctx.session_id().parse::<uuid::Uuid>().ok();
-        state
-            .storage
-            .create_audit_event(swage_storage::NewAuditEvent {
-                id: uuid::Uuid::new_v4().to_string(),
-                session_id,
-                entity_kind: "memory_entry".into(),
-                entity_id: reference.to_string(),
-                event_kind: "memory_entry_written".into(),
-                summary: format!("memory entry {reference} written"),
-                metadata: json!({
-                    "reference": reference.to_string(),
-                    "scope": reference.scope.label(),
-                    "summary": summary,
-                    "bytes": body.len(),
-                    "agent_id": ctx.agent_id(),
-                }),
-            })
-            .await
-            .map_err(|error| {
-                failed(
-                    tool,
-                    format!("the entry was written but its record could not be: {error}"),
-                )
-            })?;
+        let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        target.write(tool, summary, body).await?;
+        record_entry_change(
+            tool,
+            &target,
+            ctx,
+            ENTRY_WRITTEN,
+            "written",
+            json!({ "summary": summary, "bytes": body.len() }),
+        )
+        .await?;
         Ok(json!({
-            "reference": reference.to_string(),
+            "reference": target.reference.to_string(),
             "recorded": true,
             "bytes": body.len(),
         }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// memory_save
+// ---------------------------------------------------------------------------
+
+/// Adds to an entry, or opens one. The worked example for a tool that
+/// changes one entry from a conversation: resolve the entry, make every
+/// check against what it holds before the change, cite what the change
+/// adds, write, record, and return what the caller tells the operator.
+pub struct MemorySaveTool;
+
+#[async_trait]
+impl Tool for MemorySaveTool {
+    fn name(&self) -> &str {
+        MEMORY_SAVE_TOOL
+    }
+
+    fn description(&self) -> &str {
+        "Add to your operator's memory something they stated or asked to have kept. `text` \
+         goes at the end of the entry at `reference`, and everything the entry already \
+         holds stays as it is; a reference with no entry opens one, which needs `summary`. \
+         `general/<entry>` is memory about the operator, and `topic/<entry>` is memory about \
+         this session's topic, which a session with no topic cannot write. The entry \
+         records, after the text, which message of this conversation it was saved from, so \
+         `text` gives no source. `memory_edit` changes or takes out what an entry already \
+         says, and `memory_delete` removes an entry. The memory index every session reads \
+         shows the entry's reference and summary, and the change is recorded. Returns the \
+         reference, whether the call opened the entry, and the entry's size in bytes."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "reference": {
+                    "type": "string",
+                    "description": "The entry to add to. For an entry in the memory index, its reference copied as the index gives it. For a new entry, `general/<entry>` or `topic/<entry>`, where `<entry>` names the subject in one or more segments joined by `/`, each of letters, digits, hyphens and underscores."
+                },
+                "text": {
+                    "type": "string",
+                    "description": "What to add, as it should read in the entry: what your operator stated, close to their own words, and complete enough to be true when read later without this conversation."
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "One sentence, on a single line, saying what the whole entry covers. It is all the index shows of the entry, so it has to be enough to pick the entry out by. Required when the call opens an entry. For an entry that exists, leave it out to keep the summary it has, and give one only where the addition changes what the entry covers."
+                }
+            },
+            "required": ["reference", "text"]
+        })
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    fn person_conversation_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let tool = self.name();
+        let text = required_str(tool, &params, "text")?.trim();
+        let given_summary = replacement_summary(tool, &params)?;
+        let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        let existing = target.read_before_change(tool).await?;
+        let opened = existing.is_none();
+        let kept_summary = existing.as_ref().and_then(|entry| entry.summary.as_deref());
+        let Some(summary) = given_summary.or(kept_summary) else {
+            return Err(invalid(
+                tool,
+                if opened {
+                    format!(
+                        "no memory entry is recorded at '{}': opening one needs `summary`, \
+                         one sentence saying what the entry covers",
+                        target.reference
+                    )
+                } else {
+                    format!(
+                        "the entry at '{}' has no summary yet: give `summary`, one sentence \
+                         saying what the entry covers",
+                        target.reference
+                    )
+                },
+            ));
+        };
+        let source = conversation_source(tool, target.state, ctx).await?;
+        let held = existing
+            .as_ref()
+            .map(|entry| entry.body.trim_end())
+            .unwrap_or_default();
+        let body = if held.is_empty() {
+            format!("{text} {source}")
+        } else {
+            format!("{held}\n\n{text} {source}")
+        };
+        target.write(tool, summary, &body).await?;
+        record_entry_change(
+            tool,
+            &target,
+            ctx,
+            ENTRY_WRITTEN,
+            if opened { "opened" } else { "added to" },
+            json!({ "summary": summary, "bytes": body.len(), "source": source }),
+        )
+        .await?;
+        Ok(json!({
+            "reference": target.reference.to_string(),
+            "recorded": true,
+            "opened": opened,
+            "bytes": body.len(),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// memory_edit
+// ---------------------------------------------------------------------------
+
+pub struct MemoryEditTool;
+
+#[async_trait]
+impl Tool for MemoryEditTool {
+    fn name(&self) -> &str {
+        MEMORY_EDIT_TOOL
+    }
+
+    fn description(&self) -> &str {
+        "Change part of one entry of your operator's memory and leave the rest of it as it \
+         is: correct what the entry says, or take one thing out of it. `old_text` quotes a \
+         passage of the entry's body as `memory_read` returns it, and `new_text` takes its \
+         place. A passage that is not in the body, or is there more than once, fails the \
+         call with nothing changed, and the failure says which. Where `new_text` is not \
+         empty, the entry records after it which message of this conversation the change \
+         came from, so `new_text` gives no source. `memory_save` adds something new to an \
+         entry or opens one, and `memory_delete` removes an entry whole. The change is \
+         recorded. Returns the reference and the entry's size in bytes."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "reference": {
+                    "type": "string",
+                    "description": "The entry's reference, copied as the memory index gives it."
+                },
+                "old_text": {
+                    "type": "string",
+                    "description": "The passage to replace, as the entry's body holds it now, character for character, with enough of its surroundings to occur exactly once. When replacing or removing a statement, include the source in brackets that follows it, so that the old source goes with the old statement."
+                },
+                "new_text": {
+                    "type": "string",
+                    "description": "What takes the passage's place, as it should read in the entry. Empty takes the passage out."
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "A new one-sentence summary for the entry, on a single line, for a change that alters what the entry covers. Left out, the summary stays as it is."
+                }
+            },
+            "required": ["reference", "old_text", "new_text"]
+        })
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    fn person_conversation_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let tool = self.name();
+        let old_text = required_str(tool, &params, "old_text")?;
+        let new_text = params["new_text"]
+            .as_str()
+            .ok_or_else(|| invalid(tool, "Missing required argument: new_text"))?
+            .trim();
+        let given_summary = replacement_summary(tool, &params)?;
+        let target = EntryTarget::resolve(tool, &params, ctx).await?;
+        let Some(entry) = target.read_before_change(tool).await? else {
+            return Err(unchanged(
+                tool,
+                format!("no memory entry is recorded at '{}'", target.reference),
+            ));
+        };
+        let Some(summary) = given_summary.or(entry.summary.as_deref()) else {
+            return Err(invalid(
+                tool,
+                format!(
+                    "the entry at '{}' has no summary yet: give `summary`, one sentence \
+                     saying what the entry covers",
+                    target.reference
+                ),
+            ));
+        };
+        let source = if new_text.is_empty() {
+            None
+        } else {
+            Some(conversation_source(tool, target.state, ctx).await?)
+        };
+        let replacement = match &source {
+            Some(source) => format!("{new_text} {source}"),
+            None => String::new(),
+        };
+        let body = replace_exact_text(&entry.body, old_text, &replacement).map_err(|error| {
+            unchanged(
+                tool,
+                match error {
+                    ReplacementError::Missing => format!(
+                        "old_text is not in the body of '{}': read the entry with \
+                         memory_read and quote the passage as it stands",
+                        target.reference
+                    ),
+                    ReplacementError::Ambiguous(count) => format!(
+                        "old_text is in the body of '{}' {count} times: quote more of \
+                         its surroundings so that it occurs once",
+                        target.reference
+                    ),
+                },
+            )
+        })?;
+        target.write(tool, summary, &body).await?;
+        record_entry_change(
+            tool,
+            &target,
+            ctx,
+            ENTRY_WRITTEN,
+            "edited",
+            json!({ "summary": summary, "bytes": body.len(), "source": source }),
+        )
+        .await?;
+        Ok(json!({
+            "reference": target.reference.to_string(),
+            "recorded": true,
+            "bytes": body.len(),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// memory_delete
+// ---------------------------------------------------------------------------
+
+pub struct MemoryDeleteTool;
+
+#[async_trait]
+impl Tool for MemoryDeleteTool {
+    fn name(&self) -> &str {
+        MEMORY_DELETE_TOOL
+    }
+
+    fn description(&self) -> &str {
+        "Remove one entry of your operator's memory, whole: its summary, its body and its \
+         line in the memory index. Use it when your operator wants the entry gone, or when \
+         nothing it holds is true any longer; `memory_edit` takes one thing out of an entry \
+         and keeps the rest. The entry is named by its reference, copied from the memory \
+         index, and a reference with no entry behind it fails saying so. No call restores a \
+         deleted entry. The deletion is recorded, and the result returns the summary and \
+         body the entry held, so that you can tell your operator what was removed."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "reference": {
+                    "type": "string",
+                    "description": "The entry's reference, copied as the memory index gives it."
+                }
+            },
+            "required": ["reference"]
+        })
+    }
+
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+
+    fn person_conversation_only(&self) -> bool {
+        true
+    }
+
+    /// Not built: the store has no way to remove an entry yet. The call
+    /// follows [`MemorySaveTool`]'s — resolve, read the entry before the
+    /// change and fail a reference with none, remove it, record the
+    /// removal under its own kind through [`record_entry_change`] — and
+    /// returns the reference with the summary and body the entry held.
+    async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let tool = self.name();
+        EntryTarget::resolve(tool, &params, ctx).await?;
+        Err(failed(tool, "deleting a memory entry is not built").before_execution())
     }
 }
 
@@ -411,6 +876,149 @@ mod tests {
         assert_eq!(MemoryReadTool.platform_holder(), None);
     }
 
+    #[test]
+    fn the_tools_that_change_one_entry_are_a_person_s_conversation_s_alone() {
+        let changing: [&dyn Tool; 3] = [&MemorySaveTool, &MemoryEditTool, &MemoryDeleteTool];
+        for tool in changing {
+            assert!(tool.person_conversation_only(), "{}", tool.name());
+            assert_eq!(tool.platform_holder(), None, "{}", tool.name());
+        }
+        assert!(!MemoryReadTool.person_conversation_only());
+        assert!(!MemoryWriteTool.person_conversation_only());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_opens_an_entry_or_adds_to_one_and_keeps_what_it_held() {
+        let dir = TempDir::new().unwrap();
+        let ctx = ctx_for_scope(&dir, false).await;
+        let source = format!("(conversation {})", ctx.session_id());
+
+        let unsummarised = MemorySaveTool
+            .execute(
+                json!({ "reference": "general/people/alice", "text": "Alice lives in Leeds." }),
+                &ctx,
+            )
+            .await
+            .expect_err("a new entry needs a summary");
+        assert!(
+            matches!(unsummarised, ToolError::InvalidParameters { ref message, .. } if message.contains("summary"))
+        );
+        assert!(
+            !dir.path().join("general/memory").exists(),
+            "nothing was written"
+        );
+
+        let opened = MemorySaveTool
+            .execute(
+                json!({
+                    "reference": "general/people/alice",
+                    "text": "Alice lives in Leeds.",
+                    "summary": "Alice is the operator's sister."
+                }),
+                &ctx,
+            )
+            .await
+            .expect("open");
+        assert_eq!(opened["opened"], true);
+
+        let added = MemorySaveTool
+            .execute(
+                json!({ "reference": "general/people/alice", "text": "She keeps bees." }),
+                &ctx,
+            )
+            .await
+            .expect("add");
+        assert_eq!(added["opened"], false);
+
+        let read = MemoryReadTool
+            .execute(json!({ "reference": "general/people/alice" }), &ctx)
+            .await
+            .expect("read");
+        assert_eq!(
+            read["summary"], "Alice is the operator's sister.",
+            "a save that gives no summary keeps the entry's"
+        );
+        assert_eq!(
+            read["body"],
+            format!("Alice lives in Leeds. {source}\n\nShe keeps bees. {source}"),
+            "each addition follows what the entry held and carries its source"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_replaces_the_one_passage_it_quotes_and_nothing_else() {
+        let dir = TempDir::new().unwrap();
+        let ctx = ctx_for_scope(&dir, false).await;
+        let source = format!("(conversation {})", ctx.session_id());
+        MemoryWriteTool
+            .execute(
+                json!({
+                    "reference": "general/people/alice",
+                    "summary": "Alice is the operator's sister.",
+                    "body": "Alice lives in Leeds (settings instruction, 2026-10-04).\n\nAlice keeps bees. Alice rides."
+                }),
+                &ctx,
+            )
+            .await
+            .expect("write");
+        let body_now = async || {
+            MemoryReadTool
+                .execute(json!({ "reference": "general/people/alice" }), &ctx)
+                .await
+                .expect("read")["body"]
+                .clone()
+        };
+        let before = body_now().await;
+
+        for (old_text, expected) in [("Alice lives in York", "not in"), ("Alice", "3 times")] {
+            let refused = MemoryEditTool
+                .execute(
+                    json!({ "reference": "general/people/alice", "old_text": old_text, "new_text": "x" }),
+                    &ctx,
+                )
+                .await
+                .expect_err(old_text);
+            assert!(refused.to_string().contains(expected), "{refused}");
+            assert!(
+                refused.to_string().contains("Nothing was changed."),
+                "{refused}"
+            );
+            assert_eq!(body_now().await, before, "a failed edit changes nothing");
+        }
+        let missing = MemoryEditTool
+            .execute(
+                json!({ "reference": "general/people/bob", "old_text": "a", "new_text": "b" }),
+                &ctx,
+            )
+            .await
+            .expect_err("no entry");
+        assert!(missing.to_string().contains("no memory entry"), "{missing}");
+
+        MemoryEditTool
+            .execute(
+                json!({
+                    "reference": "general/people/alice",
+                    "old_text": "Alice lives in Leeds (settings instruction, 2026-10-04).",
+                    "new_text": "Alice lives in York."
+                }),
+                &ctx,
+            )
+            .await
+            .expect("correct");
+        MemoryEditTool
+            .execute(
+                json!({ "reference": "general/people/alice", "old_text": " Alice rides.", "new_text": "" }),
+                &ctx,
+            )
+            .await
+            .expect("take out");
+        assert_eq!(
+            body_now().await,
+            format!("Alice lives in York. {source}\n\nAlice keeps bees."),
+            "the new statement carries this conversation as its source; a removal adds none"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn both_tools_refuse_to_run_outside_the_host() {
         let base = MockToolContext {
@@ -432,6 +1040,24 @@ mod tests {
             MemoryWriteTool
                 .execute(
                     json!({ "reference": "general/profile", "summary": "s", "body": "b" }),
+                    &base
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            MemorySaveTool
+                .execute(
+                    json!({ "reference": "general/profile", "text": "t", "summary": "s" }),
+                    &base
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            MemoryEditTool
+                .execute(
+                    json!({ "reference": "general/profile", "old_text": "a", "new_text": "b" }),
                     &base
                 )
                 .await
