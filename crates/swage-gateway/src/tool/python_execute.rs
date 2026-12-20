@@ -246,7 +246,7 @@ impl Tool for PythonExecuteTool {
         let mut attended = ctx.call_stop().map(|stop| stop.attend());
         let mut printout = Printout {
             ctx,
-            capture: Capture::leading(execution.max_output_bytes),
+            capture: Capture::leading(execution.max_output_bytes, "python-stdout.txt"),
         };
         let result = engine
             .runtime
@@ -268,7 +268,8 @@ impl Tool for PythonExecuteTool {
             message: error.to_string(),
         })?;
 
-        let answer = program_result(printout.capture, result, execution.max_output_bytes).await;
+        let answer =
+            program_result(ctx, printout.capture, result, execution.max_output_bytes).await;
         if let Some(stop) = attended {
             stop.answered();
         }
@@ -279,12 +280,13 @@ impl Tool for PythonExecuteTool {
 /// A program may change state. Its result says how far it got, and a long
 /// printout is continued from the saved file, never by running it again.
 async fn program_result(
+    ctx: &dyn ToolContext,
     printout: Capture,
     run: swage_python::PythonExecutionResult,
     limit: usize,
 ) -> Value {
     let mut result = serde_json::json!({});
-    printout.report_leading(limit, &mut result).await;
+    printout.report_leading(ctx, limit, &mut result).await;
     result["success"] = Value::Bool(run.traceback.is_none() && run.interruption.is_none());
     if let Some(traceback) = run.traceback {
         result["traceback"] = Value::String(traceback);
@@ -311,11 +313,8 @@ mod tests {
     use swage_protocol::client::conversation::ToolExecution;
 
     async fn captured(ctx: &dyn ToolContext, printed: &[u8], limit: usize) -> Capture {
-        let mut capture = Capture::leading(limit);
-        capture
-            .read(ctx, printed, "python-stdout.txt")
-            .await
-            .unwrap();
+        let mut capture = Capture::leading(limit, "python-stdout.txt");
+        capture.read(ctx, printed).await.unwrap();
         capture
     }
 
@@ -351,7 +350,7 @@ mod tests {
                 ..Default::default()
             };
             let printout = captured(&ctx, b"before\0after", 4).await;
-            let page = program_result(printout, run, 4).await;
+            let page = program_result(&ctx, printout, run, 4).await;
             assert_eq!(super::super::program_outcome(&page), expected);
             assert_eq!(page["partial"], true);
             assert_eq!(page["success"], false);
@@ -379,6 +378,7 @@ mod tests {
         let malformed: Vec<u8> = (0..64).flat_map(|_| [0xff, 0xfe, b'x']).collect();
         for printed in [late_nul, malformed] {
             let page = program_result(
+                &ctx,
                 captured(&ctx, &printed, 16).await,
                 swage_python::PythonExecutionResult::default(),
                 16,
@@ -403,6 +403,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(&dir);
         let page = program_result(
+            &ctx,
             captured(&ctx, b"ok \xff", 100).await,
             swage_python::PythonExecutionResult::default(),
             100,
@@ -415,22 +416,28 @@ mod tests {
             .join(page["stdout_artifact_path"].as_str().unwrap());
         assert_eq!(std::fs::read(path).unwrap(), b"ok \xff");
 
-        let mut split = Capture::leading(100);
+        let mut split = Capture::leading(100, "python-stdout.txt");
         split
             .read(
                 &ctx,
                 tokio::io::AsyncReadExt::chain(&b"caf\xc3"[..], &b"\xa9"[..]),
-                "python-stdout.txt",
             )
             .await
             .unwrap();
-        let page = program_result(split, swage_python::PythonExecutionResult::default(), 100).await;
+        let page = program_result(
+            &ctx,
+            split,
+            swage_python::PythonExecutionResult::default(),
+            100,
+        )
+        .await;
         assert_eq!(page["output"], "café");
         assert!(page.get("stdout_not_utf8").is_none(), "{page}");
         assert!(page.get("stdout_artifact_path").is_none(), "{page}");
 
         // A character the printout's end cuts off is not UTF-8 either.
         let page = program_result(
+            &ctx,
             captured(&ctx, b"caf\xc3", 100).await,
             swage_python::PythonExecutionResult::default(),
             100,
@@ -444,6 +451,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(&dir);
         let page = program_result(
+            &ctx,
             captured(&ctx, "é😀end".as_bytes(), 3).await,
             swage_python::PythonExecutionResult::default(),
             3,
@@ -467,6 +475,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(&dir);
         let page = program_result(
+            &ctx,
             captured(&ctx, "😀end".as_bytes(), 2).await,
             swage_python::PythonExecutionResult::default(),
             2,
@@ -483,6 +492,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(&dir);
         let page = program_result(
+            &ctx,
             captured(&ctx, b"partial", 100).await,
             swage_python::PythonExecutionResult {
                 output_incomplete: Some("Reading the program's printout failed".into()),

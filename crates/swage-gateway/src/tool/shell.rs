@@ -183,8 +183,8 @@ impl Tool for ShellTool {
         };
 
         let cap = self.max_output_bytes;
-        let mut stdout = Capture::sharing(cap);
-        let mut stderr = Capture::sharing(cap);
+        let mut stdout = Capture::sharing(cap, "stdout.txt");
+        let mut stderr = Capture::sharing(cap, "stderr.txt");
         let out = child.stdout.take().expect("stdout was piped");
         let err = child.stderr.take().expect("stderr was piped");
         let mut attended = ctx.call_stop().map(|stop| stop.attend());
@@ -192,12 +192,7 @@ impl Tool for ShellTool {
         let end = {
             let stopped = super::program_stop(&mut attended);
             tokio::pin!(stopped);
-            let reads = async {
-                tokio::try_join!(
-                    stdout.read(ctx, out, "stdout.txt"),
-                    stderr.read(ctx, err, "stderr.txt"),
-                )
-            };
+            let reads = async { tokio::try_join!(stdout.read(ctx, out), stderr.read(ctx, err),) };
             tokio::pin!(reads);
             // Keep the group leader unreaped while the pipes are open. EOF
             // alone does not imply exit, so both waits share one deadline.
@@ -262,7 +257,7 @@ impl Tool for ShellTool {
             result["partial"] = json!(true);
             result["output_incomplete"] = json!(reason);
         }
-        report_streams(stdout, stderr, cap, &mut result).await;
+        report_streams(ctx, stdout, stderr, cap, &mut result).await;
         if let Some(stop) = attended {
             stop.answered();
         }
@@ -720,6 +715,26 @@ mod tests {
         );
     }
 
+    /// A short stream that is not UTF-8 and cannot be saved is marked
+    /// partial: its bytes were replaced and are kept nowhere.
+    #[tokio::test]
+    async fn a_short_stream_that_is_not_utf8_and_cannot_be_saved_is_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".swage"), "occupied").unwrap();
+        let result = tool(5)
+            .execute(
+                json!({"command": "printf 'abcde\\377'; printf '\\377' >&2; exit 2"}),
+                &ctx_in_dir_with_ids(&dir),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["partial"], true, "{result}");
+        for stream in ["stdout", "stderr"] {
+            assert_eq!(result[format!("{stream}_not_utf8")], true, "{result}");
+            assert!(result[format!("{stream}_artifact_error")].is_string());
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn timeout_stops_command_after_both_output_streams_close() {
         let workspace = tempfile::tempdir().expect("workspace");
@@ -824,6 +839,32 @@ mod tests {
             let path = result[format!("{stream}_artifact_path")].as_str().unwrap();
             assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), bytes);
         }
+    }
+
+    /// A stream whose collection is cut short part-way through a character
+    /// is not UTF-8 either: its bytes are saved and it is said to be so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_character_cut_off_by_the_drain_deadline_is_saved_exactly() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let context = ctx_in_dir_with_ids(&workspace);
+        let t = ShellTool {
+            timeout: Duration::from_millis(300),
+            ..tool(1)
+        };
+        let result = t
+            .execute(
+                json!({"command": "printf '\\342'; setsid sh -c 'echo $$ > escaped.pid; exec sleep 5' & wait"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        if let Ok(pid) = std::fs::read_to_string(workspace.path().join("escaped.pid")) {
+            unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+        }
+        assert!(result["output_incomplete"].is_string(), "{result}");
+        assert_eq!(result["stdout_not_utf8"], true, "{result}");
+        let path = result["stdout_artifact_path"].as_str().unwrap();
+        assert_eq!(std::fs::read(workspace.path().join(path)).unwrap(), b"\xe2");
     }
 
     /// A command whose output was all collected has no such mark.

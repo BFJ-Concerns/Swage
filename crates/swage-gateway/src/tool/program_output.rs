@@ -34,10 +34,17 @@ pub(super) struct Capture {
     utf8_carry: Vec<u8>,
     /// Whether the stream holds bytes that are not UTF-8.
     not_utf8: bool,
+    /// The name the stream is saved under.
+    filename: &'static str,
 }
 
 impl Capture {
-    fn new(head_limit: usize, tail_limit: usize, spill_after: usize) -> Self {
+    fn new(
+        head_limit: usize,
+        tail_limit: usize,
+        spill_after: usize,
+        filename: &'static str,
+    ) -> Self {
         // The saved file starts with the bytes held so far.
         debug_assert!(head_limit >= spill_after);
         Self {
@@ -53,21 +60,22 @@ impl Capture {
             artifact_error: None,
             utf8_carry: Vec::new(),
             not_utf8: false,
+            filename,
         }
     }
 
     /// One of a command's two streams, which share `cap` between them
     /// ([`report_streams`]): its beginning and end are kept, and it is saved
     /// once the other stream could push it over its share.
-    pub(super) fn sharing(cap: usize) -> Self {
-        Self::new(cap.div_ceil(2), cap / 2, cap / 2)
+    pub(super) fn sharing(cap: usize, filename: &'static str) -> Self {
+        Self::new(cap.div_ceil(2), cap / 2, cap / 2, filename)
     }
 
     /// A stream returned from its beginning up to `cap` bytes
     /// ([`Capture::report_leading`]), and saved once it is longer.
-    pub(super) fn leading(cap: usize) -> Self {
+    pub(super) fn leading(cap: usize, filename: &'static str) -> Self {
         // Enough past the limit to finish a character the limit splits.
-        Self::new(cap + 4, 0, cap)
+        Self::new(cap + 4, 0, cap, filename)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -78,7 +86,6 @@ impl Capture {
         &mut self,
         ctx: &dyn ToolContext,
         mut reader: impl AsyncReadExt + Unpin,
-        filename: &str,
     ) -> io::Result<()> {
         let (head_limit, tail_limit) = (self.head_limit, self.tail_limit);
         let mut tmp = [0u8; 8192];
@@ -87,12 +94,6 @@ impl Capture {
             let previous = self.total_bytes;
             let was_utf8 = !self.not_utf8;
             if n == 0 {
-                // A character the stream's end cut off.
-                self.not_utf8 |= !self.utf8_carry.is_empty();
-                if was_utf8 && self.not_utf8 {
-                    self.save(ctx, filename, previous).await;
-                    self.write_pending().await;
-                }
                 break;
             }
             self.sample.record(&tmp[..n]);
@@ -108,7 +109,7 @@ impl Capture {
 
             let too_long = previous <= self.spill_after && self.total_bytes > self.spill_after;
             if too_long || (was_utf8 && self.not_utf8) {
-                self.save(ctx, filename, previous).await;
+                self.save(ctx, previous).await;
             }
             if self.artifact.is_some() {
                 self.unwritten.extend_from_slice(&tmp[..n]);
@@ -121,17 +122,26 @@ impl Capture {
     /// Start the saved file with the `previous` bytes read so far, all of
     /// them still held: a stream is saved no later than when it passes
     /// `spill_after`, which is within what the head holds.
-    async fn save(&mut self, ctx: &dyn ToolContext, filename: &str, previous: usize) {
+    async fn save(&mut self, ctx: &dyn ToolContext, previous: usize) {
         if self.artifact.is_some() || self.artifact_error.is_some() {
             return;
         }
-        let path = tool_output_artifact_path(ctx, filename);
+        let path = tool_output_artifact_path(ctx, self.filename);
         match create_pending_tool_output_artifact(ctx, &path.absolute).await {
             Ok((file, pending)) => {
                 self.artifact = Some((file, path.reported, pending));
                 self.unwritten.extend_from_slice(&self.head[..previous]);
             }
             Err(error) => self.artifact_error = Some(error),
+        }
+    }
+
+    /// Collection is over, at the stream's end or cut short: a character
+    /// the stream never finished is not UTF-8, and its bytes are saved.
+    async fn settle(&mut self, ctx: &dyn ToolContext) {
+        if !self.not_utf8 && !self.utf8_carry.is_empty() {
+            self.not_utf8 = true;
+            self.save(ctx, self.total_bytes).await;
         }
     }
 
@@ -174,6 +184,7 @@ impl Capture {
         match self.commit_artifact().await {
             Some(path) => result[format!("{stream}_artifact_path")] = json!(path),
             None => {
+                result["partial"] = json!(true);
                 result[format!("{stream}_artifact_error")] = json!(format!(
                     "The exact bytes could not be saved: {}",
                     self.artifact_error.take().map_or_else(
@@ -196,7 +207,14 @@ impl Capture {
         }
     }
 
-    async fn report(mut self, stream: &str, kept: usize, result: &mut Value) -> String {
+    async fn report(
+        mut self,
+        ctx: &dyn ToolContext,
+        stream: &str,
+        kept: usize,
+        result: &mut Value,
+    ) -> String {
+        self.settle(ctx).await;
         if self.total_bytes <= kept {
             self.report_exact_bytes(stream, result).await;
             self.head.extend(self.tail);
@@ -245,7 +263,13 @@ impl Capture {
     /// `limit`, and otherwise its beginning, cut at a character boundary,
     /// with the saved file and, where the file is text, the `file_read` call
     /// that carries on from the cut.
-    pub(super) async fn report_leading(mut self, limit: usize, result: &mut Value) {
+    pub(super) async fn report_leading(
+        mut self,
+        ctx: &dyn ToolContext,
+        limit: usize,
+        result: &mut Value,
+    ) {
+        self.settle(ctx).await;
         if self.total_bytes <= limit {
             result["output"] = json!(String::from_utf8_lossy(&self.head));
             self.report_exact_bytes("stdout", result).await;
@@ -318,13 +342,12 @@ impl swage_python::PrintoutSink for Printout<'_> {
         &mut self,
         stream: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
     ) -> io::Result<()> {
-        self.capture
-            .read(self.ctx, stream, "python-stdout.txt")
-            .await
+        self.capture.read(self.ctx, stream).await
     }
 }
 
 pub(super) async fn report_streams(
+    ctx: &dyn ToolContext,
     stdout: Capture,
     stderr: Capture,
     cap: usize,
@@ -336,8 +359,8 @@ pub(super) async fn report_streams(
         result["total_bytes"] = json!(total);
     }
     let (out, err) = share_output_limit(stdout.total_bytes, stderr.total_bytes, cap);
-    let mut output = stdout.report("stdout", out, result).await;
-    let errors = stderr.report("stderr", err, result).await;
+    let mut output = stdout.report(ctx, "stdout", out, result).await;
+    let errors = stderr.report(ctx, "stderr", err, result).await;
     if !errors.is_empty() {
         if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
@@ -377,15 +400,15 @@ mod tests {
         ctx.working_directory = dir.path().into();
         let (mut writer, reader) = tokio::io::duplex(32);
         writer.write_all(b"unfinished output").await.unwrap();
-        let mut stream = Capture::sharing(8);
-        let read = stream.read(&ctx, reader, "stdout.txt");
+        let mut stream = Capture::sharing(8, "stdout.txt");
+        let read = stream.read(&ctx, reader);
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(1), read)
                 .await
                 .is_err()
         );
         let mut result = json!({});
-        let text = stream.report("stdout", 8, &mut result).await;
+        let text = stream.report(&ctx, "stdout", 8, &mut result).await;
         assert!(text.starts_with("unfi"));
         let path = result["stdout_follow_up"]["arguments"]["path"]
             .as_str()
@@ -395,6 +418,40 @@ mod tests {
             b"unfinished output"
         );
         drop(writer);
+    }
+
+    /// A read cut short part-way through a character, for either kind of
+    /// capture, leaves a stream that is not UTF-8, saved as it was written.
+    #[tokio::test]
+    async fn a_read_cut_off_mid_character_is_saved_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        for leading in [false, true] {
+            let (mut writer, reader) = tokio::io::duplex(32);
+            writer.write_all(b"caf\xc3").await.unwrap();
+            let mut stream = if leading {
+                Capture::leading(100, "stdout.txt")
+            } else {
+                Capture::sharing(100, "stdout.txt")
+            };
+            let read = stream.read(&ctx, reader);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), read)
+                    .await
+                    .is_err()
+            );
+            let mut result = json!({});
+            if leading {
+                stream.report_leading(&ctx, 100, &mut result).await;
+            } else {
+                stream.report(&ctx, "stdout", 100, &mut result).await;
+            }
+            assert_eq!(result["stdout_not_utf8"], true, "{result}");
+            let path = result["stdout_artifact_path"].as_str().unwrap();
+            assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), b"caf\xc3");
+            drop(writer);
+        }
     }
 
     fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -418,14 +475,14 @@ mod tests {
         let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
         ctx.working_directory = dir.path().into();
         let input: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8 | 1).collect();
-        let mut stream = Capture::sharing(8);
+        let mut stream = Capture::sharing(8, "stdout.txt");
         let saved = || {
             walkdir(dir.path())
                 .into_iter()
                 .any(|path| path.ends_with("stdout.txt"))
         };
         {
-            let read = stream.read(&ctx, input.as_slice(), "stdout.txt");
+            let read = stream.read(&ctx, input.as_slice());
             tokio::pin!(read);
             // Polled until its file exists and once more, which starts a
             // write, then dropped there.
@@ -444,7 +501,7 @@ mod tests {
         let read_bytes = stream.total_bytes;
         assert!(read_bytes > 0 && read_bytes < input.len());
         let mut result = json!({});
-        stream.report("stdout", 8, &mut result).await;
+        stream.report(&ctx, "stdout", 8, &mut result).await;
         let path = result["stdout_artifact_path"].as_str().unwrap();
         assert_eq!(
             std::fs::read(dir.path().join(path)).unwrap(),
@@ -458,13 +515,10 @@ mod tests {
         let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
         ctx.working_directory = dir.path().into();
         let input = "abcdef".repeat(7000);
-        let mut stream = Capture::sharing(32_000);
-        stream
-            .read(&ctx, input.as_bytes(), "stdout.txt")
-            .await
-            .unwrap();
+        let mut stream = Capture::sharing(32_000, "stdout.txt");
+        stream.read(&ctx, input.as_bytes()).await.unwrap();
         let mut result = json!({});
-        let text = stream.report("stdout", 32_000, &mut result).await;
+        let text = stream.report(&ctx, "stdout", 32_000, &mut result).await;
         assert!(text.starts_with(&input[..16_000]));
         assert!(text.ends_with(&input[input.len() - 16_000..]));
         let path = result["stdout_artifact_path"].as_str().unwrap();
