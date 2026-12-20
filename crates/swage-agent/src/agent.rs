@@ -2427,6 +2427,17 @@ impl Agent {
                         }
                         result => (result?, None),
                     };
+                    // A call that answered a stop with what it had done is
+                    // settled with a stopped call's status, as one cut off
+                    // is, so its record and its event say one thing.
+                    let mut dispatch_result = dispatch_result;
+                    if dispatch_result.execution.outcome
+                        == swage_protocol::client::conversation::ToolOutcome::Cancelled
+                        && dispatch_result.status == "error"
+                    {
+                        dispatch_result.status =
+                            self.stopped_call_settlement(turn.id).await.1.to_owned();
+                    }
 
                     let duration_ms = start.elapsed().as_millis() as u64;
                     let (result_content, mut result_images) =

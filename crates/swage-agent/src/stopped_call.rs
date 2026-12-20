@@ -28,8 +28,10 @@ use crate::context::AgentToolContext;
 /// A call as its turn's stop left it.
 #[derive(Debug)]
 pub(crate) enum StoppedCall {
-    /// The call finished before the stop reached its work: its own answer,
-    /// a result or a failure, as its dispatch returned it.
+    /// The call answered the stop with its own return, a result or a
+    /// failure, as its dispatch returned it: it had finished before the
+    /// stop reached its work, or it stopped that work part-way and returned
+    /// what the work did, its execution saying it was cancelled.
     Answered(Result<ToolOutput, ToolError>),
     /// The stop cut the call off, at the stage its record takes.
     CutOff(ToolExecution),

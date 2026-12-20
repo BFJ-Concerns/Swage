@@ -104,8 +104,9 @@ pub struct GatewayToolContext {
     /// set where an execution strategy builds the context for the call it
     /// was handed, so the strategy or the tool it runs the call with can
     /// answer the turn's stop. A context built around another call's
-    /// context starts without one: a nested call ends when the call that
-    /// made it does, and never answers that call's stop.
+    /// context starts without one: a nested call never answers that call's
+    /// stop, and has one of its own only where its caller gives it one
+    /// ([`Self::with_call_stop`]).
     call_stop: Option<swage_tool::call_stop::CallStop>,
     /// The values of registered secrets this call's parameters named by
     /// reference, as resolved for it: a tool that shows its work, as a
@@ -168,6 +169,13 @@ impl GatewayToolContext {
         progress: swage_tool::context::CallProgress,
     ) -> Self {
         self.call_progress = Some(progress);
+        self
+    }
+
+    /// Serve a call whose stop is `stop`: a nested call its running call
+    /// stops out of its own time to answer (`swage_tool::call_stop`).
+    pub(crate) fn with_call_stop(mut self, stop: swage_tool::call_stop::CallStop) -> Self {
+        self.call_stop = Some(stop);
         self
     }
 

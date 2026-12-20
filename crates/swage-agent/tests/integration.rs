@@ -2831,6 +2831,100 @@ async fn a_call_that_answers_stop_keeps_its_result_and_the_turn_stays_stopped() 
     assert_eq!(std::fs::read_to_string(path).unwrap(), "landed");
 }
 
+/// A call that answers a Stop with what it had done before it stopped is
+/// recorded as stopped in its status as in its execution, in the record
+/// and in the event a client draws, as a call cut off is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_stopped_part_way_says_one_thing_of_how_it_ended() {
+    struct StoppedProgram(Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl Tool for StoppedProgram {
+        fn name(&self) -> &str {
+            "stopped_program"
+        }
+        fn description(&self) -> &str {
+            "Runs until stopped."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+        fn execution_outcome(
+            &self,
+            result: &serde_json::Value,
+        ) -> swage_protocol::client::conversation::ToolExecution {
+            if result["stopped"] == true {
+                swage_protocol::client::conversation::ToolExecution::cancelled(true)
+            } else {
+                swage_protocol::client::conversation::ToolExecution::succeeded()
+            }
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            let mut stop = ctx.call_stop().expect("a dispatched call's stop").attend();
+            self.0.notify_one();
+            stop.raised().await;
+            stop.answered();
+            Ok(json!({"output": "half", "stopped": true, "partial": true}))
+        }
+    }
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "run".into(),
+            name: "stopped_program".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let running = Arc::new(tokio::sync::Notify::new());
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            Arc::new(StoppedProgram(running.clone())) as Arc<dyn Tool>,
+        ]))
+        .build()
+        .unwrap();
+    let request = test_request(topic.id, session.id, thread.id, "Run", None);
+    let stop = request.cancellation_token.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), running.notified())
+        .await
+        .unwrap();
+    stop.cancel();
+    assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+    let turn_id = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+    let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].status.as_deref(),
+        Some(swage_storage::store::CANCELLED_TOOL_STATUS)
+    );
+    assert_eq!(
+        calls[0].execution.map(|execution| execution.outcome),
+        Some(swage_protocol::client::conversation::ToolOutcome::Cancelled)
+    );
+    let mut ended = None;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::ToolEnd { status, .. } = event {
+            ended = Some(status);
+        }
+    }
+    assert_eq!(
+        ended.as_deref(),
+        Some(swage_storage::store::CANCELLED_TOOL_STATUS)
+    );
+}
+
 /// A turn stopped while a tool runs saves its partial reply before it is
 /// recorded as ended, so a reader that finds the turn cancelled — or a task
 /// that goes no further than that write — finds the reply with it.
