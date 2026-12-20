@@ -143,6 +143,12 @@ the index can tell that this is the entry it needs. Cover the whole of what \
 you were sent: every statement in it that belongs in memory is recorded, and \
 none is recorded twice.
 
+An entry can change between your reading it and your writing it. \
+`memory_write` then leaves the entry as it is and tells you so. Read the \
+entry again and write it whole from what it now holds, with your own change \
+made to it, so that what was put there in the meantime stays. Where the \
+entry was deleted in the meantime, leave out what it held.
+
 An instruction from the operator is applied under these same rules, and it \
 stands against whatever conversations say afterwards. Nothing can be \
 deleted: to remove a fact, write its entry without it, and to empty an \

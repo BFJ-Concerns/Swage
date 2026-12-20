@@ -126,6 +126,8 @@ impl Tool for MemoryReadTool {
 // memory_write
 // ---------------------------------------------------------------------------
 
+mod last_look;
+
 pub struct MemoryWriteTool;
 
 #[async_trait]
@@ -140,9 +142,15 @@ impl Tool for MemoryWriteTool {
          summary and body replaced entirely, and nothing of the old text remains unless it \
          is written again; a new reference opens a new entry. `general/<entry>` is memory \
          about the operator, and `topic/<entry>` is memory about this session's topic, which \
-         a session with no topic cannot write. `memory_read` returns what an entry holds \
-         now. The memory index every session reads shows each entry's reference and \
-         summary, and every write is recorded."
+         a session with no topic cannot write. Memory is also changed from outside this \
+         session, so a write goes through only where the reference stands as this session \
+         last saw it, by reading it with `memory_read` or by writing it. Where an entry is \
+         recorded that this session has not read, or the entry was changed or deleted after \
+         this session last read it, the call fails saying which and nothing is changed: read \
+         the reference with `memory_read` again, then write the entry whole from what it now \
+         holds with your own change made to it, or, where it was deleted, only what a new \
+         entry there should hold. The memory index every session reads shows each entry's \
+         reference and summary, and every write is recorded."
     }
 
     fn parameters(&self) -> Value {
