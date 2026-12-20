@@ -244,7 +244,7 @@ async fn list_operator_sessions(
                         .is_some_and(|turn| turn.state == TurnState::AwaitingApproval),
                 ending,
                 agent_id: session.agent_id.clone(),
-                parent_session_id: parent_session(state, &origin).await?,
+                parent_session_id: crate::session_lineage::parent_session(state, &origin).await?,
                 activity: if has_running_turn {
                     current_turn
                         .as_ref()
@@ -278,51 +278,6 @@ async fn list_operator_sessions(
         )
     });
     Ok(sessions)
-}
-
-async fn parent_session(
-    state: &AppState,
-    origin: &SessionOrigin,
-) -> Result<Option<uuid::Uuid>, GatewayError> {
-    match origin {
-        SessionOrigin::Delegation { parent_session_id } => Ok(Some(*parent_session_id)),
-        SessionOrigin::WorkflowWorker { run_id } => {
-            match state.storage.get_workflow_run(*run_id).await? {
-                Some(run) => crate::workflow::dispatching_session(state, &run)
-                    .await
-                    .map_err(Into::into),
-                None => Ok(None),
-            }
-        }
-        SessionOrigin::ScheduleRun { schedule_id } => {
-            // Creation provenance lives in the unified audit trail. Schedules
-            // made by a person have no spawning session.
-            let events = state
-                .storage
-                .list_audit_events_filtered(swage_storage::AuditEventFilter {
-                    entity_kind: Some("schedule".into()),
-                    entity_id: Some(schedule_id.to_string()),
-                    event_kind: Some("configuration_change".into()),
-                    limit: usize::MAX,
-                    ..Default::default()
-                })
-                .await?;
-            Ok(events
-                .into_iter()
-                .find(|event| {
-                    event
-                        .metadata
-                        .get("action")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("create_schedule")
-                })
-                .and_then(|event| event.session_id))
-        }
-        SessionOrigin::MemoryCuration {
-            attended_session_id,
-        } => Ok(*attended_session_id),
-        SessionOrigin::Direct => Ok(None),
-    }
 }
 
 async fn list_operator_runs(

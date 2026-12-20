@@ -22,7 +22,10 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 For an argument-free script send `"args": {}`. The `workflow_run` tool
 starts a workflow by name. A saved workflow can also fill the turn graph's
 succession slot. New top-level starts check a soft cap of four active
-runs. Composition and resumption bypass that check.
+runs. Composition and resumption bypass that check, and concurrent starts
+can all pass it (the count is read under a lock released before the run
+registers, `workflow/start.rs`), so the active count can exceed four; no
+mechanism reduces it but runs parking or ending.
 
 A returned script produces `completed` with `final_output`. Failure
 produces `failed` with an error and handover. A parked or interrupted run
@@ -108,15 +111,15 @@ override, but `undefined` at the call site falls back to the default.
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
 | `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once an agent holding the `workflow_hold` tool answers; see *Decision holds*. |
-| `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string), `model` (optional override). |
+| `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string), `model` (optional override). `gate()` with no argument, or without `criteria`, is accepted and sends an empty string as the criteria, so the model judges the events against nothing stated; give `criteria` for a meaningful verdict. |
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
-| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The top-level fields are the fallback ledger's; each configured route's balance is its entry in `per_route`, which is empty without explicit route budgets. |
+| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The top-level fields are the fallback ledger's; each configured route's balance is its entry in `per_route`, which is empty without explicit route budgets. Await it before reading a field: `(await budgetSnapshot()).remaining`; a field read off the unawaited promise is `undefined`. |
 | `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
 | `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present when `capabilities.captured_sources` is true. |
 | `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching (replay sees end-state values). |
-| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `budgetSnapshot().remaining`: counted to that ledger's closing limit once it winds down, and `undefined` without a fallback ceiling or with fallback usage unavailable. A configured route's wind-down does not move it; a route's balance is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
+| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `(await budgetSnapshot()).remaining`: counted to that ledger's closing limit once it winds down, and `undefined` without a fallback ceiling or with fallback usage unavailable. A configured route's wind-down does not move it; a route's balance is in `(await budgetSnapshot()).per_route`. Synchronous, not journalled — NOT safe for branching. |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
 | `phase(title)` | — | Records via `host.record("phase", ...)`. |
 
@@ -243,9 +246,14 @@ a different route. Script defaults contribute only creation fields when
 opening a worker; per-turn defaults such as `maxAttempts` do not make
 `session()` fail.
 
-Leave `task` unset for repeated sends. The first send can use it. Once a
-send returns a continuation token, the next send forwards the same task
-and the gateway rejects it with `AgentCallError`.
+`task` is a creation option: give it to `session()`, never to `send()`.
+The worker's first turn opens its session with that task definition
+applied. Every later `send()` forwards the creation options again,
+`task` included, together with the continuation token, and the gateway
+refuses any continued turn that names a task (`AgentCallError: task …
+cannot be selected on a continued session`). A worker opened with `task`
+therefore takes one turn; open a worker that will take several turns
+without `task`.
 
 `send()` accepts only `schema`, `maxAttempts`, `timeoutMs`, and `label` for the
 new turn. A worker takes one turn at a time; a concurrent `send()` is refused
@@ -331,7 +339,7 @@ configured route ledger.
 allowance is never added into it and is read from that route's entry in
 `per_route`.
 
-`budget.remaining()` and `budgetSnapshot().remaining` follow the fallback
+`budget.remaining()` and the snapshot's `remaining` follow the fallback
 ledger's wind-down and no other (`budget.spent()` only grows, and includes
 every route). They count down to the top-level `max_total_tokens` until
 that ledger winds down
@@ -409,7 +417,8 @@ metadata. Cancellation writes that metadata on a row stored as `failed`.
 ### Completion-order preservation
 
 Concurrent host calls can complete in any order. The original run's
-`completed_order` column records the interleaving. On replay, completed
+`completed_order` column records the interleaving of `agent_call`,
+`workflow_call`, `gate`, `await_event` and `hold` entries. On replay, completed
 entries wait in `await_replay_release` until a rank counter reaches their
 rank, preserving the original interleaving for deterministic scripts.
 `failed` entries return their recorded error at once and take no part in
@@ -914,29 +923,12 @@ its parent has stopped.
 When a run fails, a handover record preserves diagnostic context for the
 next handler.
 
-### Attribution path
+### Handover shape
 
-1. A spawned agent task observes an error and creates a
-   `FailedAgentCallRef { journal_entry_id, seq }`.
-2. It inserts the ref into `failed_agent_calls` keyed by
-   `journal_entry_id.to_string()`.
-3. The host returns the reference structurally with the failure.
-4. The engine captures the reference inside
-   `WorkflowEngineError::AgentCall { host_reference, message }`.
-5. At terminal state resolution, the `host_reference` looks up
-   `failed_agent_calls` to recover the ref.
-
-### Handover construction
-
-`failed_agent_call_handover` reads the full journal, finds the matching
-failed `agent_call` entry, computes `previous_agent_call_seq`, and
-filters events into a delivery window:
-
-- `"delivered_to_failed_call"` — events delivered between the previous
-  agent call and the failed call.
-- `"pending"` — undelivered events.
-
-Result:
+`WorkflowRunHandover` (`swage-protocol/src/client/workflow.rs`), tagged by
+`classification`, is `run.handover` on `GET /api/workflow-runs/{id}` and on
+every run wire record; it is null for a run that did not fail. The full
+form:
 
 ```json
 {
@@ -956,19 +948,29 @@ Result:
 }
 ```
 
+Each of `events` is `{ id, seq, kind, journal_entry_id, delivery }`, where
+`delivery` is `"delivered_to_failed_call"` (delivered between the previous
+agent call and the failed one) or `"pending"` (not yet delivered).
+`last_journal_seq` is the highest journal `seq` at failure, where replay
+would resume.
+
 ### Classification values
 
-| Classification | Condition |
-|---|---|
-| `interrupted` | Full handover — failed agent call identified, journal reconstructed. |
-| `author_error` | No attributable call, and the terminal error is a pre-spawn author error (`degraded_failed_run_handover`); carries `failure`. |
-| `interrupted_unattributed` | No `host_reference`, or the reference was not in `failed_agent_calls`, and the error is not an author error. |
-| `reconstruction_failed` | Reference existed but journal reconstruction returned `None`. |
+| Classification | Condition | Fields |
+|---|---|---|
+| `interrupted` | The failed agent call was identified and its journal entry read back. | `failure`, `failed_call`, `last_journal_seq`, the event counts, `events` |
+| `author_error` | No call is attributable and the terminal error is a pre-spawn author error. | `failure` |
+| `interrupted_unattributed` | No call is attributable and the error is not an author error. | `failure`, `terminal_error` (nullable) |
+| `reconstruction_failed` | The call was identified but its journal entry could not be read back. | `failure`, `failed_call` as `{ journal_entry_id, seq }` only, `terminal_error` (nullable) |
 
-### Persistence
+### Locating the failed call
 
-The handover is stored via `update_workflow_run_state` in the
-`handover_json` column of `workflow_runs`.
+The run detail's `journal` lists every entry with its `id` and `seq`. The
+entry whose `id` is `failed_call.journal_entry_id` (its `seq` is
+`failed_call.seq`) is the failed `agent_call`; its call detail (see
+[Run detail](#run-detail)) holds the dispatch, attempts and settlement. A
+`reconstruction_failed` handover carries the same two keys, so the entry
+can still be looked up even though the gateway could not read it back.
 
 ## Concurrency control
 

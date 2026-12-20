@@ -99,6 +99,13 @@ pub struct ApprovalDecisionRequest {
     pub reason: Option<String>,
 }
 
+/// The answer a question was settled with.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ApprovalDecisionResponse {
+    pub approval_id: Uuid,
+    pub decision: approval::ApprovalDecisionValue,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct OperatorGatewaySummary {
@@ -742,6 +749,7 @@ pub struct HostingSurface {
     presence: PresenceSnapshotResponse,
     approvals: ApprovalListResponse,
     approval_decision: ApprovalDecisionRequest,
+    approval_decision_response: ApprovalDecisionResponse,
     operator_overview: OperatorOverviewResponse,
     operator_history: OperatorHistoryResponse,
     run_list_query: RunListQuery,

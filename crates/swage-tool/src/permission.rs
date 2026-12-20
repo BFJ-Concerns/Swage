@@ -88,9 +88,17 @@ pub struct PermissionConfig {
 // check_permission
 // ---------------------------------------------------------------------------
 
-/// Security policy changes require a deliberate grant. Both the live check and
-/// intersections of worker grants use this list so narrowing cannot add authority.
-pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[crate::configuration::SECURITY_SETTINGS.kind()];
+/// The tools a wildcard never grants: each takes a deliberate grant, by its
+/// name or by a bundle that holds it. They are the tool that changes
+/// security policy and each tool through which an agent stands in for the
+/// person in another session ([`crate::configuration::STAND_INS`]). Both the
+/// live check and intersections of worker grants use this list so narrowing
+/// cannot add authority.
+pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[
+    crate::configuration::SECURITY_SETTINGS.kind(),
+    crate::configuration::CONVERSATION_TURN.kind(),
+    crate::configuration::PENDING_QUESTION.kind(),
+];
 
 pub fn allows_name(
     allow: &[String],
@@ -262,6 +270,21 @@ mod tests {
         assert!(check_permission(&permissions, name).is_ok());
         permissions.deny.push(name.into());
         assert!(check_permission(&permissions, name).is_err());
+    }
+
+    #[test]
+    fn standing_in_for_the_person_takes_a_grant_made_by_name() {
+        for resource in crate::configuration::STAND_INS {
+            let name = resource.kind();
+            assert!(super::EXPLICIT_GRANT_TOOLS.contains(&name), "{name}");
+            let mut permissions = PermissionConfig {
+                allow: vec!["*".into()],
+                ..Default::default()
+            };
+            assert!(check_permission(&permissions, name).is_err(), "{name}");
+            permissions.allow.push(name.into());
+            assert!(check_permission(&permissions, name).is_ok(), "{name}");
+        }
     }
 
     #[test]

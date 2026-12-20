@@ -163,13 +163,16 @@ fn only_a_location_allowed_for_writing_joins_the_allowed_paths() {
             RememberedAnswer {
                 subject: location_question(readable, LocationAccess::Read),
                 remembered_for,
+                leaves_out: Vec::new(),
             },
             RememberedAnswer {
                 subject: location_question(writable, LocationAccess::Write),
                 remembered_for,
+                leaves_out: Vec::new(),
             },
         ],
         &place,
+        swage_protocol::client::question::AskingWork::Unread,
     );
 
     let mut allowed_paths = Vec::new();

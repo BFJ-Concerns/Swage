@@ -143,6 +143,60 @@ async fn registered_value_masking_middleware(
 /// - `GET /api/skills`, `POST /api/shutdown`, `GET /api/health`
 /// - `*` - embedded frontend SPA (with fallback)
 pub fn build_router(state: AppState) -> Router {
+    api_routes()
+        // Serve the compiled frontend SPA for all non-API paths.
+        // API routes above take priority - the fallback only fires for
+        // paths that don't match any registered route.
+        .fallback(assets::serve_frontend)
+        // Admit or refuse by the token gate before any handler runs; on a
+        // loopback binding the layer passes everything through.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::access_gate::access_gate_middleware,
+        ))
+        // Refuse a socket, or a request that changes anything, made by a page
+        // on another site (crate::same_origin).
+        .layer(middleware::from_fn_with_state(
+            std::sync::Arc::clone(&state.page_token),
+            crate::same_origin::same_origin_middleware,
+        ))
+        // Emit a tracing span for every inbound request.
+        .layer(TraceLayer::new_for_http())
+        // Assign a UUID request_id to each request; the ID is inherited by all
+        // log entries within that request and returned as X-Request-Id.
+        // Added last so it is the outermost layer (processes requests first).
+        .layer(middleware::from_fn(request_id_middleware))
+        // Record activity on every inbound request so presence and operator
+        // views can show recent non-health work. Applied before request_id so
+        // even early-exit paths update the timestamp.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            activity_recording_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            registered_value_masking_middleware,
+        ))
+        .with_state(state)
+}
+
+/// The API's routes as a granted tool calls them on an agent's behalf
+/// ([`crate::tool::resource`]): the handlers the network router serves,
+/// reached from inside the process. The layers that admit a network peer
+/// are left off, since the caller is not one and the tool's grant has
+/// already admitted it. Answers are masked as the network's are.
+pub(crate) fn agent_router(state: AppState) -> Router {
+    api_routes()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            registered_value_masking_middleware,
+        ))
+        .with_state(state)
+}
+
+/// Every API route with its handler: the one table the network router and
+/// an agent's in-process calls are both built from.
+fn api_routes() -> Router<AppState> {
     Router::new()
         .route(
             "/api/directories",
@@ -221,6 +275,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/conversations/{id}/effort",
             get(handlers::conversations::get_conversation_effort)
                 .put(handlers::conversations::set_conversation_effort),
+        )
+        .route(
+            "/api/conversations/{id}/model",
+            put(handlers::conversations::set_conversation_model),
         )
         .route(
             "/api/conversations/{id}/branches",
@@ -715,40 +773,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/shutdown", post(handlers::gateway::shutdown))
         // Health check — lightweight, no DB or provider calls.
         .route("/api/health", get(handlers::gateway::health))
-        // Serve the compiled frontend SPA for all non-API paths.
-        // API routes above take priority - the fallback only fires for
-        // paths that don't match any registered route.
-        .fallback(assets::serve_frontend)
-        // Admit or refuse by the token gate before any handler runs; on a
-        // loopback binding the layer passes everything through.
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::access_gate::access_gate_middleware,
-        ))
-        // Refuse a socket, or a request that changes anything, made by a page
-        // on another site (crate::same_origin).
-        .layer(middleware::from_fn_with_state(
-            std::sync::Arc::clone(&state.page_token),
-            crate::same_origin::same_origin_middleware,
-        ))
-        // Emit a tracing span for every inbound request.
-        .layer(TraceLayer::new_for_http())
-        // Assign a UUID request_id to each request; the ID is inherited by all
-        // log entries within that request and returned as X-Request-Id.
-        // Added last so it is the outermost layer (processes requests first).
-        .layer(middleware::from_fn(request_id_middleware))
-        // Record activity on every inbound request so presence and operator
-        // views can show recent non-health work. Applied before request_id so
-        // even early-exit paths update the timestamp.
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            activity_recording_middleware,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            registered_value_masking_middleware,
-        ))
-        .with_state(state)
 }
 
 #[cfg(test)]

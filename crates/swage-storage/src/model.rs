@@ -2440,7 +2440,8 @@ pub struct NewApprovalRequest {
 }
 
 /// An allowing answer as the store keeps it: what it allows, the sessions
-/// it allows it in, and the question it was given to.
+/// it allows it in, the work among them it leaves out, and the question it
+/// was given to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredRememberedAnswer {
     pub id: Uuid,

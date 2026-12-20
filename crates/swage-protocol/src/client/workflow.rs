@@ -72,6 +72,16 @@ pub struct UpdateWorkflowScriptRequest {
     pub captured_sources_grant: Option<bool>,
 }
 
+/// One saved workflow with the script it runs: the version a session
+/// starting it by name runs now.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct WorkflowScriptDetail {
+    #[serde(flatten)]
+    pub script: WorkflowScript,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowScriptListResponse {

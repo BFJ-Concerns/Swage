@@ -53,6 +53,17 @@ pub struct ConnectArgs {
 }
 
 pub async fn connect(args: &ConnectArgs) -> Result<(), ClientError> {
+    // What the link meets — a dial that failed and why, a redial, a
+    // connection made — is told on standard error as it happens; `RUST_LOG`
+    // says more or less.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("swage_device=info")),
+        )
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init();
     let failed = |message: String| ClientError::WebSocketFailed {
         address: args.gateway.clone(),
         message,

@@ -16,6 +16,14 @@ subject: QuestionSubject,
  */
 remembered_for: RememberedFor,
 /**
+ * The work among those sessions it does not apply to: the lineage of
+ * the agent that gave the answer in the person's place, that agent's
+ * own session first. A question asked in a session that shares any of
+ * them is still put to the person. Absent where the answer leaves
+ * nothing out, as one the person gave does.
+ */
+leaves_out?: Array<string>,
+/**
  * When it was given, ISO 8601.
  */
 remembered_at: string, };

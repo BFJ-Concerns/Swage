@@ -37,6 +37,7 @@ use swage_storage::{
     SurfaceModule,
 };
 
+use crate::config_change::RouteCaller;
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
 
@@ -601,18 +602,22 @@ pub async fn resolve_surface_annotation(
 
 pub async fn rename_surface_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
     Json(request): Json<RenameSurfaceRequest>,
 ) -> Result<Json<SurfaceResponse>, ApiError> {
-    Ok(Json(rename_surface(&state, id, request, "user").await?))
+    Ok(Json(
+        rename_surface(&state, id, request, caller.author()).await?,
+    ))
 }
 
 pub async fn resolve_surface_annotation_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((surface_id, annotation_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<SurfaceAnnotationView>, ApiError> {
     Ok(Json(
-        resolve_surface_annotation(&state, surface_id, annotation_id, "user").await?,
+        resolve_surface_annotation(&state, surface_id, annotation_id, caller.author()).await?,
     ))
 }
 
@@ -1219,68 +1224,75 @@ pub async fn get_surface_handler(
 
 pub async fn write_surface_module_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(surface_id): Path<Uuid>,
     Json(request): Json<WriteSurfaceModuleRequest>,
 ) -> Result<Json<WriteSurfaceModuleResponse>, ApiError> {
     Ok(Json(
-        write_surface_module(&state, surface_id, request, "user", None).await?,
+        write_surface_module(&state, surface_id, request, caller.author(), None).await?,
     ))
 }
 
 pub async fn delete_surface_module_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((surface_id, module_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<DeleteSurfaceModuleResponse>, ApiError> {
     Ok(Json(
-        delete_surface_module(&state, surface_id, module_id, "user").await?,
+        delete_surface_module(&state, surface_id, module_id, caller.author()).await?,
     ))
 }
 
 pub async fn move_surface_module_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path((surface_id, module_id)): Path<(Uuid, Uuid)>,
     Json(request): Json<MoveSurfaceModuleRequest>,
 ) -> Result<Json<SurfaceResponse>, ApiError> {
     Ok(Json(
-        move_surface_module(&state, surface_id, module_id, request, "user").await?,
+        move_surface_module(&state, surface_id, module_id, request, caller.author()).await?,
     ))
 }
 
 pub async fn create_surface_annotation_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(surface_id): Path<Uuid>,
     Json(request): Json<CreateSurfaceAnnotationRequest>,
 ) -> Result<Json<SurfaceAnnotationView>, ApiError> {
     Ok(Json(
-        create_surface_annotation(&state, surface_id, request, "user").await?,
+        create_surface_annotation(&state, surface_id, request, caller.author()).await?,
     ))
 }
 
 pub async fn update_surface_annotation_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(annotation_id): Path<Uuid>,
     Json(request): Json<UpdateSurfaceAnnotationRequest>,
 ) -> Result<Json<SurfaceAnnotationView>, ApiError> {
     Ok(Json(
-        update_surface_annotation(&state, annotation_id, request, "user").await?,
+        update_surface_annotation(&state, annotation_id, request, caller.author()).await?,
     ))
 }
 
 pub async fn delete_surface_annotation_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(annotation_id): Path<Uuid>,
 ) -> Result<Json<DeleteSurfaceAnnotationResponse>, ApiError> {
-    delete_surface_annotation(&state, annotation_id, "user").await?;
+    delete_surface_annotation(&state, annotation_id, caller.author()).await?;
     Ok(Json(DeleteSurfaceAnnotationResponse { deleted: true }))
 }
 
 pub async fn save_surface_to_library_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(surface_id): Path<Uuid>,
     Json(request): Json<SaveSurfaceToLibraryRequest>,
 ) -> Result<Json<LibraryEntryResponse>, ApiError> {
     Ok(Json(
-        save_surface_to_library(&state, surface_id, request, "user").await?,
+        save_surface_to_library(&state, surface_id, request, caller.author()).await?,
     ))
 }
 
@@ -1308,9 +1320,10 @@ pub async fn get_library_entry_handler(
 
 pub async fn delete_library_entry_handler(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(entry_id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    delete_library_entry(&state, entry_id, "user").await?;
+    delete_library_entry(&state, entry_id, caller.author()).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

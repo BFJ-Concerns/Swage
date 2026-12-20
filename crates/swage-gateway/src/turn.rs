@@ -735,22 +735,14 @@ async fn coordinate_turn(
         // conversation's own once the turn holds the session.
         if let Some(choice) = model_choice.as_deref() {
             let key = resolve_offered_model_key(&config, choice)?;
-            if session.selected_model_id.as_deref() != Some(key.as_str())
-                || session.unmatched_model_choice.is_some()
-            {
-                session = state
-                    .storage
-                    .set_session_selected_model(session_id, Some(key.clone()))
-                    .await?;
-                session = crate::conversation_effort::fit_to_selected_model(
-                    state,
-                    session.clone(),
-                    &config,
-                    &key,
-                )
-                .await?;
-                crate::service::announce_session_updated(&state.broadcast, session_id);
-            }
+            session = crate::conversation_model::make_own(
+                state,
+                session.clone(),
+                &config,
+                &key,
+                crate::config_change::ConfigChangeCaller::MODEL_CHOICE,
+            )
+            .await?;
         }
         let pin_default_model = session.unmatched_model_choice.is_none()
             && requested_model.is_none()

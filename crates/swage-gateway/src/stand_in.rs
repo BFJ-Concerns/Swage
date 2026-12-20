@@ -1,0 +1,330 @@
+//! An agent standing in for the person in a session that is not its own.
+//!
+//! Some of what a person does by hand carries their authority into a
+//! session. A message they send starts a turn that runs with that
+//! session's agent and grants. An answer they give to a question a session
+//! is waiting on lets through a call that session's own checks held back.
+//! An agent the person allows can do these things in their place, and what
+//! it does then runs on the other session's authority and not on its own.
+//! So every such act is held to four things, each kept in one place:
+//!
+//! - **A grant made by name.** The resource's kind is listed in
+//!   `swage_tool::configuration::STAND_INS`, which puts it among the tools
+//!   no wildcard grants, and it is in no bundle Swage ships. An agent holds
+//!   it only where a person named it.
+//! - **The person asked first, where they review.** Every operation of the
+//!   resource that changes something is in its `admits`
+//!   ([`crate::tool::resource`]), so a session that reviews calls asks
+//!   before each one, in a sandboxed turn too.
+//! - **Never the agent's own work.** The route's handler refuses an agent
+//!   whose session shares a lineage with the session acted on
+//!   ([`refuse_own_work`]): the agent's own session, one that started it,
+//!   one it started, or one started by the same work. An agent that could
+//!   answer its own question, or its child's, would hold no question at
+//!   all.
+//! - **Recorded as the agent's.** The handler records the act against the
+//!   thing acted on, naming the agent and the session it called from
+//!   ([`record`]), so that nothing done this way reads afterwards as the
+//!   person's.
+//!
+//! The catalogue's tests hold a resource to the first two. The last two are
+//! the handler's, since the person's client and the agent's tool reach the
+//! same one:
+//!
+//! ```rust,ignore
+//! pub async fn decide_approval(
+//!     State(state): State<AppState>,
+//!     caller: RouteCaller,
+//!     Path(approval_id): Path<Uuid>,
+//!     Json(request): Json<ApprovalDecisionRequest>,
+//! ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
+//!     let approval = /* read what is to be acted on */;
+//!     stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
+//!     let leaves_out = stand_in::work_left_out(&state, &caller).await?;
+//!     /* act, as for the person, keeping what outlasts the session with
+//!     `leaves_out` */
+//!     stand_in::record(&state, &caller, Act { /* what was done */ }).await?;
+//!     Ok(Json(response))
+//! }
+//! ```
+//!
+//! # Adding one
+//!
+//! A resource of this kind is a resource like any other
+//! ([`crate::tool::resource`]), with these besides: its kind joins
+//! `STAND_INS` and `EXPLICIT_GRANT_TOOLS`; every changing operation is
+//! named in its `admits`; and each changing route's handler takes
+//! [`RouteCaller`], refuses the agent's own work before it acts and records
+//! the act after. `pending_question` is the one to copy.
+//!
+//! # An act that reaches beyond the one session
+//!
+//! Some acts outlast the session they were done in: an answer remembered
+//! for a topic, or everywhere, goes on answering questions asked later and
+//! elsewhere, the agent's own among them. Such an act is kept with the
+//! agent's work left out of its reach, which is what lets it be an agent's
+//! act at all: refused outright, it would be something a person can do and
+//! no agent they allow can. The handler takes the agent's lineage as it
+//! stands when the agent acts ([`work_left_out`]) and hands it to what
+//! keeps the act, and what later applies the act weighs it against the
+//! work then asking. For a remembered answer the lineage is kept as
+//! `RememberedAnswer::leaves_out`, and the one reader of remembered answers
+//! ([`crate::question::SessionAnswers::load`]) applies an answer to no
+//! question asked in work that shares it. The person's own act leaves
+//! nothing out. Another kind of act that outlasts its session keeps the
+//! lineage with whatever it stores and is read the same way.
+
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{config_change::RouteCaller, error::ApiError, state::AppState};
+
+/// Refuse an agent an act in `session_id` where that session is its own
+/// work: its own, or one sharing its lineage
+/// ([`crate::session_lineage::share_lineage`]). The person is never
+/// refused. `None` is a thing whose session is no longer stored; an agent
+/// is refused it, since nothing shows whose work it was.
+pub(crate) async fn refuse_own_work(
+    state: &AppState,
+    caller: &RouteCaller,
+    session_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let Some(own) = caller.session_id() else {
+        return Ok(());
+    };
+    let own_work = match session_id {
+        Some(session_id) => crate::session_lineage::share_lineage(state, own, session_id).await?,
+        None => true,
+    };
+    if own_work {
+        return Err(not_for_own_work());
+    }
+    Ok(())
+}
+
+/// The work an act of `caller`'s leaves out where it reaches beyond the
+/// session it was done in: nothing for the person, and for an agent its own
+/// lineage, its session first, as it stands now.
+///
+/// An agent whose lineage cannot be followed to its end is refused, as
+/// [`refuse_own_work`] refuses it everywhere: part of a lineage would
+/// leave the rest of the agent's work in reach.
+pub(crate) async fn work_left_out(
+    state: &AppState,
+    caller: &RouteCaller,
+) -> Result<Vec<Uuid>, ApiError> {
+    let Some(own) = caller.session_id() else {
+        return Ok(Vec::new());
+    };
+    crate::session_lineage::whole_lineage(state, own)
+        .await?
+        .ok_or_else(not_for_own_work)
+}
+
+/// The refusal an agent reads when it reaches for its own work, or for
+/// more than the one session where that would cover its own work.
+pub(crate) fn not_for_own_work() -> ApiError {
+    ApiError::conflict(
+        "This belongs to your own work: the conversation you are running in, one that started \
+         it, or one it started. You can act in the person's place only in work that is not \
+         yours, so leave this for the person and tell them it is waiting."
+            .into(),
+    )
+}
+
+/// One thing an agent did in the person's place.
+pub(crate) struct Act<'a> {
+    /// The session it was done in.
+    pub session_id: Option<Uuid>,
+    /// What was acted on, by the kind and id its other audit events carry
+    /// (`approval` and the question's id, `turn` and the turn's), so that
+    /// this event reads beside them.
+    pub entity_kind: &'a str,
+    pub entity_id: String,
+    /// The operation, by its route's `operation_id`.
+    pub action: &'a str,
+    /// One line a person reads in the record.
+    pub summary: String,
+    /// What was done, as the record keeps it: the answer and its scope, the
+    /// message sent.
+    pub detail: serde_json::Value,
+}
+
+/// Record an act as the agent's. A person's own act keeps the record it
+/// always had, and nothing is added to it here.
+///
+/// The event is kept in the audit trail of the session acted in, against
+/// the thing acted on, and names the agent, the session it called from and
+/// the tool it called. Like a configuration change's record
+/// ([`crate::config_change`]), it is part of the act: one that cannot be
+/// recorded is answered as the error it is, naming the act as done.
+pub(crate) async fn record(
+    state: &AppState,
+    caller: &RouteCaller,
+    act: Act<'_>,
+) -> Result<(), ApiError> {
+    let Some(agent) = caller.agent() else {
+        return Ok(());
+    };
+    let summary = act.summary.clone();
+    state
+        .storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: act.session_id,
+            entity_kind: act.entity_kind.to_owned(),
+            entity_id: act.entity_id,
+            event_kind: EVENT_KIND.to_owned(),
+            summary: act.summary,
+            metadata: json!({
+                "action": act.action,
+                "agent_id": agent.agent_id.as_ref(),
+                "agent_session_id": agent.session_id,
+                "source": agent.tool,
+                "detail": act.detail,
+            }),
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "'{summary}' was done but recording it failed ({error}); the record does not \
+                 show that an agent did this"
+            ))
+        })
+}
+
+/// The audit event that says an agent, and not the person, did something
+/// a person does.
+pub(crate) const EVENT_KIND: &str = "agent_stood_in";
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use swage_storage::{
+        AuditStore, NewSession, SessionOrigin, SessionStore, SqliteStorage, TopicStore,
+    };
+
+    use super::*;
+    use crate::config_change::AgentCaller;
+
+    async fn state() -> (AppState, Arc<SqliteStorage>, Uuid) {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let topic = storage.general_scope().await.expect("general scope").id;
+        (state, storage, topic)
+    }
+
+    async fn open(storage: &SqliteStorage, topic_id: Uuid, origin: SessionOrigin) -> Uuid {
+        storage
+            .create_session(NewSession {
+                origin,
+                ..swage_storage::fixtures::new_session(topic_id)
+            })
+            .await
+            .expect("session")
+            .id
+    }
+
+    fn agent_in(session_id: Uuid) -> RouteCaller {
+        AgentCaller {
+            tool: "pending_question",
+            session_id,
+            agent_id: "reviewer".into(),
+        }
+        .into()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_is_refused_its_own_work_and_the_person_is_refused_nothing() {
+        let (state, storage, topic) = state().await;
+        let own = open(&storage, topic, SessionOrigin::Direct).await;
+        let child = open(
+            &storage,
+            topic,
+            SessionOrigin::Delegation {
+                parent_session_id: own,
+            },
+        )
+        .await;
+        let stranger = open(&storage, topic, SessionOrigin::Direct).await;
+        let agent = agent_in(own);
+        let person = RouteCaller::default();
+
+        for session in [Some(own), Some(child), None] {
+            assert!(refuse_own_work(&state, &agent, session).await.is_err());
+            assert!(refuse_own_work(&state, &person, session).await.is_ok());
+        }
+        assert!(
+            refuse_own_work(&state, &agent, Some(stranger))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agents_act_leaves_out_its_lineage_and_a_persons_leaves_out_nothing() {
+        let (state, storage, topic) = state().await;
+        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let own = open(
+            &storage,
+            topic,
+            SessionOrigin::Delegation {
+                parent_session_id: conversation,
+            },
+        )
+        .await;
+
+        assert_eq!(
+            work_left_out(&state, &agent_in(own)).await.unwrap(),
+            [own, conversation]
+        );
+        assert!(
+            work_left_out(&state, &RouteCaller::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agents_act_is_recorded_as_its_own_and_a_persons_adds_no_record() {
+        let (state, storage, topic) = state().await;
+        let own = open(&storage, topic, SessionOrigin::Direct).await;
+        let stranger = open(&storage, topic, SessionOrigin::Direct).await;
+        let act = || Act {
+            session_id: Some(stranger),
+            entity_kind: "approval",
+            entity_id: "question-1".into(),
+            action: "answer_pending_question",
+            summary: "reviewer allowed a question once".into(),
+            detail: json!({"decision": "approved", "scope": "once"}),
+        };
+
+        record(&state, &RouteCaller::default(), act())
+            .await
+            .unwrap();
+        record(&state, &agent_in(own), act()).await.unwrap();
+
+        let events: Vec<_> = storage
+            .list_audit_events_by_session(stranger)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_kind == EVENT_KIND)
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].entity_id, "question-1");
+        assert_eq!(events[0].metadata["agent_id"], "reviewer");
+        assert_eq!(events[0].metadata["agent_session_id"], json!(own));
+        assert_eq!(events[0].metadata["source"], "pending_question");
+    }
+}

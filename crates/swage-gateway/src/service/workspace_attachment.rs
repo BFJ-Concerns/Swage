@@ -11,7 +11,7 @@ use swage_storage::{
     },
 };
 
-use crate::config_change::{ConfigChange, config_change_event};
+use crate::config_change::{ConfigChange, ConfigChangeCaller, config_change_event};
 use crate::state::AppState;
 
 pub use swage_protocol::client::topic::{
@@ -24,16 +24,25 @@ pub struct WorkspaceAttachmentService {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) topic_store: Arc<dyn TopicStore>,
     state: AppState,
+    caller: ConfigChangeCaller<'static>,
 }
 
 impl WorkspaceAttachmentService {
-    /// Creates the handler-facing mutation surface. Configuration mutations
-    /// made through it are recorded with their complete attachment snapshots.
+    /// Creates the mutation surface for a person at the operator API.
+    /// Configuration mutations made through it are recorded with their
+    /// complete attachment snapshots.
     pub fn from_state(state: AppState) -> Self {
+        Self::for_caller(state, ConfigChangeCaller::OPERATOR_HTTP)
+    }
+
+    /// Creates the mutation surface for `caller`, whose attribution every
+    /// change made through it is recorded under.
+    pub fn for_caller(state: AppState, caller: ConfigChangeCaller<'static>) -> Self {
         Self {
             storage: Arc::clone(&state.storage),
             topic_store: Arc::clone(&state.topic_store),
             state,
+            caller,
         }
     }
 
@@ -165,6 +174,7 @@ impl WorkspaceAttachmentService {
                 WorkspaceAttachmentEdit::Detach => ("detach_workspace", "detached workspace"),
             },
         };
+        let (source, session_id) = self.caller.audit_fields();
         let storage = Arc::clone(&self.storage);
         let grants = self.state.sandbox_grants.clone();
         self.state
@@ -183,8 +193,8 @@ impl WorkspaceAttachmentService {
                                 entity_kind: "workspace_attachment",
                                 entity_id: &workspace.id.to_string(),
                                 action,
-                                source: "operator_http",
-                                session_id: None,
+                                source,
+                                session_id,
                                 summary: &summary,
                                 prior_state: prior.map(workspace_snapshot).transpose()?,
                                 new_state: new.map(workspace_snapshot).transpose()?,
