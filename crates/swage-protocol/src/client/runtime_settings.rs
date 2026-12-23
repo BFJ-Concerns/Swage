@@ -407,7 +407,7 @@ runtime_settings! {
         problems
     }
 
-    /// Model routes for voice, served by the default provider's endpoint. An
+    /// Model routes for voice, served by the voice provider's endpoint. An
     /// unset id leaves that capability unavailable; voice never falls back to
     /// the default chat model.
     section voice in "voice" as VoiceConfig / PartialVoiceConfig {

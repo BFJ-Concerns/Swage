@@ -2397,7 +2397,7 @@ local device, the tool executes in the gateway process
 | `supported_voices` | string[] | Available synthesis voices |
 | `unavailable_reason` | optional string | A configuration gap or recorded failure; omitted when no reason is available |
 
-`unavailable_reason` can identify missing default provider configuration,
+`unavailable_reason` can identify a missing or undecided voice provider,
 unavailable credentials, an incompatible provider protocol, or an unset
 `[voice]` model id. For a configured speech model, an unchecked status gives
 a reason directing the operator to check the model in Voice settings. A
@@ -2407,7 +2407,7 @@ the configured speech model's status is `Available`. See
 for the configuration keys.
 
 The voice routes (`POST /api/voice/transcriptions`, `POST /api/voice/speech`)
-use the configured model ids against the default provider's OpenAI-protocol
+use the configured model ids against the voice provider's OpenAI-protocol
 audio endpoints. The transcription route checks the advertised capability
 first and returns 422 `validation_error` when transcription is unavailable.
 The speech route does not: it refuses only empty `text` (422) and otherwise

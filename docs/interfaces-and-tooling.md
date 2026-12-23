@@ -1855,7 +1855,7 @@ audio. `GET /api/voice/capabilities` returns:
 - **`transcription`** and **`synthesis`** — booleans for whether speech-to-text
   and text-to-speech are available.
 - **`unavailable_reason`** — why either capability is unavailable. It can
-  identify a missing default provider, unavailable credentials, an
+  identify a missing or undecided voice provider, unavailable credentials, an
   incompatible provider protocol, an unset `[voice]` model id or a speech
   model that has yet to be checked. After a speech request fails, it reports
   the provider error. The field is absent when both capabilities are available.

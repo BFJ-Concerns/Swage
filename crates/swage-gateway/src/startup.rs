@@ -789,7 +789,7 @@ async fn recover_worktrees_after_crash(state: &crate::state::AppState) -> Result
     state.worktree_host.recover(&claims).await
 }
 
-/// Builds the voice provider from the default provider's endpoint and
+/// Builds the voice provider from its configured provider's endpoint and
 /// credentials plus the `[voice]` model routes. Every unavailable case carries
 /// a reason naming what to configure.
 pub(crate) async fn create_voice_provider(

@@ -13404,7 +13404,7 @@
       },
       "VoiceConfig": {
         "additionalProperties": false,
-        "description": "Model routes for voice, served by the default provider's endpoint. An\nunset id leaves that capability unavailable; voice never falls back to\nthe default chat model.",
+        "description": "Model routes for voice, served by the voice provider's endpoint. An\nunset id leaves that capability unavailable; voice never falls back to\nthe default chat model.",
         "properties": {
           "provider": {
             "default": null,
