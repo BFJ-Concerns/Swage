@@ -55,6 +55,7 @@ vi.mock("../api/settings", () => ({
   fetchSettings: vi.fn(),
   restartGateway: vi.fn(),
   saveSettings: vi.fn(),
+  trustServiceAddress: vi.fn(),
 }));
 
 vi.mock("../api/agent-definitions", () => ({
@@ -207,7 +208,13 @@ describe("SettingsPage", () => {
     vi.mocked(pluginsApi.readPluginListing).mockReset().mockResolvedValue(listing([]));
     vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(emptySettings());
-    vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload: SettingsPayload) => ({
+    vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload: SettingsPayload) => {
+      // As the gateway does, keep each section the save does not name.
+      const held = [settingsApi.fetchSettings, settingsApi.saveSettings]
+        .flatMap((call) => vi.mocked(call as () => Promise<SettingsResponse>).mock.settledResults)
+        .findLast(({ type }) => type === "fulfilled")?.value as SettingsResponse | undefined ?? emptySettings();
+      return {
+      revision: emptySettings().revision,
       providers: Object.fromEntries(Object.entries(payload.providers).map(([id, { api_key, ...provider }]) => [id, {
         ...provider,
         api_key_secret_ref: provider.api_key_secret_ref ?? (api_key ? `secret://managed/${id}` : null),
@@ -220,21 +227,23 @@ describe("SettingsPage", () => {
       default_model_automatic: payload.default_model_automatic ?? false,
       listed_model_counts: listedCountsAfterSave,
       generation_presets: payload.generation_presets,
-      tools: { ...emptySettings().tools, ...payload.tools },
-      hitl: payload.hitl ?? emptySettings().hitl,
+      tools: { ...held.tools, ...payload.tools },
+      hitl: payload.hitl ?? held.hitl,
       sandbox: emptySettings().sandbox,
-      context: payload.context ?? emptySettings().context,
-      pricing: payload.pricing ?? emptySettings().pricing,
-      observability: payload.observability ?? emptySettings().observability,
-      communication: payload.communication ?? emptySettings().communication,
-      sessions: payload.sessions ?? emptySettings().sessions,
-      memory: payload.memory ?? emptySettings().memory,
-      judge: payload.judge ?? emptySettings().judge,
-      attachments: payload.attachments ?? emptySettings().attachments,
-      voice: payload.voice ?? emptySettings().voice,
+      context: payload.context ?? held.context,
+      pricing: payload.pricing ?? held.pricing,
+      observability: payload.observability ?? held.observability,
+      communication: payload.communication ?? held.communication,
+      display: payload.display ?? held.display,
+      sessions: payload.sessions ?? held.sessions,
+      memory: payload.memory ?? held.memory,
+      judge: payload.judge ?? held.judge,
+      attachments: payload.attachments ?? held.attachments,
+      voice: payload.voice ?? held.voice,
       restart_required: true,
       can_restart: false,
-    }));
+    };
+    });
     vi.mocked(settingsApi.discoverModels).mockResolvedValue({
       provider_id: "openai",
       models: [{ id: "gpt-4.1-mini", name: "gpt-4.1-mini" }],
@@ -428,6 +437,21 @@ describe("SettingsPage", () => {
     const input = document.querySelector<HTMLInputElement>('input[aria-label="API key for Homelab proxy"]')!;
     expect(input.placeholder).toBe(source === "environment" ? "Read from PROXY_KEY" : source === "stored" ? "•••••••• stored" : "Paste the key");
     if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
+  });
+
+  it("says which address an agent set and lets the person trust it", async () => {
+    const settings = configuredProvider();
+    settings.agent_set_addresses = ["providers.proxy.base_url"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.trustServiceAddress).mockResolvedValue({ ...configuredProvider(), agent_set_addresses: [] });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("An agent set this address");
+
+    buttonNamed("Trust this address").click();
+    await flushUi();
+    expect(settingsApi.trustServiceAddress).toHaveBeenCalledWith({ providers: { proxy: { base_url: "https://Proxy.Example/v1" } } });
+    expect(document.body.textContent).not.toContain("An agent set this address");
   });
 
   it("promises the start-up and hourly listing read only to a provider that gets it", async () => {
@@ -1174,6 +1198,71 @@ describe("SettingsPage", () => {
     await vi.waitFor(() => expect(note()).toBe("The provider's listing names 3 models."));
   });
 
+  /** A Tools page open while an agent sets the archive delay to 30 days and the judge model. */
+  async function openWhileAnAgentChanges(beforeTheChange: () => void = () => {}) {
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "tools", topicId: null, get settingsRevision() { return revisionValue.current; } },
+    });
+    await flushUi();
+    beforeTheChange();
+    const live = emptySettings();
+    live.sessions.archive_after_days = 30;
+    live.judge = { model: "agent-choice" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    return { announce: async () => { revision.set(1); await flushUi(); } };
+  }
+  const field = (label: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+  function edit(label: string, value: string) {
+    field(label).value = value;
+    field(label).dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  it("shows a runtime setting an agent changed and never sends the old value back", async () => {
+    const agent = await openWhileAnAgentChanges();
+    await agent.announce();
+    expect(field("Archive sessions after days").value).toBe("30");
+    expect(field("Judge model").value).toBe("agent-choice");
+    expect(saveState()).not.toBe("Changes not saved yet");
+
+    // Another setting of the section the agent changed goes with its new value.
+    edit("Maximum delegation depth", "6");
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.sessions).toEqual({ archive_after_days: 30, max_delegation_depth: 6 });
+    expect(payload).not.toHaveProperty("judge");
+  });
+
+  it("keeps an unsaved edit when an agent changes another setting", async () => {
+    const agent = await openWhileAnAgentChanges(() => edit("Judge model", "my-choice"));
+    await agent.announce();
+    expect(field("Judge model").value).toBe("my-choice");
+    expect(field("Archive sessions after days").value).toBe("30");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].judge).toEqual({ model: "my-choice" });
+  });
+
+  it("leaves an agent's change alone when a save goes before the page hears of it", async () => {
+    await openWhileAnAgentChanges();
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(async (payload) => ({
+      ...emptySettings(), judge: { model: "agent-choice" }, sessions: { ...emptySettings().sessions, archive_after_days: 30 },
+      memory: payload.memory!,
+    }));
+    edit("Curate memory after idle minutes", "27");
+    await waitForSaveCall();
+    await flushUi();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.memory?.curator_idle_minutes).toBe(27);
+    expect(payload).not.toHaveProperty("sessions");
+    expect(payload).not.toHaveProperty("judge");
+    // The answer shows the agent's change on the page, and nothing is owed for it.
+    expect(field("Archive sessions after days").value).toBe("30");
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
   it("retries a failed Settings revision without waiting for another change", async () => {
     const settings = configuredProvider("stored");
     settings.listed_model_counts = { proxy: 2 };
@@ -1886,8 +1975,8 @@ describe("SettingsPage", () => {
     await flushUi();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
     expect(sent.providers.proxy.base_url).toBe("https://Changed.Example/v1");
-    expect(sent.memory).toEqual(emptySettings().memory);
-    expect(sent.sessions?.max_delegation_depth).toBe(emptySettings().sessions.max_delegation_depth);
+    expect(sent).not.toHaveProperty("memory");
+    expect(sent).not.toHaveProperty("sessions");
     expect(document.querySelector(".notice.error")).toBeNull();
   });
 
@@ -2055,7 +2144,7 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(settingsApi.saveSettings, "an incomplete search draft must not block other settings").toHaveBeenCalled();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].sessions?.archive_after_days).toBe(8);
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toBeNull();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0]).not.toHaveProperty("tools");
     expect(document.querySelector<HTMLInputElement>('[aria-label="Enable web search"]')!.checked).toBe(true);
     expect(document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!.value).toBe("");
     expect(document.querySelector('[role="alert"]')).toBeNull();
@@ -2078,9 +2167,7 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(settingsApi.saveSettings).toHaveBeenCalled();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].sessions?.archive_after_days).toBe(9);
-    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].tools?.search).toEqual({
-      provider_type: "searxng", base_url: "http://127.0.0.1:35123",
-    });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0]).not.toHaveProperty("tools");
     expect(document.querySelector<HTMLInputElement>('[aria-label="Search base URL"]')!.value).toBe("");
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
@@ -2457,7 +2544,7 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.memory?.curator_idle_minutes).toBe(27);
-    expect(payload.attachments?.accepted_schemes).toEqual(emptySettings().attachments.accepted_schemes);
+    expect(payload).not.toHaveProperty("attachments");
     expect(fieldError(schemes)?.textContent)
       .toContain("Image reference schemes cannot include “https:”");
   });
@@ -2617,7 +2704,7 @@ describe("SettingsPage", () => {
   });
 
   // A value the gateway refuses would fail every save, this tab's and any
-  // other's, so the page keeps it beside its field and sends what was saved.
+  // other's, so the page keeps it beside its field and out of the save.
   it("keeps values above the field maximums out of a save of another field", async () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
     await flushUi();
@@ -2633,8 +2720,8 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.judge).toEqual({ model: "haiku" });
-    expect(payload.memory?.curator_idle_minutes).toBe(10);
-    expect(payload.sessions?.archive_after_days).toBe(7);
+    expect(payload).not.toHaveProperty("memory");
+    expect(payload).not.toHaveProperty("sessions");
     expect(fieldError(delay)?.textContent)
       .toContain("Archive delay must be a whole number of days from 1 to 3650.");
   });
@@ -2857,8 +2944,8 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.judge?.model).toBe("haiku");
-    expect(payload.context).toEqual(emptySettings().context);
-    expect(payload.hitl).toEqual(emptySettings().hitl);
+    expect(payload).not.toHaveProperty("context");
+    expect(payload).not.toHaveProperty("hitl");
   });
 
   it("saves the delegation depth from the automation control", async () => {
@@ -3039,10 +3126,9 @@ describe("SettingsPage", () => {
     await vi.advanceTimersByTimeAsync(700);
 
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
-    expect(settingsApi.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({
-      sessions: expect.objectContaining({ archive_after_days: 7 }),
-      voice: { transcription_model: "whisper-1" },
-    }));
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.lastCall!;
+    expect(payload.voice).toEqual({ transcription_model: "whisper-1" });
+    expect(payload).not.toHaveProperty("sessions");
     expect(transcription.value).toBe("whisper-1");
     expect(document.querySelector('[role="alert"]')).toBeNull();
 
@@ -3055,10 +3141,9 @@ describe("SettingsPage", () => {
     correction.dispatchEvent(new Event("input", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(700);
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
-    expect(settingsApi.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({
-      sessions: expect.objectContaining({ archive_after_days: 14 }),
-      voice: { transcription_model: "whisper-1" },
-    }));
+    const [corrected] = vi.mocked(settingsApi.saveSettings).mock.lastCall!;
+    expect(corrected.sessions?.archive_after_days).toBe(14);
+    expect(corrected).not.toHaveProperty("voice");
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 

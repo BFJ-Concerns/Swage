@@ -556,6 +556,8 @@ pub struct GatewayState {
     pub(crate) provider_call_placement_file: Option<Arc<swage_sandbox::HeldFile>>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
+    /// Which skills are switched on for the install.
+    pub skill_switches: Arc<crate::skill::switches::SkillSwitchService>,
     /// The count of changes to what sandbox policies are derived from.
     /// Whatever changes a grant in the record calls `changed()` on it, and
     /// every running turn's sandbox follows (turn/sandbox_policy.rs).
@@ -596,6 +598,9 @@ pub struct GatewayState {
     pub page_token: Arc<crate::page_token::PageToken>,
     /// Hot-swapped runtime config used by new turns and settings reads.
     pub runtime_config: Arc<RwLock<ResolvedConfig>>,
+    /// Names this run of the gateway, so that a revision of the running
+    /// configuration is told from the same number in another run.
+    pub gateway_run: Uuid,
     /// Hot-swapped provider catalogue used by new turns.
     pub runtime_provider: Arc<RwLock<Arc<dyn LlmProvider>>>,
     route_output_limits: Arc<RwLock<Arc<RouteOutputLimits>>>,
@@ -750,6 +755,9 @@ impl AppState {
             topic_store.clone(),
             Arc::clone(&plugins),
         ));
+        let skill_switches = Arc::new(crate::skill::switches::SkillSwitchService::new(
+            storage.clone(),
+        ));
         let mut codex_runtime_events = codex_supervisor.subscribe_runtime();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let audit_storage = storage.clone();
@@ -813,6 +821,7 @@ impl AppState {
             provider_calls: None,
             provider_call_placement_file: None,
             turn_graph,
+            skill_switches,
             sandbox_grants: crate::turn::SandboxGrants::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),
             presence: Arc::new(AsyncMutex::new(PresenceRuntime::default())),
@@ -830,6 +839,7 @@ impl AppState {
             host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
+            gateway_run: Uuid::new_v4(),
             runtime_provider: Arc::new(RwLock::new(provider)),
             route_output_limits: Arc::default(),
             runtime_tool_dispatcher: Arc::new(RwLock::new(tool_dispatcher)),

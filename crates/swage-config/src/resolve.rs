@@ -221,7 +221,18 @@ fn resolve_layers(
     // starts: one it cannot read is taken as none, and the gateway says so
     // (`ModelListings::load`), rather than refusing a configuration that
     // stands without it.
+    //
+    // The record of the addresses agents set is read with them. One that
+    // cannot be read fails the load: taken as none, it would have every
+    // address called as the owner's own (`AgentSetEndpoints::load`).
     if !has_base {
+        let agent_set_endpoints = match crate::AgentSetEndpoints::load(root) {
+            Ok(record) => Some(record),
+            Err(problem) => {
+                problems.push(problem);
+                None
+            }
+        };
         config_chain.insert(
             0,
             PartialConfig {
@@ -229,6 +240,7 @@ fn resolve_layers(
                     saved_listings
                         .unwrap_or_else(|| crate::ModelListings::load(root).unwrap_or_default()),
                 ),
+                agent_set_endpoints,
                 ..PartialConfig::default()
             },
         );

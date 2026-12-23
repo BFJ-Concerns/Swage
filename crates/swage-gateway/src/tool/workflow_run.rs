@@ -461,6 +461,12 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
+        state.skill_switches.switch_on_unrecorded(&[
+            "assembly",
+            "commission",
+            "maestro",
+            "shakedown",
+        ]);
         let base = MockToolContext::new("current-agent", session.id.to_string());
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let context =

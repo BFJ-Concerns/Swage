@@ -592,6 +592,7 @@ async fn run_ephemeral_agent_call_with_admission(
                     &topic.location(),
                     &session.agent_id,
                     Some(crate::turn::resolve_swage_root(state)),
+                    &state.skill_switches.current(),
                     &persisted_skills,
                 )
                 .map_err(|error| format!("AgentCallError: {error}"))?;
@@ -667,6 +668,7 @@ async fn run_ephemeral_agent_call_with_admission(
                     &topic.location(),
                     &agent_id,
                     Some(crate::turn::resolve_swage_root(state)),
+                    &state.skill_switches.current(),
                     skills,
                 )
                 .map_err(|error| format!("AgentCallError: {error}"))?;
