@@ -78,6 +78,9 @@ pub(crate) struct GatewayDispatcherBuild {
     pub(crate) dispatcher: ToolDispatcher,
     pub(crate) sandbox_guard: Option<SandboxGuard>,
     pub(crate) isolation: ExecutionIsolation,
+    /// What the session's commands may reach on this machine, or none where
+    /// a remote device runs them.
+    pub(super) reach: Option<Arc<dyn super::GrantedReach>>,
     pub(crate) delegated_tools: Option<DelegatedTools>,
     /// The skill folders the build's calls and sandbox may read, which a
     /// caller that resolves the session's active skills after the build
@@ -169,7 +172,6 @@ pub(super) async fn session_tool_surface(
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
     {
         let permissions = build_permission_config(config, &active, remembered_answers, &registry);
-        let protocol = config.default_provider_protocol();
         state
             .plugins
             .register_scoped_tools(
@@ -179,14 +181,7 @@ pub(super) async fn session_tool_surface(
                 topic_id,
                 attribution,
                 conversation_position,
-                |name, by_action| {
-                    tool_permission_offers_with_answer(
-                        &permissions,
-                        &protocol,
-                        name,
-                        !by_action && remembered_answers.cover_whole_tool(name),
-                    )
-                },
+                |name| tool_permission_offers(&permissions, name),
             )
             .await;
     }
@@ -1758,6 +1753,8 @@ pub(crate) async fn build_gateway_dispatcher(
         },
         sandboxed: calls_sandboxed(&isolation, device.as_ref()),
     };
+    let reach = runs_here(device.as_ref())
+        .then(|| Arc::clone(&turn_sandbox) as Arc<dyn super::GrantedReach>);
     let environment = Arc::new(DispatcherEnvironment {
         skill_files,
         call_policy,
@@ -1781,13 +1778,13 @@ pub(crate) async fn build_gateway_dispatcher(
         environment,
         base_registry,
         experimentation: config.experimentation.clone(),
-        protocol: config.default_provider_protocol(),
     });
     Ok(GatewayDispatcherBuild {
         ssh,
         dispatcher,
         sandbox_guard,
         isolation,
+        reach,
         delegated_tools,
         skill_files: environment_skill_files,
     })
@@ -1840,7 +1837,6 @@ pub(crate) struct DelegatedTools {
     environment: Arc<DispatcherEnvironment>,
     base_registry: Arc<swage_tool::registry::ToolRegistry>,
     experimentation: swage_config::model::ExperimentationConfig,
-    protocol: swage_config::Protocol,
 }
 
 impl DelegatedTools {
@@ -1882,9 +1878,7 @@ impl DelegatedTools {
                         turn_id: Some(turn_id),
                     }),
                     conversation_position,
-                    |name, _| {
-                        tool_permission_offers(&self.environment.permissions, &self.protocol, name)
-                    },
+                    |name| tool_permission_offers(&self.environment.permissions, name),
                 )
                 .await;
         }
@@ -2240,14 +2234,11 @@ pub(crate) fn call_hook_for(
 /// the ones the turn applies: the tool registered for the agent
 /// (`ToolRegistry::for_agent`), permitted by the resolved config with this
 /// session's remembered answers (`build_permission_config`, as the dispatcher
-/// build and the Codex launch build it), and admitted by the device
-/// advertisement filter for the session's host
-/// (`build_gateway_advertisement_filter`). A granted tool that still needs
-/// approval is offered by the agent runtime, which pauses for the approval,
-/// and withheld by the Codex runtime (`codex::dynamic_tools`), so under the
-/// Codex protocol only an outright `Allowed` answer offers it. Where the
-/// dispatcher already exists and the agent runtime will run it, ask it
-/// (`ToolDispatcher::offered_tools`) instead.
+/// build builds it), and admitted by the device advertisement filter for the
+/// session's host (`build_gateway_advertisement_filter`). A granted tool that
+/// still needs approval is offered: the turn asks when it is called. Where
+/// the dispatcher already exists, ask it (`ToolDispatcher::offered_tools`)
+/// instead.
 pub(crate) fn turn_offered_tools(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
@@ -2261,12 +2252,11 @@ pub(crate) fn turn_offered_tools(
     }
     let permissions =
         build_permission_config(config, &state.active_config(), remembered_answers, registry);
-    let protocol = config.default_provider_protocol();
     let filter = build_gateway_advertisement_filter(device, agent_config);
     let names = registry
         .list()
         .into_iter()
-        .filter(|name| tool_permission_offers(&permissions, &protocol, name))
+        .filter(|name| tool_permission_offers(&permissions, name))
         .filter(|name| {
             registry
                 .get(name)
@@ -2277,28 +2267,12 @@ pub(crate) fn turn_offered_tools(
     registry.offered(names)
 }
 
+/// Whether the grants reach the tool `name`, asked about or not.
 fn tool_permission_offers(
     permissions: &swage_tool::permission::PermissionConfig,
-    protocol: &swage_config::Protocol,
     name: &str,
 ) -> bool {
-    tool_permission_offers_with_answer(permissions, protocol, name, false)
-}
-
-fn tool_permission_offers_with_answer(
-    permissions: &swage_tool::permission::PermissionConfig,
-    protocol: &swage_config::Protocol,
-    name: &str,
-    whole_tool_answer: bool,
-) -> bool {
-    use swage_tool::permission::{PermissionCheckResult, check_permission};
-    match check_permission(permissions, name) {
-        Ok(PermissionCheckResult::Allowed) => true,
-        Ok(PermissionCheckResult::RequiresApproval { .. }) => {
-            whole_tool_answer || *protocol != swage_config::Protocol::Codex
-        }
-        Err(_) => false,
-    }
+    swage_tool::permission::check_permission(permissions, name).is_ok()
 }
 
 /// Build a dispatcher for a turn nobody attends — a delegated child — whose
@@ -2313,8 +2287,12 @@ fn calls_sandboxed(
     isolation: &ExecutionIsolation,
     device: Option<&crate::device::RegisteredDevice>,
 ) -> bool {
-    *isolation == ExecutionIsolation::Isolated
-        && device.is_none_or(|host| host.kind == crate::device::DeviceKind::Local)
+    *isolation == ExecutionIsolation::Isolated && runs_here(device)
+}
+
+/// Whether a turn's calls run on this machine, not on a remote device.
+fn runs_here(device: Option<&crate::device::RegisteredDevice>) -> bool {
+    device.is_none_or(|host| host.kind == crate::device::DeviceKind::Local)
 }
 
 pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(

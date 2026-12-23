@@ -75,10 +75,10 @@ const WITHOUT_A_RESOURCE: &[&str] = &[
     // secret, and its endpoint by URL, so listing its models would send a
     // credential the agent was never given wherever it chose.
     "discover_draft_provider_models",
-    // Only a provider on the built-in Codex app server takes a sign-in, and
-    // `swage-config` refuses every such provider while that server is
-    // disabled, so neither a person nor an agent has a provider to sign in
-    // or out. These belong to `settings` once it is enabled again.
+    // Only a Codex provider takes a sign-in, which a person makes in
+    // Settings → Providers. These belong to `settings`, beside
+    // `get_provider_sign_in_state`, once its description says how an agent
+    // hands a started sign-in to the person who finishes it.
     "start_provider_sign_in",
     "sign_out_provider",
 ];

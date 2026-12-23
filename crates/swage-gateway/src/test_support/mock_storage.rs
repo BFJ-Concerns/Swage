@@ -620,7 +620,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) channel_links: HashMap<(String, String, String), ChannelLink>,
     pub(crate) threads: HashMap<Uuid, Thread>,
     pub(crate) codex_thread_ids: HashMap<Uuid, String>,
-    pub(crate) codex_tools_json: HashMap<Uuid, String>,
+    pub(crate) codex_thread_setup_json: HashMap<Uuid, String>,
     pub(crate) turns: HashMap<Uuid, Turn>,
     /// Each turn's id in the order it was written.
     pub(crate) turns_written: Vec<Uuid>,
@@ -2778,22 +2778,28 @@ impl ThreadStore for MockStorage {
         Ok(())
     }
 
-    async fn get_codex_tools_json(&self, id: Uuid) -> Result<Option<String>, StorageError> {
-        Ok(self.db.lock().await.codex_tools_json.get(&id).cloned())
+    async fn get_codex_thread_setup_json(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .codex_thread_setup_json
+            .get(&id)
+            .cloned())
     }
 
-    async fn set_codex_tools_json(
+    async fn set_codex_thread_setup_json(
         &self,
         id: Uuid,
-        tools_json: Option<&str>,
+        setup_json: Option<&str>,
     ) -> Result<(), StorageError> {
         let mut db = self.db.lock().await;
-        match tools_json {
+        match setup_json {
             Some(value) => {
-                db.codex_tools_json.insert(id, value.to_string());
+                db.codex_thread_setup_json.insert(id, value.to_string());
             }
             None => {
-                db.codex_tools_json.remove(&id);
+                db.codex_thread_setup_json.remove(&id);
             }
         }
         Ok(())

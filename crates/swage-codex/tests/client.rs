@@ -1,10 +1,17 @@
-#![cfg(feature = "fake-app-server")]
-
 use std::{path::PathBuf, time::Duration};
 
 use swage_codex::{
     AppServerClient, AppServerConfig, AppServerSupervisor, ClientError, SupervisorError,
+    ThreadEvent, ThreadEvents,
 };
+
+/// The method of the thread's next event, with `request:` before a request's.
+async fn next_method(events: &mut ThreadEvents) -> Option<String> {
+    Some(match events.recv().await? {
+        ThreadEvent::Notification(notification) => notification.method,
+        ThreadEvent::Request(request) => format!("request:{}", request.method),
+    })
+}
 
 fn scripted_client(
     scenario: serde_json::Value,
@@ -48,19 +55,160 @@ async fn mid_turn_server_death_closes_the_notification_stream() {
         "receive":{"method":"turn/start"},
         "send":[
             {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
-            {"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":"fake-turn","status":"inProgress"}}}
+            {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"fake-thread","turn":{"id":"fake-turn","status":"inProgress"}}}
         ],
         "close":true
     }]}));
-    let mut notifications = client.subscribe();
+    let mut events = client.subscribe_thread("fake-thread");
 
     client
         .request("turn/start", serde_json::json!({}))
         .await
         .expect("turn starts before the fake dies");
-    assert_eq!(notifications.recv().await.unwrap().method, "turn/started");
+    assert_eq!(
+        next_method(&mut events).await.as_deref(),
+        Some("turn/started")
+    );
+    assert_eq!(next_method(&mut events).await, None);
     client.closed().await;
+    assert_eq!(
+        next_method(&mut client.subscribe_thread("fake-thread")).await,
+        None,
+        "listening after the transport closed ends at once"
+    );
     server.await.unwrap().unwrap();
+}
+
+/// One app server carries every session's threads, so a listener hears its
+/// own thread and the threads working for that one's turns, in the order they
+/// were sent, and a request nobody is listening for is refused rather than
+/// left waiting.
+#[tokio::test]
+async fn each_thread_is_heard_by_its_own_listener_in_the_order_sent() {
+    let (client, server) = scripted_client(serde_json::json!({"steps":[
+        {
+            "receive":{"method":"turn/start"},
+            "send":[
+                {"jsonrpc":"2.0","method":"item/started","params":{"threadId":"one","item":{"id":"a"}}},
+                {"jsonrpc":"2.0","id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"one","itemId":"a"}},
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one","turn":{"id":"t1","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one-worker","turn":{"id":"w1","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","id":8,"method":"item/tool/call","params":{"threadId":"one-worker"}},
+                {"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"two","turn":{"id":"t2"}}},
+                {"jsonrpc":"2.0","method":"account/updated","params":{}},
+                {"jsonrpc":"2.0","id":9,"method":"item/tool/call","params":{"threadId":"nobody"}},
+                {"jsonrpc":"2.0","id":"$request_id","result":{}}
+            ]
+        },
+        {"receive":{"id":9,"error":{"code":-32601}},"close":true}
+    ]}));
+    let mut one = client.subscribe_thread("one");
+    let mut two = client.subscribe_thread("two");
+    client
+        .request("turn/start", serde_json::json!({}))
+        .await
+        .expect("turn starts");
+    server.await.unwrap().unwrap();
+
+    let mut heard = Vec::new();
+    while let Some(method) = next_method(&mut one).await {
+        heard.push(method);
+    }
+    assert_eq!(
+        heard,
+        [
+            "item/started",
+            "request:item/fileChange/requestApproval",
+            "turn/started",
+            "turn/started",
+            "request:item/tool/call",
+        ]
+    );
+    assert_eq!(
+        next_method(&mut two).await.as_deref(),
+        Some("turn/completed")
+    );
+    assert_eq!(next_method(&mut two).await, None);
+}
+
+/// A thread that goes on working for a turn whose listener has gone is not
+/// heard by the thread's next listener, and what it asks is refused.
+#[tokio::test]
+async fn a_thread_working_for_an_ended_turn_is_not_heard_by_the_next_one() {
+    let (client, server) = scripted_client(serde_json::json!({"steps":[
+        {
+            "receive":{"method":"turn/start"},
+            "send":[
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one","turn":{"id":"t1","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one-worker","turn":{"id":"w1","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","id":"$request_id","result":{}}
+            ]
+        },
+        {
+            "receive":{"method":"turn/start"},
+            "send":[
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one","turn":{"id":"t2","rootTurnId":"t2"}}},
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one-worker","turn":{"id":"w2","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","id":9,"method":"item/commandExecution/requestApproval","params":{"threadId":"one-worker","turnId":"w2"}},
+                {"jsonrpc":"2.0","id":"$request_id","result":{}}
+            ]
+        },
+        {"receive":{"id":9,"error":{"code":-32601}},"close":true}
+    ]}));
+    let start = || client.request("turn/start", serde_json::json!({}));
+    let first = client.subscribe_thread("one");
+    start().await.expect("the first turn starts");
+    drop(first);
+    let mut second = client.subscribe_thread("one");
+    start().await.expect("the second turn starts");
+    server.await.unwrap().unwrap();
+    assert_eq!(
+        next_method(&mut second).await.as_deref(),
+        Some("turn/started")
+    );
+    assert_eq!(next_method(&mut second).await, None);
+}
+
+/// A request made once the server has gone is told so, rather than waiting
+/// for an answer until its time runs out.
+#[tokio::test]
+async fn a_request_after_the_transport_closed_does_not_wait_its_time_out() {
+    let (client, server) = scripted_client(serde_json::json!({"steps":[
+        {"receive":{"method":"one"},"close":true}
+    ]}));
+    assert!(client.request("one", serde_json::json!({})).await.is_err());
+    server.await.unwrap().unwrap();
+    client.closed().await;
+    assert!(matches!(
+        client.request("two", serde_json::json!({})).await,
+        Err(ClientError::Closed)
+    ));
+}
+
+/// A listener that falls behind is owed everything sent to its thread: a
+/// long reply read slowly is late, never lost.
+#[tokio::test]
+async fn a_slow_listener_loses_nothing() {
+    let answer = serde_json::json!({"jsonrpc":"2.0","id":"$request_id","result":{}});
+    let sent: Vec<_> = std::iter::once(answer)
+        .chain((0..2000).map(|index| {
+            serde_json::json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"one","delta":index}})
+        }))
+        .collect();
+    let (client, server) = scripted_client(serde_json::json!({"steps":[
+        {"receive":{"method":"turn/start"},"send":sent,"close":true}
+    ]}));
+    let mut events = client.subscribe_thread("one");
+    client
+        .request("turn/start", serde_json::json!({}))
+        .await
+        .expect("turn starts");
+    server.await.unwrap().unwrap();
+    let mut heard = 0;
+    while next_method(&mut events).await.is_some() {
+        heard += 1;
+    }
+    assert_eq!(heard, 2000);
 }
 
 #[tokio::test]
@@ -79,6 +227,7 @@ async fn failed_start_is_backed_off_before_another_spawn() {
     ));
 }
 
+#[cfg(feature = "fake-app-server")]
 #[tokio::test]
 async fn fake_server_handshakes_and_serves_requests() {
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-app-server"));
@@ -102,6 +251,7 @@ async fn fake_server_handshakes_and_serves_requests() {
     supervisor.shutdown().await;
 }
 
+#[cfg(feature = "fake-app-server")]
 #[tokio::test]
 async fn fake_server_pins_thread_start_and_stream_order() {
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-app-server"));
@@ -112,7 +262,7 @@ async fn fake_server_pins_thread_start_and_stream_order() {
         request_timeout: Duration::from_secs(2),
     });
     let client = supervisor.client().await.expect("client");
-    let mut notifications = client.subscribe();
+    let mut events = client.subscribe_thread("fake-thread");
     let thread = client
         .request(
             "thread/start",
@@ -141,7 +291,7 @@ async fn fake_server_pins_thread_start_and_stream_order() {
         .expect("turn start");
     let mut methods = Vec::new();
     while methods.last().map(String::as_str) != Some("turn/completed") {
-        methods.push(notifications.recv().await.expect("notification").method);
+        methods.push(next_method(&mut events).await.expect("notification"));
     }
     assert_eq!(methods.first().map(String::as_str), Some("turn/started"));
     assert_eq!(methods.last().map(String::as_str), Some("turn/completed"));

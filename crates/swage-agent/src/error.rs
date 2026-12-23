@@ -26,6 +26,13 @@ pub enum AgentError {
     #[error("{0}")]
     RequiredStepFailed(String),
 
+    /// The turn's model runs in a program that cannot be held to less than it
+    /// started with, and the session's access was cut back meanwhile.
+    #[error(
+        "Access to a location this turn was working with was withdrawn, so the turn was stopped. The next one keeps to the access as it stands."
+    )]
+    AccessWithdrawn,
+
     #[error("compaction failed: {0}")]
     CompactionFailed(String),
 
@@ -92,6 +99,7 @@ impl AgentError {
             AgentError::OutputSchemaFailed { .. } => false,
             // Cancellation is not a transient failure — the caller chose to stop.
             AgentError::Cancelled
+            | AgentError::AccessWithdrawn
             | AgentError::ProviderRefused
             | AgentError::ApprovalTimedOut
             | AgentError::ToolQuestionTimedOut => false,

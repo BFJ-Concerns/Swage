@@ -32,6 +32,7 @@ pub mod fixtures;
 
 // Public re-exports — the primary surface for consumers.
 pub use agent::Agent;
+pub use agent::hosted_turn::{ActionReview, HostedToolResult, HostedTurn, ProposedAction};
 pub use approval::{ApprovalChannelRegistrar, ApprovalDecision};
 pub use builder::AgentBuilder;
 pub use config::{AgentConfig, CompactionThreshold};
