@@ -326,6 +326,35 @@ CREATE INDEX idx_audit_events_entity
 CREATE INDEX idx_audit_events_created_at
         ON audit_events(created_at);
 
+-- Each provider call's use of its prompt cache: how much of its input the
+-- cache served and wrote, and how it fared with the cache it could expect
+-- from the earlier requests of its conversation on the same provider and
+-- model. `call_id` is the call's `completion` audit event where it has one;
+-- a call a native harness made inside a turn has an id of its own.
+CREATE TABLE prompt_cache_observations (
+    call_id TEXT NOT NULL PRIMARY KEY,
+    observed_at TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id TEXT,
+    input_tokens INTEGER CHECK (input_tokens >= 0),
+    cache_read_tokens INTEGER CHECK (cache_read_tokens >= 0),
+    cache_write_tokens INTEGER CHECK (cache_write_tokens >= 0),
+    cache_write_long_tokens INTEGER CHECK (cache_write_long_tokens >= 0),
+    verdict TEXT NOT NULL CHECK (verdict IN (
+        'served', 'partly_served', 'missed', 'lapsed', 'changed', 'nothing_to_read',
+        'unreported'
+    )),
+    changed_at TEXT,
+    wait_ms INTEGER CHECK (wait_ms >= 0),
+    expected_tokens INTEGER CHECK (expected_tokens >= 0),
+    stated_lifetime_seconds INTEGER CHECK (stated_lifetime_seconds >= 0)
+);
+
+CREATE INDEX idx_prompt_cache_observations_observed
+        ON prompt_cache_observations(observed_at);
+
 CREATE TABLE audit_payloads (
     digest TEXT NOT NULL PRIMARY KEY,
     base64 TEXT NOT NULL,

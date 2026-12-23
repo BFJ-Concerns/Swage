@@ -642,6 +642,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
     pub(crate) skill_switches:
         std::collections::BTreeMap<String, swage_storage::model::SkillSwitchRecord>,
+    pub(crate) prompt_cache_observations: Vec<swage_storage::PromptCacheObservation>,
     pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
     pub(crate) schedules: HashMap<Uuid, Schedule>,
     pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
@@ -4845,6 +4846,38 @@ impl swage_storage::store::AuditStore for MockStorage {
         events.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
         events.truncate(filter.limit);
         Ok(events)
+    }
+
+    async fn record_prompt_cache_observation(
+        &self,
+        observation: swage_storage::PromptCacheObservation,
+    ) -> Result<(), StorageError> {
+        if self.fail_audit_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected audit write failure".into(),
+            ));
+        }
+        self.db
+            .lock()
+            .await
+            .prompt_cache_observations
+            .push(observation);
+        Ok(())
+    }
+
+    async fn list_prompt_cache_observations(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<swage_storage::PromptCacheObservation>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .prompt_cache_observations
+            .iter()
+            .filter(|observation| observation.observed_at >= since)
+            .cloned()
+            .collect())
     }
 }
 

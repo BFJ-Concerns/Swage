@@ -4,8 +4,9 @@ use rusqlite::params;
 use uuid::Uuid;
 
 use swage_core::StorageError;
+use swage_protocol::hosting::PromptCacheVerdict;
 
-use crate::model::{AuditEvent, AuditEventFilter, NewAuditEvent};
+use crate::model::{AuditEvent, AuditEventFilter, NewAuditEvent, PromptCacheObservation};
 use crate::sqlite::SqliteStorage;
 use crate::store::AuditStore;
 
@@ -94,8 +95,134 @@ pub(super) fn insert_audit_event_at(
     )
 }
 
+fn verdict_text(verdict: PromptCacheVerdict) -> &'static str {
+    match verdict {
+        PromptCacheVerdict::Served => "served",
+        PromptCacheVerdict::Missed => "missed",
+        PromptCacheVerdict::Lapsed => "lapsed",
+        PromptCacheVerdict::Changed => "changed",
+        PromptCacheVerdict::PartlyServed => "partly_served",
+        PromptCacheVerdict::NothingToRead => "nothing_to_read",
+        PromptCacheVerdict::Unreported => "unreported",
+    }
+}
+
+fn parse_verdict(text: &str) -> rusqlite::Result<PromptCacheVerdict> {
+    Ok(match text {
+        "served" => PromptCacheVerdict::Served,
+        "missed" => PromptCacheVerdict::Missed,
+        "lapsed" => PromptCacheVerdict::Lapsed,
+        "changed" => PromptCacheVerdict::Changed,
+        "partly_served" => PromptCacheVerdict::PartlyServed,
+        "nothing_to_read" => PromptCacheVerdict::NothingToRead,
+        "unreported" => PromptCacheVerdict::Unreported,
+        other => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                9,
+                rusqlite::types::Type::Text,
+                format!("unknown prompt-cache verdict {other:?}").into(),
+            ));
+        }
+    })
+}
+
+/// A time as the observations table keeps it: fixed width in UTC, so that
+/// its text orders as the times do.
+fn observation_time(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+fn row_to_prompt_cache_observation(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<PromptCacheObservation> {
+    let call_id: String = row.get(0)?;
+    let observed_at: String = row.get(1)?;
+    let session_id: Option<String> = row.get(4)?;
+    let turn_id: Option<String> = row.get(5)?;
+    let verdict: String = row.get(10)?;
+    let wait_ms: Option<i64> = row.get(12)?;
+    let stated_lifetime: Option<i64> = row.get(14)?;
+    Ok(PromptCacheObservation {
+        call_id: parse_uuid(&call_id)?,
+        observed_at: parse_dt(&observed_at)?,
+        provider_id: row.get(2)?,
+        model: row.get(3)?,
+        session_id: session_id.as_deref().map(parse_uuid).transpose()?,
+        turn_id: turn_id.as_deref().map(parse_uuid).transpose()?,
+        input_tokens: row.get(6)?,
+        cache_read_tokens: row.get(7)?,
+        cache_write_tokens: row.get(8)?,
+        cache_write_long_tokens: row.get(9)?,
+        verdict: parse_verdict(&verdict)?,
+        changed_at: row.get(11)?,
+        wait_ms: wait_ms.map(|wait| wait.max(0) as u64),
+        expected_tokens: row.get(13)?,
+        stated_lifetime_seconds: stated_lifetime.map(|lifetime| lifetime.max(0) as u64),
+    })
+}
+
 #[async_trait]
 impl AuditStore for SqliteStorage {
+    async fn record_prompt_cache_observation(
+        &self,
+        observation: PromptCacheObservation,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO prompt_cache_observations (
+                    call_id, observed_at, provider_id, model, session_id, turn_id,
+                    input_tokens, cache_read_tokens, cache_write_tokens,
+                    cache_write_long_tokens, verdict, changed_at, wait_ms, expected_tokens,
+                    stated_lifetime_seconds
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    observation.call_id.to_string(),
+                    observation_time(observation.observed_at),
+                    observation.provider_id,
+                    observation.model,
+                    observation.session_id.map(|id| id.to_string()),
+                    observation.turn_id.map(|id| id.to_string()),
+                    observation.input_tokens,
+                    observation.cache_read_tokens,
+                    observation.cache_write_tokens,
+                    observation.cache_write_long_tokens,
+                    verdict_text(observation.verdict),
+                    observation.changed_at,
+                    observation
+                        .wait_ms
+                        .map(|wait| i64::try_from(wait).unwrap_or(i64::MAX)),
+                    observation.expected_tokens,
+                    observation
+                        .stated_lifetime_seconds
+                        .map(|lifetime| i64::try_from(lifetime).unwrap_or(i64::MAX)),
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_prompt_cache_observations(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<PromptCacheObservation>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT call_id, observed_at, provider_id, model, session_id, turn_id,
+                        input_tokens, cache_read_tokens, cache_write_tokens,
+                        cache_write_long_tokens, verdict, changed_at, wait_ms, expected_tokens,
+                        stated_lifetime_seconds
+                 FROM prompt_cache_observations
+                 WHERE observed_at >= ?1
+                 ORDER BY observed_at, rowid",
+            )?;
+            let rows =
+                stmt.query_map([observation_time(since)], row_to_prompt_cache_observation)?;
+            rows.collect()
+        })
+        .await
+    }
+
     async fn create_audit_event(&self, event: NewAuditEvent) -> Result<AuditEvent, StorageError> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -614,5 +741,73 @@ mod tests {
             ),
             "audit metadata should not leak raw secret values: {listed:?}"
         );
+    }
+
+    /// An observation is read back as it was kept, and a read from a time
+    /// leaves out what was observed before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prompt_cache_observation_is_read_back_from_its_time() {
+        use swage_protocol::hosting::PromptCacheVerdict;
+        let storage = SqliteStorage::in_memory().unwrap();
+        let earlier = Utc::now() - chrono::Duration::hours(2);
+        let observation = |at, verdict| crate::PromptCacheObservation {
+            call_id: uuid::Uuid::new_v4(),
+            observed_at: at,
+            provider_id: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+            session_id: None,
+            turn_id: Some(uuid::Uuid::new_v4()),
+            input_tokens: Some(12_000),
+            cache_read_tokens: Some(11_000),
+            cache_write_tokens: Some(900),
+            cache_write_long_tokens: Some(900),
+            verdict,
+            changed_at: Some("message 4".into()),
+            wait_ms: Some(61_000),
+            expected_tokens: Some(11_100),
+            stated_lifetime_seconds: Some(3600),
+        };
+        let old = observation(earlier, PromptCacheVerdict::Changed);
+        let recent = crate::PromptCacheObservation {
+            input_tokens: None,
+            ..observation(Utc::now(), PromptCacheVerdict::PartlyServed)
+        };
+        storage
+            .record_prompt_cache_observation(old.clone())
+            .await
+            .unwrap();
+        storage
+            .record_prompt_cache_observation(recent.clone())
+            .await
+            .unwrap();
+
+        let all = storage
+            .list_prompt_cache_observations(earlier - chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].verdict, PromptCacheVerdict::Changed);
+        assert_eq!(all[0].changed_at.as_deref(), Some("message 4"));
+        // Kept to the microsecond.
+        assert_eq!(
+            all[1],
+            crate::PromptCacheObservation {
+                observed_at: all[1].observed_at,
+                ..recent.clone()
+            }
+        );
+        assert_eq!(
+            all[1].observed_at.timestamp_micros(),
+            recent.observed_at.timestamp_micros()
+        );
+        assert_eq!(all[1].cache_read_tokens, Some(11_000));
+        assert_eq!(all[1].stated_lifetime_seconds, Some(3600));
+
+        let since_an_hour = storage
+            .list_prompt_cache_observations(Utc::now() - chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(since_an_hour.len(), 1);
+        assert_eq!(since_an_hour[0].call_id, recent.call_id);
     }
 }

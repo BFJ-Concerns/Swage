@@ -21,6 +21,12 @@
 //! outside a session is recorded without a session. The record is reconstructive:
 //! a failed write is logged and never fails the completion.
 //!
+//! Each call's record also says how much of its input the provider's prompt
+//! cache served and wrote, and how the call fared with the cache it could
+//! expect from the earlier requests of its conversation
+//! ([`crate::prompt_cache`]); the same account is kept beside the event in
+//! the record of prompt-cache use by provider and model.
+//!
 //! A request carrying reasoning a step supplied, sent to a model that does
 //! not accept supplied reasoning, also leaves a `supplied_reasoning_left_out`
 //! event beside its completion: whatever put the reasoning there — a step
@@ -38,16 +44,19 @@ use futures::Stream;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use chrono::{DateTime, Utc};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, EffortCapability, FinishReason,
-    ProviderAttemptDestination, ProviderError, StreamChunk, ToolCompletionRequest,
+    ProviderAttemptDestination, ProviderError, StreamChunk, TokenUsage, ToolCompletionRequest,
     ToolCompletionResponse,
 };
 use swage_provider::attribution::{CompletionAttribution, current_attribution};
 use swage_provider::{CallObservation, CallReport, LlmProvider};
+use swage_storage::PromptCacheObservation;
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::Storage;
 
+use crate::prompt_cache::{CacheScope, CallToJudge, Judgement, RequestOpening};
 use crate::secret::SecretManager;
 
 /// Wraps a provider so that every completion made through it is recorded.
@@ -111,6 +120,7 @@ impl RecordingProvider {
         mut account: CompletionAccount,
         messages: &[ChatMessage],
     ) -> PendingCompletion {
+        account.provider_id = self.configured_provider_id().map(str::to_owned);
         account.left_out_reasoning = self.refused_reasoning.as_ref().and_then(|refused| {
             let messages: Vec<usize> = messages
                 .iter()
@@ -165,6 +175,16 @@ struct CompletionAccount {
     sent_request: Option<Value>,
     /// Supplied reasoning the request carried that the model does not take.
     left_out_reasoning: Option<LeftOutReasoning>,
+    /// The provider the call went to, where it is a configured one.
+    provider_id: Option<String>,
+    /// The model the call asked for, which names its prompt cache.
+    requested_model: String,
+    sent_at: DateTime<Utc>,
+    /// The opening of the body sent, to judge its prompt cache by.
+    opening: Option<RequestOpening>,
+    /// The usage reported, summed; its cache counts are what the record of
+    /// the call's prompt cache reads.
+    cache_usage: TokenUsage,
 }
 
 impl CompletionAccount {
@@ -174,9 +194,11 @@ impl CompletionAccount {
         max_tokens: Option<u32>,
         streamed: bool,
     ) -> Self {
+        let model = model.unwrap_or_else(|| provider.model_id()).to_owned();
         Self {
             attribution: current_attribution(),
-            model: model.unwrap_or_else(|| provider.model_id()).to_owned(),
+            requested_model: model.clone(),
+            model,
             streamed,
             max_tokens,
             started: Instant::now(),
@@ -194,7 +216,82 @@ impl CompletionAccount {
             provider_witness: None,
             sent_request: None,
             left_out_reasoning: None,
+            provider_id: None,
+            sent_at: Utc::now(),
+            opening: None,
+            cache_usage: TokenUsage::default(),
         }
+    }
+
+    /// Judge the call against the cache it could expect, whether or not its
+    /// provider reported its usage; `None` for a call that failed having
+    /// reported nothing, which no provider can be said to have read.
+    fn judge_prompt_cache(&mut self) -> Option<PromptCacheAccount> {
+        let (input_tokens, output_tokens) = self.reported_tokens();
+        if self.error.is_some() && input_tokens.is_none() && output_tokens.is_none() {
+            return None;
+        }
+        let mut usage = self.cache_usage.clone();
+        if let Some(witnessed) = self
+            .provider_witness
+            .as_ref()
+            .and_then(|witness| witness.usage.as_ref())
+        {
+            let larger = |mine: Option<u32>, theirs: Option<u32>| mine.max(theirs);
+            usage.cache_read_input_tokens = larger(
+                usage.cache_read_input_tokens,
+                witnessed.cache_read_input_tokens,
+            );
+            usage.cache_write_input_tokens = larger(
+                usage.cache_write_input_tokens,
+                witnessed.cache_write_input_tokens,
+            );
+            usage.cache_write_long_input_tokens = larger(
+                usage.cache_write_long_input_tokens,
+                witnessed.cache_write_long_input_tokens,
+            );
+            usage.cache_write_lifetime_seconds = larger(
+                usage.cache_write_lifetime_seconds,
+                witnessed.cache_write_lifetime_seconds,
+            );
+            usage.cache_lifetime_renewed_by_reads = usage
+                .cache_lifetime_renewed_by_reads
+                .or(witnessed.cache_lifetime_renewed_by_reads);
+        }
+        usage.input_tokens = input_tokens.unwrap_or(0);
+        let provider_id = self.provider_id.clone().unwrap_or_default();
+        let judgement = crate::prompt_cache::LEDGER.judge(CallToJudge {
+            scope: self.attribution.map(|attribution| CacheScope {
+                provider_id: provider_id.clone(),
+                model: self.requested_model.clone(),
+                session_id: attribution.session_id,
+            }),
+            sent_at: self.sent_at,
+            opening: self.opening.take(),
+            input_tokens,
+            usage: usage.clone(),
+        });
+        Some(PromptCacheAccount {
+            provider_id,
+            input_tokens,
+            usage,
+            judgement,
+        })
+    }
+
+    /// The input and output tokens reported, the provider's own totals
+    /// supplementing partial usage chunks whatever order they came in.
+    fn reported_tokens(&self) -> (Option<u32>, Option<u32>) {
+        let (mut input_tokens, mut output_tokens) = (self.input_tokens, self.output_tokens);
+        if let Some(usage) = self
+            .provider_witness
+            .as_ref()
+            .and_then(|w| w.usage.as_ref())
+        {
+            input_tokens = input_tokens.max(Some(usage.input_tokens));
+            output_tokens = output_tokens.max(Some(usage.output_tokens));
+        }
+        (input_tokens, output_tokens)
     }
 
     /// The record of the supplied reasoning this request left out, beside
@@ -249,6 +346,7 @@ impl CompletionAccount {
             StreamChunk::Usage(usage) => {
                 *self.input_tokens.get_or_insert(0) += usage.input_tokens;
                 *self.output_tokens.get_or_insert(0) += usage.output_tokens;
+                self.cache_usage.add(usage);
             }
             StreamChunk::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason.clone().unwrap_or(FinishReason::Unknown));
@@ -280,6 +378,7 @@ impl CompletionAccount {
                 self.provider_witness = Some(witness.clone());
             }
             StreamChunk::ProviderRequestSent { request, .. } => {
+                self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
             }
             // The failure that follows it is what the record keeps.
@@ -296,12 +395,14 @@ impl CompletionAccount {
         match observation {
             CallObservation::RequestSent { model, request } => {
                 self.model.clone_from(model);
+                self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
             }
             CallObservation::ResponseModel(model) => self.model.clone_from(model),
             CallObservation::Usage(usage) => {
                 self.input_tokens = Some(usage.input_tokens);
                 self.output_tokens = Some(usage.output_tokens);
+                self.cache_usage = usage.clone();
             }
             CallObservation::Reasoning(reasoning) => self.reasoning.push_str(reasoning),
         }
@@ -342,19 +443,15 @@ impl CompletionAccount {
     }
 
     /// The completion's event, recorded as `id`.
-    fn event(self, id: Uuid, secret_values: Option<&[String]>, duration_ms: u64) -> NewAuditEvent {
+    fn event(
+        self,
+        id: Uuid,
+        secret_values: Option<&[String]>,
+        duration_ms: u64,
+        prompt_cache: Option<&PromptCacheAccount>,
+    ) -> NewAuditEvent {
         let outcome = self.outcome();
-        let (mut input_tokens, mut output_tokens) = (self.input_tokens, self.output_tokens);
-        // Provider totals can supplement partial usage chunks. Reconcile them
-        // after streaming so the result is independent of chunk order.
-        if let Some(usage) = self
-            .provider_witness
-            .as_ref()
-            .and_then(|w| w.usage.as_ref())
-        {
-            input_tokens = input_tokens.max(Some(usage.input_tokens));
-            output_tokens = output_tokens.max(Some(usage.output_tokens));
-        }
+        let (input_tokens, output_tokens) = self.reported_tokens();
         let mut returned = json!({
             "request": self.sent_request,
             "provider_stop_reason": self.provider_stop_reason,
@@ -385,6 +482,8 @@ impl CompletionAccount {
             "output_tokens": output_tokens,
             "cost_usd": self.cost,
             "duration_ms": duration_ms,
+            "prompt_cache": prompt_cache
+                .map(|account| account.judgement.as_record(&account.usage)),
         });
         if input_tokens.is_none() && output_tokens.is_none() {
             metadata["usage_unavailable_reason"] =
@@ -410,8 +509,52 @@ impl CompletionAccount {
     }
 }
 
+/// A call's use of its prompt cache: the provider it went to, its usage
+/// with the cache counts reconciled, and how it fared.
+struct PromptCacheAccount {
+    provider_id: String,
+    input_tokens: Option<u32>,
+    usage: TokenUsage,
+    judgement: Judgement,
+}
+
+impl PromptCacheAccount {
+    fn observation(
+        &self,
+        completion_id: Uuid,
+        account: &CompletionAccount,
+    ) -> PromptCacheObservation {
+        PromptCacheObservation {
+            call_id: completion_id,
+            observed_at: account.sent_at,
+            provider_id: self.provider_id.clone(),
+            model: account.requested_model.clone(),
+            session_id: account
+                .attribution
+                .map(|attribution| attribution.session_id),
+            turn_id: account
+                .attribution
+                .and_then(|attribution| attribution.turn_id),
+            input_tokens: self.input_tokens,
+            cache_read_tokens: self.usage.cache_read_input_tokens,
+            cache_write_tokens: self.usage.cache_write_input_tokens,
+            cache_write_long_tokens: self.usage.cache_write_long_input_tokens,
+            verdict: self.judgement.verdict,
+            changed_at: self.judgement.changed_at.clone(),
+            wait_ms: self.judgement.wait_ms,
+            expected_tokens: self.judgement.expected_tokens,
+            stated_lifetime_seconds: self.judgement.stated_lifetime_seconds,
+        }
+    }
+}
+
 impl CompletionRecorder {
-    async fn record(&self, account: CompletionAccount, duration_ms: u64) {
+    async fn record(
+        &self,
+        account: CompletionAccount,
+        duration_ms: u64,
+        prompt_cache: Option<PromptCacheAccount>,
+    ) {
         let secret_values = crate::turn::registered_secret_values(&self.secret_manager)
             .await
             .inspect_err(|error| {
@@ -422,25 +565,45 @@ impl CompletionRecorder {
         // The completion and what its request left out are one account: both
         // are written, or neither is.
         let left_out = account.left_out_event(id);
-        let events = std::iter::once(account.event(id, secret_values.as_deref(), duration_ms))
-            .chain(left_out)
-            .collect();
+        let observation = prompt_cache
+            .as_ref()
+            .map(|prompt_cache| prompt_cache.observation(id, &account));
+        let events = std::iter::once(account.event(
+            id,
+            secret_values.as_deref(),
+            duration_ms,
+            prompt_cache.as_ref(),
+        ))
+        .chain(left_out)
+        .collect();
         if let Err(error) = self.storage.create_audit_events(events).await {
             tracing::warn!(%error, "failed to record a completion in the audit record");
+            return;
+        }
+        if let Some(observation) = observation
+            && let Err(error) = self
+                .storage
+                .record_prompt_cache_observation(observation)
+                .await
+        {
+            tracing::warn!(%error, "failed to record a completion's use of its prompt cache");
         }
     }
 
     /// Record on a task of its own, so that neither a caller that stops
     /// waiting nor a stream dropped mid-read loses the record; the
     /// gateway's stop waits for it ([`completion_records_written`]).
-    fn record_detached(&self, account: CompletionAccount) {
+    /// The call is judged against its prompt cache here, as it ends, so
+    /// that a conversation's calls are judged in the order they ended.
+    fn record_detached(&self, mut account: CompletionAccount) {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let duration_ms =
                     u64::try_from(account.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let prompt_cache = account.judge_prompt_cache();
                 let recorder = self.clone();
                 RECORDS_BEING_WRITTEN.spawn_on(
-                    async move { recorder.record(account, duration_ms).await },
+                    async move { recorder.record(account, duration_ms, prompt_cache).await },
                     &handle,
                 );
             }
@@ -688,15 +851,20 @@ impl LlmProvider for RecordingProvider {
         &self,
         request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
-        let pending = self.pending(
-            CompletionAccount::new(
-                self.inner.as_ref(),
-                request.model.as_deref(),
-                request.max_tokens,
-                true,
-            ),
-            &request.messages,
+        let mut account = CompletionAccount::new(
+            self.inner.as_ref(),
+            request.model.as_deref(),
+            request.max_tokens,
+            true,
         );
+        // A stream states the body it sent only where a wrapper replaced
+        // it, so a conversation's call is judged by the body its adapter
+        // builds, which is the one sent otherwise.
+        if account.attribution.is_some() {
+            account.opening =
+                RequestOpening::of(&self.inner.provider_request_snapshot(&request, true)["body"]);
+        }
+        let pending = self.pending(account, &request.messages);
         Box::pin(RecordingStream {
             inner: self.inner.stream(request),
             pending,
@@ -808,10 +976,7 @@ mod tests {
                 StreamChunk::Delta {
                     content: "answer".into(),
                 },
-                StreamChunk::Usage(swage_core::TokenUsage {
-                    input_tokens: 12,
-                    output_tokens: 4,
-                }),
+                StreamChunk::Usage(swage_core::TokenUsage::new(12, 4)),
                 StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
                     stop_reason: Some("max_tokens".into()),
                     ..Default::default()
@@ -1068,6 +1233,168 @@ mod tests {
             event.metadata["provider_witness"]["stop_reason"],
             "max_tokens"
         );
+    }
+
+    /// A provider whose streams each report the next of `usages`.
+    struct CachingProvider {
+        /// What each call reports of its usage, in turn; `None` for a call
+        /// that reports none.
+        usages: std::sync::Mutex<std::collections::VecDeque<Option<swage_core::TokenUsage>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for CachingProvider {
+        fn model_id(&self) -> &str {
+            "caching-model"
+        }
+
+        fn provider_request_snapshot(&self, request: &CompletionRequest, stream: bool) -> Value {
+            let messages: Vec<Value> = request
+                .messages
+                .iter()
+                .map(|message| json!({ "role": message.role(), "content": message.text_content() }))
+                .collect();
+            json!({ "stream": stream, "body": { "messages": messages } })
+        }
+
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unimplemented!("only streamed here")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unimplemented!("only streamed here")
+        }
+
+        fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            let usage = self.usages.lock().unwrap().pop_front().unwrap();
+            let chunks: Vec<StreamChunk> = [
+                Some(StreamChunk::Delta {
+                    content: "answer".into(),
+                }),
+                usage.map(StreamChunk::Usage),
+                Some(StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            Box::pin(futures::stream::iter(chunks))
+        }
+    }
+
+    /// Each streamed call of a conversation records how much of its input
+    /// the cache served and wrote and how it fared with the cache it could
+    /// expect, in its event and in the record kept by provider and model;
+    /// a call that reports no usage is recorded as saying nothing of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversations_calls_record_what_the_cache_served() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "t".into(),
+                slug: "t".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let provider = RecordingProvider::new(
+            Arc::new(CachingProvider {
+                usages: std::sync::Mutex::new(
+                    [
+                        Some(
+                            swage_core::TokenUsage::new(3000, 5)
+                                .with_cache(Some(0), Some(3000), Some(3000))
+                                .with_lifetimes(300, 3600),
+                        ),
+                        Some(
+                            swage_core::TokenUsage::new(3100, 5)
+                                .with_cache(Some(3000), Some(100), Some(100))
+                                .with_lifetimes(300, 3600),
+                        ),
+                        None,
+                    ]
+                    .into(),
+                ),
+            }),
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            SecretManager::new(Arc::clone(&storage) as Arc<dyn Storage>),
+        )
+        .with_provider_id("house");
+        let conversation = |texts: &[&str]| CompletionRequest {
+            messages: texts
+                .iter()
+                .map(|text| ChatMessage::new(swage_core::Role::User, *text))
+                .collect(),
+            ..request(None)
+        };
+        for texts in [
+            &["hello"][..],
+            &["hello", "answer", "again"][..],
+            &["hello", "answer", "again", "answer", "more"][..],
+        ] {
+            let _: Vec<StreamChunk> = COMPLETION_ATTRIBUTION
+                .scope(
+                    CompletionAttribution {
+                        session_id: session.id,
+                        turn_id: Some(Uuid::new_v4()),
+                    },
+                    async { provider.stream(conversation(texts)).collect().await },
+                )
+                .await;
+            // Each call is judged as it ends, the first before the second.
+            completion_records_written(std::time::Duration::from_secs(5)).await;
+        }
+
+        let events = completions(&storage, 3).await;
+        let verdicts: Vec<&Value> = events
+            .iter()
+            .rev()
+            .map(|event| &event.metadata["prompt_cache"]["verdict"])
+            .collect();
+        assert_eq!(
+            verdicts,
+            [
+                &json!("nothing_to_read"),
+                &json!("served"),
+                &json!("unreported")
+            ]
+        );
+        assert_eq!(events[1].metadata["prompt_cache"]["read_tokens"], 3000);
+        assert_eq!(events[1].metadata["prompt_cache"]["expected_tokens"], 3000);
+
+        let observations = storage
+            .list_prompt_cache_observations(chrono::Utc::now() - chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(observations.len(), 3);
+        assert_eq!(
+            observations
+                .iter()
+                .filter(|observation| observation.input_tokens.is_none())
+                .count(),
+            1
+        );
+        assert!(observations.iter().all(|observation| {
+            observation.provider_id == "house"
+                && observation.model == "caching-model"
+                && observation.session_id == Some(session.id)
+        }));
+        let record = crate::prompt_cache::summarize(&observations);
+        assert_eq!(record[0].cache_read_tokens, 3000);
+        assert_eq!(record[0].cache_write_tokens, 3100);
+        assert_eq!(record[0].stated_lifetime_seconds, Some(3600));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1377,15 +1704,9 @@ mod tests {
 
     #[test]
     fn completion_audit_reconciles_usage_in_either_chunk_order() {
-        let usage = StreamChunk::Usage(swage_core::TokenUsage {
-            input_tokens: 12,
-            output_tokens: 4,
-        });
+        let usage = StreamChunk::Usage(swage_core::TokenUsage::new(12, 4));
         let witness = StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
-            usage: Some(swage_core::TokenUsage {
-                input_tokens: 12,
-                output_tokens: 4,
-            }),
+            usage: Some(swage_core::TokenUsage::new(12, 4)),
             ..Default::default()
         });
         for chunks in [[&witness, &usage], [&usage, &witness]] {
@@ -1393,7 +1714,7 @@ mod tests {
             for chunk in chunks {
                 account.take_chunk(chunk);
             }
-            let event = account.event(Uuid::new_v4(), Some(&[]), 0);
+            let event = account.event(Uuid::new_v4(), Some(&[]), 0, None);
             assert_eq!(event.metadata["input_tokens"], 12);
             assert_eq!(event.metadata["output_tokens"], 4);
         }
@@ -1410,7 +1731,7 @@ mod tests {
                     ..Default::default()
                 },
             ));
-            let event = account.event(Uuid::new_v4(), secrets, 0);
+            let event = account.event(Uuid::new_v4(), secrets, 0, None);
             assert!(!event.metadata.to_string().contains(&secret));
             if secrets.is_some() {
                 assert_eq!(
@@ -1426,20 +1747,14 @@ mod tests {
     #[test]
     fn a_streams_token_counts_take_the_witness_where_its_usage_chunks_fall_short() {
         let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
-        account.take_chunk(&StreamChunk::Usage(swage_core::TokenUsage {
-            input_tokens: 0,
-            output_tokens: 5,
-        }));
+        account.take_chunk(&StreamChunk::Usage(swage_core::TokenUsage::new(0, 5)));
         account.take_chunk(&StreamChunk::ProviderResponseWitness(
             swage_core::ProviderResponseWitness {
-                usage: Some(swage_core::TokenUsage {
-                    input_tokens: 40,
-                    output_tokens: 5,
-                }),
+                usage: Some(swage_core::TokenUsage::new(40, 5)),
                 ..Default::default()
             },
         ));
-        let event = account.event(Uuid::new_v4(), Some(&[]), 0);
+        let event = account.event(Uuid::new_v4(), Some(&[]), 0, None);
         assert_eq!(event.metadata["input_tokens"], 40);
         assert_eq!(event.metadata["output_tokens"], 5);
     }
@@ -1467,7 +1782,7 @@ mod tests {
                 },
                 messages: vec![1],
             });
-            recorder.record(account, 1).await;
+            recorder.record(account, 1, None).await;
             let kinds: Vec<String> = storage
                 .list_audit_events()
                 .await

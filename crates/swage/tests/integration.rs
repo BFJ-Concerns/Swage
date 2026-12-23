@@ -173,10 +173,7 @@ async fn facade_streaming_turn_persists_turn_and_messages() {
         StreamChunk::Delta {
             content: "hello facade".into(),
         },
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 4,
-            output_tokens: 2,
-        }),
+        StreamChunk::Usage(TokenUsage::new(4, 2)),
         StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),
         },
@@ -241,10 +238,7 @@ async fn facade_streaming_turn_supports_hooks_redaction_and_schema_retry() {
             StreamChunk::Delta {
                 content: "not json".into(),
             },
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 1,
-                output_tokens: 1,
-            }),
+            StreamChunk::Usage(TokenUsage::new(1, 1)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },
@@ -253,10 +247,7 @@ async fn facade_streaming_turn_supports_hooks_redaction_and_schema_retry() {
             StreamChunk::Delta {
                 content: r#"{"answer":"checked JSON"}"#.into(),
             },
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 2,
-                output_tokens: 3,
-            }),
+            StreamChunk::Usage(TokenUsage::new(2, 3)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },

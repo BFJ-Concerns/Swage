@@ -549,6 +549,10 @@ fn api_routes() -> Router<AppState> {
             get(handlers::operator::operator_usage),
         )
         .route(
+            "/api/operator/prompt-cache",
+            get(handlers::operator::operator_prompt_cache),
+        )
+        .route(
             "/api/secrets",
             get(handlers::secrets::list_secrets).post(handlers::secrets::create_secret),
         )

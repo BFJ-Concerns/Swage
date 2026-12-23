@@ -43,10 +43,7 @@ fn fixed_response_provider(text: &str) -> crate::support::CapturingProvider {
             StreamChunk::Delta {
                 content: text.to_string(),
             },
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 100,
-                output_tokens: 50,
-            }),
+            StreamChunk::Usage(TokenUsage::new(100, 50)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },
@@ -67,10 +64,7 @@ fn fixed_response_provider_with_capture(
             StreamChunk::Delta {
                 content: text.to_string(),
             },
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 100,
-                output_tokens: 50,
-            }),
+            StreamChunk::Usage(TokenUsage::new(100, 50)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },
@@ -753,10 +747,7 @@ async fn observe_queued_skill_turn(subscribe_to_context: bool) -> Vec<Value> {
         .await
         .unwrap();
     queued_chunks
-        .send(StreamChunk::Usage(TokenUsage {
-            input_tokens: 100,
-            output_tokens: 50,
-        }))
+        .send(StreamChunk::Usage(TokenUsage::new(100, 50)))
         .await
         .unwrap();
     for chunks in [first_chunks, queued_chunks] {

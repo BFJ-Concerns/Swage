@@ -1915,6 +1915,210 @@
       ],
       "type": "object"
     },
+    "PromptCacheChange": {
+      "description": "How often an opening changed at one part of a request.",
+      "properties": {
+        "calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "changed_at": {
+          "description": "The first part that differed: `tools`, `system`, `settings` (the\nrequest's other fields, such as its model's thinking or effort) or\n`message <n>`, counting from 0.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "changed_at",
+        "calls"
+      ],
+      "type": "object"
+    },
+    "PromptCacheModelRecord": {
+      "description": "One provider and model's record of prompt-cache use.",
+      "properties": {
+        "cache_read_tokens": {
+          "description": "Of `input_tokens`, those the cache served, which the provider\ncharges at its cached rate rather than its full one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_long_tokens": {
+          "description": "Of the writes, those kept for the longer, dearer of the two\nlifetimes the provider sells (Anthropic's hour, OpenAI's twelve\nhours).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_tokens": {
+          "description": "Of `input_tokens`, those written to the cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "calls": {
+          "description": "Calls judged, whether or not their provider reported their usage.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "changes": {
+          "description": "Where the openings of the `changed` calls first differed, most\nfrequent first.",
+          "items": {
+            "$ref": "#/$defs/PromptCacheChange"
+          },
+          "type": "array"
+        },
+        "input_tokens": {
+          "description": "Every input token the calls that reported their usage sent, cached\nor not.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "longest_wait_served_seconds": {
+          "description": "The longest wait, since the cache an extended request left was last\nwritten or read, after which it still served a call: a floor for\nhow long it lasts as this installation reaches it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider_id": {
+          "type": "string"
+        },
+        "shortest_wait_missed_seconds": {
+          "description": "The shortest wait, since the cache an extended request left was last\nwritten or read and within any lifetime the provider stated, after\nwhich it served a call nothing.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stated_lifetime_seconds": {
+          "description": "The lifetime the provider said its latest writes got, where it says.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verdicts": {
+          "description": "The calls of each verdict.",
+          "items": {
+            "$ref": "#/$defs/PromptCacheVerdictCount"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "provider_id",
+        "model",
+        "calls",
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "cache_write_long_tokens",
+        "verdicts",
+        "changes"
+      ],
+      "type": "object"
+    },
+    "PromptCacheRecordQuery": {
+      "description": "`GET /api/operator/prompt-cache`: the record of prompt-cache use by\nprovider and model over the last `days` days (30 unless given).",
+      "properties": {
+        "days": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PromptCacheRecordResponse": {
+      "properties": {
+        "models": {
+          "items": {
+            "$ref": "#/$defs/PromptCacheModelRecord"
+          },
+          "type": "array"
+        },
+        "since": {
+          "description": "The record's start: calls since then are counted.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "since",
+        "models"
+      ],
+      "type": "object"
+    },
+    "PromptCacheVerdict": {
+      "description": "How one provider call fared with the prompt cache it could expect: the\nearlier requests of its conversation on the same provider and model are\nwhat it could read from the cache, as far as it opens the way one of\nthem did.",
+      "oneOf": [
+        {
+          "const": "served",
+          "description": "The cache served it: where it extends an earlier request of its\nconversation, all but a little of that request's input.",
+          "type": "string"
+        },
+        {
+          "const": "partly_served",
+          "description": "It extended an earlier request of its conversation and the cache\nserved some of that request's input, but well short of all of it.",
+          "type": "string"
+        },
+        {
+          "const": "missed",
+          "description": "It extended an earlier request the provider had cached, within that\ncache's lifetime where the provider said what it was, and the cache\nserved none of it.",
+          "type": "string"
+        },
+        {
+          "const": "lapsed",
+          "description": "It extended an earlier request the provider had cached, after the\nlifetime that cache was last written or read for had run out, and\nthe cache served none of it.",
+          "type": "string"
+        },
+        {
+          "const": "changed",
+          "description": "It shared most with an earlier request the provider had cached, or\nmay have, but did not extend it: their openings differ at the part\n`changed_at` names, and the cache could serve no more than the\npart before it.",
+          "type": "string"
+        },
+        {
+          "const": "nothing_to_read",
+          "description": "The cache served none of it and no earlier request is known to have\nleft anything to read: it is its conversation's first on this\nprovider and model since the gateway started, outside a\nconversation, its request was not seen, or it follows only requests\nthe provider did not cache or said nothing of.",
+          "type": "string"
+        },
+        {
+          "const": "unreported",
+          "description": "The provider said nothing of its cache for this call.",
+          "type": "string"
+        }
+      ]
+    },
+    "PromptCacheVerdictCount": {
+      "properties": {
+        "calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verdict": {
+          "$ref": "#/$defs/PromptCacheVerdict"
+        }
+      },
+      "required": [
+        "verdict",
+        "calls"
+      ],
+      "type": "object"
+    },
     "PythonExecuteToolConfig": {
       "additionalProperties": false,
       "description": "Child-process Python execution, shared by python-backed features.",
@@ -3443,6 +3647,12 @@
     "presence": {
       "$ref": "#/$defs/PresenceSnapshotResponse"
     },
+    "prompt_cache_query": {
+      "$ref": "#/$defs/PromptCacheRecordQuery"
+    },
+    "prompt_cache_record": {
+      "$ref": "#/$defs/PromptCacheRecordResponse"
+    },
     "rotate_secret_request": {
       "$ref": "#/$defs/RotateSecretRequest"
     },
@@ -3487,6 +3697,8 @@
     "run_detail",
     "operator_usage_query",
     "operator_usage",
+    "prompt_cache_query",
+    "prompt_cache_record",
     "audit_events",
     "agent_definition_scope",
     "agent_definition_list",

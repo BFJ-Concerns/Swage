@@ -15,6 +15,7 @@ use swage_storage::store::Storage;
 use swage_tool::context::{ToolContext, serialise_tool_context};
 
 use super::Tool;
+use super::program_output::{Capture, Printout};
 use crate::plugin::reply_control::ActionPythonHost;
 use crate::tool::nested_tool_runtime::NestedToolRuntime;
 use crate::tool_executor::ToolInvocation;
@@ -72,17 +73,23 @@ impl Tool for PythonExecuteTool {
          `success` says whether the program ran to its end. A program that raises returns \
          `success` false with its `traceback`, and `output` still holds what it printed before \
          the exception. A program still running at the call's time limit, or stopped before it \
-         finishes, is ended, and what it had printed comes back marked `partial`, with \
-         `timed_out` set where the limit ended it. Whatever a failed or unfinished program \
-         changed stays changed, so read `output` for how far it got before running it again. \
+         finishes, is ended with every process it started, and what it had printed comes back \
+         marked `partial`, with `timed_out` set where the limit ended it. A stopped program \
+         has only a moment to answer, and where that passes first its result carries none of \
+         its printout. `partial` also marks a printout that could not all be collected, with \
+         `output_incomplete` saying why. Whatever a failed or unfinished program changed \
+         stays changed, so read `output` for how far it got before running it again. \
          Use `timeout_secs` for a longer run; time the program spends waiting on a tool it \
          called is not counted.\n\n\
          Printed output too long to return whole is cut and marked `truncated`, and \
          `stdout_artifact_path`, when present, names the file holding all of it. Where that \
          file is text, `follow_up` is the `file_read` call that carries on from the cut: use \
          it for the rest, and do not run the program again to get it. A saved printout with \
-         no `follow_up` holds characters `file_read` refuses as binary; it stays at its path \
-         for a `shell` command to examine.\n\n\
+         no `follow_up` is not plain text: it holds bytes that are not UTF-8 or a NUL byte, \
+         or is not text as `file_read` judges one. It is saved as the bytes the program wrote and stays at its path for a \
+         `shell` command to examine. A printout holding bytes that are not UTF-8 shows them \
+         replaced in `output` and is marked `stdout_not_utf8`, however short it is; its exact \
+         bytes are saved at `stdout_artifact_path`.\n\n\
          The program starts in the session's working directory \
          and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
          can change files under the working directory and little outside it, and it reaches \
@@ -173,6 +180,7 @@ impl Tool for PythonExecuteTool {
         // its own account under this one.
         let nested_host: Box<dyn swage_python::NestedToolHost> = match gateway_ctx.invocation() {
             Some(ToolInvocation::ReplyAction(action)) => Box::new(ActionPythonHost {
+                stops: Default::default(),
                 action: Arc::clone(action),
                 dispatcher: Arc::clone(&execution.dispatcher),
                 context: gateway_ctx.clone(),
@@ -236,6 +244,10 @@ impl Tool for PythonExecuteTool {
             })?;
 
         let mut attended = ctx.call_stop().map(|stop| stop.attend());
+        let mut printout = Printout {
+            ctx,
+            capture: Capture::leading(execution.max_output_bytes, "python-stdout.txt"),
+        };
         let result = engine
             .runtime
             .execute_python_with_timeout(
@@ -244,11 +256,11 @@ impl Tool for PythonExecuteTool {
                 ctx.working_directory(),
                 nested_host.as_ref(),
                 timeout,
-                async {
-                    super::program_stop(&mut attended).await;
-                },
+                super::program_stop(&mut attended),
+                &mut printout,
             )
             .await;
+        // The worker has already ended; this returns its place to the pool.
         lease.mark_spent().await;
 
         let result = result.map_err(|error| ToolError::ExecutionFailed {
@@ -256,7 +268,8 @@ impl Tool for PythonExecuteTool {
             message: error.to_string(),
         })?;
 
-        let answer = program_result(ctx, result, execution.max_output_bytes).await;
+        let answer =
+            program_result(ctx, printout.capture, result, execution.max_output_bytes).await;
         if let Some(stop) = attended {
             stop.answered();
         }
@@ -264,12 +277,16 @@ impl Tool for PythonExecuteTool {
     }
 }
 
+/// A program may change state. Its result says how far it got, and a long
+/// printout is continued from the saved file, never by running it again.
 async fn program_result(
     ctx: &dyn ToolContext,
+    printout: Capture,
     run: swage_python::PythonExecutionResult,
     limit: usize,
 ) -> Value {
-    let mut result = printed_output(ctx, run.stdout, limit).await;
+    let mut result = serde_json::json!({});
+    printout.report_leading(ctx, limit, &mut result).await;
     result["success"] = Value::Bool(run.traceback.is_none() && run.interruption.is_none());
     if let Some(traceback) = run.traceback {
         result["traceback"] = Value::String(traceback);
@@ -283,49 +300,9 @@ async fn program_result(
             _ => {}
         }
     }
-    result
-}
-
-/// A program may change state. Continue from the saved printout, never by
-/// running the program again.
-async fn printed_output(ctx: &dyn ToolContext, stdout: String, limit: usize) -> Value {
-    use super::workspace::{create_pending_tool_output_artifact, tool_output_artifact_path};
-    use serde_json::json;
-    use tokio::io::AsyncWriteExt;
-    if stdout.len() <= limit {
-        return json!({"output":stdout});
-    }
-    let path = tool_output_artifact_path(ctx, "python-stdout.txt");
-    let end = stdout
-        .floor_char_boundary(limit)
-        .max(stdout.ceil_char_boundary(1));
-    let mut result =
-        json!({"output":&stdout[..end],"truncated":end<stdout.len(),"total_bytes":stdout.len()});
-    if end == stdout.len() {
-        return result;
-    }
-    let saved = async {
-        let (mut file, pending) = create_pending_tool_output_artifact(ctx, &path.absolute).await?;
-        file.write_all(stdout.as_bytes()).await?;
-        file.flush().await?;
-        pending.commit();
-        Ok::<_, std::io::Error>(())
-    }
-    .await;
-    match saved {
-        Ok(()) => {
-            result["stdout_artifact_path"] = json!(path.reported);
-            let mut sample = super::workspace::OutputSample::default();
-            sample.record(stdout.as_bytes());
-            if sample.is_text() {
-                result["follow_up"] = json!({"tool":"file_read","arguments":{"path":path.reported,"offset_bytes":end}});
-            }
-        }
-        Err(error) => {
-            result["partial"] = json!(true);
-            result["stdout_artifact_error"] =
-                json!(format!("The full output could not be saved: {error}"))
-        }
+    if let Some(reason) = run.output_incomplete {
+        result["partial"] = Value::Bool(true);
+        result["output_incomplete"] = Value::String(reason);
     }
     result
 }
@@ -333,12 +310,24 @@ async fn printed_output(ctx: &dyn ToolContext, stdout: String, limit: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swage_protocol::client::conversation::ToolExecution;
+
+    async fn captured(ctx: &dyn ToolContext, printed: &[u8], limit: usize) -> Capture {
+        let mut capture = Capture::leading(limit, "python-stdout.txt");
+        capture.read(ctx, printed).await.unwrap();
+        capture
+    }
+
+    fn context(dir: &tempfile::TempDir) -> swage_tool::context::MockToolContext {
+        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
+        ctx.working_directory = dir.path().into();
+        ctx
+    }
+
     #[tokio::test]
     async fn an_interrupted_binary_printout_keeps_the_file_without_a_text_follow_up() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
-        ctx.working_directory = dir.path().into();
-        use swage_protocol::client::conversation::ToolExecution;
+        let ctx = context(&dir);
         for (reason, expected, timed_out) in [
             (
                 PythonWorkerError::Stopped,
@@ -357,17 +346,18 @@ mod tests {
             ),
         ] {
             let run = swage_python::PythonExecutionResult {
-                stdout: "before\0after".into(),
                 interruption: Some(reason),
                 ..Default::default()
             };
-            let page = program_result(&ctx, run, 4).await;
+            let printout = captured(&ctx, b"before\0after", 4).await;
+            let page = program_result(&ctx, printout, run, 4).await;
             assert_eq!(super::super::program_outcome(&page), expected);
             assert_eq!(page["partial"], true);
             assert_eq!(page["success"], false);
             assert_eq!(page.get("timed_out").is_some(), timed_out);
             assert_eq!(page["output"], "befo");
             assert!(page.get("follow_up").is_none());
+            assert!(page.get("output_incomplete").is_none());
             let path = dir
                 .path()
                 .join(page["stdout_artifact_path"].as_str().unwrap());
@@ -375,12 +365,98 @@ mod tests {
         }
     }
 
+    /// A printout that is not text is saved as the bytes the program wrote
+    /// and offered no text follow-up, whether its first NUL comes after the
+    /// sample `file_read` judges a file by, or it holds no NUL and is not
+    /// UTF-8.
+    #[tokio::test]
+    async fn a_printout_that_is_not_text_is_saved_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        let mut late_nul = vec![b'a'; 20_000];
+        late_nul[10_000] = 0;
+        let malformed: Vec<u8> = (0..64).flat_map(|_| [0xff, 0xfe, b'x']).collect();
+        for printed in [late_nul, malformed] {
+            let page = program_result(
+                &ctx,
+                captured(&ctx, &printed, 16).await,
+                swage_python::PythonExecutionResult::default(),
+                16,
+            )
+            .await;
+            assert_eq!(page["success"], true);
+            assert_eq!(page["truncated"], true);
+            assert_eq!(page["total_bytes"], printed.len());
+            assert!(page.get("follow_up").is_none(), "{page}");
+            let path = dir
+                .path()
+                .join(page["stdout_artifact_path"].as_str().unwrap());
+            assert_eq!(std::fs::read(path).unwrap(), printed);
+        }
+    }
+
+    /// A short printout that is not UTF-8 is returned with its bytes
+    /// replaced, said to be so, and saved as the bytes written; a
+    /// character split between two reads is not mistaken for one.
+    #[tokio::test]
+    async fn a_short_printout_that_is_not_utf8_is_saved_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        let page = program_result(
+            &ctx,
+            captured(&ctx, b"ok \xff", 100).await,
+            swage_python::PythonExecutionResult::default(),
+            100,
+        )
+        .await;
+        assert_eq!(page["output"], "ok \u{fffd}");
+        assert_eq!(page["stdout_not_utf8"], true);
+        let path = dir
+            .path()
+            .join(page["stdout_artifact_path"].as_str().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), b"ok \xff");
+
+        let mut split = Capture::leading(100, "python-stdout.txt");
+        split
+            .read(
+                &ctx,
+                tokio::io::AsyncReadExt::chain(&b"caf\xc3"[..], &b"\xa9"[..]),
+            )
+            .await
+            .unwrap();
+        let page = program_result(
+            &ctx,
+            split,
+            swage_python::PythonExecutionResult::default(),
+            100,
+        )
+        .await;
+        assert_eq!(page["output"], "café");
+        assert!(page.get("stdout_not_utf8").is_none(), "{page}");
+        assert!(page.get("stdout_artifact_path").is_none(), "{page}");
+
+        // A character the printout's end cuts off is not UTF-8 either.
+        let page = program_result(
+            &ctx,
+            captured(&ctx, b"caf\xc3", 100).await,
+            swage_python::PythonExecutionResult::default(),
+            100,
+        )
+        .await;
+        assert_eq!(page["stdout_not_utf8"], true);
+    }
+
     #[tokio::test]
     async fn printed_output_continues_without_rerunning_the_program() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ctx = swage_tool::context::MockToolContext::new("agent", "session");
-        ctx.working_directory = dir.path().into();
-        let page = printed_output(&ctx, "é😀end".into(), 3).await;
+        let ctx = context(&dir);
+        let page = program_result(
+            &ctx,
+            captured(&ctx, "é😀end".as_bytes(), 3).await,
+            swage_python::PythonExecutionResult::default(),
+            3,
+        )
+        .await;
         assert_eq!(page["output"], "é");
         assert_eq!(page["follow_up"]["tool"], "file_read");
         let tail = super::super::file_read::FileReadTool {
@@ -390,5 +466,47 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(tail["output"], "😀end");
+    }
+
+    /// The first character is returned whole where it alone is longer
+    /// than the limit.
+    #[tokio::test]
+    async fn a_limit_inside_the_first_character_returns_that_character() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        let page = program_result(
+            &ctx,
+            captured(&ctx, "😀end".as_bytes(), 2).await,
+            swage_python::PythonExecutionResult::default(),
+            2,
+        )
+        .await;
+        assert_eq!(page["output"], "😀");
+        assert_eq!(page["follow_up"]["arguments"]["offset_bytes"], 4);
+    }
+
+    /// A program that ran to its end with a printout that could not all be
+    /// collected says so apart from how the program ended.
+    #[tokio::test]
+    async fn an_incomplete_printout_is_marked_apart_from_the_programs_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        let page = program_result(
+            &ctx,
+            captured(&ctx, b"partial", 100).await,
+            swage_python::PythonExecutionResult {
+                output_incomplete: Some("Reading the program's printout failed".into()),
+                ..Default::default()
+            },
+            100,
+        )
+        .await;
+        assert_eq!(page["success"], true);
+        assert_eq!(page["partial"], true);
+        assert_eq!(
+            page["output_incomplete"],
+            "Reading the program's printout failed"
+        );
+        assert!(page.get("stopped").is_none() && page.get("timed_out").is_none());
     }
 }

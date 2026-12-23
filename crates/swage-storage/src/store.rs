@@ -32,7 +32,7 @@ use crate::model::{
     WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
     WorkflowScriptVersion, WorkspaceAttachment,
 };
-use crate::model::{NewQueuedTurnInput, QueuedTurnInput};
+use crate::model::{NewQueuedTurnInput, PromptCacheObservation, QueuedTurnInput};
 
 // ---------------------------------------------------------------------------
 // Store sub-traits
@@ -374,6 +374,16 @@ pub trait AuditStore: Send + Sync {
         &self,
         filter: AuditEventFilter,
     ) -> Result<Vec<AuditEvent>, StorageError>;
+    /// Keep a provider call's use of its prompt cache.
+    async fn record_prompt_cache_observation(
+        &self,
+        observation: PromptCacheObservation,
+    ) -> Result<(), StorageError>;
+    /// The prompt-cache observations made at or after `since`, oldest first.
+    async fn list_prompt_cache_observations(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<PromptCacheObservation>, StorageError>;
 }
 
 /// Store for durable agent definitions.
@@ -2870,6 +2880,18 @@ mod tests {
             &self,
             _: AuditEventFilter,
         ) -> Result<Vec<AuditEvent>, StorageError> {
+            unimplemented!()
+        }
+        async fn record_prompt_cache_observation(
+            &self,
+            _: PromptCacheObservation,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn list_prompt_cache_observations(
+            &self,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Vec<PromptCacheObservation>, StorageError> {
             unimplemented!()
         }
     }

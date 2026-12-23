@@ -2504,10 +2504,7 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
 async fn declared_fallback_reports_spend_from_both_attempts() {
     let (state, storage, _provider, topic_id) = fallback_test_state(vec![
         vec![
-            swage_core::StreamChunk::Usage(swage_core::TokenUsage {
-                input_tokens: 3,
-                output_tokens: 0,
-            }),
+            swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(3, 0)),
             swage_core::StreamChunk::Error {
                 message: "primary refused".into(),
             },
@@ -4058,10 +4055,7 @@ async fn a_call_in_a_scope_with_every_model_switched_off_reaches_no_provider() {
 async fn fallback_uses_its_own_closing_allowance_and_preserves_a_refused_calls_failure() {
     let failed = |tokens, message: &str| {
         vec![
-            swage_core::StreamChunk::Usage(swage_core::TokenUsage {
-                input_tokens: tokens,
-                output_tokens: 0,
-            }),
+            swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(tokens, 0)),
             swage_core::StreamChunk::Error {
                 message: message.into(),
             },

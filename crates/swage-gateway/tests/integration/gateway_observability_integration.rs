@@ -82,10 +82,7 @@ impl LlmProvider for UsageTrackingProvider {
             StreamChunk::Delta {
                 content: self.response_text.clone(),
             },
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: self.input_tokens,
-                output_tokens: self.output_tokens,
-            }),
+            StreamChunk::Usage(TokenUsage::new(self.input_tokens, self.output_tokens)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop),
             },

@@ -23,10 +23,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         StreamChunk::Delta {
             content: "Hello from the async route".to_string(),
         },
-        StreamChunk::Usage(TokenUsage {
-            input_tokens: 12,
-            output_tokens: 5,
-        }),
+        StreamChunk::Usage(TokenUsage::new(12, 5)),
         StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),
         },

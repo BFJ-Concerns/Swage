@@ -512,11 +512,8 @@ async fn load_turn_reasoning(
 ) -> Result<TurnReasoning, GatewayError> {
     let kept = storage.list_provider_round_reasoning(turn_id).await?;
     let mut reasoning = TurnReasoning::default();
-    // A turn that kept no reasoning has none to place beside its rounds'
-    // text, and goes back in its rounds and reply as it always has.
-    if kept.is_empty() {
-        return Ok(reasoning);
-    }
+    // Each round's text goes back in its round, as the turn's own requests
+    // sent it, whether or not the round kept reasoning.
     for kept in storage.list_provider_round_text(turn_id).await? {
         if let Ok(round) = i32::try_from(kept.round) {
             reasoning.round_text.insert(round, kept.text);

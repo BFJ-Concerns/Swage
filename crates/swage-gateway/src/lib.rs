@@ -81,6 +81,7 @@ pub mod page_token;
 mod permission_preset;
 pub mod plugin;
 pub mod presence;
+pub(crate) mod prompt_cache;
 pub mod provider_credential_exposure;
 pub(crate) mod provider_keys;
 mod question;

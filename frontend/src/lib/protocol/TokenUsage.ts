@@ -2,5 +2,37 @@
 
 /**
  * Token usage statistics.
+ *
+ * `input_tokens` counts everything the model read, whether or not a prompt
+ * cache served it; the cache counts say how much of that the provider read
+ * from or wrote to its prompt cache, and are absent where it did not say.
+ * Reported usage arrives in parts that are summed, so each count is the
+ * part's own.
  */
-export type TokenUsage = { input_tokens: number, output_tokens: number, };
+export type TokenUsage = { input_tokens: number, output_tokens: number,
+/**
+ * Of `input_tokens`, how many the provider read from its prompt cache.
+ */
+cache_read_input_tokens?: number | null,
+/**
+ * Of `input_tokens`, how many the provider wrote to its prompt cache.
+ */
+cache_write_input_tokens?: number | null,
+/**
+ * Of the writes, how many the provider keeps for the longer, dearer
+ * of the two lifetimes it sells (Anthropic's hour beside its five
+ * minutes, OpenAI's twelve hours beside its thirty minutes), where it
+ * says which a write got.
+ */
+cache_write_long_input_tokens?: number | null,
+/**
+ * The longest lifetime, in seconds, the provider says this call's
+ * writes got.
+ */
+cache_write_lifetime_seconds?: number | null,
+/**
+ * Whether a read from the provider's cache restarts the lifetime of
+ * what it read, as the provider documents its cache: Anthropic's
+ * does, Gemini's explicit cache keeps the lifetime its write began.
+ */
+cache_lifetime_renewed_by_reads?: boolean | null, };
