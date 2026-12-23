@@ -47,9 +47,14 @@ pub enum ThreadEvent {
 #[derive(Default)]
 struct Routes {
     listeners: HashMap<String, Listener>,
-    /// A thread another thread started, by the thread that started it: its
-    /// events go to whoever is listening to its parent.
-    parents: HashMap<String, String>,
+    /// The turns that listened-to threads have started, with the thread each
+    /// runs on.
+    turns: HashMap<String, String>,
+    /// The threads working on behalf of a turn of another thread, with that
+    /// thread: their events go to whoever is listening to it. The server
+    /// announces no such thread; it names the turn being worked for on each
+    /// turn the thread starts.
+    workers: HashMap<String, String>,
     next_listener: u64,
     closed: bool,
 }
@@ -61,20 +66,16 @@ struct Listener {
 
 impl Routes {
     fn listener(&self, thread_id: &str) -> Option<&Listener> {
-        let mut thread_id = thread_id;
-        // Bounded by the number of known threads, so a parent recorded in a
-        // circle ends the walk.
-        for _ in 0..=self.parents.len() {
-            if let Some(listener) = self.listeners.get(thread_id) {
-                return Some(listener);
-            }
-            thread_id = self.parents.get(thread_id)?;
-        }
-        None
+        self.listeners.get(thread_id).or_else(|| {
+            self.workers
+                .get(thread_id)
+                .and_then(|served| self.listeners.get(served))
+        })
     }
 
-    /// Stop a listener's listening, and forget the threads only it heard. A
-    /// listener that has been replaced leaves its successor in place.
+    /// Stop a listener's listening, and forget the turns and threads only it
+    /// heard. A listener that has been replaced leaves its successor in
+    /// place.
     fn remove(&mut self, thread_id: &str, id: u64) {
         if self
             .listeners
@@ -84,14 +85,22 @@ impl Routes {
             return;
         }
         self.listeners.remove(thread_id);
-        let unheard: Vec<String> = self
-            .parents
-            .keys()
-            .filter(|child| self.listener(child).is_none())
-            .cloned()
-            .collect();
-        for child in unheard {
-            self.parents.remove(&child);
+        self.turns.retain(|_, thread| thread != thread_id);
+        self.workers.retain(|_, served| served != thread_id);
+    }
+
+    /// Note a turn that has started: on a listened-to thread, or on a thread
+    /// working for a turn of one.
+    fn note_turn(&mut self, params: &Value) {
+        let text = |path: &str| params.pointer(path).and_then(Value::as_str);
+        let (Some(thread), Some(turn)) = (text("/threadId"), text("/turn/id")) else {
+            return;
+        };
+        if self.listeners.contains_key(thread) {
+            self.turns.insert(turn.to_owned(), thread.to_owned());
+        } else if let Some(served) = text("/turn/rootTurnId").and_then(|root| self.turns.get(root))
+        {
+            self.workers.insert(thread.to_owned(), served.clone());
         }
     }
 
@@ -99,13 +108,9 @@ impl Routes {
     /// where nobody is listening.
     fn deliver(&mut self, event: ThreadEvent) -> Result<(), ThreadEvent> {
         if let ThreadEvent::Notification(notification) = &event
-            && notification.method == "thread/started"
-            && let Some(child) = notification.params.pointer("/thread/id")
-            && let Some(parent) = notification.params.pointer("/thread/parentThreadId")
-            && let (Some(child), Some(parent)) = (child.as_str(), parent.as_str())
-            && self.listener(parent).is_some()
+            && notification.method == "turn/started"
         {
-            self.parents.insert(child.to_owned(), parent.to_owned());
+            self.note_turn(&notification.params);
         }
         let params = match &event {
             ThreadEvent::Notification(notification) => &notification.params,
@@ -134,9 +139,9 @@ fn lock(routes: &SharedRoutes) -> std::sync::MutexGuard<'_, Routes> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// One listener's events for a thread and the threads it starts. Dropping it
-/// stops the listening: a request nobody has read is refused, and a
-/// notification is discarded.
+/// One listener's events for a thread and the threads working for its turns.
+/// Dropping it stops the listening: a request nobody has read is refused, and
+/// a notification is discarded.
 pub struct ThreadEvents {
     thread_id: String,
     id: u64,
@@ -150,6 +155,11 @@ impl ThreadEvents {
     pub async fn recv(&mut self) -> Option<ThreadEvent> {
         self.events.recv().await
     }
+
+    /// An event that has arrived and not been read, without waiting for one.
+    pub fn unread(&mut self) -> Option<ThreadEvent> {
+        self.events.try_recv().ok()
+    }
 }
 
 impl Drop for ThreadEvents {
@@ -157,9 +167,9 @@ impl Drop for ThreadEvents {
         lock(&self.client.routes).remove(&self.thread_id, self.id);
         // Nothing more can arrive, so these are the requests that came too
         // late to be read.
-        while let Ok(event) = self.events.try_recv() {
+        while let Some(event) = self.unread() {
             if let ThreadEvent::Request(request) = event {
-                self.client.refuse_unheard(request);
+                self.client.refuse_stray(request);
             }
         }
     }
@@ -220,8 +230,8 @@ impl AppServerClient {
         client
     }
 
-    /// Listen to one thread and the threads it starts. The latest listener
-    /// for a thread replaces an earlier one.
+    /// Listen to one thread and the threads working for its turns. The latest
+    /// listener for a thread replaces an earlier one.
     pub fn subscribe_thread(&self, thread_id: &str) -> ThreadEvents {
         let (events, receiver) = mpsc::unbounded_channel();
         let mut routes = lock(&self.routes);
@@ -259,10 +269,14 @@ impl AppServerClient {
             self.pending.lock().await.remove(&id);
             return Err(error);
         }
-        match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ClientError::Closed),
-            Err(_) => {
+        tokio::select! {
+            biased;
+            answered = rx => answered.unwrap_or(Err(ClientError::Closed)),
+            () = self.closed.cancelled() => {
+                self.pending.lock().await.remove(&id);
+                Err(ClientError::Closed)
+            }
+            () = tokio::time::sleep(self.timeout) => {
                 self.pending.lock().await.remove(&id);
                 Err(ClientError::Timeout {
                     method: method.to_string(),
@@ -288,11 +302,15 @@ impl AppServerClient {
         self.send(&json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}}))
     }
 
-    /// Refuse a request about a thread nobody is listening to: the server
-    /// waits for an answer to every request it makes.
-    fn refuse_unheard(&self, request: ServerRequest) {
-        tracing::warn!(method = %request.method, "refusing an app-server request for a thread with no running turn");
-        let _ = self.respond_error(request.id, -32601, "no turn is running on this thread");
+    /// Refuse a request made for no turn that is being listened to: the
+    /// server waits for an answer to every request it makes.
+    pub fn refuse_stray(&self, request: ServerRequest) {
+        tracing::warn!(method = %request.method, "refusing an app-server request made for no running turn");
+        let _ = self.respond_error(
+            request.id,
+            -32601,
+            "the turn this was asked for is not running",
+        );
     }
 
     fn send(&self, value: &Value) -> Result<(), ClientError> {
@@ -352,7 +370,7 @@ impl AppServerClient {
                 };
                 let undelivered = lock(&routes).deliver(event).err();
                 if let Some(ThreadEvent::Request(request)) = undelivered {
-                    client.refuse_unheard(request);
+                    client.refuse_stray(request);
                 }
             }
             {

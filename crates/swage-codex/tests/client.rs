@@ -82,8 +82,9 @@ async fn mid_turn_server_death_closes_the_notification_stream() {
 }
 
 /// One app server carries every session's threads, so a listener hears its
-/// own thread and the threads that one starts, in the order they were sent,
-/// and a request nobody is listening for is refused rather than left waiting.
+/// own thread and the threads working for that one's turns, in the order they
+/// were sent, and a request nobody is listening for is refused rather than
+/// left waiting.
 #[tokio::test]
 async fn each_thread_is_heard_by_its_own_listener_in_the_order_sent() {
     let (client, server) = scripted_client(serde_json::json!({"steps":[
@@ -92,8 +93,9 @@ async fn each_thread_is_heard_by_its_own_listener_in_the_order_sent() {
             "send":[
                 {"jsonrpc":"2.0","method":"item/started","params":{"threadId":"one","item":{"id":"a"}}},
                 {"jsonrpc":"2.0","id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"one","itemId":"a"}},
-                {"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"one-child","parentThreadId":"one"}}},
-                {"jsonrpc":"2.0","id":8,"method":"item/tool/call","params":{"threadId":"one-child"}},
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one","turn":{"id":"t1","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one-worker","turn":{"id":"w1","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","id":8,"method":"item/tool/call","params":{"threadId":"one-worker"}},
                 {"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"two","turn":{"id":"t2"}}},
                 {"jsonrpc":"2.0","method":"account/updated","params":{}},
                 {"jsonrpc":"2.0","id":9,"method":"item/tool/call","params":{"threadId":"nobody"}},
@@ -119,7 +121,8 @@ async fn each_thread_is_heard_by_its_own_listener_in_the_order_sent() {
         [
             "item/started",
             "request:item/fileChange/requestApproval",
-            "thread/started",
+            "turn/started",
+            "turn/started",
             "request:item/tool/call",
         ]
     );
@@ -128,6 +131,60 @@ async fn each_thread_is_heard_by_its_own_listener_in_the_order_sent() {
         Some("turn/completed")
     );
     assert_eq!(next_method(&mut two).await, None);
+}
+
+/// A thread that goes on working for a turn whose listener has gone is not
+/// heard by the thread's next listener, and what it asks is refused.
+#[tokio::test]
+async fn a_thread_working_for_an_ended_turn_is_not_heard_by_the_next_one() {
+    let (client, server) = scripted_client(serde_json::json!({"steps":[
+        {
+            "receive":{"method":"turn/start"},
+            "send":[
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one","turn":{"id":"t1","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one-worker","turn":{"id":"w1","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","id":"$request_id","result":{}}
+            ]
+        },
+        {
+            "receive":{"method":"turn/start"},
+            "send":[
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one","turn":{"id":"t2","rootTurnId":"t2"}}},
+                {"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"one-worker","turn":{"id":"w2","rootTurnId":"t1"}}},
+                {"jsonrpc":"2.0","id":9,"method":"item/commandExecution/requestApproval","params":{"threadId":"one-worker","turnId":"w2"}},
+                {"jsonrpc":"2.0","id":"$request_id","result":{}}
+            ]
+        },
+        {"receive":{"id":9,"error":{"code":-32601}},"close":true}
+    ]}));
+    let start = || client.request("turn/start", serde_json::json!({}));
+    let first = client.subscribe_thread("one");
+    start().await.expect("the first turn starts");
+    drop(first);
+    let mut second = client.subscribe_thread("one");
+    start().await.expect("the second turn starts");
+    server.await.unwrap().unwrap();
+    assert_eq!(
+        next_method(&mut second).await.as_deref(),
+        Some("turn/started")
+    );
+    assert_eq!(next_method(&mut second).await, None);
+}
+
+/// A request made once the server has gone is told so, rather than waiting
+/// for an answer until its time runs out.
+#[tokio::test]
+async fn a_request_after_the_transport_closed_does_not_wait_its_time_out() {
+    let (client, server) = scripted_client(serde_json::json!({"steps":[
+        {"receive":{"method":"one"},"close":true}
+    ]}));
+    assert!(client.request("one", serde_json::json!({})).await.is_err());
+    server.await.unwrap().unwrap();
+    client.closed().await;
+    assert!(matches!(
+        client.request("two", serde_json::json!({})).await,
+        Err(ClientError::Closed)
+    ));
 }
 
 /// A listener that falls behind is owed everything sent to its thread: a

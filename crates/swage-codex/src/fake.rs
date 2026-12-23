@@ -46,6 +46,11 @@ impl Opened {
 }
 
 /// Run ordered JSON-RPC receive/send steps and return every received frame.
+/// A scenario that keeps the server open goes on answering, with an empty
+/// result, whatever it is asked after the last step.
+///
+/// A thread opened under a named permission profile is reported to run under
+/// it, as the real server reports it, unless the scenario says otherwise.
 pub async fn run_scenario<R, W>(
     scenario: &Value,
     mut input: R,
@@ -92,6 +97,7 @@ where
             ));
         }
         let request_id = frame.get("id").cloned();
+        let profile = frame.pointer("/params/permissions").cloned();
         received.push(frame);
         for scripted in step
             .get("send")
@@ -113,6 +119,13 @@ where
             let mut frame = scripted.clone();
             if frame.get("id").and_then(Value::as_str) == Some("$request_id") {
                 frame["id"] = request_id.clone().unwrap_or(Value::Null);
+                if let Some(profile) = &profile
+                    && let Some(result) = frame.get_mut("result").and_then(Value::as_object_mut)
+                {
+                    result
+                        .entry("activePermissionProfile")
+                        .or_insert_with(|| serde_json::json!({ "id": profile }));
+                }
             }
             opened.stamp(&mut frame);
             output
@@ -135,7 +148,24 @@ where
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        std::future::pending::<()>().await;
+        loop {
+            line.clear();
+            let read = input.read_line(&mut line).await;
+            if read.map_err(|error| error.to_string())? == 0 {
+                break;
+            }
+            let frame: Value = serde_json::from_str(&line)
+                .map_err(|error| format!("malformed JSON after the last step: {error}"))?;
+            if let Some(id) = frame.get("id").filter(|_| frame.get("method").is_some()) {
+                let answer = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}});
+                output
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                output.flush().await.map_err(|error| error.to_string())?;
+            }
+            received.push(frame);
+        }
     }
     Ok(received)
 }
