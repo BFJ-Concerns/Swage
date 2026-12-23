@@ -26,7 +26,8 @@ one place for each kind of data:
 - **Configuration.** The files the latest release writes beside the store
   are kept as it wrote them under
   `crates/swage-config/tests/release_data_roots/`, and keep loading.
-  A change
+  `just record-release-data-root <version>` records them as a release is
+  cut, and a test fails while the latest release's are missing. A change
   that refuses something a release accepted is named in the changelog as a
   thing to check before upgrading, in an entry under
   `changelog.d/before-upgrading/`.
