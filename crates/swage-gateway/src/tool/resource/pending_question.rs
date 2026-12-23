@@ -21,6 +21,8 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         `tool_name` and `tool_arguments` before answering it, and allow only what the person \
         has told you they want allowed. Refuse only what they have told you to refuse. A \
         question their instructions do not cover is left waiting: tell them it is there. \
+        A switch to unrestricted permissions is always the person's to allow, and an allowing \
+        answer to one is refused. \
         Which calls are asked about at all is `security_settings`'s to change.\n\n\
         An allowing answer carries one of the scopes the question lists under `offered`. \
         `once` allows this one question. `session` is remembered by the conversation that \

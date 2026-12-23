@@ -72,7 +72,9 @@ pub struct GatewayToolContext {
     /// The policy the turn's dispatcher decides this call under, for a tool
     /// that decides its own reach — a browser destination — the same way.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
-    admission: Option<Arc<crate::session_authority::Admission>>,
+    /// The turn's admission, held so that a change of the session's authority
+    /// waits for this call to end.
+    _admission: Option<Arc<crate::session_authority::Admission>>,
     invocation: Option<ToolInvocation>,
     base: SerializableToolContext,
     pub(crate) python_execution: Option<PythonExecution>,
@@ -132,7 +134,7 @@ impl GatewayToolContext {
             skill_files: Default::default(),
             questions: ctx.questions(),
             call_policy: None,
-            admission: None,
+            _admission: None,
             invocation: ctx
                 .as_any()
                 .downcast_ref::<Self>()
@@ -205,10 +207,6 @@ impl GatewayToolContext {
     /// The policy the turn decides this call under; absent outside a turn.
     pub fn call_policy(&self) -> Option<swage_tool::session_policy::TurnCallPolicy> {
         self.call_policy
-    }
-
-    pub(crate) fn admission(&self) -> Option<&Arc<crate::session_authority::Admission>> {
-        self.admission.as_ref()
     }
 
     /// Carry the question gate of the call this context is built for — a
@@ -528,7 +526,7 @@ impl GatewayExecutionStrategy {
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
         gateway_ctx.skill_files = self.skill_files.clone();
-        gateway_ctx.admission = self.admission.clone();
+        gateway_ctx._admission = self.admission.clone();
         gateway_ctx.call_stop = ctx.call_stop().cloned();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
@@ -585,23 +583,6 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         )
         .await;
         tool.approval_note(params, &gateway_ctx).await
-    }
-
-    fn check_admission(&self, tool_name: &str) -> Result<(), ToolError> {
-        if self
-            .admission
-            .as_ref()
-            .is_some_and(|admission| admission.is_superseded())
-        {
-            return Err(ToolError::ExecutionFailed {
-                name: tool_name.into(),
-                message:
-                    "The permission preset changed. Start a new turn to make another tool call."
-                        .into(),
-            }
-            .before_execution());
-        }
-        Ok(())
     }
 
     /// Run the call, then save among its tool output a copy of each image
@@ -705,7 +686,6 @@ impl GatewayExecutionStrategy {
             )
             .await?
         };
-        self.check_admission(tool_name)?;
         if let Some(review) = ctx.call_admission().and_then(|a| a.review()) {
             let state = self.app_state.as_ref().ok_or_else(|| {
                 ToolError::ExecutionFailed {
@@ -735,7 +715,6 @@ impl GatewayExecutionStrategy {
                 true,
             )
             .await?;
-            self.check_admission(tool_name)?;
             let state = self
                 .app_state
                 .as_ref()

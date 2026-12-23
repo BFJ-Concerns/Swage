@@ -181,3 +181,57 @@ async fn an_agent_cannot_answer_its_own_conversations_question() {
     let approval = state.storage.get_approval(question).await.unwrap().unwrap();
     assert_eq!(approval.state, swage_storage::ApprovalState::Pending);
 }
+
+/// Whatever a conversation's preset, an agent holding every grant a person
+/// can name leaves its switch to unrestricted to the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_allow_another_conversations_switch_to_unrestricted() {
+    use swage_protocol::client::permission::{
+        PermissionPreset, PermissionPresetResponse, SwitchPermissionPresetRequest,
+    };
+
+    let (state, session_id) = sqlite_state_with_session().await;
+    let other = super::super::tests::started_conversation(&state, session_id).await;
+    let asked = crate::permission_preset::switch(
+        &state,
+        other,
+        SwitchPermissionPresetRequest {
+            preset: PermissionPreset::Unrestricted,
+        },
+    )
+    .await
+    .expect("the person asks for the switch");
+    let PermissionPresetResponse::ConfirmationRequired { approval_id, .. } = asked else {
+        panic!("the switch waits on a question: {asked:?}");
+    };
+    let tool = resource_tool("pending_question");
+    let context = context(&state, session_id);
+
+    for scope in ["once", "everywhere"] {
+        let error = tool
+            .execute(
+                json!({"operation": "answer_pending_question", "path": {"id": approval_id},
+                       "body": {"decision": "approved", "scope": scope}}),
+                &context,
+            )
+            .await
+            .expect_err("the switch is the person's to allow");
+        assert!(
+            error.to_string().contains("only the person can do"),
+            "{error}"
+        );
+    }
+
+    let question = state
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(question.state, swage_storage::ApprovalState::Pending);
+    let session = state.storage.get_session(other).await.unwrap().unwrap();
+    assert_ne!(
+        session.permission_preset,
+        Some(PermissionPreset::Unrestricted)
+    );
+}

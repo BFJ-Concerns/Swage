@@ -60,7 +60,8 @@ pub async fn list_approvals(
 /// Returns 200 on success, 404 if the approval doesn't exist, 409 if already decided.
 ///
 /// An agent answering in the person's place ([`crate::stand_in`]) is
-/// answered 409 for a question its own work raised. Its answer is
+/// answered 409 for a question its own work raised, and for allowing a
+/// conversation's switch to unrestricted. Its answer is
 /// recorded as its own, and where it is remembered, at any scope the
 /// question offers, it is kept with the agent's own work left out, so it
 /// never answers the agent's own later questions.
@@ -81,6 +82,7 @@ pub async fn decide_approval(
     stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
     let leaves_out = stand_in::work_left_out(&state, &caller).await?;
     let allows = req.decision == ApprovalDecisionValue::Approved;
+    crate::permission_preset::refuse_agents_switch(&caller, &approval, allows)?;
     let decision = ApprovalDecision {
         decision: req.decision,
         scope: req.scope,
