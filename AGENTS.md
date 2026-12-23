@@ -41,12 +41,18 @@ Use the repository's `just` targets rather than assembling equivalent command
 sequences by hand:
 
 - `just check` for the narrow workspace/frontend type check only.
-- `just check-gate` for the fast, pre-test static gate: tracked-local-state,
-  the changelog entries under `changelog.d/`, the generated documentation
-  indexes (`llms-full.txt` and the rest, rebuilt with
-  `shipped/skills/project-docs/scripts/doc-indexes.sh`), formatting, the
-  frontend type check, frontend design-token checking, and clippy over every
-  Rust target, which is also its Rust type check.
+- `just check-gate` for the fast, pre-test static gate. It runs these stages in
+  order and stops at the first failure:
+  1. **Tracked-local-state check**
+  2. **Tracker-tag check**
+  3. **Changelog-entry check** over the entries under `changelog.d/`.
+  4. **Documentation-index check** over the generated indexes (`llms-full.txt`
+     and the rest, rebuilt with
+     `shipped/skills/project-docs/scripts/doc-indexes.sh`).
+  5. **Format check**
+  6. **Frontend type check**
+  7. **Frontend design-token check**
+  8. **Clippy** over every Rust target, which is also its Rust type check.
 - `just build-dev-embedded` when the gateway needs the current frontend embedded.
 - `just test` for the full Rust, frontend, and desktop-smoke suite.
 - `just test-e2e` for the browser journeys, which drive the web UI against a
@@ -58,10 +64,14 @@ sequences by hand:
   the tests the filter selects `<count>` times under the load a full gate
   makes, with the temporary directory on each of several kinds of filesystem,
   and reports failures over runs for each.
-- `just verify` before landing (`just ci` is an alias). It runs `check-gate`,
-  the test suite, and a final check that the committed protocol projections
-  are not stale. CI runs this same recipe, so a green run here means CI's
-  checks passed — a new check belongs in `xtask`, not in the workflow file.
+- `just verify` before landing (`just ci` is an alias). It runs `check-gate`
+  and, once that passes, both of these stages whether or not the first fails:
+  1. **Test suite**
+  2. **Projection freshness**, that the committed protocol projections are not
+     stale.
+
+  CI runs this same recipe, so a green run here means CI's checks passed — a
+  new check belongs in `xtask`, not in the workflow file.
 
 A test that fails by chance — one that passes alone and fails in a full run,
 or fails and then passes on retry — is called mended only on the figures

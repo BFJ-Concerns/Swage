@@ -1716,29 +1716,36 @@ mod tests {
             .0
     }
 
-    fn documented_gate_count(section: &str, prefix: &str) -> usize {
-        let word = section
-            .split_once(prefix)
-            .unwrap_or_else(|| panic!("cannot find documented gate count after {prefix:?}"))
+    /// The stages `AGENTS.md` lists under a recipe's bullet: the bold name that
+    /// opens each numbered item, up to the next bullet or unindented line.
+    fn documented_stages<'a>(guidance: &'a str, recipe: &str) -> Vec<&'a str> {
+        let opening = format!("\n- `just {recipe}` ");
+        let stages: Vec<_> = guidance
+            .split_once(&opening)
+            .unwrap_or_else(|| panic!("cannot find the `just {recipe}` bullet in AGENTS.md"))
             .1
-            .split_whitespace()
-            .next()
-            .expect("documented gate count is missing");
-        match word {
-            "one" => 1,
-            "two" => 2,
-            "three" => 3,
-            "four" => 4,
-            "five" => 5,
-            "six" => 6,
-            "seven" => 7,
-            "eight" => 8,
-            "nine" => 9,
-            "ten" => 10,
-            other => other
-                .parse()
-                .unwrap_or_else(|_| panic!("cannot parse documented gate count {other:?}")),
+            .lines()
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with(' '))
+            .filter_map(|line| {
+                let (number, rest) = line.trim_start().split_once(". ")?;
+                let number = number.parse::<usize>().ok()?;
+                let name = rest
+                    .strip_prefix("**")
+                    .and_then(|rest| rest.split_once("**"))
+                    .unwrap_or_else(|| panic!("gate stage lacks a bold name: {line}"))
+                    .0;
+                Some((number, name))
+            })
+            .collect();
+        for (index, (number, name)) in stages.iter().enumerate() {
+            assert_eq!(
+                *number,
+                index + 1,
+                "`just {recipe}` stage {name} is misnumbered in AGENTS.md"
+            );
         }
+        stages.into_iter().map(|(_, name)| name).collect()
     }
 
     #[test]
@@ -2005,31 +2012,8 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let source = std::fs::read_to_string(root.join("xtask/src/main.rs"))
             .expect("cannot read xtask/src/main.rs gate source");
-        let page = std::fs::read_to_string(root.join("docs/interfaces-and-tooling.md"))
-            .expect("cannot read docs/interfaces-and-tooling.md");
-        let section = page
-            .split_once("\n## Verification gate\n")
-            .expect("cannot find Verification gate heading in docs/interfaces-and-tooling.md")
-            .1
-            .split_once("\n## ")
-            .expect("cannot find end of Verification gate section")
-            .0;
-        let documented: Vec<_> = section
-            .lines()
-            .filter_map(|line| {
-                let (number, rest) = line.split_once(". **")?;
-                number.parse::<usize>().ok()?;
-                Some(
-                    rest.split_once("**")
-                        .expect("gate stage lacks closing bold marker")
-                        .0,
-                )
-            })
-            .collect();
-        assert!(
-            !documented.is_empty(),
-            "cannot find any documented gate stages in Verification gate section"
-        );
+        let guidance =
+            std::fs::read_to_string(root.join("AGENTS.md")).expect("cannot read AGENTS.md");
 
         let mut static_stages = Vec::new();
         for line in gate_function_body(&source, "check_gate").lines() {
@@ -2048,13 +2032,13 @@ mod tests {
             "cannot find any executed gate stages in xtask function check_gate"
         );
         assert_eq!(
-            documented_gate_count(section, "The first "),
-            static_stages.len(),
-            "documented static gate count differs from check_gate"
+            documented_stages(&guidance, "check-gate"),
+            static_stages,
+            "check-gate stages in AGENTS.md differ from xtask execution order"
         );
-        let mut executed = Vec::new();
+
         let mut delegated = 0;
-        let mut final_stages = 0;
+        let mut final_stages = Vec::new();
         // Only the current result-collection wrapper is non-stage scaffolding.
         // Keep exact lines: a new call inside a match arm or wrapper must fail.
         let verify_scaffolding = [
@@ -2075,7 +2059,10 @@ mod tests {
                 continue;
             }
             if line == "check_gate()?;" {
-                executed.extend_from_slice(&static_stages);
+                assert!(
+                    final_stages.is_empty(),
+                    "xtask function verify runs a stage before check_gate"
+                );
                 delegated += 1;
             } else if let Some(call) = line
                 .strip_prefix("let ")
@@ -2083,8 +2070,7 @@ mod tests {
                 .and_then(|(_, value)| value.strip_suffix("();"))
             {
                 // These calls retain both results so neither final stage is skipped.
-                executed.push(gate_stage_name(call));
-                final_stages += 1;
+                final_stages.push(gate_stage_name(call));
             } else {
                 assert!(
                     verify_scaffolding.contains(&line),
@@ -2097,17 +2083,13 @@ mod tests {
             "cannot find exactly one check_gate delegation in xtask function verify"
         );
         assert!(
-            final_stages > 0,
+            !final_stages.is_empty(),
             "cannot find any final gate stages in xtask function verify"
         );
         assert_eq!(
-            documented, executed,
-            "documented verification stages differ from xtask execution order"
-        );
-        assert_eq!(
-            documented_gate_count(section, "The gate runs "),
-            executed.len(),
-            "documented total gate count differs from xtask"
+            documented_stages(&guidance, "verify"),
+            final_stages,
+            "verify stages in AGENTS.md differ from xtask execution order"
         );
     }
 
