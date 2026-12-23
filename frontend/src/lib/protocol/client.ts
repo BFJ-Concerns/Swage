@@ -34,6 +34,7 @@ import type { DeleteSurfaceModuleResponse } from "./DeleteSurfaceModuleResponse"
 import type { DirectoryListing } from "./DirectoryListing";
 import type { DocumentListResponse } from "./DocumentListResponse";
 import type { DocumentResponse } from "./DocumentResponse";
+import type { EffectiveAgentDefinitionListResponse } from "./EffectiveAgentDefinitionListResponse";
 import type { GenerateSecretRequest } from "./GenerateSecretRequest";
 import type { HostSandboxResponse } from "./HostSandboxResponse";
 import type { InstallPluginRequest } from "./InstallPluginRequest";
@@ -65,6 +66,8 @@ import type { ProviderCapabilitiesRequest } from "./ProviderCapabilitiesRequest"
 import type { ProviderCapabilitiesResponse } from "./ProviderCapabilitiesResponse";
 import type { ProviderSignInState } from "./ProviderSignInState";
 import type { RecentSessionsResponse } from "./RecentSessionsResponse";
+import type { RecoveryExportListResponse } from "./RecoveryExportListResponse";
+import type { RecoveryExportSummary } from "./RecoveryExportSummary";
 import type { RelinkWorkspaceAttachmentRequest } from "./RelinkWorkspaceAttachmentRequest";
 import type { RememberedAnswerListResponse } from "./RememberedAnswerListResponse";
 import type { RenameSurfaceRequest } from "./RenameSurfaceRequest";
@@ -199,15 +202,26 @@ export async function createTopic(body: CreateTopicRequest): Promise<TopicRespon
   return request<TopicResponse>("POST", `/api/topics`, body);
 }
 
+/** List the agents of sessions started in no topic, saying which a new session can start as (`selectable`) and which it starts as where none is named (`is_default`), with the installation's choice of starting agent (`default_agent`). */
+export async function listGeneralAgentDefinitions(): Promise<EffectiveAgentDefinitionListResponse> {
+  return request<EffectiveAgentDefinitionListResponse>("GET", `/api/agent-definitions`);
+}
+
+/** List a topic's agents, saying which a new session can start as (`selectable`) and which it starts as where none is named (`is_default`), with the topic's own choice of starting agent (`default_agent`), absent where it follows the installation's. */
+export async function listTopicAgentDefinitions(topicId: string): Promise<EffectiveAgentDefinitionListResponse> {
+  return request<EffectiveAgentDefinitionListResponse>("GET", `/api/topics/${encodeURIComponent(topicId)}/agent-definitions`);
+}
+
 /** Choose the starting agent for the installation or a topic. */
 export async function setDefaultAgent(body: SetDefaultAgentRequest): Promise<void> {
   return request<void>("PUT", `/api/agent-definitions/default`, body);
 }
 
-/** Browse directories on the gateway host. */
-export async function listDirectories(path?: string | null): Promise<DirectoryListing> {
+/** List the names of the folders inside the folder at `path` on the gateway's machine, or inside the home directory where `path` is left out. Files are never listed. */
+export async function listDirectories(path?: string | null, nearest?: boolean): Promise<DirectoryListing> {
   const query = new URLSearchParams();
   if (path != null) query.set("path", path);
+  if (nearest !== undefined) query.set("nearest", String(nearest));
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<DirectoryListing>("GET", `/api/directories${suffix}`);
 }
@@ -658,6 +672,16 @@ export async function restoreSecret(id: string): Promise<SecretResponse> {
 /** Resolve and validate a governed secret. */
 export async function validateSecret(id: string): Promise<SecretValidationResponse> {
   return request<SecretValidationResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/validate`);
+}
+
+/** List the recovery exports this gateway process holds, newest first, each as a summary that counts what it holds. */
+export async function listRecoveryExports(): Promise<RecoveryExportListResponse> {
+  return request<RecoveryExportListResponse>("GET", `/api/recovery/exports`);
+}
+
+/** Capture a recovery export of this installation and return its summary, without the bundle, which is downloaded from Settings → Recovery. */
+export async function createRecoveryExport(): Promise<RecoveryExportSummary> {
+  return request<RecoveryExportSummary>("POST", `/api/recovery/exports`);
 }
 
 /** Read gateway settings. */

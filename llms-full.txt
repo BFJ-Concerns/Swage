@@ -209,17 +209,26 @@ link code an agent asks for with a `home_target` (`handlers::channels`): it
 would send the linked chat's replies to a second destination the person
 redeeming the code never sees, and `list_channel_links` gives an agent a
 link's `home_target` with its `url` cut to its origin. `skill` switches a skill for the
-install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
+install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`). Provider
+sign-in (`/api/settings/providers/{id}/sign-in`, Codex alone) is in no
+resource, so no agent reads, starts or ends one:
+`catalogue::WITHOUT_A_RESOURCE` holds `start_provider_sign_in` and
+`sign_out_provider`, which `settings` is owed. `provider_sign_out` records
+`sign_out_provider` under `model_provider` with its caller.
 `EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`,
-`channel`, `conversation_turn` and `pending_question`.
+`channel`, the stand-ins `conversation_turn`, `pending_question` and
+`workflow_question`, and `secret`.
 
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
 | `model_provider` | `list`; `update`: see [Model settings](#model-settings) | The install's providers and models |
 | `session_effort` (in `session-authoring`, not in the `configuration` bundle) | `read`; `set`: see [The session's effort](#the-sessions-effort) | The calling session's chosen effort only |
-| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface` | Topics as the sidebar and a topic's settings page change them, through those routes' handlers. `update_topic` is recorded as a `configuration_change` against the calling session. `GET /api/topics` answers an agent without `security` or `security_error` on any topic, since a topic's checks are `security_settings`'s grant (`handlers/topics.rs::list_topics`); a person's listing always attempts the reading. Attaching, trusting and relinking a folder are `CallEffect::Admit` (`ResourceRoutes::admits`): they widen what later turns reach outside their sandbox, so a session that reviews calls reviews each whether or not the turn is sandboxed. `DELETE /api/topics/{id}` answers 409 to an agent whose own session is in that topic. |
-| `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, the path a message's model choice takes over the WebSocket. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). Sending and reply controls are `conversation_turn`'s. A session's effort is not among its operations: `session_effort` holds it. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
+| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them, through those routes' handlers. `update_topic` is recorded as a `configuration_change` against the calling session. `GET /api/topics` answers an agent without `security` or `security_error` on any topic, since a topic's checks are `security_settings`'s grant (`handlers/topics.rs::list_topics`); a person's listing always attempts the reading. Attaching, trusting and relinking a folder, and `set_default_agent` (`PUT /api/agent-definitions/default`, the installation's starting agent with no `topic_id`, a topic's with one, recorded under `agent_definition` against the calling session), are `CallEffect::Admit` (`ResourceRoutes::admits`): they widen what later turns reach outside their sandbox, so a session that reviews calls reviews each whether or not the turn is sandboxed. `list_directories` is one too, since it reads the gateway's machine outside the session's folders; a remembered answer to it covers every folder. The two agent listings (`GET /api/agent-definitions`, `GET /api/topics/{topic_id}/agent-definitions`) give the agents a starting agent is chosen from, by id and display name, with the current choice marked `is_default`, for any topic. `DELETE /api/topics/{id}` answers 409 to an agent whose own session is in that topic. |
+| `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, the path a message's model choice takes over the WebSocket. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
+| `secret` (by name only) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret` | The secrets API. Handlers build `SecretManager::made_for(caller.config_change())`, so each management event (`created`, `generated`, `rotated`, `revoked`, `restored`) carries the calling session and `source`. For an agent, `create_secret` takes only `backend_kind` `managed` with `owner_kind` `agent` (`secret::AGENT_OWNER`), and `rotate_secret` only a managed secret and no `external_reference`: an `env` or `file` secret reads what the gateway's process can read, which the agent could then hand on. A value written by anyone but an agent makes an agent-owned secret `operator`-owned (`secret::PERSON_OWNER`, set by `SecretManager::rotate_secret` through `SecretStore::update_secret_value`), so `an_agent_may_hand_on` no longer grants it. No reading returns a value. `create_secret`, `generate_secret` and `rotate_secret` answer a `revealed_value`, but it reaches the model masked, as every registered secret value is in a tool result (`Agent::scan_output`), so a generated value is shown to no one and is used by `id` or `secret://` reference. |
+| `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and `made_in_session`, the forgetting agent's session, beside the answer's own `session_id`. |
+| `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The bundle carries every managed secret's value and device tokens, so `GET /api/recovery/exports/{id}`, the one-shot `GET /api/recovery/export` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
 | `conversation_turn` (stand-in: by name only) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
 | `pending_question` (stand-in: by name only) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | `GET /api/approvals` and `POST /api/approvals/{id}` as Activity's *Waiting on you* calls them. `decide_approval` refuses the caller's own work; listing includes it. The caller's own work includes a conversation the caller opened, whose session metadata keeps the work it was opened in (`work_behind::METADATA_KEY`). A lineage that leads to a deleted session counts as the caller's own. At any offered scope, a remembered answer keeps the caller's whole lineage in `RememberedAnswer::leaves_out` (`stand_in::work_left_out`), which `SessionAnswers::load` honours, so it never answers the agent's own later questions; Settings' remembered-answer list names the agent's session it leaves out. It records `agent_stood_in` with `approval`, the question's id and `leaves_out`, in the asking session's trail for `once` and `session`; an answer remembered for a topic or everywhere outlasts that session, so its event is filed under no session and names it as `asking_session_id`. `offered` is narrowest first, and an allowing answer without `scope` is taken as `once`, which a site's or an unsandboxed-run question does not offer. An agent's allowing answer to an `unrestricted` question is refused with 409 (`permission_preset::refuse_agents_switch`), since it would switch that session's preset; a refusing one is taken. |
 | `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
@@ -228,9 +237,10 @@ install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
 | `turn_graph` | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
 | `security_settings` | `read` with `scope` (`install`, `topic` or `session`), `save` with `scope` (`install` or `topic`); `topic_id` for topic scope only | Session scope reads the running session's `permission_preset`; a `save` there is refused, the preset being the person's to switch. Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), and `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. A topic's reading is asked for here, one scope at a time |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
-| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id` (`topic_id` alone means `scope` `topic`), defaulting with neither to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
+| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable`, `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`, `revoke_secret` without `secret_id`; enablement changes with `scope` (`topic`, `install`, `none` for install only) and `topic_id` (`topic_id` alone means `scope` `topic`), defaulting with neither to the session's topic or, in the general scope, the install | Installed plugins, their enablement and secret grants, through `plugin::installation` and `PluginService::{remove, set_secret_binding}`; recorded as `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked` audit events against the session, not as `configuration_change`. `list` gives each plugin's declared `secrets` with `granted_secret_id`. An agent's grant is refused unless `secret::an_agent_may_hand_on` (managed, owned by `agent`): a plugin's isolate reads what it is granted, and the agent may have installed it. `remove` and `revoke_secret` are `Act`; `install`, `enable` and `grant_secret` are `Admit`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
-`list` and `read`, and a route-made tool's `GET` operations and `explain`,
+`list` and `read`, and a route-made tool's `explain` and its `GET` operations
+other than those in `admits` (`topic`'s `list_directories`),
 are observations (`Tool::effect` returns `Observe`): with the tool granted
 they run in a `read_only` session, where every other action is refused. On `model_provider`, `session_effort`, `security_settings` and `plugin_settings`, the arguments the tool's
 `IGNORED` table names for the call's `list` or `read` action are discarded
@@ -247,8 +257,9 @@ also records the arguments it ran with under `admitted_as`
 Every applied change the hand-written tools make is one
 `configuration_change` event with `source` the tool's name and
 `session_id` the calling session (`config_change.rs`),
-except `plugin_package`'s, which are `plugin_installed`, `plugin_enabled`
-and `plugin_disabled` events against the session.
+except `plugin_package`'s, which are `plugin_installed`, `plugin_enabled`,
+`plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked`
+events against the session.
 A route-made tool's
 change is recorded as the route records a person's, with the calling
 session in place of the operator wherever the route records one
@@ -797,8 +808,8 @@ current `deny` list. Changes saved in Settings apply to new turns.
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches
-   `security_settings`, `turn_graph`, `settings`, `channel` or a stand-in
-   tool (`EXPLICIT_GRANT_TOOLS`), each of which needs a direct or bundle
+   `security_settings`, `turn_graph`, `settings`, `channel`, `secret` or a
+   stand-in tool (`EXPLICIT_GRANT_TOOLS`), each of which needs a direct or bundle
    grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` carrying the
@@ -821,9 +832,8 @@ The file-config default (`ToolPermissionConfig::default()`, declared in
 `swage-protocol/src/client/runtime_settings/tool_settings.rs` and
 re-exported by `swage-config/src/model.rs`) is:
 
-- `allow: ["*"]` — all tools permitted but `security_settings`,
-  `conversation_turn` and `pending_question` (`EXPLICIT_GRANT_TOOLS`,
-  `swage-tool/src/permission.rs`)
+- `allow: ["*"]` — all tools permitted but those in
+  `EXPLICIT_GRANT_TOOLS` (`swage-tool/src/permission.rs`)
 - `deny: []`
 - `require_approval: []` — nothing asks by default; the sandbox and the
   session's preset decide what runs inside the workspace. A
@@ -1795,6 +1805,7 @@ with a body send JSON.
 
 | Request | Body | Result |
 |---|---|---|
+| `GET /api/directories?path=/path/to&nearest=true` | None | `{path, parent, directories: [name, ...]}`: the folders in `path` on the gateway host, hidden ones included. `path` omitted lists the home directory. With `nearest=true` a `path` that cannot be opened lists the nearest folder above it that can, or the home directory where none can, which the answer's `path` names; without it the answer is 422. |
 | `GET /api/topics/{topic_id}/workspaces` | None | `{workspaces: [...]}` |
 | `POST /api/topics/{topic_id}/workspaces` | `{"path":"/path/to/workspace"}` | 201 and the new attachment |
 | `PUT /api/topics/{topic_id}/workspaces/{workspace_id}/trust` | `{"is_trusted":true}` to trust, `{"is_trusted":false}` to revoke | Updated attachment |
@@ -3684,8 +3695,8 @@ from the socket's first frame. This address asks for context, tools and retries.
 ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 ```
 
-- `context` adds context assembly reports, output schema retries and
-  available usage fields on `turn_complete`.
+- `context` adds context assembly reports and available usage fields on
+  `turn_complete`.
 - `tools` adds `skills_loaded` (the turn ID and the names of skills in its
   opening context), `tool_preparing`, `tool_preparation_ended`, `tool_start`
   and `tool_end`.
@@ -3728,6 +3739,14 @@ to the turn opened last. A `context_compaction` frame's `active` flag
 marks preparation of a shorter history. Draw the `content` of each
 `reasoning` frame as a separate passage from the `token` reply text,
 joining adjacent fragments of the same kind.
+
+These two frames carry the model's words as it writes them, registered
+secrets included. The recorded reply may differ: secrets are masked in it,
+and a hook may have rewritten it. It follows the turn's closing frame in a
+`message_appended` frame whose `message` has the turn's `turn_id`; draw it
+in place of the text drawn live. An `output_schema_retry` frame says the reply did not meet
+the turn's output schema and the model is answering again: drop the reply
+text drawn so far, and keep the reasoning and calls.
 
 Each `tool_preparing` frame names a proposed tool and gives its `index`
 within the provider attempt. To show arguments in an open preview, subscribe
@@ -3865,7 +3884,7 @@ views the same conversation. The client contract defines
    directly is not requeued, and that Stop ends it `cancelled`. A submission
    discarded before execution receives no `started` frame; it ends with
    `ended` whose outcome has `state: "discarded"`.
-4. Read masked `token` frames, any `incomplete` reason, and
+4. Read `token` frames, any `incomplete` reason, and
    `approval_required` (`approval`: the `ApprovalSummary` that
    `GET /api/approvals` lists) and `approval_settled` (`approval_id`,
    `decision`, absent where nobody answered) for questions this turn
@@ -3873,6 +3892,15 @@ views the same conversation. The client contract defines
    and its settled `TurnPollResponse`, or `record_lost` and an audit
    error; a question still open at that point is first settled with no
    decision.
+
+   Unlike a conversation socket's, these tokens have registered secrets
+   masked, since what a command prints may go to a file or another program.
+   While any secret is registered, a JSON document in the reply is sent once
+   it is complete, since only the whole document shows a value spelt another
+   way.
+   Where the turn has an output schema or a hook may rewrite its reply, the
+   recorded reply arrives as one `token` before `ended`, because printed
+   text cannot be taken back.
 
 After `submit`, send nothing but WebSocket ping and pong frames: any other
 frame from the client closes the stream. The stream also closes without a
@@ -4536,8 +4564,8 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 `model_provider`, `topic`, `conversation`, `conversation_turn`,
 `pending_question`, `surface`, `workflow`, `workflow_question`,
-`security_settings`, `plugin_settings`, `settings`, `skill`, `channel` and
-`turn_graph`: see
+`security_settings`, `plugin_settings`, `settings`, `skill`, `channel`,
+`turn_graph`, `secret`, `remembered_answer` and `recovery_export`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins

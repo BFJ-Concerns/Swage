@@ -276,7 +276,11 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
         .await
         .unwrap();
     let kept = fixture.storage.every_remembered_answer().await.unwrap();
-    fixture.storage.forget_answer(kept[0].id).await.unwrap();
+    fixture
+        .storage
+        .forget_answer(kept[0].id, "operator_http", None)
+        .await
+        .unwrap();
     assert_eq!(
         invoke(&fixture.state, &RouteCaller::default(), call())
             .await
@@ -1013,7 +1017,11 @@ async fn reply_location_reach_follows_the_session_preset() {
         }
     };
     assert!(read_result.message.contains("outside notes"));
-    fixture.storage.forget_answer(remembered.id).await.unwrap();
+    fixture
+        .storage
+        .forget_answer(remembered.id, "operator_http", None)
+        .await
+        .unwrap();
 
     fixture
         .storage

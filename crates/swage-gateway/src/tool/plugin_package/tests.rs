@@ -710,3 +710,163 @@ async fn refusals_say_what_to_change_and_change_nothing() {
     assert!(message.contains("no topic"), "{message}");
     assert!(fixture.plugin_events(fixture.general).await.is_empty());
 }
+
+/// A managed secret stored as `owner_kind` owns it, in the global scope.
+async fn stored_secret(state: &AppState, name: &str, owner_kind: &str) -> Uuid {
+    state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: name.into(),
+            material_kind: "api_key".into(),
+            owner_kind: owner_kind.into(),
+            backend_kind: crate::secret::MANAGED_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some(format!("{name}-value")),
+            external_reference: None,
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_grants_a_plugin_only_a_secret_an_agent_stored() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let fixture = fixture().await;
+    let dir = fixture.package();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        format!("{MANIFEST}\n[[secrets]]\nname = \"token\"\ndescription = \"The greeting service's token.\"\n"),
+    )
+    .unwrap();
+    fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "install", "source_path": dir.display().to_string(), "scope": "none"}),
+        )
+        .await
+        .unwrap();
+    let grant = |secret_id: Uuid| {
+        json!({
+            "action": "grant_secret", "plugin": "greeter", "revision": 1,
+            "secret_name": "token", "secret_id": secret_id,
+        })
+    };
+
+    // The person's own secret would reach code an agent may have installed.
+    let persons = stored_secret(&fixture.state, "persons-token", "operator").await;
+    let refused = fixture
+        .call(fixture.in_topic, grant(persons))
+        .await
+        .expect_err("the person's secret is theirs to grant");
+    assert!(
+        refused.to_string().contains("person's to grant"),
+        "{refused}"
+    );
+
+    let agents = stored_secret(&fixture.state, "agents-token", crate::secret::AGENT_OWNER).await;
+    let granted = fixture
+        .call(fixture.in_topic, grant(agents))
+        .await
+        .expect("a secret an agent stored can be granted");
+    assert_eq!(
+        granted["plugin"]["secrets"],
+        json!([{
+            "name": "token",
+            "description": "The greeting service's token.",
+            "granted_secret_id": agents,
+        }])
+    );
+
+    let revoked = fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "revoke_secret", "plugin": "greeter", "revision": 1, "secret_name": "token"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        revoked["plugin"]["secrets"][0]["granted_secret_id"],
+        Value::Null
+    );
+
+    // Once the person gives the agent's secret a value of their own, the
+    // agent cannot grant it again.
+    fixture
+        .state
+        .secret_manager
+        .rotate_secret(
+            agents,
+            crate::secret::RotateSecretRequest {
+                value: Some("the-persons-value".into()),
+                external_reference: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap();
+    let refused = fixture
+        .call(fixture.in_topic, grant(agents))
+        .await
+        .expect_err("the person's value is theirs to grant");
+    assert!(
+        refused.to_string().contains("person's to grant"),
+        "{refused}"
+    );
+
+    let events = fixture.plugin_events(fixture.in_topic).await;
+    for kind in ["secret_granted", "secret_revoked"] {
+        assert_eq!(events[kind]["source"], NAME, "{kind}: {events:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_an_agent_removes_is_gone_and_recorded_against_its_session() {
+    let fixture = fixture().await;
+    let source = fixture.package().display().to_string();
+    fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "install", "source_path": source}),
+        )
+        .await
+        .unwrap();
+
+    let removed = fixture
+        .call(
+            fixture.in_topic,
+            json!({"action": "remove", "plugin": "greeter"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed["changed"], "Removed plugin greeter.");
+
+    let listed = fixture
+        .call(fixture.in_topic, json!({"action": "list"}))
+        .await
+        .unwrap();
+    assert!(
+        !listed["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|plugin| plugin["name"] == "greeter"),
+        "{listed}"
+    );
+    assert!(
+        !fixture
+            .state
+            .turn_graph
+            .served(Some(fixture.topic))
+            .await
+            .graph
+            .steps
+            .iter()
+            .any(|step| step.id == "greeting"),
+        "a removed plugin's steps no longer run"
+    );
+    let events = fixture.plugin_events(fixture.in_topic).await;
+    assert_eq!(events["plugin_removed"]["source"], NAME);
+}

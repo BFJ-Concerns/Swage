@@ -99,7 +99,7 @@ async fn durable_worker_placement_rederives_write_and_fails_closed_after_revocat
 
     state
         .storage
-        .forget_answer(write_answer)
+        .forget_answer(write_answer, "operator_http", None)
         .await
         .expect("forget the write answer");
     let read_answer = remember_for_test(
@@ -125,7 +125,7 @@ async fn durable_worker_placement_rederives_write_and_fails_closed_after_revocat
 
     state
         .storage
-        .forget_answer(read_answer)
+        .forget_answer(read_answer, "operator_http", None)
         .await
         .expect("forget the read answer");
     let error = reauthorise_worker_placement_for_turn(&state, &mut session)

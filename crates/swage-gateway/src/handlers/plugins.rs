@@ -55,11 +55,12 @@ pub async fn install_plugin(
 /// `DELETE /api/plugins/{name}` — remove the package and stop its execution.
 pub async fn remove_plugin(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     // Finish stopping the package even if the request disconnects after the
     // durable removal is recorded.
-    tokio::spawn(async move { state.plugins.remove(&name).await })
+    tokio::spawn(async move { state.plugins.remove(&name, caller.config_change()).await })
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(plugin_service_error)?;
@@ -83,12 +84,13 @@ pub async fn set_plugin_enablement(
 /// Grant or revoke one declared secret on the revision shown in Settings.
 pub async fn set_plugin_secret_binding(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(name): Path<String>,
     Json(request): Json<SetPluginSecretBinding>,
 ) -> Result<Json<PluginSummary>, ApiError> {
     let summary = state
         .plugins
-        .set_secret_binding(&name, request)
+        .set_secret_binding(&name, request, caller.config_change())
         .await
         .map_err(plugin_service_error)?;
     Ok(Json(installation::with_placements(&state, summary).await))

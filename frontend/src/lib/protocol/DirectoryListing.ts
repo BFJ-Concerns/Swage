@@ -2,6 +2,7 @@
 
 export type DirectoryListing = { path: string, parent?: string | null,
 /**
- * Names of the child directories, relative to path.
+ * Names of the child directories, relative to path, in alphabetical
+ * order whatever their case. Hidden ones are included.
  */
 directories: Array<string>, };

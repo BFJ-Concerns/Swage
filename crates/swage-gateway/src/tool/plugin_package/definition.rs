@@ -2,14 +2,17 @@ use serde_json::{Value, json};
 use swage_tool::normalisation::IgnoredArguments;
 
 pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plugin package from a \
-     directory on the gateway's host, or enable or disable an installed plugin for the whole \
-     install or one topic. A plugin runs its own code: it can add tools, steps of the turn and \
+     directory on the gateway's host, enable or disable an installed plugin for the whole \
+     install or one topic, remove one, or grant a plugin a stored secret it asks for and take \
+     the grant away. A plugin runs its own code: it can add tools, steps of the turn and \
      hooks that see messages and tool calls, and these serve in every conversation where the \
-     plugin is enabled. So the person may be asked to approve an install, enable or disable \
-     before it runs, and each is recorded against this conversation.\n\n\
+     plugin is enabled. So the person may be asked to approve a change before it is made, and \
+     each is recorded against this conversation.\n\n\
      `list` returns each plugin's name, version and revision, whether it loads, where it is \
      enabled (`enabled_for_install`, and the topics that enable or disable it on their own), \
-     the host grants it asks for, the tools, steps and hooks it provides, and `placements`: \
+     the host grants it asks for, the tools, steps and hooks it provides, the secrets it asks \
+     for (`secrets`: each with its `name`, its `description` and `granted_secret_id`, the id \
+     of the stored secret granted to it, or null), and `placements`: \
      where it attaches itself in the turn, each with an `outcome` saying whether it serves \
      (`placed`), is placed by the turn's own configuration instead (`taken_by_revision`), is \
      declined or refused (with the reason), or is `inactive` because the plugin is enabled \
@@ -18,26 +21,69 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      package whose name is already installed becomes that plugin's new revision. `enable` and \
      `disable` change one scope's answer; a topic's own answer overrides the install's for \
      that topic. Each returns the plugin as `list` shows it, after the change.\n\n\
-     It applies when the person asks to install, add, enable, switch on, disable or switch \
-     off a plugin, or asks which plugins are installed or where one attaches. A plugin's own \
-     settings are read and saved with `plugin_settings`.";
+     `remove` takes an installed plugin out of the whole install: its tools, steps and hooks \
+     stop serving everywhere, and its enablement, its secret grants and its saved settings \
+     are cleared. A plugin shipped with Swage cannot be removed, only disabled.\n\n\
+     A plugin's code reads a credential only through a secret it asks for, once a stored \
+     secret has been granted to it. `grant_secret` grants the stored secret `secret_id` to \
+     the secret the plugin asks for as `secret_name`, and the plugin's code can read its \
+     value from then on; `revoke_secret` takes the grant away. You may grant only a \
+     managed secret owned by \"agent\", which is one an agent stored with `secret`, until \
+     the person gives it a value themselves: from then it is theirs. Any other is the \
+     person's to grant on the Plugins page. The secret must also be active, and scoped \
+     `global` or to this plugin. A grant belongs to one revision of the plugin: both actions \
+     name the `revision` that `list` gives and are refused for any other, and a new revision \
+     starts with nothing granted. Each returns the plugin as `list` shows it, after the \
+     change.\n\n\
+     It applies when the person asks to install, add, enable, switch on, disable, switch \
+     off or remove a plugin, to give a plugin a credential it needs or take one away, or \
+     asks which plugins are installed or where one attaches. A plugin's own \
+     settings are read and saved with `plugin_settings`, and a secret is stored with \
+     `secret`.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[
     IgnoredArguments {
         action: "list",
-        arguments: &["source_path", "plugin", "scope", "topic_id"],
+        arguments: &[
+            "source_path",
+            "plugin",
+            "scope",
+            "topic_id",
+            "revision",
+            "secret_name",
+            "secret_id",
+        ],
     },
     IgnoredArguments {
         action: "install",
-        arguments: &["plugin"],
+        arguments: &["plugin", "revision", "secret_name", "secret_id"],
     },
     IgnoredArguments {
         action: "enable",
-        arguments: &["source_path"],
+        arguments: &["source_path", "revision", "secret_name", "secret_id"],
     },
     IgnoredArguments {
         action: "disable",
-        arguments: &["source_path"],
+        arguments: &["source_path", "revision", "secret_name", "secret_id"],
+    },
+    IgnoredArguments {
+        action: "remove",
+        arguments: &[
+            "source_path",
+            "scope",
+            "topic_id",
+            "revision",
+            "secret_name",
+            "secret_id",
+        ],
+    },
+    IgnoredArguments {
+        action: "grant_secret",
+        arguments: &["source_path", "scope", "topic_id"],
+    },
+    IgnoredArguments {
+        action: "revoke_secret",
+        arguments: &["source_path", "scope", "topic_id", "secret_id"],
     },
 ];
 
@@ -47,8 +93,8 @@ pub(super) fn parameters() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "install", "enable", "disable"],
-                "description": "list: show the installed plugins. install: install the package at source_path and enable it. enable or disable: change where the installed plugin named by plugin serves."
+                "enum": ["list", "install", "enable", "disable", "remove", "grant_secret", "revoke_secret"],
+                "description": "list: show the installed plugins. install: install the package at source_path and enable it. enable or disable: change where the installed plugin named by plugin serves. remove: take the installed plugin named by plugin out of the whole install. grant_secret: grant the stored secret secret_id to the secret the plugin asks for as secret_name. revoke_secret: take away what is granted to secret_name."
             },
             "source_path": {
                 "type": "string",
@@ -58,7 +104,22 @@ pub(super) fn parameters() -> Value {
             "plugin": {
                 "type": "string",
                 "minLength": 1,
-                "description": "For enable and disable, the installed plugin's name as list returns it."
+                "description": "For enable, disable, remove, grant_secret and revoke_secret, the installed plugin's name as list returns it."
+            },
+            "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "For grant_secret and revoke_secret, the plugin's revision as list returns it. A call naming any other revision is refused: a grant belongs to the revision it was made for, and a new revision starts with none."
+            },
+            "secret_name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "For grant_secret and revoke_secret, the name of a secret the plugin asks for, from its `secrets` in list."
+            },
+            "secret_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "For grant_secret, the id of the stored secret to grant, as the secret tool lists it: an active managed secret owned by \"agent\", scoped global or to this plugin."
             },
             "scope": {
                 "type": "string",
@@ -82,6 +143,19 @@ pub(super) fn parameters() -> Value {
                     "scope": { "enum": ["topic", "install"] }
                 },
                 "required": ["plugin"]
+            },
+            {
+                "properties": { "action": { "const": "remove" } },
+                "required": ["plugin"],
+                "maxProperties": 2
+            },
+            {
+                "properties": { "action": { "const": "grant_secret" } },
+                "required": ["plugin", "revision", "secret_name", "secret_id"]
+            },
+            {
+                "properties": { "action": { "const": "revoke_secret" } },
+                "required": ["plugin", "revision", "secret_name"]
             }
         ]
     })

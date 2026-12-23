@@ -404,7 +404,9 @@ impl SecretStore for SqliteStorage {
         value: Option<String>,
         external_reference: Option<String>,
         metadata: serde_json::Value,
+        owner_kind: &str,
     ) -> Result<SecretRecord, StorageError> {
+        let owner_kind = owner_kind.to_owned();
         self.with_conn(move |conn| {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
@@ -414,9 +416,16 @@ impl SecretStore for SqliteStorage {
             let result = (|| -> Result<SecretRecord, rusqlite::Error> {
                 conn.execute(
                     "UPDATE secrets
-                     SET external_reference = ?2, metadata_json = ?3, updated_at = ?4
+                     SET external_reference = ?2, metadata_json = ?3, updated_at = ?4,
+                         owner_kind = ?5
                      WHERE id = ?1",
-                    params![id.to_string(), external_reference, metadata_json, now_str],
+                    params![
+                        id.to_string(),
+                        external_reference,
+                        metadata_json,
+                        now_str,
+                        owner_kind
+                    ],
                 )?;
                 if conn.changes() == 0 {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -625,6 +634,7 @@ mod tests {
                 Some("secret-b".into()),
                 None,
                 json!({"backend": "attached_device", "rotated": true}),
+                "operator",
             )
             .await
             .unwrap();

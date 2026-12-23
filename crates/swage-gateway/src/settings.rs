@@ -1639,6 +1639,7 @@ pub(super) async fn change_catalogue_on_publish(
         && !record_changed;
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
+    let credential_caller = crate::config_change::HeldConfigChangeCaller::from(caller);
     use tracing::Instrument;
     use tracing::instrument::WithSubscriber;
     // Once a write begins, finish publishing and recording it even if its
@@ -1741,7 +1742,7 @@ pub(super) async fn change_catalogue_on_publish(
             let mut rotations = HashMap::new();
             let wrote_credentials = !credentials.is_empty();
             for (provider_id, write) in credentials {
-                match write.apply(state).await {
+                match write.apply(state, credential_caller.caller()).await {
                     Ok(Some(rotation)) => {
                         rotations.insert(provider_id, rotation);
                     }
@@ -2491,22 +2492,21 @@ enum CredentialWrite {
 }
 
 impl CredentialWrite {
+    /// Store the key as `caller`'s change, so its record names them and an
+    /// agent's new value keeps a secret it owns its own.
     async fn apply(
         self,
         state: &AppState,
+        caller: ConfigChangeCaller<'_>,
     ) -> Result<Option<CredentialRotation>, swage_core::GatewayError> {
+        let secrets = state.secret_manager.made_for(caller);
         match self {
-            Self::Create(record) => state
-                .secret_manager
-                .create_prepared(*record)
-                .await
-                .map(|_| None),
+            Self::Create(record) => secrets.create_prepared(*record).await.map(|_| None),
             Self::Rotate {
                 id,
                 value,
                 prior_updated_at,
-            } => state
-                .secret_manager
+            } => secrets
                 .rotate_secret(
                     id,
                     RotateSecretRequest {

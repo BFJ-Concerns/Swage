@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 use swage_agent::event::SchemaValidationError;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
 use swage_agent::{
-    AgentError, AgentEvent, HostedReply, HostedTurn, OutboundMessage,
-    extraction::extract_json_values,
+    AgentError, AgentEvent, HostedTurn, OutboundMessage, extraction::extract_json_values,
 };
 use swage_codex::{AppServerClient, ClientError, DynamicToolSpec, ThreadEvent};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ResolvedEffort, Role, StorageError};
@@ -244,7 +243,7 @@ impl CodexTurnRequest {
 
 /// The reply as far as it has got.
 struct ReplySoFar<'a> {
-    views: HostedReply<'a>,
+    turn: &'a HostedTurn,
     /// The safe text of attempts whose shape was refused. A turn that ends
     /// without an accepted reply keeps it; a completed one shows only the
     /// accepted attempt.
@@ -252,7 +251,7 @@ struct ReplySoFar<'a> {
     /// The current attempt's text as Codex sent it.
     current: String,
     /// Whether steps have yet to rewrite `current`, which until then is not
-    /// the person's to see.
+    /// the person's to see. Any other text is shown as it arrives.
     awaits_steps: bool,
     /// Whether the whole reply is on the record already.
     recorded: bool,
@@ -261,7 +260,16 @@ struct ReplySoFar<'a> {
 impl ReplySoFar<'_> {
     fn push(&mut self, text: &str) {
         self.current.push_str(text);
-        self.views.push(text);
+        if !self.awaits_steps {
+            self.turn.show(text);
+        }
+    }
+
+    /// Take `text` for the current attempt's, as the steps after it left it.
+    fn settle(&mut self, text: String) {
+        self.current = text;
+        self.awaits_steps = false;
+        self.turn.show(&self.current);
     }
 
     /// Give up on the current attempt, keeping its text.
@@ -271,13 +279,13 @@ impl ReplySoFar<'_> {
     }
 
     /// What a turn ending here keeps of the reply.
-    fn kept(&self, turn: &HostedTurn) -> Option<String> {
+    fn kept(&self) -> Option<String> {
         if self.recorded {
             return None;
         }
         let mut kept = self.refused.clone();
         if !self.awaits_steps {
-            kept.push_str(&turn.safe_reply(&self.current));
+            kept.push_str(&self.turn.safe_reply(&self.current));
         }
         Some(kept)
     }
@@ -307,12 +315,11 @@ pub async fn run_turn(
     request: CodexTurnRequest,
 ) -> Result<OutboundMessage, AgentError> {
     let turn = &request.turn;
-    let awaits_steps = request.serves_after();
     let mut reply = ReplySoFar {
-        views: turn.reply(awaits_steps || turn.config().output_schema.is_some()),
+        turn,
         refused: String::new(),
         current: String::new(),
-        awaits_steps,
+        awaits_steps: request.serves_after(),
         recorded: false,
     };
     let mut schema_failure = None;
@@ -361,10 +368,7 @@ pub async fn run_turn(
             }
         }
     };
-    let kept = reply.kept(turn);
-    let ended = turn
-        .end_short(kept.as_deref(), ending, &mut reply.views)
-        .await;
+    let ended = turn.end_short(reply.kept().as_deref(), ending).await;
     if let Some(failed) = failed.filter(|_| ended == Some(TurnState::Failed)) {
         turn.send(failed);
     }
@@ -810,10 +814,9 @@ async fn run_model(
                 biased;
                 () = turn.stopped() => return Err(AgentError::Cancelled),
                 settled = steps.after(round, whole, ReplyCalls::Closed) => {
-                    reply.current = settled.text;
+                    reply.settle(settled.text);
                 }
             }
-            reply.awaits_steps = false;
             request.required_step_error()?;
         }
 
@@ -880,7 +883,6 @@ async fn run_model(
         })
         .await?;
     reply.recorded = true;
-    reply.views.finish(&response);
     if usage_complete {
         record_usage(state, turn_id, input_tokens, output_tokens).await?;
     }
@@ -3843,10 +3845,11 @@ mod tests {
         workspace_config().with_output_schema(json!({"type":"object","required":["result"]}), 1)
     }
 
-    /// Views are shown the accepted attempt alone; a turn stopped in a retry
-    /// keeps the text of the attempts it made.
+    /// Views are shown each attempt as it is written, and told where the
+    /// reply starts again; the accepted attempt alone is kept. A turn stopped
+    /// in a retry keeps the text of the attempts it made.
     #[tokio::test]
-    async fn a_reply_retried_against_its_schema_shows_only_the_accepted_attempt() {
+    async fn a_reply_retried_against_its_schema_keeps_only_the_accepted_attempt() {
         let attempt = |turn: &str, text: &str| {
             vec![
                 json!({"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":turn}}}),
@@ -3871,7 +3874,16 @@ mod tests {
         .run()
         .await;
         ran.result.as_ref().expect("the retry is accepted");
-        assert_eq!(ran.shown(), r#"{"result":true}"#);
+        let written: Vec<_> = ran
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Token { content } => Some(content.as_str()),
+                AgentEvent::OutputSchemaRetry { .. } => Some("retry"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written, ["not json", "retry", r#"{"result":true}"#]);
         assert_eq!(
             ran.turn().await.assistant_response.as_deref(),
             Some(r#"{"result":true}"#)

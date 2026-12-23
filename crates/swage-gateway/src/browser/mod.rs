@@ -3326,6 +3326,7 @@ pub(crate) mod tests {
             let forget = |id: Uuid| {
                 crate::question::forget_remembered_answer(
                     axum::extract::State(state.clone()),
+                    crate::config_change::RouteCaller::default(),
                     axum::extract::Path(id),
                 )
             };

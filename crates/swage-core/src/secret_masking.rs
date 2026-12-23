@@ -935,6 +935,23 @@ fn mask_document(
     replaced
 }
 
+/// Where a JSON object or array that `text` ends inside begins, or the end of
+/// `text` where it ends inside none.
+pub fn unfinished_document(text: &str) -> usize {
+    let mut from = 0;
+    while let Some(opening) = text[from..].find(['{', '[']) {
+        let start = from + opening;
+        let mut documents =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde::de::IgnoredAny>();
+        from = match documents.next() {
+            Some(Err(error)) if error.is_eof() => return start,
+            Some(Ok(_)) => start + documents.byte_offset(),
+            _ => start + 1,
+        };
+    }
+    text.len()
+}
+
 /// Holds back the end of a stream of text that could be the start of a
 /// registered value, in its plain form or the escaped form it takes inside
 /// JSON text, so a value split across two pieces is masked whole. Each piece
@@ -999,6 +1016,13 @@ fn stream_forms(values: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bracket_in_a_finished_document_does_not_divide_it() {
+        let document = r#"{ "key": "[" }"#;
+        assert_eq!(unfinished_document(document), document.len());
+        assert_eq!(unfinished_document(r#"{} then { "key": "["#), 8);
+    }
 
     #[test]
     fn a_value_containing_another_is_masked_whole() {

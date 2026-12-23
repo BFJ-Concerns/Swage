@@ -1,5 +1,9 @@
 //! Governed secrets (`/api/secrets`): listing, creating, generating,
-//! rotating, revoking, restoring and validating them, never revealing a value.
+//! rotating, revoking, restoring and validating them. Creating, generating
+//! and rotating answer with the value just stored, and nothing else reveals
+//! one. Each change is recorded as made by
+//! whoever the route serves, and an agent's is held to what an agent may
+//! store and rotate (`crate::secret::SecretManager::made_for`).
 //! A secret a provider sends is in the running providers as it now stands
 //! by the time a rotation, revocation or restoration answers, and is
 //! followed there however the request ends.
@@ -8,6 +12,7 @@ use axum::{extract::State, http::StatusCode};
 use uuid::Uuid;
 
 use crate::{
+    config_change::RouteCaller,
     error::{ApiError, Json, Path},
     secret::{
         CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
@@ -26,22 +31,23 @@ pub async fn list_secrets(
 /// `POST /api/secrets` — create a governed secret.
 pub async fn create_secret(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
-    Ok((
-        StatusCode::CREATED,
-        Json(state.secret_manager.create_secret(req).await?),
-    ))
+    let secrets = state.secret_manager.made_for(caller.config_change());
+    Ok((StatusCode::CREATED, Json(secrets.create_secret(req).await?)))
 }
 
 /// `POST /api/secrets/generate` — generate a managed secret material.
 pub async fn generate_secret(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Json(req): Json<GenerateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
+    let secrets = state.secret_manager.made_for(caller.config_change());
     Ok((
         StatusCode::CREATED,
-        Json(state.secret_manager.generate_secret(req).await?),
+        Json(secrets.generate_secret(req).await?),
     ))
 }
 
@@ -56,12 +62,16 @@ pub async fn get_secret(
 /// `POST /api/secrets/:id/rotate` — rotate a governed secret.
 pub async fn rotate_secret(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
     Json(req): Json<RotateSecretRequest>,
 ) -> Result<Json<SecretResponse>, ApiError> {
     Ok(Json(
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
-            secrets.rotate_secret(id, req).await
+            secrets
+                .made_for(caller.config_change())
+                .rotate_secret(id, req)
+                .await
         })
         .await?,
     ))
@@ -70,11 +80,15 @@ pub async fn rotate_secret(
 /// `POST /api/secrets/:id/revoke` — revoke a governed secret.
 pub async fn revoke_secret(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
     Ok(Json(
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
-            secrets.revoke_secret(id).await
+            secrets
+                .made_for(caller.config_change())
+                .revoke_secret(id)
+                .await
         })
         .await?,
     ))
@@ -83,11 +97,15 @@ pub async fn revoke_secret(
 /// `POST /api/secrets/:id/restore` — restore a previously revoked secret.
 pub async fn restore_secret(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
     Ok(Json(
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
-            secrets.restore_secret(id).await
+            secrets
+                .made_for(caller.config_change())
+                .restore_secret(id)
+                .await
         })
         .await?,
     ))

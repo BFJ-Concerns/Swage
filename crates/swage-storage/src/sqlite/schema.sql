@@ -1407,8 +1407,8 @@ CREATE TABLE provider_round_reasoning (
 -- so that a later request can put that text back in the round it came in,
 -- beside the reasoning that came with it, rather than only in the turn's
 -- reply. `emitted_text` is the reply text sent to views since the previous
--- recorded round (empty when held back until a later round or turn end, NULL
--- when carried from a release that did not record delivery order).
+-- recorded round, masked as the recorded reply is (empty when they were sent
+-- none, NULL when carried from a release that did not record delivery order).
 CREATE TABLE provider_round_text (
     turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
     round INTEGER NOT NULL,

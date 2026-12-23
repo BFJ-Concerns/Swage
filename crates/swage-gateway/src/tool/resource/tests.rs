@@ -241,7 +241,7 @@ async fn configured_state() -> (AppState, Uuid, crate::test_support::SwageHomeGu
     (state, session_id, home)
 }
 
-async fn changes_by(state: &AppState, tool: &str) -> Vec<swage_storage::AuditEvent> {
+pub(super) async fn changes_by(state: &AppState, tool: &str) -> Vec<swage_storage::AuditEvent> {
     state
         .storage
         .list_audit_events()
@@ -502,6 +502,63 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
         refused.to_string().contains("system, light, dark"),
         "{refused}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, session_id, _home) = configured_state().await;
+    let stored = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "agents-provider-key".into(),
+            material_kind: "provider_key".into(),
+            owner_kind: crate::secret::AGENT_OWNER.into(),
+            backend_kind: crate::secret::MANAGED_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some("the agent's first key".into()),
+            external_reference: None,
+        })
+        .await
+        .unwrap();
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"providers": {"local": {"api_key_secret_ref": stored.reference}}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .await
+    .expect("the person makes it the provider's key");
+
+    resource_tool("settings")
+        .execute(
+            json!({"operation": "change_settings", "body": {"change": {
+                "providers": {"local": {"api_key": "the agent's next key"}},
+            }}}),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("the agent replaces the provider's key");
+
+    let replaced = state.storage.get_secret(stored.id).await.unwrap().unwrap();
+    assert_eq!(replaced.owner_kind, crate::secret::AGENT_OWNER);
+    assert!(crate::secret::an_agent_may_hand_on(&replaced));
+    let rotations: Vec<_> = state
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "rotated")
+        .collect();
+    assert_eq!(rotations.len(), 1, "{rotations:?}");
+    assert_eq!(rotations[0].session_id, Some(session_id));
+    assert_eq!(rotations[0].metadata["source"], "settings");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1165,7 +1222,7 @@ async fn an_agent_reads_a_linked_chats_webhook_by_its_origin() {
 
 /// An app over an in-memory SQLite store, with a session in the general
 /// scope and its configuration root in a directory of its own.
-async fn sqlite_state() -> (AppState, Uuid, tempfile::TempDir) {
+pub(super) async fn sqlite_state() -> (AppState, Uuid, tempfile::TempDir) {
     use swage_storage::{SessionStore, SqliteStorage, TopicStore};
 
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());

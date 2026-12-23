@@ -31,7 +31,7 @@ import {
   type ConversationCreation,
 } from "../stores/streaming";
 import type { MessageView, ServerEvent } from "../types";
-import type { MessagePart } from "../message-parts";
+import { drawingOf, type MessagePart } from "../message-parts";
 
 // ---------------------------------------------------------------------------
 // Mock dependency factories
@@ -1391,6 +1391,42 @@ describe("shutdown events", () => {
     expect(assistantMessages).toHaveLength(1);
     expect(assistantMessages[0].content).toBe("partial");
     expect(assistantMessages[0].turn_state).toBe("interrupted");
+  });
+});
+
+describe("output_schema_retry events", () => {
+  const passages: ServerEvent[] = [
+    { type: "reasoning", content: "Which name?" },
+    { type: "token", content: '{"wrong":' },
+    { type: "token", content: ' "field"}' },
+    { type: "output_schema_retry", turn_id: "turn-a", attempt: 1, max_retries: 2, errors: [] },
+    { type: "reasoning", content: "It wants a name." },
+    { type: "token", content: '{"name": "Alice"}' },
+  ];
+  const drawn = [
+    {
+      type: "tool_calls",
+      entries: [
+        { type: "reasoning", text: "Which name?" },
+        { type: "reasoning", text: "It wants a name." },
+      ],
+    },
+    { type: "text", text: '{"name": "Alice"}' },
+  ];
+
+  it.each(["live", "replayed"])("starts the reply again and keeps the reasoning, %s", (when) => {
+    const store = createStreamingStore();
+    store.startTurn("Name?");
+    if (when === "replayed") {
+      store.handleServerEvent({ type: "turn_replay_started", turn_id: "turn-a" });
+    }
+    for (const event of passages) store.handleServerEvent(event);
+    if (when === "replayed") {
+      store.handleServerEvent({ type: "turn_replay_ended", turn_id: "turn-a" });
+    }
+
+    expect(store.streamedContent).toBe('{"name": "Alice"}');
+    expect(drawingOf(store.parts)).toEqual(drawn);
   });
 });
 

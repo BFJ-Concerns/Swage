@@ -9,7 +9,6 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use serde_json::Value;
-use swage_core::secret_masking::{RegisteredSecretValues, StreamMasking};
 use swage_core::{
     ChatMessage, CompletionRequest, ReasoningReplay, Role, StreamChunk, ToolCall, ToolResult,
     build_tool_round_messages_with_reasoning, compact_tool_result_for_model_with_reference,
@@ -2021,13 +2020,10 @@ impl Agent {
         );
         let prepared = crate::compaction::while_active(Some(&cancel_token), prepare).await;
 
-        // Whole-reply hooks and pattern scans can rewrite any earlier text.
-        // Schema-bound replies also wait for an accepted attempt.
-        let held = self.hook_registry.is_some()
-            || self.leak_detector.is_some()
-            || self.config.output_schema.is_some();
-        let mut reply_events =
-            ReplyEvents::new(&event_tx, self.storage.registered_secret_values(), held);
+        let mut reply_events = ReplyEvents {
+            sender: &event_tx,
+            shown_since_record: String::new(),
+        };
 
         let assembled_context = match prepared {
             None => {
@@ -2506,11 +2502,7 @@ impl Agent {
         };
 
         // 9. Leak detection — redact credentials from the assistant response.
-        let safe_content = if self.config.output_schema.is_some() {
-            self.scan_schema_reply(&response_content)
-        } else {
-            self.scan_output(&response_content)
-        };
+        let safe_content = self.scan_reply(&response_content);
 
         // 10. Persist assistant message.
         self.storage
@@ -2599,7 +2591,11 @@ impl Agent {
             .update_state(thread_id, ThreadState::Idle)
             .await?;
 
-        reply_events.finish(&safe_content, closing_notice.as_deref());
+        // The model never wrote the closing notice, so no stream showed it.
+        // A hook may have taken it out of the reply again.
+        if let Some(notice) = closing_notice.filter(|notice| safe_content.ends_with(notice)) {
+            reply_events.show(&notice);
+        }
 
         // 13. Emit TurnCompleted — final event, signals the turn is done.
         let _ = event_tx.send(AgentEvent::TurnCompleted {
@@ -2809,7 +2805,7 @@ impl Agent {
                                 &mut passages,
                             )
                             .await?;
-                            self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
+                            self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}")).await?;
                             let reason = provider_stop_reason.as_deref().map_or_else(
                                 || "The model refused this request.".to_owned(),
                                 |reason| format!("The model refused this request. The provider said: {reason}"),
@@ -2842,7 +2838,7 @@ impl Agent {
                             Some(held) => held.push_str(&content),
                             None => {
                                 text.push_str(&content);
-                                reply_events.push(&content);
+                                reply_events.show(&content);
                             }
                         },
                         // Held text is never shown: it may yet turn out
@@ -2851,7 +2847,7 @@ impl Agent {
                         Some(StreamChunk::HeldReplyText { .. }) => {}
                         Some(StreamChunk::Reasoning { content, details }) => {
                             if !content.is_empty() {
-                                let after_bytes = reply_events.emitted_since_record.len();
+                                let after_bytes = reply_events.shown_since_record.len();
                                 if let Some(last) = passages.last_mut()
                                     && last.after_bytes == after_bytes
                                 {
@@ -2979,7 +2975,6 @@ impl Agent {
                             let persisted = self.persist_terminal_response(
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
-                                reply_events,
                             ).await;
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::StreamError(message.clone()),
@@ -3031,7 +3026,7 @@ impl Agent {
                                 &mut passages,
                             )
                             .await?;
-                            self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
+                            self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}")).await?;
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
                             );
@@ -3135,7 +3130,7 @@ impl Agent {
                 .await?;
             text = reply.text;
             tool_calls = reply.tool_calls;
-            reply_events.push(&text);
+            reply_events.show(&text);
         }
 
         // Kept with the conversation: the round's reasoning, and the text it
@@ -3143,16 +3138,15 @@ impl Agent {
         // turn's history sends each tool round back with its own text and
         // reasoning, as this turn's tool rounds do.
         if !passages.is_empty() || !native_reasoning.is_empty() || !tool_calls.is_empty() {
-            self.storage
-                .record_provider_round_reply(
-                    execution.turn_id,
-                    round as i64,
-                    text.clone(),
-                    Some(reply_events.take_emitted()),
-                    passages,
-                    native_reasoning.clone(),
-                )
-                .await?;
+            self.record_round_reply(
+                execution.turn_id,
+                round,
+                &text,
+                reply_events,
+                passages,
+                native_reasoning.clone(),
+            )
+            .await?;
         }
 
         let provider_explanation =
@@ -3167,111 +3161,57 @@ impl Agent {
     }
 }
 
-enum ReplyText {
-    Held,
-    Plain,
-    // Keep a possible JSON object or array until it can be masked as a
-    // document or identified as prose.
-    Start(String),
-    Masked(StreamMasking),
-}
-
+/// The reply as the person watching the turn is shown it: every piece as the
+/// model writes it, before any hook, output schema or masking has settled the
+/// reply. What the record keeps is masked where it is written
+/// ([`Agent::record_round_reply`], [`Agent::scan_output`]), and a view puts
+/// the recorded reply in place of what it was shown once the turn ends.
 struct ReplyEvents<'a> {
     sender: &'a tokio::sync::mpsc::UnboundedSender<AgentEvent>,
-    text: ReplyText,
-    secrets: RegisteredSecretValues,
-    /// Masked reply text emitted to views since the previous recorded provider
-    /// round, so the stored record places each passage on the exact side of
-    /// each tool call that views drew it on.
-    emitted_since_record: String,
+    /// The text shown since the last recorded provider round, so the record
+    /// places each passage on the side of each tool call that it was drawn on.
+    shown_since_record: String,
 }
 
-impl<'a> ReplyEvents<'a> {
-    /// The reply's text as views are sent it: all of it at the end where it
-    /// is `held`, and otherwise as it arrives, with registered secrets
-    /// masked wherever the pieces happen to divide them.
-    fn new(
-        sender: &'a tokio::sync::mpsc::UnboundedSender<AgentEvent>,
-        secrets: RegisteredSecretValues,
-        held: bool,
-    ) -> Self {
-        let text = if held {
-            ReplyText::Held
-        } else if secrets.current().is_empty() {
-            ReplyText::Plain
-        } else {
-            ReplyText::Start(String::new())
-        };
-        Self {
-            sender,
-            text,
-            secrets,
-            emitted_since_record: String::new(),
-        }
-    }
-
-    fn take_emitted(&mut self) -> String {
-        std::mem::take(&mut self.emitted_since_record)
-    }
-
-    fn push(&mut self, text: &str) {
-        match &mut self.text {
-            ReplyText::Held => {}
-            ReplyText::Plain => {
-                let text = text.to_owned();
-                self.send_text(&text);
-            }
-            ReplyText::Masked(masking) => {
-                let safe = masking.push(text, &self.secrets.current());
-                self.send_text(&safe);
-            }
-            ReplyText::Start(start) => {
-                start.push_str(text);
-                match start.trim_start().as_bytes().first() {
-                    None => {}
-                    Some(b'{' | b'[')
-                        if serde_json::from_str::<serde_json::Value>(start)
-                            .err()
-                            .is_none_or(|error| error.is_eof()) => {}
-                    Some(_) => {
-                        let mut masking = StreamMasking::default();
-                        let safe = masking.push(start, &self.secrets.current());
-                        self.text = ReplyText::Masked(masking);
-                        self.send_text(&safe);
-                    }
-                }
-            }
-        }
-    }
-
-    fn finish(&mut self, safe_content: &str, closing_notice: Option<&str>) {
-        match &mut self.text {
-            ReplyText::Held | ReplyText::Start(_) => self.send_text(safe_content),
-            ReplyText::Plain => {
-                if let Some(notice) = closing_notice.filter(|notice| safe_content.ends_with(notice))
-                {
-                    self.send_text(notice);
-                }
-            }
-            ReplyText::Masked(masking) => {
-                let values = self.secrets.current();
-                let mut tail = closing_notice
-                    .map(|notice| masking.push(notice, &values))
-                    .unwrap_or_default();
-                tail.push_str(&masking.finish(&values));
-                self.send_text(&tail);
-            }
-        }
-    }
-
-    fn send_text(&mut self, text: &str) {
+impl ReplyEvents<'_> {
+    fn show(&mut self, text: &str) {
         if !text.is_empty() {
-            self.emitted_since_record.push_str(text);
+            self.shown_since_record.push_str(text);
             let _ = self.sender.send(AgentEvent::Token {
                 content: text.to_owned(),
             });
         }
     }
+}
+
+/// Where the place `at` in `shown` falls once `mask` has made `masked` of it.
+/// A place inside something masked falls just before what stands for it. A
+/// JSON document is written afresh when a value in it is masked, with spacing
+/// and an order of keys that need not be its own, so a place inside one can
+/// fall before the document.
+fn place_once_masked(shown: &str, masked: &str, at: usize, mask: &dyn Fn(&str) -> String) -> usize {
+    if shown == masked {
+        return at;
+    }
+    let before = mask(&shown[..at]);
+    if masked.starts_with(&before) {
+        return before.len();
+    }
+    let after = mask(&shown[at..]);
+    if let Some(before) = masked.strip_suffix(&after)
+        && !after.is_empty()
+    {
+        return before.len();
+    }
+    let document = swage_core::secret_masking::unfinished_document(&shown[..at]);
+    if document < at {
+        return place_once_masked(shown, masked, document, mask);
+    }
+    before
+        .char_indices()
+        .zip(masked.chars())
+        .find(|((_, before), after)| before != after)
+        .map_or(before.len().min(masked.len()), |((index, _), _)| index)
 }
 
 #[cfg(test)]
@@ -3326,59 +3266,43 @@ mod reply_event_tests {
     use super::*;
 
     #[test]
-    fn bracket_led_prose_streams_and_still_masks_split_secrets() {
-        for opening in ["[", "{"] {
-            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-            let secrets = RegisteredSecretValues::default();
-            secrets.replace(vec!["hidden-value".into()]);
-            let mut reply = ReplyEvents {
-                sender: &sender,
-                text: ReplyText::Start(String::new()),
-                secrets,
-                emitted_since_record: String::new(),
-            };
-            reply.push(opening);
-            assert!(events.try_recv().is_err());
-            reply.push("Plain prose] with hidden-");
-            let Ok(AgentEvent::Token { content: prefix }) = events.try_recv() else {
-                panic!("prose should stream before the reply finishes");
-            };
-            reply.push("value at the end");
-            reply.finish("", None);
-            let suffix: String = std::iter::from_fn(|| events.try_recv().ok())
-                .filter_map(|event| match event {
-                    AgentEvent::Token { content } => Some(content),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                format!("{prefix}{suffix}"),
-                format!("{opening}Plain prose] with [REDACTED_SECRET] at the end"),
-            );
-        }
+    fn a_place_in_the_shown_text_is_kept_through_masking() {
+        let mask = |text: &str| text.replace("hidden-value", "[REDACTED_SECRET]");
+        let shown = "Clé hidden-value, then more";
+        let masked = mask(shown);
+        let place = |before: &str| place_once_masked(shown, &masked, before.len(), &mask);
+        assert_eq!(place(""), 0);
+        assert_eq!(place("Clé "), "Clé ".len());
+        assert_eq!(place("Clé hidden-"), "Clé ".len());
+        assert_eq!(place("Clé hidden-value"), "Clé [REDACTED_SECRET]".len());
+        assert_eq!(
+            place("Clé hidden-value, then"),
+            "Clé [REDACTED_SECRET], then".len()
+        );
+        assert_eq!(place(shown), masked.len());
     }
 
     #[test]
-    fn possible_json_waits_for_document_masking() {
-        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let secrets = RegisteredSecretValues::default();
-        secrets.replace(vec!["hidden".into()]);
-        let mut reply = ReplyEvents {
-            sender: &sender,
-            text: ReplyText::Start(String::new()),
-            secrets: secrets.clone(),
-            emitted_since_record: String::new(),
+    fn a_place_in_a_document_masking_rewrites_falls_before_the_document() {
+        let mask = |text: &str| {
+            let mut text = text.to_owned();
+            swage_core::secret_masking::mask_record_text(&mut text, &["73918264".into()]);
+            text
         };
-        let mut text = r#"["hi\u0064den"]"#.to_owned();
-        reply.push(&text[..5]);
-        reply.push(&text[5..]);
-        assert!(events.try_recv().is_err());
-        assert!(secrets.mask(&mut text));
-        reply.finish(&text, None);
-        assert!(matches!(
-            events.try_recv(),
-            Ok(AgentEvent::Token { content }) if content == r#"["[REDACTED_SECRET]"]"#
-        ));
+        let place = |shown: &str, before: &str| {
+            let masked = mask(shown);
+            let place = place_once_masked(shown, &masked, before.len(), &mask);
+            (masked[..place].to_owned(), masked[place..].to_owned())
+        };
+        let document = r#"{ "pin":73918264, "ok":true }"#;
+        let rewritten = mask(document);
+        assert!(!rewritten.contains(' '), "{rewritten}");
+        assert_eq!(
+            place(document, r#"{ "pin":73918264, "#),
+            (String::new(), rewritten.clone())
+        );
+        assert_eq!(place(document, document), (rewritten, String::new()));
+        assert_eq!(place(&format!("{document} Clé."), document).1, " Clé.");
     }
 }
 
@@ -5457,8 +5381,7 @@ impl Agent {
         ending: swage_storage::model::TurnEnding,
         reply_events: &mut ReplyEvents<'_>,
     ) -> Option<TurnState> {
-        let content = reply.as_ref().map(|reply| reply.content.clone());
-        let ended = match self
+        match self
             .storage
             .end_turn(thread_id, turn_id, reply, calls, ending)
             .await
@@ -5472,11 +5395,7 @@ impl Agent {
                 });
                 None
             }
-        };
-        if let Some(content) = content {
-            reply_events.finish(&content, None);
         }
-        ended
     }
 
     /// Keep readable reasoning captured during a round that ends early so a
@@ -5493,14 +5412,46 @@ impl Agent {
         if passages.is_empty() {
             return Ok(());
         }
+        self.record_round_reply(
+            turn_id,
+            round,
+            text,
+            reply_events,
+            std::mem::take(passages),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Keep what a provider round wrote: its text, its reasoning, and the
+    /// text shown since the last round kept, masked as the turn's reply is so
+    /// that the two can be read against each other. Each passage of reasoning
+    /// keeps its place in that text.
+    async fn record_round_reply(
+        &self,
+        turn_id: Uuid,
+        round: usize,
+        text: &str,
+        reply_events: &mut ReplyEvents<'_>,
+        mut passages: Vec<swage_storage::model::ReasoningPassage>,
+        native_reasoning: Vec<swage_core::NativeReasoning>,
+    ) -> Result<(), swage_core::StorageError> {
+        let shown = std::mem::take(&mut reply_events.shown_since_record);
+        let masked = self.scan_reply(&shown);
+        for passage in &mut passages {
+            passage.after_bytes =
+                place_once_masked(&shown, &masked, passage.after_bytes, &|text| {
+                    self.scan_reply(text)
+                });
+        }
         self.storage
             .record_provider_round_reply(
                 turn_id,
                 round as i64,
                 text.to_owned(),
-                Some(reply_events.take_emitted()),
-                std::mem::take(passages),
-                Vec::new(),
+                Some(masked),
+                passages,
+                native_reasoning,
             )
             .await
     }
@@ -5532,7 +5483,6 @@ impl Agent {
         &self,
         execution: &TurnExecutionContext,
         text: &str,
-        reply_events: &mut ReplyEvents<'_>,
     ) -> Result<(), AgentError> {
         let safe_content = self.scan_output(text);
         if safe_content.is_empty()
@@ -5560,7 +5510,6 @@ impl Agent {
         self.storage
             .update_response(execution.turn_id, &safe_content)
             .await?;
-        reply_events.finish(&safe_content, None);
         Ok(())
     }
 
@@ -5595,6 +5544,15 @@ impl Agent {
         self.end_turn_with_reply(thread_id, turn_id, reply, calls, ending, reply_events)
             .await;
         AgentError::Cancelled
+    }
+
+    /// The reply `text` as the record keeps it.
+    fn scan_reply(&self, text: &str) -> String {
+        if self.config.output_schema.is_some() {
+            self.scan_schema_reply(text)
+        } else {
+            self.scan_output(text)
+        }
     }
 
     fn scan_schema_reply(&self, text: &str) -> String {
