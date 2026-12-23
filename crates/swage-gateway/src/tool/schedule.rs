@@ -417,7 +417,7 @@ impl Tool for ScheduleTool {
             "pause" => self.pause(state, &params, session_id).await,
             "resume" => self.resume(state, &params, session_id).await,
             "remove" => self.remove(state, &params, session_id).await,
-            "run_now" => self.run_now(state, &params).await,
+            "run_now" => self.run_now(state, &params, session_id).await,
             "runs" => self.runs(state, &params).await,
             other => Err(invalid(
                 SCHEDULE_TOOL,
@@ -592,7 +592,12 @@ impl ScheduleTool {
     /// Start one run now, outside the schedule's timing, as the Schedules
     /// page's Run now does. The run goes on apart from this call, which may
     /// be over long before it is; its outcome is in the schedule's runs.
-    async fn run_now(&self, state: &AppState, params: &Value) -> Result<Value, ToolError> {
+    async fn run_now(
+        &self,
+        state: &AppState,
+        params: &Value,
+        session_id: Uuid,
+    ) -> Result<Value, ToolError> {
         let schedule_id = schedule_id(params)?;
         let found = state
             .storage
@@ -605,9 +610,14 @@ impl ScheduleTool {
                 format!("no schedule with id {schedule_id}"),
             ));
         }
+        let work = crate::work_behind::of_session(state, session_id)
+            .await
+            .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
         let state = state.clone();
         tokio::spawn(async move {
-            if let Err(error) = crate::schedule::trigger_schedule(&state, schedule_id).await {
+            if let Err(error) =
+                crate::schedule::trigger_schedule_in(&state, schedule_id, work).await
+            {
                 tracing::warn!(%schedule_id, %error, "a schedule run started by an agent failed to start");
             }
         });
@@ -1012,6 +1022,11 @@ mod tests {
             None,
         );
         let topic = storage.general_scope().await.unwrap();
+        let session_id = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
         let schedule_id = Uuid::new_v4();
         storage
             .create_schedule(NewSchedule {
@@ -1044,13 +1059,13 @@ mod tests {
             CallEffect::Act
         );
         let missing = ScheduleTool
-            .run_now(&state, &json!({"schedule_id": Uuid::new_v4()}))
+            .run_now(&state, &json!({"schedule_id": Uuid::new_v4()}), session_id)
             .await
             .unwrap_err();
         assert!(missing.to_string().contains("no schedule"), "{missing}");
 
         let started = ScheduleTool
-            .run_now(&state, &json!({"schedule_id": schedule_id}))
+            .run_now(&state, &json!({"schedule_id": schedule_id}), session_id)
             .await
             .expect("the run starts");
         assert_eq!(started["status"], "started");

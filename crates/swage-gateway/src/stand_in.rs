@@ -82,14 +82,13 @@
 //! lineage with whatever it stores and is read the same way.
 
 use serde_json::json;
-use swage_storage::{SessionOrigin, WorkflowRunRecord};
+use swage_storage::WorkflowRunRecord;
 use uuid::Uuid;
 
 use crate::{
     config_change::RouteCaller, error::ApiError, session_lineage::Openers, state::AppState,
+    work_behind,
 };
-
-mod run_starters;
 
 /// Refuse an agent an act in `session_id` where that session is its own
 /// work: its own, or one sharing its lineage
@@ -126,6 +125,17 @@ async fn refuse_shared(
         return Ok(());
     };
     let own_work = match session_id {
+        // A session that is not stored is the handler's to answer for.
+        Some(session_id)
+            if state
+                .storage
+                .get_session(session_id)
+                .await
+                .map_err(storage)?
+                .is_none() =>
+        {
+            false
+        }
         Some(session_id) => {
             crate::session_lineage::share_lineage(state, own, session_id, openers).await?
         }
@@ -137,11 +147,16 @@ async fn refuse_shared(
     Ok(())
 }
 
-/// Refuse an agent an act on `run` where the run is its own work: one
-/// dispatched by a session sharing its lineage, whatever run composed it,
-/// one dispatched in a turn its work started in another conversation
-/// ([`run_starters`]), or one the agent is itself working in. The person is
-/// never refused.
+/// Refuse an agent an act on `run` where the run is its own work: its chain
+/// was dispatched in work the agent's own is part of, or the agent works in
+/// it. The person is never refused.
+///
+/// Both sides are the whole of the work, as [`crate::work_behind`] has it:
+/// the run's as it was kept when the run was dispatched, so nothing deleted
+/// since changes the answer, and the agent's as it stands. Each counts what
+/// started the turn at work as well as the session, so a run made on an
+/// agent's message, reply control or schedule in another conversation is
+/// that agent's.
 ///
 /// A run nothing dispatched is one the person started, and is the work of
 /// its workers alone. An agent is refused a run whose chain, or the session
@@ -159,40 +174,20 @@ pub(crate) async fn refuse_own_run(
         .await
         .map_err(storage)?
         .ok_or_else(not_for_own_work)?;
-    if let Some(dispatching) = origin.dispatching_session_id {
-        let stored = state
+    if let Some(dispatching) = origin.dispatching_session_id
+        && state
             .storage
             .get_session(dispatching)
             .await
             .map_err(storage)?
-            .map(|session| session.id);
-        refuse_own_work(state, caller, stored).await?;
-        for starter in Box::pin(run_starters::run_starters(state, &origin, dispatching)).await? {
-            refuse_own_work(state, caller, Some(starter)).await?;
-        }
-        return Ok(());
+            .is_none()
+    {
+        return Err(not_for_own_work());
     }
-    for session in work_left_out(state, caller).await? {
-        let Some(session) = state.storage.get_session(session).await.map_err(storage)? else {
-            continue;
-        };
-        let SessionOrigin::WorkflowWorker { run_id } = session.origin else {
-            continue;
-        };
-        let worked_in = match state
-            .storage
-            .get_workflow_run(run_id)
-            .await
-            .map_err(storage)?
-        {
-            Some(run) => crate::workflow::originating_run(state, &run)
-                .await
-                .map_err(storage)?,
-            None => None,
-        };
-        if worked_in.is_none_or(|worked_in| worked_in.id == origin.id) {
-            return Err(not_for_own_work());
-        }
+    let own = work_behind::of_caller(state, caller).await?;
+    let runs = work_behind::of_run(state, &origin).await?;
+    if own.runs.contains(&origin.id) || own.meets(&runs) {
+        return Err(not_for_own_work());
     }
     Ok(())
 }
@@ -299,18 +294,13 @@ pub(crate) async fn record(
 /// a person does.
 pub(crate) const EVENT_KIND: &str = "agent_stood_in";
 
-/// The session an act recorded by [`record`] was called from.
-fn acting_session(act: &swage_storage::AuditEvent) -> Option<Uuid> {
-    act.metadata["agent_session_id"].as_str()?.parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use swage_storage::{
-        AuditStore, NewSession, NewWorkflowRun, SessionStore, SqliteStorage, TopicStore,
-        WorkflowStore,
+        AuditStore, NewSession, NewWorkflowRun, SessionOrigin, SessionStore, SqliteStorage,
+        TopicStore, WorkflowStore,
     };
 
     use super::*;
@@ -381,7 +371,7 @@ mod tests {
     async fn a_run_is_the_work_of_the_session_that_dispatched_it_and_of_its_workers() {
         let (state, storage, topic) = state().await;
         let run = async |dispatching: Option<Uuid>, parent: Option<Uuid>| {
-            storage
+            let run = storage
                 .create_workflow_run(NewWorkflowRun {
                     dispatching_session_id: dispatching,
                     parent_run_id: parent,
@@ -389,7 +379,9 @@ mod tests {
                     ..swage_storage::fixtures::new_workflow_run(topic)
                 })
                 .await
-                .expect("run")
+                .expect("run");
+            work_behind::keep_as_dispatched(&state, &run).await;
+            run
         };
         let conversation = open(&storage, topic, SessionOrigin::Direct).await;
         let stranger = open(&storage, topic, SessionOrigin::Direct).await;

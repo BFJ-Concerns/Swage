@@ -367,6 +367,10 @@ pub(super) async fn start_run(
     // caller that goes away between them cannot leave the run recorded as
     // running with nothing to run it.
     tokio::spawn(async move {
+        let behind = match dispatching_session_id {
+            Some(session_id) => crate::work_behind::of_session(&state, session_id).await?,
+            None => crate::work_behind::Behind::NOTHING,
+        };
         let record = state
             .storage
             .create_workflow_run(NewWorkflowRun {
@@ -395,6 +399,13 @@ pub(super) async fn start_run(
             })
             .await
             .map_err(internal)?;
+        // The run is recorded as running and is launched whatever comes of
+        // this: one with nothing kept is refused to every agent.
+        if let Err(error) =
+            crate::work_behind::keep(&state, None, "workflow_run", record.id, &behind).await
+        {
+            tracing::warn!(run_id = %record.id, %error, "cannot record whose work started the run; no agent can answer it for the person");
+        }
         launch_existing_run_for_start(state, record, source, delivery_grant, slot_stop).await
     })
     .await

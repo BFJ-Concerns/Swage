@@ -120,6 +120,28 @@ pub async fn submit_turn(
     crate::stand_in::refuse_sending_to_own_work(&state, &caller, req.conversation_id).await?;
     let storage = state.storage.clone();
     let conversation_id = req.conversation_id;
+    let submission_id = Uuid::new_v4();
+    if caller.agent().is_some() {
+        if storage
+            .get_session(conversation_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .is_none()
+        {
+            return Err(ApiError::not_found("conversation", conversation_id));
+        }
+        // Kept before the turn can begin, so nothing the turn starts finds
+        // it missing.
+        let behind = crate::work_behind::of_caller(&state, &caller).await?;
+        crate::work_behind::keep(
+            &state,
+            Some(conversation_id),
+            "turn",
+            submission_id,
+            &behind,
+        )
+        .await?;
+    }
     let detail = serde_json::json!({
         "message": req.message,
         "thread_id": req.thread_id,
@@ -133,7 +155,7 @@ pub async fn submit_turn(
         tokio::spawn(accept_submission(
             state.clone(),
             req,
-            Uuid::new_v4(),
+            submission_id,
             caller.agent().is_some(),
         ))
             .await

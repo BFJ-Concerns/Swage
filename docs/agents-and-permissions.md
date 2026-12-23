@@ -196,10 +196,13 @@ workflow run any of those started. A conversation the agent opened with
 `conversation` is its own work too, so it cannot answer that conversation's
 questions or its workflow runs, though it can send messages there. A run
 also counts as the agent's own when it began in a turn that the agent's
-message, reply control or schedule started in another conversation.
-Everything they do is recorded as the
-agent's, not yours, in the record of the conversation acted in or, for a
-workflow run, of the conversation that started it.
+message or reply control started in another conversation, or that a
+schedule the agent made, changed, resumed or ran started there. This is
+recorded as the run starts, so deleting the conversation or schedule on
+the way does not change it. Where the record is missing, no agent can
+answer. Everything they do is recorded as the agent's, not yours, in the
+record of the conversation acted in or, for a workflow run, of the
+conversation that started it.
 
 `surface`, outside the bundle, lists and reads any conversation's
 surfaces and the surface library, and makes the changes the surface panel

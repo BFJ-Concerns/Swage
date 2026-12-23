@@ -36,6 +36,7 @@ use crate::channel_gateway::{
 use crate::config_change::{ConfigChange, record_config_change};
 use crate::service::ConversationService;
 use crate::state::AppState;
+use crate::work_behind::Behind;
 
 const SCHEDULE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 const RUN_HISTORY_RETENTION_INTERVAL: Duration = Duration::hours(1);
@@ -278,6 +279,7 @@ pub(crate) async fn create_schedule_change(
 
     let schedule_id = intended.id;
     let summary = format!("created schedule '{}'", intended.message);
+    crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     state.storage.create_schedule(intended).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
@@ -387,6 +389,7 @@ pub(crate) async fn update_schedule_change(
 
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("updated schedule '{}'", intended.message);
+    crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     state.storage.update_schedule(schedule_id, update).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
@@ -564,6 +567,7 @@ pub(crate) async fn resume_schedule_change(
 
     let prior = schedule_snapshot(state, schedule_id).await?;
     let summary = format!("resumed schedule '{}'", intended.message);
+    crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
     apply_schedule_resume(state, &intended).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
@@ -774,8 +778,18 @@ pub async fn trigger_schedule(
     state: &AppState,
     schedule_id: Uuid,
 ) -> Result<wire::TriggerScheduleResponse, GatewayError> {
+    trigger_schedule_in(state, schedule_id, Behind::NOTHING).await
+}
+
+/// [`trigger_schedule`], fired in `work`: an agent's, or nothing where the
+/// person fires it.
+pub(crate) async fn trigger_schedule_in(
+    state: &AppState,
+    schedule_id: Uuid,
+    work: Behind,
+) -> Result<wire::TriggerScheduleResponse, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
-    let run = execute_schedule(state, &schedule, ScheduleRunTrigger::Manual, None).await?;
+    let run = execute_schedule(state, &schedule, ScheduleRunTrigger::Manual, None, work).await?;
     Ok(wire::TriggerScheduleResponse { run: map_run(run) })
 }
 
@@ -1012,8 +1026,14 @@ pub async fn tick_once(
         // occurrence is caught by the pending-run insert's atomic guard.
         let task_state = state.clone();
         handles.push(tokio::spawn(async move {
-            if let Err(error) =
-                execute_schedule(&task_state, &schedule, ScheduleRunTrigger::Tick, Some(now)).await
+            if let Err(error) = execute_schedule(
+                &task_state,
+                &schedule,
+                ScheduleRunTrigger::Tick,
+                Some(now),
+                Behind::NOTHING,
+            )
+            .await
             {
                 tracing::warn!(schedule_id = %schedule.id, %error, "schedule run failed");
             }
@@ -1174,6 +1194,7 @@ async fn execute_schedule(
     schedule: &Schedule,
     trigger: ScheduleRunTrigger,
     scheduled_for: Option<DateTime<Utc>>,
+    fired_in: Behind,
 ) -> Result<ScheduleRun, GatewayError> {
     let run = match state
         .storage
@@ -1192,7 +1213,7 @@ async fn execute_schedule(
     };
 
     notify_schedules_changed(state);
-    let outcome = match run_body(state, schedule, &run).await {
+    let outcome = match run_body(state, schedule, &run, fired_in).await {
         Ok(result) => result,
         Err(RunFailure {
             message,
@@ -1222,7 +1243,12 @@ async fn run_body(
     state: &AppState,
     schedule: &Schedule,
     run: &ScheduleRun,
+    fired_in: Behind,
 ) -> Result<RunOutcome, RunFailure> {
+    // Read as it fires and kept with what the firing starts, since the
+    // schedule may be gone before that has finished.
+    let mut behind = crate::work_behind::of_schedule(state, schedule).await?;
+    behind.add(fired_in);
     // Stored schedules also need admission before a gate can observe
     // their target. A continuation resolves its agent again after the gate.
     validate_session_policy(state, &schedule.session_policy).await?;
@@ -1280,6 +1306,14 @@ async fn run_body(
                     None,
                 )
                 .await?;
+            crate::work_behind::keep(
+                state,
+                Some(conversation.id),
+                "session",
+                conversation.id,
+                &behind,
+            )
+            .await?;
             let input = compose_fresh_opening(&schedule.message, previous_outcome.as_deref());
             (conversation.id, agent_id.clone(), input)
         }
@@ -1325,6 +1359,8 @@ async fn run_body(
                 None,
             )
             .await?;
+            crate::work_behind::keep(state, Some(session_id), "schedule_run", run.id, &behind)
+                .await?;
             crate::turn_queue::queue_input_with_attribution(
                 state,
                 session_id,
@@ -1355,6 +1391,7 @@ async fn run_body(
             },
         )
         .await?;
+    crate::work_behind::keep(state, Some(session_id), "turn", turn_id, &behind).await?;
 
     // The brief is the platform's, not the person's: the recorded row says so,
     // and an open view of a continued conversation sees it arrive.

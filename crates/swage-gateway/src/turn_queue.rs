@@ -415,6 +415,13 @@ async fn drain_claimed(
     // No single client owns a turn the queue started.
     let events_tx = deliver_turn_to_session(state, session_id, turn_id).await;
     let result = async {
+        // A schedule's queued brief brings the work behind its firing to the
+        // turn that runs it.
+        for run_id in &drained.schedule_run_ids {
+            if let Some(behind) = crate::work_behind::kept(state, "schedule_run", *run_id).await? {
+                crate::work_behind::keep(state, Some(session_id), "turn", turn_id, &behind).await?;
+            }
+        }
         // Each recorded row replaces the queued input it came from. Then
         // the view starts displaying the new turn on that thread.
         for (recorded, input) in drained.messages.iter().zip(&drained.inputs) {

@@ -190,6 +190,10 @@ async fn record_reply_control(
     control: &str,
     outcome: &ReplyControlOutcome,
 ) -> Result<(), ApiError> {
+    if let Some(started) = &outcome.started_reply {
+        let behind = crate::work_behind::of_caller(state, caller).await?;
+        crate::work_behind::keep(state, Some(session_id), "turn", started.turn_id, &behind).await?;
+    }
     crate::stand_in::record(
         state,
         caller,

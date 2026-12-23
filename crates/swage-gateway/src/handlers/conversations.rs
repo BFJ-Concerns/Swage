@@ -37,8 +37,8 @@ pub use swage_protocol::client::conversation::{
 ///
 /// Returns 201 Created with the new conversation's metadata.
 ///
-/// One an agent opens keeps the session it was opened from
-/// ([`crate::session_lineage`]).
+/// One an agent opens keeps the work it was opened in
+/// ([`crate::work_behind`]).
 pub async fn create_conversation(
     State(state): State<AppState>,
     caller: RouteCaller,
@@ -48,7 +48,7 @@ pub async fn create_conversation(
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .with_broadcast(state.broadcast.clone())
         .with_config(config, state.config_root.clone())
-        .opened_by(&caller);
+        .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
     Ok((
@@ -198,8 +198,8 @@ pub async fn list_topic_sessions(
 ///
 /// Returns 201 Created with the new session's metadata, or 404 if the topic is not found.
 ///
-/// One an agent opens keeps the session it was opened from
-/// ([`crate::session_lineage`]).
+/// One an agent opens keeps the work it was opened in
+/// ([`crate::work_behind`]).
 pub async fn create_topic_session(
     State(state): State<AppState>,
     caller: RouteCaller,
@@ -210,7 +210,7 @@ pub async fn create_topic_session(
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .with_broadcast(state.broadcast.clone())
         .with_config(config, state.config_root.clone())
-        .opened_by(&caller);
+        .opened_in(crate::work_behind::of_caller(&state, &caller).await?);
     let request = payload.map(|Json(request)| request).unwrap_or_default();
     let resp = svc
         .create_session_in_topic_from_request(topic_id, request)

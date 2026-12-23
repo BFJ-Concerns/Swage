@@ -501,9 +501,9 @@ pub struct ConversationService {
     /// Which turn holds each conversation, where this service runs in the
     /// gateway beside its turns.
     turns: Option<Arc<crate::turn::ownership::TurnOwnership>>,
-    /// The session whose agent opens the conversations this service
-    /// creates; `None` where the person does.
-    opener: Option<Uuid>,
+    /// The work the conversations this service creates are opened in:
+    /// nothing where the person opens them.
+    opened_in: crate::work_behind::Behind,
 }
 
 impl ConversationService {
@@ -515,15 +515,14 @@ impl ConversationService {
             config: None,
             broadcast,
             turns: None,
-            opener: None,
+            opened_in: crate::work_behind::Behind::NOTHING,
         }
     }
 
-    /// Keep the session `caller` calls from, where an agent does, with each
-    /// conversation created: it is that agent's work
-    /// ([`crate::session_lineage`]).
-    pub(crate) fn opened_by(mut self, caller: &crate::config_change::RouteCaller) -> Self {
-        self.opener = caller.session_id();
+    /// Keep the work of the agent opening it with each conversation created
+    /// ([`crate::work_behind`]).
+    pub(crate) fn opened_in(mut self, work: crate::work_behind::Behind) -> Self {
+        self.opened_in = work;
         self
     }
 
@@ -617,7 +616,7 @@ impl ConversationService {
     }
 
     /// What a new conversation keeps in its metadata: the effort chosen for
-    /// it, and the session whose agent opened it.
+    /// it, and the work an agent opened it in.
     fn created_metadata(
         &self,
         effort: Option<swage_protocol::client::settings::Effort>,
@@ -629,10 +628,10 @@ impl ConversationService {
                 serde_json::json!(effort),
             );
         }
-        if let Some(opener) = self.opener {
+        if self.opened_in != crate::work_behind::Behind::NOTHING {
             metadata.insert(
-                crate::session_lineage::OPENER_METADATA_KEY.into(),
-                serde_json::json!(opener),
+                crate::work_behind::METADATA_KEY.into(),
+                serde_json::json!(self.opened_in),
             );
         }
         (!metadata.is_empty()).then_some(JsonValue::Object(metadata))

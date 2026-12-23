@@ -23,14 +23,16 @@ async fn run_elsewhere(state: &AppState, session: Option<Uuid>) -> WorkflowRunRe
         })
         .await
         .expect("a topic");
-    state
+    let run = state
         .storage
         .create_workflow_run(NewWorkflowRun {
             dispatching_session_id: session,
             ..swage_storage::fixtures::new_workflow_run(topic.id)
         })
         .await
-        .expect("a run")
+        .expect("a run");
+    crate::work_behind::keep_as_dispatched(state, &run).await;
+    run
 }
 
 /// A decision `run` is waiting on.
@@ -214,6 +216,46 @@ async fn an_agent_cannot_answer_a_run_from_a_conversation_it_opened() {
         }
         assert!(stood_in(&state, &run).await.is_empty());
     }
+}
+
+/// A conversation opened by one the agent opened, once the one between is
+/// deleted: its run and its questions are still the agent's work.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_the_conversation_between_leaves_the_work_the_agents() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let between = started_conversation(&state, session_id).await;
+    let last = started_conversation(&state, between).await;
+    let run = run_elsewhere(&state, Some(last)).await;
+    let hold = open_hold(&state, &run).await;
+    let stranger = persons_conversation(&state).await;
+    state.storage.delete_session(between).await.unwrap();
+    let after = run_elsewhere(&state, Some(last)).await;
+
+    for call in [event(&run), answer(&run, hold, "ship"), event(&after)] {
+        let error = resource_tool("workflow_question")
+            .execute(call, &context(&state, session_id))
+            .await
+            .expect_err("the run is its own work's");
+        assert!(
+            error.to_string().contains("belongs to your own work"),
+            "{error}"
+        );
+    }
+    let agent: crate::config_change::RouteCaller = crate::config_change::AgentCaller {
+        tool: "pending_question",
+        session_id,
+        agent_id: "gateway".into(),
+    }
+    .into();
+    assert!(
+        crate::stand_in::refuse_own_work(&state, &agent, Some(last))
+            .await
+            .is_err()
+    );
+    resource_tool("workflow_question")
+        .execute(answer(&run, hold, "ship"), &context(&state, stranger))
+        .await
+        .expect("a stranger's run is answered");
 }
 
 /// The run a call names is the one weighed as the agent's own work or not,

@@ -4,14 +4,14 @@
 //! started by work in another session: a turn that delegated to it, a
 //! workflow run a turn dispatched, a schedule an agent created, the
 //! conversation a memory curator attends, an agent that opened a
-//! conversation. That session is the one above it ([`session_above`]), and
-//! the sessions above that, in order, complete its lineage ([`lineage`]).
+//! conversation. That session is the one above it, and the sessions
+//! above that, in order, complete its lineage ([`lineage`]).
 //!
 //! A conversation an agent opened is the person's to read and carry on like
-//! any other, and its origin is `Direct`. Its opener is kept beside that
-//! ([`OPENER_METADATA_KEY`]) and counts in its lineage, except for a rule
-//! about sending to a conversation ([`Openers::Apart`]): an agent opens one
-//! in order to send to it.
+//! any other, and its origin is `Direct`. The work it was opened in is kept
+//! with it ([`crate::work_behind`]) and counts in its lineage, except for a
+//! rule about sending to a conversation ([`Openers::Apart`]): an agent opens
+//! one in order to send to it.
 //!
 //! Two sessions that share any session in their lineages are parts of one
 //! piece of work ([`share_lineage`]): one started the other, or something
@@ -27,7 +27,7 @@
 //! it (`RememberedAnswer::leaves_out`).
 
 use swage_core::GatewayError;
-use swage_storage::{Session, SessionOrigin};
+use swage_storage::SessionOrigin;
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -37,40 +37,11 @@ use crate::state::AppState;
 /// not a deep one.
 const MAX_LINEAGE_HOPS: usize = 16;
 
-/// The session metadata key the session whose agent opened a conversation
-/// is kept under. Written with the conversation, and absent from one a
-/// person opened.
-pub(crate) const OPENER_METADATA_KEY: &str = "opened_by_session_id";
-
 /// Whether the agent that opened a conversation is above it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Openers {
     Counted,
     Apart,
-}
-
-/// The session whose agent opened `session` as a conversation, where one
-/// did.
-fn opener(session: &Session) -> Option<Uuid> {
-    session
-        .metadata
-        .as_ref()?
-        .get(OPENER_METADATA_KEY)?
-        .as_str()?
-        .parse()
-        .ok()
-}
-
-/// The session directly above `session`: the one whose work started it, or
-/// whose agent opened it.
-pub(crate) async fn session_above(
-    state: &AppState,
-    session: &Session,
-) -> Result<Option<Uuid>, GatewayError> {
-    Ok(match parent_session(state, &session.origin).await? {
-        Some(parent) => Some(parent),
-        None => opener(session),
-    })
 }
 
 /// The session whose work started a session of this origin, where a
@@ -124,12 +95,16 @@ pub(crate) async fn parent_session(
 struct Lineage {
     sessions: Vec<Uuid>,
     /// Whether the chain was followed to a session nothing started. It is
-    /// not where the chain outran [`MAX_LINEAGE_HOPS`].
+    /// not where the chain outran [`MAX_LINEAGE_HOPS`], or came to a
+    /// session that is no longer stored.
     whole: bool,
 }
 
 /// `session_id` and each session above it, nearest first. A parent that is
-/// no longer stored is the last one named: nothing above it can be read.
+/// no longer stored is the last one named, since nothing above it can be
+/// read. What is kept with a conversation an agent opened, or with a session
+/// a schedule opened, names the rest of the chain whatever has been deleted
+/// since.
 async fn lineage(
     state: &AppState,
     session_id: Uuid,
@@ -141,14 +116,30 @@ async fn lineage(
         let Some(session) = state.storage.get_session(current).await? else {
             return Ok(Lineage {
                 sessions,
-                whole: true,
+                whole: false,
             });
         };
-        let above = match openers {
-            Openers::Counted => session_above(state, &session).await?,
-            Openers::Apart => parent_session(state, &session.origin).await?,
+        let kept = match &session.origin {
+            SessionOrigin::Direct if openers == Openers::Counted => {
+                crate::work_behind::opened_in(&session)
+            }
+            SessionOrigin::ScheduleRun { .. } => {
+                crate::work_behind::of_scheduled_session(state, current).await?
+            }
+            _ => None,
         };
-        match above {
+        if let Some(kept) = kept {
+            for above in kept.sessions {
+                if !sessions.contains(&above) {
+                    sessions.push(above);
+                }
+            }
+            return Ok(Lineage {
+                sessions,
+                whole: kept.whole,
+            });
+        }
+        match parent_session(state, &session.origin).await? {
             // A stored cycle ends where it closes.
             Some(parent) if !sessions.contains(&parent) => {
                 sessions.push(parent);
@@ -188,7 +179,8 @@ pub(crate) async fn whole_lineage(
 ///
 /// A lineage that could not be followed to its end is taken to be shared
 /// with any other. The callers are rules that refuse an agent its own
-/// work, and a chain too long to read is not evidence of a stranger.
+/// work, and a chain that is too long, or whose sessions are gone, is not
+/// evidence of a stranger.
 pub(crate) async fn share_lineage(
     state: &AppState,
     one: Uuid,
@@ -370,7 +362,11 @@ mod tests {
         let agent = delegated(&storage, topic, conversation).await;
         let opened = storage
             .create_session(NewSession {
-                metadata: Some(serde_json::json!({ OPENER_METADATA_KEY: agent })),
+                metadata: Some(serde_json::json!({
+                    crate::work_behind::METADATA_KEY: {
+                        "sessions": [agent, conversation], "runs": [], "whole": true,
+                    }
+                })),
                 ..swage_storage::fixtures::new_session(topic)
             })
             .await
