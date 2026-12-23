@@ -703,6 +703,7 @@ provider entry receives its `api_key_secret_ref`. No shell export is needed.
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
+| Codex | `codex` | None: the gateway runs the installed Codex program on a ChatGPT sign-in. See [Provider credentials](#provider-credentials) |
 | Plugin adapter | `plugin` | The endpoint an installed plugin translates for; offered once a plugin declares an adapter. See [Plugin model provider adapters](#plugin-model-provider-adapters) |
 
 The Responses adapter sends each tool with `"strict": false`. The API takes

@@ -650,6 +650,7 @@ matches your endpoint:
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google's generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
+| Codex | `codex` | The Codex program installed on the computer Swage runs on, signed in to a ChatGPT account. It takes no address and no key: [Provider credentials](#provider-credentials) says what it does |
 | Plugin adapter | `plugin` | An endpoint an installed plugin translates for; offered once a plugin declares an adapter (see [Model provider adapters](#model-provider-adapters)) |
 
 For **OpenAI compatible**, enter **Provider name** and **Base URL** in the
@@ -664,7 +665,8 @@ including any prefix such as `/v1`; Swage appends `/responses` or
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
 
-Then give the provider its key and choose a model:
+Then give the provider its key and choose a model. A Codex provider has a
+sign-in in place of the first step.
 
 1. Paste your key into **API key** and wait for the saved notice and the stored
    credential indicator.
