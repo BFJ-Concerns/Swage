@@ -223,7 +223,7 @@ async fn serve(
         return;
     }
 
-    let mut streamed = StreamMasking::default();
+    let mut streamed = FollowedText::default();
     let secrets = state.storage.registered_secret_values();
     let mut approvals = HashSet::new();
     let mut started = false;
@@ -255,7 +255,7 @@ async fn serve(
                             if content.is_empty() {
                                 continue;
                             }
-                            masked_token(content, &secrets.current())
+                            TurnFollowEvent::Token { content }
                         }
                         event => match project(mask_server_event(state.storage.as_ref(), event).await) {
                             Some(event) => event,
@@ -308,9 +308,13 @@ async fn serve(
             _ => {}
         }
         if !matches!(event, TurnFollowEvent::Token { .. }) {
-            let content = streamed.finish(&secrets.current());
-            if !content.is_empty() && !send(socket, masked_token(content, &secrets.current())).await
-            {
+            let values = secrets.current();
+            let content = if terminal {
+                streamed.finish(&values)
+            } else {
+                streamed.pause(&values)
+            };
+            if !content.is_empty() && !send(socket, TurnFollowEvent::Token { content }).await {
                 return;
             }
         }
@@ -346,11 +350,66 @@ async fn serve(
     }
 }
 
-/// A piece of the reply for a follower, which may be a script or a file: a
-/// registered value in it is masked, as it is in the recorded reply.
-fn masked_token(mut content: String, secrets: &[String]) -> TurnFollowEvent {
-    mask_record_text(&mut content, secrets);
-    TurnFollowEvent::Token { content }
+/// The reply's text on its way to a follower, which may be a script or a file:
+/// registered values in it are masked, as they are in the recorded reply. A
+/// JSON document can hold a value in another spelling than its own, which only
+/// the whole document shows, so one still being written waits for its end.
+#[derive(Default)]
+struct FollowedText {
+    document: String,
+    words: StreamMasking,
+}
+
+impl FollowedText {
+    /// Take the next piece and return what can be sent now.
+    fn push(&mut self, piece: &str, values: &[String]) -> String {
+        self.document.push_str(piece);
+        let held = if values.is_empty() {
+            self.document.len()
+        } else {
+            unfinished_document(&self.document)
+        };
+        let rest = self.document.split_off(held);
+        let mut ready = std::mem::replace(&mut self.document, rest);
+        mask_record_text(&mut ready, values);
+        let mut text = self.words.push(&ready, values);
+        mask_record_text(&mut text, values);
+        text
+    }
+
+    /// What can be sent before another event. An unfinished document waits on.
+    fn pause(&mut self, values: &[String]) -> String {
+        let mut text = self.words.finish(values);
+        mask_record_text(&mut text, values);
+        text
+    }
+
+    /// Everything left once the reply has ended.
+    fn finish(&mut self, values: &[String]) -> String {
+        let mut rest = std::mem::take(&mut self.document);
+        mask_record_text(&mut rest, values);
+        let mut text = self.words.push(&rest, values);
+        text.push_str(&self.words.finish(values));
+        mask_record_text(&mut text, values);
+        text
+    }
+}
+
+/// Where a JSON object or array that `text` ends inside begins, or the end of
+/// `text` where it ends inside none.
+fn unfinished_document(text: &str) -> usize {
+    let mut from = 0;
+    while let Some(opening) = text[from..].find(['{', '[']) {
+        let start = from + opening;
+        let mut documents =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde::de::IgnoredAny>();
+        from = match documents.next() {
+            Some(Err(error)) if error.is_eof() => return start,
+            Some(Ok(_)) => start + documents.byte_offset(),
+            _ => start + 1,
+        };
+    }
+    text.len()
 }
 
 fn project(event: ServerEvent) -> Option<TurnFollowEvent> {
@@ -425,17 +484,63 @@ async fn send(socket: &mut WebSocket, event: TurnFollowEvent) -> bool {
 mod tests {
     use super::*;
 
+    /// What a follower is sent for each piece, and then at the reply's end.
+    fn followed(pieces: &[&str], values: &[&str]) -> Vec<String> {
+        let values: Vec<_> = values.iter().map(|value| value.to_string()).collect();
+        let mut text = FollowedText::default();
+        let mut sent: Vec<_> = pieces
+            .iter()
+            .map(|piece| text.push(piece, &values))
+            .collect();
+        sent.push(text.finish(&values));
+        sent
+    }
+
     #[test]
-    fn streamed_tokens_mask_json_values_with_different_spacing() {
-        let values = [r#"{"key":"value"}"#.to_owned()];
-        let content = StreamMasking::default().push(r#"{ "key": "value" }"#, &values);
-        let TurnFollowEvent::Token { content } = masked_token(content, &values) else {
-            panic!("expected masked token");
-        };
+    fn a_document_spelling_a_value_another_way_is_masked_wherever_it_is_cut() {
+        let value = r#"{"key":"value"}"#;
+        let document = r#"{ "key": "value" }"#;
+        for cut in 0..=document.len() {
+            let (start, end) = document.split_at(cut);
+            assert_eq!(
+                followed(&[start, end], &[value]).concat(),
+                r#""[REDACTED_SECRET]""#,
+                "cut at {cut}"
+            );
+            assert_eq!(
+                followed(&["Use ", start, end, " now."], &[value]).concat(),
+                r#"Use "[REDACTED_SECRET]" now."#,
+                "cut at {cut}"
+            );
+        }
         assert_eq!(
-            serde_json::from_str::<String>(&content).unwrap(),
-            swage_core::secret_masking::REDACTED_SECRET
+            followed(&[r#"["hi\u00"#, r#"64den"]"#], &["hidden"]).concat(),
+            r#"["[REDACTED_SECRET]"]"#
         );
+    }
+
+    #[test]
+    fn a_bracket_in_a_finished_document_does_not_divide_it() {
+        let document = r#"{ "key": "[" }"#;
+        assert_eq!(unfinished_document(document), document.len());
+        assert_eq!(unfinished_document(r#"{} then { "key": "["#), 8);
+    }
+
+    #[test]
+    fn text_that_can_hold_no_value_is_sent_as_it_comes() {
+        let prose = ["See [the ", "guide] or {this}", " one."];
+        assert_eq!(followed(&prose, &["hidden"])[..3], prose);
+        let document = [r#"{"key": "#, r#""value"}"#];
+        assert_eq!(followed(&document, &[])[..2], document);
+    }
+
+    #[test]
+    fn an_unfinished_document_waits_through_a_pause_and_is_sent_at_the_end() {
+        let values = ["hidden".to_owned()];
+        let mut text = FollowedText::default();
+        assert_eq!(text.push(r#"Got {"a": "#, &values), "Got ");
+        assert_eq!(text.pause(&values), "");
+        assert_eq!(text.finish(&values), r#"{"a": "#);
     }
 
     #[test]

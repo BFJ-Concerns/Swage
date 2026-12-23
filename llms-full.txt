@@ -3632,6 +3632,9 @@ views the same conversation. The client contract defines
 
    Unlike a conversation socket's, these tokens have registered secrets
    masked, since what a command prints may go to a file or another program.
+   While any secret is registered, a JSON document in the reply is sent once
+   it is complete, since only the whole document shows a value spelt another
+   way.
    Where the turn has an output schema or a hook may rewrite its reply, the
    recorded reply arrives as one `token` before `ended`, because printed
    text cannot be taken back.
