@@ -1,10 +1,11 @@
 //! The session's tools, served to a maker's program for the length of one
-//! turn.
+//! run of it.
 //!
 //! A program takes tools from outside itself over the Model Context Protocol,
 //! so the turn serves its own on a loopback port the system picks, behind a
-//! bearer token made for the turn and known to that program alone. The
-//! server closes with the turn. It decides nothing: a call goes to the turn
+//! bearer token made for the run and known to that program alone. What the
+//! program asked for and never took goes with the link, so none of it can
+//! reach a later run. It decides nothing: a call goes to the turn
 //! and its answer comes back.
 
 use std::sync::Arc;
@@ -35,7 +36,7 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 /// The most a call may carry. The tools bound their own arguments.
 const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
 
-/// Where a program reaches the session's tools while its turn runs.
+/// Where a program reaches the session's tools while it runs.
 pub(super) struct ToolLink {
     pub(super) url: String,
     /// The value of the `Authorization` header the program sends.
@@ -123,9 +124,9 @@ impl ToolLink {
         })
     }
 
-    /// The names of the tools served.
-    pub(super) fn tool_names(&self) -> impl Iterator<Item = &str> {
-        self.tools.iter().filter_map(|tool| tool["name"].as_str())
+    /// The tools served, as the program is told of them.
+    pub(super) fn tools(&self) -> &[Value] {
+        &self.tools
     }
 
     /// Run a call before the program makes it, and keep the result for when

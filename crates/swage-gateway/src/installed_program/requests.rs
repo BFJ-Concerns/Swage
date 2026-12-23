@@ -8,7 +8,7 @@
 //! records the answer before it is given.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use serde_json::{Value, json};
 use swage_agent::{ActionReview, AgentError, HostedToolResult, HostedTurn, ProposedAction};
@@ -64,8 +64,20 @@ pub(super) enum ActionKind {
         paths: Vec<PathBuf>,
         shown: Value,
     },
+    /// Reading or changing files the program keeps for itself.
+    OwnBusiness,
     /// Anything no tool of the session stands for.
     Other,
+}
+
+/// What the turn has taken up of a program's requests.
+#[derive(Default)]
+pub(super) struct TakenUp {
+    /// Whether it took up any: a call, or an action the program may have
+    /// gone ahead with.
+    pub(super) any: AtomicBool,
+    /// How many were calls of the session's tools.
+    pub(super) calls: AtomicU32,
 }
 
 /// Serve the turn's requests one at a time in the order they were made,
@@ -76,7 +88,7 @@ pub(super) async fn serve(
     turn: &HostedTurn,
     reach: Option<&dyn GrantedReach>,
     round: usize,
-    calls: &AtomicU32,
+    taken_up: &TakenUp,
     closing: &CancellationToken,
     asked: &mut mpsc::UnboundedReceiver<Asked>,
 ) -> Result<(), AgentError> {
@@ -86,14 +98,17 @@ pub(super) async fn serve(
             () = closing.cancelled() => None,
             next = asked.recv() => next,
         };
+        let Some(next) = next else {
+            return Ok(());
+        };
+        taken_up.any.store(true, Ordering::Relaxed);
         match next {
-            None => return Ok(()),
-            Some(Asked::Call { call, answer }) => {
-                calls.fetch_add(1, Ordering::Relaxed);
+            Asked::Call { call, answer } => {
+                taken_up.calls.fetch_add(1, Ordering::Relaxed);
                 // The program may have given up on the call meanwhile.
                 let _ = answer.send(turn.call_tool(&call, round).await?);
             }
-            Some(Asked::Action { action, answer }) => {
+            Asked::Action { action, answer } => {
                 let _ = answer.send(judge(state, turn, reach, action).await?);
             }
         }
@@ -109,6 +124,10 @@ async fn judge(
 ) -> Result<bool, AgentError> {
     let OwnAction { kind, request } = action;
     let (reviewed, review) = match proposed(turn, reach, &kind).await {
+        _ if matches!(kind, ActionKind::OwnBusiness) => (
+            None,
+            ActionReview::Allowed("it is a file the program keeps for itself".to_owned()),
+        ),
         Ok(action) => {
             let reviewed = json!({"tool": action.tool, "arguments": action.arguments});
             let confined = action.confined;
@@ -133,6 +152,8 @@ async fn judge(
         ActionReview::Allowed(reason) => (true, reason),
         ActionReview::Declined(reason) => (false, reason),
     };
+    // An action allowed without a durable record would make this path less
+    // strict than a call the session runs itself.
     let recorded = record_audit(
         &state.storage,
         turn.execution(),
@@ -145,9 +166,11 @@ async fn judge(
             "reason": reason,
         }),
     )
-    .await;
-    // An action allowed without a durable record would make this path less
-    // strict than a call the session runs itself.
+    .await
+    .inspect_err(|error| {
+        tracing::warn!(%error, "failed to record the answer to a maker's program");
+    })
+    .is_ok();
     Ok(allowed && recorded)
 }
 
@@ -213,7 +236,9 @@ async fn proposed(
             writable(paths)?;
             ("file_edit", shown.clone(), true, None)
         }
-        ActionKind::Other => return Err("it is nothing a tool of the session does"),
+        ActionKind::OwnBusiness | ActionKind::Other => {
+            return Err("it is nothing a tool of the session does");
+        }
     };
     Ok(ProposedAction {
         tool: tool.to_owned(),

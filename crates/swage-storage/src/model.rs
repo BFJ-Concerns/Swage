@@ -1397,6 +1397,9 @@ pub struct ProgramConversation {
     pub setup: String,
     /// The last turn the conversation holds.
     pub last_turn_id: Uuid,
+    /// What was said in the thread before the conversation began, as the
+    /// program was told it. The conversation itself does not hold it.
+    pub said_before: String,
 }
 
 /// A single agent turn within a thread.

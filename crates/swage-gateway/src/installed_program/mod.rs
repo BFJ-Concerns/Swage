@@ -29,7 +29,7 @@ mod requests;
 mod tests;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use swage_agent::event::SchemaValidationError;
@@ -53,7 +53,7 @@ use uuid::Uuid;
 use self::link::ToolLink;
 use self::process::Launcher;
 use self::program::{CallUsage, Failure, Heard, Program, Task};
-use self::requests::Asked;
+use self::requests::TakenUp;
 use crate::state::AppState;
 
 /// A turn for a maker's program to run.
@@ -136,6 +136,7 @@ impl ProgramTurn {
     fn setup(&self) -> String {
         let config = self.turn.config();
         json!({
+            "provider": self.provider_id,
             "program": self.program.name(),
             "command": self.command,
             "directory": config.working_directory,
@@ -147,7 +148,10 @@ impl ProgramTurn {
     /// The program's own conversation that holds this thread as it stands:
     /// one that served its last turn. Where another model answered since, or
     /// a turn ended short, what the program kept is not what was said.
-    async fn kept_conversation(&self, storage: &dyn Storage) -> Result<Option<String>, AgentError> {
+    async fn kept_conversation(
+        &self,
+        storage: &dyn Storage,
+    ) -> Result<Option<ProgramConversation>, AgentError> {
         // Without the session's files here the program works in a folder of
         // the turn's own, and finds what it kept there no more.
         if self.reach.is_none() {
@@ -164,7 +168,7 @@ impl ProgramTurn {
             .position(|id| *id == self.turn_id())
             .and_then(|at| at.checked_sub(1))
             .map(|at| turns[at]);
-        Ok((last == Some(kept.last_turn_id) && kept.setup == self.setup()).then_some(kept.id))
+        Ok((last == Some(kept.last_turn_id) && kept.setup == self.setup()).then_some(kept))
     }
 }
 
@@ -176,52 +180,25 @@ struct Handed {
 }
 
 impl Handed {
-    /// Everything, for a program that knows nothing of the conversation: what
-    /// was said before the person's message goes with the instructions.
+    /// Everything, for a program that knows nothing of the conversation.
     fn whole(context: &[ChatMessage], user_message: &str) -> Self {
-        let asked = context
-            .iter()
-            .rposition(|message| message.role() == Role::User);
-        let instructions = context
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| Some(*at) != asked)
-            .map(|(_, message)| match message.role() {
-                Role::System => message.text_content(),
-                role => format!("{role:?}: {}", message.text_content()),
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let asked = asked_at(context);
         Self {
-            instructions,
+            instructions: instructions(context, &said_before(context)),
             prompt: asked.map_or_else(|| user_message.to_owned(), |at| context[at].text_content()),
         }
     }
 
     /// What is new to a program that holds the conversation up to its last
-    /// reply.
-    fn since_last_reply(context: &[ChatMessage], user_message: &str) -> Self {
-        let joined = |messages: &mut dyn Iterator<Item = &ChatMessage>| {
-            messages
-                .map(|message| message.text_content())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        };
+    /// reply, all but what was `said_before` it began.
+    fn since_last_reply(context: &[ChatMessage], user_message: &str, said_before: &str) -> Self {
         let since = context
             .iter()
             .rposition(|message| message.role() == Role::Assistant)
             .map_or(0, |at| at + 1);
-        let prompt = joined(
-            &mut context[since..]
-                .iter()
-                .filter(|message| message.role() == Role::User),
-        );
+        let prompt = texts_by(Role::User, &context[since..]).join("\n\n");
         Self {
-            instructions: joined(
-                &mut context
-                    .iter()
-                    .filter(|message| message.role() == Role::System),
-            ),
+            instructions: instructions(context, said_before),
             prompt: if prompt.is_empty() {
                 user_message.to_owned()
             } else {
@@ -229,6 +206,44 @@ impl Handed {
             },
         }
     }
+}
+
+fn asked_at(context: &[ChatMessage]) -> Option<usize> {
+    context
+        .iter()
+        .rposition(|message| message.role() == Role::User)
+}
+
+fn texts_by(role: Role, messages: &[ChatMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|message| message.role() == role)
+        .map(ChatMessage::text_content)
+        .collect()
+}
+
+/// What was said before the person's message, each message under its
+/// speaker's name.
+fn said_before(context: &[ChatMessage]) -> String {
+    let asked = asked_at(context);
+    context
+        .iter()
+        .enumerate()
+        .filter(|(at, message)| Some(*at) != asked && message.role() != Role::System)
+        .map(|(_, message)| format!("{:?}: {}", message.role(), message.text_content()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The session's instructions with what was `said_before` the program's own
+/// conversation. They replace those of the turn before, so they carry it on
+/// every turn.
+fn instructions(context: &[ChatMessage], said_before: &str) -> String {
+    let mut parts = texts_by(Role::System, context);
+    if !said_before.is_empty() {
+        parts.push(said_before.to_owned());
+    }
+    parts.join("\n\n")
 }
 
 /// The reply as far as it has got.
@@ -410,25 +425,20 @@ async fn run_model(
     };
     let whole = || with_requirements(Handed::whole(&context, &request.user_message));
 
-    let mut conversation = request.kept_conversation(storage.as_ref()).await?;
-    let mut handed = match conversation {
-        Some(_) => with_requirements(Handed::since_last_reply(&context, &request.user_message)),
-        None => whole(),
-    };
-    let (asks, mut asked) = mpsc::unbounded_channel();
-    let tools = turn
-        .dispatcher()
-        .map(ToolDispatcher::tool_definitions)
-        .unwrap_or_default();
-    let link = ToolLink::open(tools, asks.clone()).await.map_err(|error| {
-        AgentError::InvalidConfig(format!("the session's tools could not be served: {error}"))
-    })?;
+    let (mut handed, mut conversation, mut before) =
+        match request.kept_conversation(storage.as_ref()).await? {
+            Some(kept) => {
+                let new =
+                    Handed::since_last_reply(&context, &request.user_message, &kept.said_before);
+                (with_requirements(new), Some(kept.id), kept.said_before)
+            }
+            None => (whole(), None, said_before(&context)),
+        };
     let mut work = Work {
         state,
         request,
-        link,
-        asks,
-        calls: AtomicU32::new(0),
+        place: Place::of(request)?,
+        calls: 0,
         usage: Some((0, 0)),
     };
     let mut round = 0;
@@ -437,9 +447,7 @@ async fn run_model(
         reply.awaits_steps = request.serves_after();
         round += 1;
         let kept = conversation.is_some() && attempt == 0;
-        let ended = work
-            .round(round, &handed, &mut conversation, &mut asked, reply)
-            .await;
+        let ended = work.round(round, &handed, &mut conversation, reply).await;
         match ended {
             Ok(()) => {}
             // The program may have lost or cleared the conversation it
@@ -447,6 +455,7 @@ async fn run_model(
             // with a new one.
             Err(Ended::Program { began: false, .. }) if kept => {
                 conversation = None;
+                before = said_before(&context);
                 handed = whole();
                 continue;
             }
@@ -507,7 +516,6 @@ async fn run_model(
         reply.refuse_attempt(&refused);
         attempt += 1;
         if attempt > config.max_output_retries {
-            work.record_usage().await?;
             *told = Some(AgentEvent::OutputSchemaFailed {
                 turn_id,
                 attempts: attempt,
@@ -546,7 +554,6 @@ async fn run_model(
         })
         .await?;
     reply.recorded = true;
-    work.record_usage().await?;
     // The structured result is kept before the turn reads as completed.
     if let Some(structured) = structured_output.as_ref() {
         storage
@@ -558,6 +565,7 @@ async fn run_model(
             id,
             setup: request.setup(),
             last_turn_id: turn_id,
+            said_before: before,
         };
         storage
             .set_program_conversation(request.thread_id(), Some(&kept))
@@ -569,14 +577,13 @@ async fn run_model(
     storage
         .update_state(request.thread_id(), ThreadState::Idle)
         .await?;
-    let calls = work.calls.load(Ordering::Relaxed);
     turn.send(AgentEvent::TurnCompleted {
         incomplete_reason: None,
         incomplete_account: None,
         turn_id,
         input_tokens: work.usage.map(|(input, _)| input),
         output_tokens: work.usage.map(|(_, output)| output),
-        tool_calls_count: calls,
+        tool_calls_count: work.calls,
         structured_output: structured_output.clone(),
     });
     let (input_tokens, output_tokens) = work.usage.unwrap_or_default();
@@ -586,7 +593,7 @@ async fn run_model(
         turn_id,
         input_tokens,
         output_tokens,
-        tool_calls_count: calls,
+        tool_calls_count: work.calls,
         structured_output,
     })
 }
@@ -604,10 +611,9 @@ enum Ended {
 struct Work<'a> {
     state: &'a AppState,
     request: &'a ProgramTurn,
-    link: ToolLink,
-    asks: mpsc::UnboundedSender<Asked>,
+    place: Place,
     /// How many calls of the session's tools the program has made.
-    calls: AtomicU32,
+    calls: u32,
     /// The tokens every model call took together; none once a round has
     /// passed that reported no use.
     usage: Option<(u32, u32)>,
@@ -632,14 +638,22 @@ impl Work<'_> {
         round: usize,
         handed: &Handed,
         conversation: &mut Option<String>,
-        asked: &mut mpsc::UnboundedReceiver<Asked>,
         reply: &mut ReplySoFar<'_>,
     ) -> Result<(), Ended> {
         let request = self.request;
         let turn = &request.turn;
         let turn_id = request.turn_id();
         let config = turn.config();
-        let place = Place::of(request).map_err(Ended::Turn)?;
+        let tools = turn
+            .dispatcher()
+            .map(ToolDispatcher::tool_definitions)
+            .unwrap_or_default();
+        let (asks, mut asked) = mpsc::unbounded_channel();
+        let link = ToolLink::open(tools, asks.clone()).await.map_err(|error| {
+            Ended::Turn(AgentError::InvalidConfig(format!(
+                "the session's tools could not be served: {error}"
+            )))
+        })?;
         let effort = match request.effort.as_ref().map(|effort| &effort.control) {
             Some(EffortControl::Level { level }) => Some(*level),
             // No program is given another control (`Protocol::carries_effort`).
@@ -656,39 +670,39 @@ impl Work<'_> {
                 "conversation": conversation,
                 "instructions": handed.instructions,
                 "prompt": handed.prompt,
-                "tools": self.link.tool_names().collect::<Vec<_>>(),
+                "tools": link.tools(),
             }),
         });
-        let calls_before = self.calls.load(Ordering::Relaxed);
         let going_on = conversation.clone();
         let (heard, mut hearing) = mpsc::unbounded_channel();
         let task = Task {
             launcher: request.launcher.as_ref(),
             command: &request.command,
-            directory: place.directory(),
-            roots: place.roots(&config.allowed_paths),
+            directory: self.place.directory(),
+            roots: self.place.roots(&config.allowed_paths),
             model: &request.model,
             effort,
             instructions: &handed.instructions,
             prompt: &handed.prompt,
             conversation: going_on.as_deref(),
-            link: &self.link,
-            asks: self.asks.clone(),
+            link: &link,
+            asks,
             heard,
         };
         let mut now = Round::default();
         let closing = CancellationToken::new();
+        let taken_up = TakenUp::default();
         let mut serving = Box::pin(requests::serve(
             self.state,
             turn,
             request.reach.as_deref(),
             round,
-            &self.calls,
+            &taken_up,
             &closing,
-            asked,
+            &mut asked,
         ));
         let mut served = false;
-        let outcome = {
+        let mut outcome = {
             // Dropped with this block where the turn stops first, which
             // stops the program.
             let mut working = Box::pin(request.program.run(&task));
@@ -697,7 +711,11 @@ impl Work<'_> {
                     biased;
                     () = turn.stopped() => break Err(Ended::Turn(AgentError::Cancelled)),
                     Some(heard) = hearing.recv() => {
-                        now.hear(self.state, request, heard, conversation, reply).await;
+                        if let Err(error) =
+                            now.hear(self.state, request, heard, conversation, reply).await
+                        {
+                            break Err(Ended::Turn(error));
+                        }
                     }
                     result = &mut serving => {
                         served = true;
@@ -711,23 +729,33 @@ impl Work<'_> {
             }
         };
         while let Ok(heard) = hearing.try_recv() {
-            now.hear(self.state, request, heard, conversation, reply)
-                .await;
+            if let Err(error) = now
+                .hear(self.state, request, heard, conversation, reply)
+                .await
+            {
+                outcome = Err(Ended::Turn(error));
+            }
         }
         // What is still being served is seen to its end: heard out where the
-        // round completed or may start over, and stopped where the turn is
-        // ending.
-        if matches!(outcome, Err(Ended::Turn(_))) {
+        // round completed, and stopped where the turn is ending, which it is
+        // once a program has failed with anything of it taken up.
+        let took_up = taken_up.any.load(Ordering::Relaxed);
+        if match &outcome {
+            Ok(()) => false,
+            Err(Ended::Program { .. }) => took_up,
+            Err(Ended::Turn(_)) => true,
+        } {
             turn.stop();
         }
         closing.cancel();
         let rest = if served { Ok(()) } else { serving.await };
-        let calls = self.calls.load(Ordering::Relaxed) - calls_before;
+        let calls = taken_up.calls.load(Ordering::Relaxed);
+        self.calls += calls;
         let outcome = match (outcome, rest) {
             (Ok(()), Err(error)) => Err(Ended::Turn(error)),
             (Err(Ended::Program { failure, .. }), _) => Err(Ended::Program {
                 failure,
-                began: now.began || calls > 0,
+                began: now.began || took_up,
             }),
             (outcome, _) => outcome,
         };
@@ -750,7 +778,7 @@ impl Work<'_> {
                 Err(Ended::Turn(_)) => ProviderRoundOutcome::Interrupted,
             },
         });
-        if outcome.is_ok() {
+        if outcome.is_ok() || now.usage.is_some() {
             self.usage = self.usage.zip(now.usage).map(|(turn, round)| {
                 (
                     turn.0.saturating_add(round.0),
@@ -758,12 +786,20 @@ impl Work<'_> {
                 )
             });
         }
-        outcome
+        // A round that failed or was stopped took its tokens all the same.
+        match self.record_usage().await {
+            Err(error) if outcome.is_ok() => Err(Ended::Turn(error)),
+            Err(error) => {
+                tracing::warn!(%error, "failed to record the tokens a program took");
+                outcome
+            }
+            Ok(()) => outcome,
+        }
     }
 
-    /// Keep the tokens the turn took, where every round reported them.
+    /// Keep the tokens the turn has taken, where its rounds reported them.
     async fn record_usage(&self) -> Result<(), AgentError> {
-        if let Some((input, output)) = self.usage {
+        if let Some((input, output)) = self.usage.filter(|usage| *usage != (0, 0)) {
             self.state
                 .storage
                 .update_tokens(self.request.turn_id(), input.into(), output.into())
@@ -821,7 +857,7 @@ impl Round {
         heard: Heard,
         conversation: &mut Option<String>,
         reply: &mut ReplySoFar<'_>,
-    ) {
+    ) -> Result<(), AgentError> {
         let turn = &request.turn;
         match heard {
             Heard::Conversation(id) => *conversation = Some(id),
@@ -857,7 +893,7 @@ impl Round {
             }
             Heard::Did(item) => {
                 self.began = true;
-                record_audit(
+                let recorded = record_audit(
                     &state.storage,
                     turn.execution(),
                     "installed_program_item",
@@ -865,19 +901,32 @@ impl Round {
                     json!({ "program": request.program.name(), "item": item }),
                 )
                 .await;
+                // The record says what it lacks, or the turn fails.
+                if let Err(error) = recorded {
+                    crate::record_durability::record_reconstruction_gap(
+                        state.storage.as_ref(),
+                        Some(turn.execution().session_id),
+                        turn.execution().turn_id,
+                        "installed_program_item",
+                        &error,
+                    )
+                    .await
+                    .map_err(|_| error)?;
+                }
             }
         }
+        Ok(())
     }
 }
 
-/// Write one entry of the turn's audit record. Whether it was written.
+/// Write one entry of the turn's audit record.
 async fn record_audit(
     storage: &Arc<dyn Storage>,
     execution: &swage_agent::context::TurnExecutionContext,
     event_kind: &str,
     summary: &str,
     metadata: Value,
-) -> bool {
+) -> Result<(), swage_core::StorageError> {
     storage
         .create_audit_event(NewAuditEvent {
             id: Uuid::new_v4().to_string(),
@@ -889,10 +938,7 @@ async fn record_audit(
             metadata,
         })
         .await
-        .inspect_err(|error| {
-            tracing::warn!(%error, event_kind, "failed to record what a maker's program did");
-        })
-        .is_ok()
+        .map(drop)
 }
 
 /// Record the prompt cache's part in one model call the program made, from

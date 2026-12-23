@@ -155,9 +155,10 @@ async fn listen(task: &Task<'_>, running: &mut Running) -> Result<(), Failure> {
     {
         match message["type"].as_str().unwrap_or_default() {
             "system" if message["subtype"] == "init" => {
-                if let Some(id) = message["session_id"].as_str() {
-                    task.hear(Heard::Conversation(id.to_owned()));
-                }
+                let conversation = message["session_id"]
+                    .as_str()
+                    .ok_or_else(|| Failure::Failed("it named no conversation".to_owned()))?;
+                task.hear(Heard::Conversation(conversation.to_owned()));
                 // Without its tools the model could only talk about the
                 // work.
                 let linked = message["mcp_servers"].as_array().is_some_and(|servers| {
@@ -310,7 +311,7 @@ pub(super) async fn models(
             if message["type"] == "control_response" {
                 return message["response"]["response"]["models"]
                     .as_array()
-                    .map(|models| models.iter().filter_map(listed_model).collect())
+                    .and_then(|models| listed_models(models))
                     .ok_or_else(|| Failure::Failed("it gave no list of its models".to_owned()));
             }
         }
@@ -319,6 +320,13 @@ pub(super) async fn models(
     .await;
     running.stop().await;
     listed
+}
+
+/// None where the program lists models and none of them can be read, which
+/// is not a program that offers none.
+fn listed_models(models: &[Value]) -> Option<Vec<DiscoveredModel>> {
+    let listed: Vec<_> = models.iter().filter_map(listed_model).collect();
+    (models.is_empty() || !listed.is_empty()).then_some(listed)
 }
 
 fn listed_model(model: &Value) -> Option<DiscoveredModel> {
@@ -369,6 +377,9 @@ mod tests {
         );
         let plain = listed_model(&json!({ "value": "haiku" })).unwrap();
         assert_eq!(plain.listed.effort, Some(EffortCapability::None));
-        assert!(listed_model(&json!({ "displayName": "No id" })).is_none());
+        let unnamed = json!({ "displayName": "No id" });
+        assert!(listed_model(&unnamed).is_none());
+        assert!(listed_models(&[unnamed]).is_none());
+        assert_eq!(listed_models(&[]).unwrap().len(), 0);
     }
 }

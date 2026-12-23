@@ -67,12 +67,14 @@ async fn state_from(
 
 /// Stop a turn that would not run on the person's plan. A program works on
 /// whatever it is set up with, a key or a cloud account included, and says
-/// nothing of it while it works. One nobody is signed in to says so itself.
+/// nothing of it while it works, so only its word that it is on the plan
+/// lets the turn go on.
 pub(super) async fn ensure_on_plan(program: Program, task: &Task<'_>) -> Result<(), Failure> {
     let asked = sign_in(task.launcher, program, task.command, Some(task.directory));
     match tokio::time::timeout(ANSWER_LIMIT, asked).await {
         Ok(Ok(SignIn::NotOnPlan { how })) => Err(Failure::NotOnPlan(how)),
-        Ok(Ok(SignIn::OnPlan { .. } | SignIn::None)) => Ok(()),
+        Ok(Ok(SignIn::OnPlan { .. })) => Ok(()),
+        Ok(Ok(SignIn::None)) => Err(Failure::SignedOut),
         Ok(Err(failure)) => Err(failure),
         Err(_) => Err(Failure::Failed(
             "it did not say in time who is signed in to it".to_owned(),
@@ -119,47 +121,55 @@ async fn sign_in(
             directory: directory.map(Path::to_owned),
         },
     )?;
-    let (output, errors) = running
+    let output = running
         .output()
         .await
         .map_err(|error| Failure::broken(&error))?;
     match program {
-        Program::Antigravity => Ok(antigravity_sign_in(&format!("{output}\n{errors}"))),
-        Program::ClaudeCode => claude_sign_in(&output),
+        Program::Antigravity => antigravity_sign_in(&format!("{}\n{}", output.text, output.errors)),
+        Program::ClaudeCode => claude_sign_in(&output.text),
     }
+}
+
+fn unclear() -> Failure {
+    Failure::Failed("it did not say whether someone is signed in to it".to_owned())
 }
 
 /// Read `Signed in as <address> (Google OAuth).`, which the program words
 /// otherwise where it works on a key, a gateway or a cloud account.
-fn antigravity_sign_in(output: &str) -> SignIn {
+fn antigravity_sign_in(output: &str) -> Result<SignIn, Failure> {
     let Some(who) = output
         .lines()
         .find_map(|line| line.trim().strip_prefix("Signed in "))
     else {
-        return SignIn::None;
+        return output
+            .to_ascii_lowercase()
+            .contains("not signed in")
+            .then_some(SignIn::None)
+            .ok_or_else(unclear);
     };
     let who = who.trim_end_matches('.');
-    match who
-        .strip_prefix("as ")
-        .and_then(|who| who.strip_suffix("(Google OAuth)"))
-    {
-        Some(email) => SignIn::OnPlan {
-            email: Some(email.trim().to_owned()).filter(|email| !email.is_empty()),
+    Ok(
+        match who
+            .strip_prefix("as ")
+            .and_then(|who| who.strip_suffix("(Google OAuth)"))
+        {
+            Some(email) => SignIn::OnPlan {
+                email: Some(email.trim().to_owned()).filter(|email| !email.is_empty()),
+            },
+            None => SignIn::NotOnPlan {
+                how: who.strip_prefix("via ").unwrap_or(who).to_owned(),
+            },
         },
-        None => SignIn::NotOnPlan {
-            how: who.strip_prefix("via ").unwrap_or(who).to_owned(),
-        },
-    }
+    )
 }
 
 /// Only a sign-in with a Claude account is named `claude.ai`. A key, a token
 /// in the environment, a Console account and a cloud provider are each
 /// signed in too, as the program tells it.
 fn claude_sign_in(output: &str) -> Result<SignIn, Failure> {
-    let status: Value = serde_json::from_str(output).map_err(|_| {
-        Failure::Failed("it did not say whether someone is signed in to it".to_owned())
-    })?;
-    if status["loggedIn"] != true {
+    let status: Value = serde_json::from_str(output).map_err(|_| unclear())?;
+    if !status["loggedIn"].as_bool().ok_or_else(unclear)? {
         return Ok(SignIn::None);
     }
     let service = status["apiProvider"].as_str();
@@ -252,7 +262,10 @@ mod tests {
                 SignIn::None,
             ),
         ] {
-            assert_eq!(antigravity_sign_in(said), sign_in, "{said}");
+            assert_eq!(antigravity_sign_in(said).unwrap(), sign_in, "{said}");
+        }
+        for said in ["", "Error: the keyring could not be opened\n"] {
+            assert!(antigravity_sign_in(said).is_err(), "{said}");
         }
     }
 
@@ -290,7 +303,9 @@ mod tests {
             read(json!({ "loggedIn": false, "authMethod": "none" })),
             SignIn::None
         );
-        assert!(claude_sign_in("command not known").is_err());
+        for said in ["", "command not known", "{}"] {
+            assert!(claude_sign_in(said).is_err(), "{said}");
+        }
     }
 
     #[test]

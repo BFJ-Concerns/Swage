@@ -24,8 +24,9 @@
 //! same provider has been followed is dropped, so a slow answer never puts
 //! back what a newer one replaced.
 //!
-//! A Codex provider's listing comes from its App Server, which a refresh
-//! does not start; it is followed when Settings discovers its models.
+//! The listing of a provider that runs an installed program comes from that
+//! program, which a refresh does not start; it is followed when Settings
+//! discovers its models.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

@@ -11,6 +11,7 @@ use swage_sandbox::{ChildProcessManager, CommandPlacement, construct_environment
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines,
 };
+use tokio::task::JoinHandle;
 
 /// How long a program has to stop once told to.
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -80,7 +81,18 @@ pub(crate) struct Running {
     input: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     output: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
     errors: Arc<Mutex<String>>,
+    /// What reads the error output, until it has read all of it.
+    reading_errors: Option<JoinHandle<()>>,
     process: Option<ChildProcessManager>,
+}
+
+/// What a program that was asked nothing had to say.
+pub(crate) struct Output {
+    pub(crate) text: String,
+    /// The end of its error output.
+    pub(crate) errors: String,
+    /// Whether it ended by itself and called that a success.
+    pub(crate) succeeded: bool,
 }
 
 impl Running {
@@ -94,15 +106,16 @@ impl Running {
             input: Some(Box::new(input)),
             output: BufReader::new(output).lines(),
             errors: Arc::default(),
+            reading_errors: None,
             process: None,
         }
     }
 
     /// Read the program's error output to its end, keeping the last of it: a
     /// pipe nobody reads would stall the program once full.
-    fn keep_errors(&self, mut from: impl AsyncRead + Send + Unpin + 'static) {
+    fn keep_errors(&mut self, mut from: impl AsyncRead + Send + Unpin + 'static) {
         let kept = Arc::clone(&self.errors);
-        tokio::spawn(async move {
+        self.reading_errors = Some(tokio::spawn(async move {
             let mut piece = [0; 1024];
             while let Ok(read @ 1..) = from.read(&mut piece).await {
                 let mut kept = kept.lock().unwrap_or_else(|error| error.into_inner());
@@ -111,7 +124,7 @@ impl Running {
                 let excess = kept.ceil_char_boundary(excess);
                 kept.drain(..excess);
             }
-        });
+        }));
     }
 
     /// The end of what the program wrote to its error output.
@@ -154,18 +167,33 @@ impl Running {
         Ok(None)
     }
 
-    /// Everything a program that is asked nothing writes until it ends, and
-    /// the end of its error output.
-    pub(crate) async fn output(mut self) -> std::io::Result<(String, String)> {
+    /// Everything a program that is asked nothing writes until it ends.
+    pub(crate) async fn output(mut self) -> std::io::Result<Output> {
         self.close_input();
-        let mut output = String::new();
+        let mut text = String::new();
         while let Some(line) = self.output.next_line().await? {
-            output.push_str(&line);
-            output.push('\n');
+            text.push_str(&line);
+            text.push('\n');
         }
+        // The program may have closed its output with more to say on the
+        // other stream, which something it left running may hold open.
+        if let Some(reading) = self.reading_errors.take() {
+            let _ = tokio::time::timeout(STOP_GRACE, reading).await;
+        }
+        let succeeded = match &mut self.process {
+            Some(process) => matches!(
+                tokio::time::timeout(STOP_GRACE, process.wait_for_exit()).await,
+                Ok(Ok(status)) if status.success()
+            ),
+            None => true,
+        };
         let errors = self.errors();
         self.stop().await;
-        Ok((output, errors))
+        Ok(Output {
+            text,
+            errors,
+            succeeded,
+        })
     }
 
     /// Let the program close down by itself now that its work is done, which
@@ -185,11 +213,12 @@ impl Running {
         let Some(mut process) = self.process.take() else {
             return;
         };
-        let group = process.pid().cast_signed();
+        // Dropped before the process, and where nothing waits for this to
+        // finish as well.
+        let _group = Group(process.pid().cast_signed());
         if let Err(error) = process.graceful_shutdown(STOP_GRACE).await {
             tracing::warn!(%error, "a maker's program did not stop");
         }
-        stop_group(group);
     }
 }
 
@@ -198,16 +227,21 @@ impl Drop for Running {
     /// here, where nothing waited for it to stop.
     fn drop(&mut self) {
         if let Some(process) = &self.process {
-            stop_group(process.pid().cast_signed());
+            drop(Group(process.pid().cast_signed()));
         }
     }
 }
 
-fn stop_group(group: libc::pid_t) {
-    // Safety: signals a process group this gateway made for the program. An
-    // empty group is an error the call reports and nothing else.
-    unsafe {
-        libc::kill(-group, libc::SIGKILL);
+/// Everything a program started, stopped as this goes.
+struct Group(libc::pid_t);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // Safety: signals a process group this gateway made for the program.
+        // An empty group is an error the call reports and nothing else.
+        unsafe {
+            libc::kill(-self.0, libc::SIGKILL);
+        }
     }
 }
 
@@ -247,16 +281,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_a_program_stops_what_it_started() {
-        let mut running = Installed
+    async fn a_program_s_output_is_all_of_both_streams_and_how_it_ended() {
+        let output = Installed
             .launch(shell(
-                r#"sleep 300 >/dev/null 2>&1 & echo "{\"child\":$!}"; wait"#,
+                "echo listed; exec >&-; sleep 0.2; echo signed in >&2; exit 3",
             ))
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.text, "listed\n");
+        assert_eq!(output.errors, "signed in");
+        assert!(!output.succeeded);
+    }
+
+    /// Start a program that runs `first` and then a child, and give the
+    /// child's id.
+    async fn with_a_child(first: &str) -> (Running, i64) {
+        let mut running = Installed
+            .launch(shell(&format!(
+                r#"{first} sleep 300 >/dev/null 2>&1 & echo "{{\"child\":$!}}"; wait"#
+            )))
             .unwrap();
         let child = running.next().await.unwrap().unwrap()["child"]
             .as_i64()
             .unwrap();
+        (running, child)
+    }
+
+    #[tokio::test]
+    async fn stopping_a_program_stops_what_it_started() {
+        let (running, child) = with_a_child("").await;
         running.stop().await;
+        ends(child).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_nobody_waits_out_stops_what_the_program_started() {
+        let (running, child) = with_a_child("trap '' TERM;").await;
+        let waited = tokio::time::timeout(Duration::from_millis(50), running.stop()).await;
+        assert!(waited.is_err(), "the program is still stopping");
+        ends(child).await;
+    }
+
+    async fn ends(child: i64) {
         let alive = || {
             std::fs::read_to_string(format!("/proc/{child}/stat"))
                 .is_ok_and(|stat| !stat.contains(") Z "))

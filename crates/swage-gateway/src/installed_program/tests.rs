@@ -158,6 +158,7 @@ struct Session {
     thread_id: Uuid,
     program: Program,
     sign_in: Option<&'static str>,
+    provider_id: &'static str,
     /// Whether the session's files are on this machine.
     here: bool,
     schema: Option<(Value, u32)>,
@@ -221,6 +222,7 @@ impl Session {
                     r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#
                 }
             }),
+            provider_id: "subscription",
             here: true,
             schema: None,
             answers: Vec::new(),
@@ -337,7 +339,7 @@ impl Session {
             command: self.program.default_command().to_owned(),
             launcher: playing.clone(),
             model: "a-model".to_owned(),
-            provider_id: "subscription".to_owned(),
+            provider_id: self.provider_id.to_owned(),
             effort: Some(swage_core::resolve_effort(
                 Effort::High,
                 &swage_core::EffortCapability::Levels {
@@ -412,6 +414,10 @@ impl Session {
             events: person.await.unwrap(),
             turn_id: turn.id,
         }
+    }
+
+    async fn turn(&self, id: Uuid) -> swage_storage::model::Turn {
+        self.storage.db.lock().await.turns[&id].clone()
     }
 
     async fn actions(&self) -> Vec<Value> {
@@ -594,10 +600,11 @@ async fn claude_code_works_with_the_session_s_tools_and_nothing_of_its_own() {
 
 /// The next turn goes on with the conversation the program kept, and is
 /// handed only what is new. One another model answered in between is not
-/// the thread as it stands, so the program is handed the whole again.
+/// the thread as it stands, so the program is handed the whole again, and
+/// told on every turn after it what its new conversation does not hold.
 #[tokio::test]
 async fn a_thread_goes_on_in_the_program_s_own_conversation_while_it_is_whole() {
-    let session = Session::new(Program::ClaudeCode).await;
+    let mut session = Session::new(Program::ClaudeCode).await;
     let first = vec![system("Be brief."), user("One?")];
     session
         .run(
@@ -647,7 +654,7 @@ async fn a_thread_goes_on_in_the_program_s_own_conversation_while_it_is_whole() 
     ]);
     session
         .run(
-            fourth,
+            fourth.clone(),
             "Four?",
             [claude_replies("new", "Four.", |stage, prompt| {
                 assert_eq!(stage.argument("--resume"), None);
@@ -656,6 +663,37 @@ async fn a_thread_goes_on_in_the_program_s_own_conversation_while_it_is_whole() 
                 assert!(instructions.starts_with("Be brief."));
                 assert!(instructions.contains("Assistant: Three."));
                 assert!(!instructions.contains("Four?"));
+            })],
+        )
+        .await;
+
+    let mut fifth = fourth;
+    fifth.extend([assistant("Four."), user("Five?")]);
+    session
+        .run(
+            fifth.clone(),
+            "Five?",
+            [claude_replies("new", "Five.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume").unwrap(), "new");
+                assert_eq!(prompt, "Five?");
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("Assistant: Three."));
+                assert!(!instructions.contains("Four."));
+            })],
+        )
+        .await;
+
+    // Another provider's sign-in may be another person's.
+    session.provider_id = "another";
+    fifth.extend([assistant("Five."), user("Six?")]);
+    session
+        .run(
+            fifth,
+            "Six?",
+            [claude_replies("other", "Six.", |stage, _| {
+                assert_eq!(stage.argument("--resume"), None);
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("Assistant: Five."));
             })],
         )
         .await;
@@ -704,9 +742,9 @@ async fn a_conversation_the_program_no_longer_has_starts_over_whole() {
 
 #[tokio::test]
 async fn a_program_nobody_is_signed_in_to_says_what_to_run() {
+    // The sign-in may end between the program's word on it and the turn.
     let mut session = Session::new(Program::ClaudeCode).await;
-    session.sign_in = Some(r#"{"loggedIn":false,"authMethod":"none"}"#);
-    let ran = session
+    let ended = session
         .run(
             vec![user("Hello?")],
             "Hello?",
@@ -722,12 +760,16 @@ async fn a_program_nobody_is_signed_in_to_says_what_to_run() {
             })],
         )
         .await;
-    let error = ran.result.unwrap_err().to_string();
-    assert!(error.contains("`claude auth login`"), "{error}");
-    assert!(ran.events.iter().any(|event| matches!(
-        event,
-        AgentEvent::Error { message, .. } if message.contains("`claude auth login`")
-    )));
+    session.sign_in = Some(r#"{"loggedIn":false,"authMethod":"none"}"#);
+    let signed_out = session.run(vec![user("Hello?")], "Hello?", []).await;
+    for ran in [ended, signed_out] {
+        let error = ran.result.unwrap_err().to_string();
+        assert!(error.contains("`claude auth login`"), "{error}");
+        assert!(ran.events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error { message, .. } if message.contains("`claude auth login`")
+        )));
+    }
 
     session.sign_in = None;
     let ran = session.run(vec![user("Hello?")], "Hello?", []).await;
@@ -754,6 +796,13 @@ async fn a_program_that_would_bill_another_way_is_not_given_the_turn() {
             "Signed in via Gemini API key (GEMINI_API_KEY).\n",
             "'Gemini API key (GEMINI_API_KEY)'",
             "`agy login`",
+        ),
+        // Nor is one that does not say, whatever it might have used.
+        (
+            Program::Antigravity,
+            "Error: the keyring could not be opened\n",
+            "did not say",
+            "Antigravity",
         ),
     ] {
         let mut session = Session::new(program).await;
@@ -810,6 +859,7 @@ async fn a_reply_of_the_wrong_shape_is_corrected_where_it_was_given() {
 /// request with the parameters the conversation was opened with.
 async fn antigravity_opens(stage: &mut Stage) -> (Value, Value) {
     let mut opening = Value::Null;
+    let mut chosen = Vec::new();
     loop {
         let asked = stage.hear().await.expect("the turn goes on");
         let result = match asked["method"].as_str().unwrap() {
@@ -819,10 +869,17 @@ async fn antigravity_opens(stage: &mut Stage) -> (Value, Value) {
                 opening["method"] = method.into();
                 json!({ "sessionId": "conversation-1" })
             }
-            "session/set_config_option" => json!({ "configOptions": [
-                { "id": "model", "currentValue": "gemini-a" },
-            ]}),
-            "session/prompt" => return (asked, opening),
+            "session/set_config_option" => {
+                let choice = &asked["params"];
+                assert_eq!(choice["sessionId"], "conversation-1");
+                chosen.push(json!([choice["configId"], choice["value"]]));
+                json!({ "configOptions": [{ "id": "model", "currentValue": "gemini-a" }] })
+            }
+            "session/prompt" => {
+                let session_s = [["model", "a-model"], ["thought_level", "high"]];
+                assert_eq!(json!(chosen), json!(session_s));
+                return (asked, opening);
+            }
             other => panic!("unexpected request: {other}"),
         };
         stage
@@ -878,11 +935,12 @@ async fn antigravity_ends(stage: &mut Stage, prompt: &Value, reply: &str) {
 #[tokio::test]
 async fn antigravity_is_given_leave_for_a_session_tool_once_its_result_is_there() {
     let session = Session::new(Program::Antigravity).await;
+    let storage = Arc::clone(&session.storage);
     let ran = session
         .run(
             vec![system("Be brief."), user("Take a note.")],
             "Take a note.",
-            [part(|mut stage: Stage| async move {
+            [part(move |mut stage: Stage| async move {
                 let (prompt, opening) = antigravity_opens(&mut stage).await;
                 assert_eq!(opening["method"], "session/new");
                 assert_eq!(
@@ -902,6 +960,7 @@ async fn antigravity_is_given_leave_for_a_session_tool_once_its_result_is_there(
                 )
                 .await;
                 assert!(allowed);
+                assert_eq!(storage.db.lock().await.tool_calls.len(), 1);
                 let server = &opening["mcpServers"][0];
                 let called = over_the_link(
                     server["url"].as_str().unwrap(),
@@ -1110,4 +1169,99 @@ async fn a_stop_while_a_question_is_open_ends_the_program_unanswered() {
     assert!(matches!(ran.result, Err(AgentError::Cancelled)));
     let turn = session.storage.db.lock().await.turns[&ran.turn_id].clone();
     assert_eq!(turn.state, TurnState::Cancelled);
+}
+
+/// The program's conversation notes are its own, and its leave to touch them
+/// is on the record beside every other.
+#[tokio::test]
+async fn antigravity_keeps_its_own_notes_and_the_record_says_it_was_let() {
+    let session = Session::new(Program::Antigravity).await;
+    let notes = session
+        .folder
+        .path()
+        .join("home/.gemini/antigravity-cli/brain/conversation-1/plan.md");
+    std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [asks_leave_for(vec![(writing(&notes), true)])],
+        )
+        .await;
+    assert!(ran.questions().is_empty());
+    let actions = session.actions().await;
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["allowed"], true);
+}
+
+/// Nothing the person could answer would reach a program that has gone.
+#[tokio::test]
+async fn a_program_that_ends_while_a_question_is_open_ends_the_turn() {
+    let session = Session::new(Program::Antigravity).await;
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                antigravity_opens(&mut stage).await;
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "method": "session/update", "params": { "update": {
+                            "sessionUpdate": "usage_update",
+                            "_meta": { "antigravity": { "turnUsage": {
+                                "inputTokens": 40, "outputTokens": 7,
+                            }}},
+                        }},
+                    }))
+                    .await;
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "id": "leave", "method": "session/request_permission",
+                        "params": {
+                            "options": [{ "optionId": "yes", "kind": "allow_once" }],
+                            "toolCall": command("make"),
+                        },
+                    }))
+                    .await;
+                // Long enough for the question to be put.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.questions(), ["shell"]);
+    let turn = session.turn(ran.turn_id).await;
+    assert!(matches!(turn.state, TurnState::Failed), "{:?}", turn.state);
+    assert_eq!((turn.input_tokens, turn.output_tokens), (Some(40), Some(7)));
+}
+
+/// What a program was let do it may have done, though it never said so.
+#[tokio::test]
+async fn a_resumed_program_that_fails_once_let_act_is_not_asked_again() {
+    let mut session = Session::new(Program::Antigravity).await;
+    let first = vec![user("One?")];
+    session
+        .run(
+            first.clone(),
+            "One?",
+            [part(|mut stage: Stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                antigravity_ends(&mut stage, &prompt, "One.").await;
+            })],
+        )
+        .await;
+    session.answers = vec![ApprovalDecisionValue::Approved];
+    let mut second = first;
+    second.extend([assistant("One."), user("Two?")]);
+    let ran = session
+        .run(
+            second,
+            "Two?",
+            [part(|mut stage: Stage| async move {
+                let (_, opening) = antigravity_opens(&mut stage).await;
+                assert_eq!(opening["method"], "session/resume");
+                assert!(leave_for(&mut stage, command("make")).await);
+            })],
+        )
+        .await;
+    assert!(matches!(ran.result, Err(AgentError::ProviderFailed(_))));
 }

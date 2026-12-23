@@ -336,6 +336,7 @@ impl Work<'_> {
             Some(option["optionId"].clone())
         };
         let (allow, reject) = (option("allow_once"), option("reject_once"));
+        let may_allow = allow.is_some();
         let answer = move |allowed: bool| {
             let outcome = match if allowed { allow } else { reject } {
                 Some(option) => json!({ "outcome": "selected", "optionId": option }),
@@ -344,7 +345,8 @@ impl Work<'_> {
             json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } })
         };
         let call = &params["toolCall"];
-        if is_session_call(call) {
+        // A call is not run where the program could not then be let make it.
+        if is_session_call(call) && may_allow {
             // The program allows a call three minutes and leave for one as
             // long as it takes, so the call is done before leave is given.
             let input = &call["rawInput"];
@@ -360,11 +362,6 @@ impl Work<'_> {
             self.answers.push(Box::pin(async move {
                 link.run_ahead(tool).await.then(|| answer(true))
             }));
-            return;
-        }
-        if self.is_own_business(call) {
-            self.answers
-                .push(Box::pin(async move { Some(answer(true)) }));
             return;
         }
         let (sender, decided) = oneshot::channel();
@@ -404,6 +401,9 @@ impl Work<'_> {
 
     /// `call` as something the turn can judge.
     fn action(&self, call: &Value) -> ActionKind {
+        if self.is_own_business(call) {
+            return ActionKind::OwnBusiness;
+        }
         let input = &call["rawInput"];
         match (call["name"].as_str(), call["kind"].as_str()) {
             (Some("run_command"), _) => ActionKind::Command {
@@ -458,16 +458,16 @@ pub(super) async fn models(
             directory: None,
         },
     )?;
-    let (listing, errors) = running
+    let listing = running
         .output()
         .await
         .map_err(|error| Failure::broken(&error))?;
-    let models = listed_models(&listing);
-    if models.is_empty() {
-        return Err(Failure::Failed(if errors.is_empty() {
-            "it gave no list of its models".to_owned()
+    let models = listed_models(&listing.text);
+    if models.is_empty() || !listing.succeeded {
+        return Err(Failure::Failed(if listing.errors.is_empty() {
+            "it gave no whole list of its models".to_owned()
         } else {
-            errors
+            listing.errors
         }));
     }
     Ok(models)

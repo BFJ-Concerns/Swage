@@ -1208,8 +1208,9 @@ One process per prompt: the program's agent owns the model loop and
 `HostedTurn` the Swage side, as with Codex.
 
 - `link.rs` serves the session's tools over MCP (Streamable HTTP, single JSON
-  answers) at a loopback port with a bearer token, both made for the turn. The
-  server is named `session`. Calls run one at a time.
+  answers) at a loopback port with a bearer token, both made for one run of the
+  program. The server is named `session`. Calls run one at a time, and one
+  still open when the program fails is stopped with the turn.
 - `claude.rs` runs `claude -p` with `stream-json` output, `--tools ""`,
   `--strict-mcp-config` and `--setting-sources ""`. The instructions and the
   MCP configuration are passed in files of mode 0600, removed after the run.
@@ -1225,17 +1226,21 @@ One process per prompt: the program's agent owns the model loop and
   `reason`); if the record cannot be written, the action is declined. Actions
   the program carried out are `installed_program_item` events, not tool calls.
 - `threads.program_conversation_json` keeps the program's conversation id, the
-  setup it was held under and the last turn it served. A turn resumes it only
-  when that is the thread's previous turn and the setup is unchanged; a resume
-  that fails before anything comes of it starts over once with the whole
-  conversation.
+  setup it was held under (the provider and the session's folders among it),
+  the last turn it served, and what was said in the thread before it began,
+  which goes with the instructions of every turn that resumes it. A turn
+  resumes it only when that is the thread's previous turn and the setup is
+  unchanged; a resume that fails before anything comes of it starts over once
+  with the whole conversation. A call or an action the turn took up counts as
+  something that came of it.
 - Sign-in: `GET` of the provider's sign-in state runs `agy login --status` or
   `claude --setting-sources "" auth status`. Starting a sign-in or signing out
   through Swage is refused.
 - Billing: every run asks the same first (`account::ensure_on_plan`) and stops
   with `Failure::NotOnPlan` unless the answer is `authMethod: "claude.ai"` with
   `apiProvider: "firstParty"`, or `Signed in as … (Google OAuth)`. The
-  sign-in state is then `not_on_plan`. The programs are started with
+  sign-in state is then `not_on_plan`. A program nobody is signed in to, or
+  whose answer cannot be read, is given no turn either. The programs are started with
   `CommandPlacement::OperatorAccount`, which leaves out
   `sandbox.environment_passthrough`. A Google sign-in that pays by use through
   a Google Cloud project is not told apart from one on a plan.

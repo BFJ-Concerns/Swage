@@ -553,6 +553,7 @@ async fn a_thread_keeps_the_conversation_a_program_holds_of_it() {
         id: "conversation-1".to_string(),
         setup: "{}".to_string(),
         last_turn_id: Uuid::new_v4(),
+        said_before: "User: One?".to_string(),
     };
     for conversation in [None, Some(kept), None] {
         storage
