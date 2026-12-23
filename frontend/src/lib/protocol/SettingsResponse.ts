@@ -14,10 +14,11 @@ import type { PricingConfig } from "./PricingConfig";
 import type { ProviderSettings } from "./ProviderSettings";
 import type { SandboxConfig } from "./SandboxConfig";
 import type { SessionsConfig } from "./SessionsConfig";
+import type { SettingsRevision } from "./SettingsRevision";
 import type { ToolConfig } from "./ToolConfig";
 import type { VoiceConfig } from "./VoiceConfig";
 
-export type SettingsResponse = { providers: { [key in string]: ProviderSettings },
+export type SettingsResponse = { revision: SettingsRevision, providers: { [key in string]: ProviderSettings },
 /**
  * How many models each provider's saved listing names as last read,
  * including those it says answer no chat, which the listing alone

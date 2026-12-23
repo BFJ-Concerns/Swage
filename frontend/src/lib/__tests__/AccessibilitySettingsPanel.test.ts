@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 
 // The gateway holds each choice; these tests are about how the page draws it.
-vi.mock("../protocol/client", () => ({ changeSettings: vi.fn().mockResolvedValue({}) }));
+vi.mock("../protocol/client", () => ({
+  changeSettings: vi.fn(async ({ change }) => ({ display: change.display, revision: { gateway_run: "run", number: 1 } })),
+}));
 import * as client from "../protocol/client";
 import AccessibilitySettingsPanel from "../components/settings/AccessibilitySettingsPanel.svelte";
 import {

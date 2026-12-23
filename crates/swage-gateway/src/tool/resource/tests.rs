@@ -427,6 +427,7 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
         page.runtime.display.theme, None,
         "each browser keeps its own"
     );
+    let before = page.revision;
 
     resource_tool("settings")
         .execute(
@@ -441,6 +442,11 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
         .expect("an agent changes the display preferences");
 
     let page = crate::settings::load_settings(&state).await.unwrap();
+    assert_eq!(page.revision.gateway_run, before.gateway_run);
+    assert!(
+        page.revision.number > before.number,
+        "a browser can tell this answer from one given before the change"
+    );
     let display = &page.runtime.display;
     use swage_protocol::client::runtime_settings::{MotionChoice, TextSizeChoice, ThemeChoice};
     assert_eq!(display.theme, Some(ThemeChoice::Dark));
@@ -463,17 +469,14 @@ async fn an_agent_changes_how_the_persons_browsers_draw_swage() {
     );
 
     // The page's own save of everything as it stands keeps the choice.
-    crate::settings::save_settings(&state, crate::settings::saved_document(&page))
+    let answer = crate::settings::save_settings(&state, crate::settings::saved_document(&page))
         .await
         .expect("the page saved as it stands");
+    let kept = crate::settings::load_settings(&state).await.unwrap();
+    assert_eq!(kept.runtime.display.theme, Some(ThemeChoice::Dark));
     assert_eq!(
-        crate::settings::load_settings(&state)
-            .await
-            .unwrap()
-            .runtime
-            .display
-            .theme,
-        Some(ThemeChoice::Dark)
+        answer.revision, kept.revision,
+        "a save answers with the revision it made"
     );
 
     let refused = resource_tool("settings")

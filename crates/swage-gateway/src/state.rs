@@ -598,6 +598,9 @@ pub struct GatewayState {
     pub page_token: Arc<crate::page_token::PageToken>,
     /// Hot-swapped runtime config used by new turns and settings reads.
     pub runtime_config: Arc<RwLock<ResolvedConfig>>,
+    /// Names this run of the gateway, so that a revision of the running
+    /// configuration is told from the same number in another run.
+    pub gateway_run: Uuid,
     /// Hot-swapped provider catalogue used by new turns.
     pub runtime_provider: Arc<RwLock<Arc<dyn LlmProvider>>>,
     route_output_limits: Arc<RwLock<Arc<RouteOutputLimits>>>,
@@ -836,6 +839,7 @@ impl AppState {
             host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
+            gateway_run: Uuid::new_v4(),
             runtime_provider: Arc::new(RwLock::new(provider)),
             route_output_limits: Arc::default(),
             runtime_tool_dispatcher: Arc::new(RwLock::new(tool_dispatcher)),

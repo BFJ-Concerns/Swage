@@ -229,6 +229,7 @@ function makeSettings(
 ): SettingsResponse {
   const defaultModel = Object.keys(models)[0] ?? "";
   return {
+    revision: { gateway_run: "9f1c7c0e-52a4-4d0c-8f0e-3a5b1d2c4e6f", number: 0 },
     providers: defaultModel
       ? {
           local: {

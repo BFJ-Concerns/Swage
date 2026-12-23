@@ -1408,6 +1408,13 @@ pub struct ResolvedConfig {
     /// overlay keeps the running configuration's.
     #[serde(default, skip_serializing_if = "crate::AgentSetEndpoints::is_empty")]
     pub agent_set_endpoints: crate::AgentSetEndpoints,
+    /// Which change made this the running configuration: each one that
+    /// replaces it counts one more than the configuration it replaces, from
+    /// zero as the process loads it. It is held with the settings it numbers
+    /// so that a reader takes both at once. Only the running configuration
+    /// has one; a scope's overlay is resolved for a turn and reads as zero.
+    #[serde(skip)]
+    pub revision: u64,
 }
 
 impl ResolvedConfig {

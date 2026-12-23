@@ -24,7 +24,7 @@ pub use swage_protocol::client::settings::{
     DiscoveredModel, ListedCapabilities, ModelCapabilitiesConfig, ModelDiscoveryResponse,
     ModelSettings, ProtocolDefault, ProviderCapabilitiesRequest, ProviderCapabilitiesResponse,
     ProviderSettings, RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest,
-    SettingsResponse,
+    SettingsResponse, SettingsRevision,
 };
 
 fn try_wire_from_config<W: DeserializeOwned, C: Serialize>(value: C) -> Result<W, ApiError> {
@@ -72,6 +72,7 @@ async fn write_config_atomically(path: &std::path::Path, body: &str) -> Result<(
 pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiError> {
     settings_from_config(
         state.active_config(),
+        state.gateway_run,
         state.restart_required(),
         state.managed_gateway,
     )
@@ -79,6 +80,7 @@ pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiErro
 
 fn settings_from_config(
     config: swage_config::ResolvedConfig,
+    gateway_run: uuid::Uuid,
     restart_required: bool,
     can_restart: bool,
 ) -> Result<SettingsResponse, ApiError> {
@@ -152,6 +154,10 @@ fn settings_from_config(
         .map(|(setting, _)| setting)
         .collect();
     Ok(SettingsResponse {
+        revision: SettingsRevision {
+            gateway_run,
+            number: config.revision,
+        },
         agent_set_addresses,
         providers,
         listed_model_counts,
@@ -341,6 +347,7 @@ fn install_snapshot(
         "default_provider",
         "can_restart",
         "restart_required",
+        "revision",
     ] {
         fields.remove(key);
     }
@@ -1577,7 +1584,12 @@ pub(super) async fn change_catalogue_on_publish(
         .agent_set_endpoints
         .including(&runtime_config.agent_set_endpoints);
     let record_path = swage_config::AgentSetEndpoints::path(&state.config_root);
-    let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
+    let response = settings_from_config(
+        runtime_config.clone(),
+        state.gateway_run,
+        false,
+        state.managed_gateway,
+    )?;
     let state = state.clone();
     let keys = keys.clone();
     let entity_id = match entity {
@@ -2136,6 +2148,7 @@ fn next_runtime_config(
     next: NextCatalogue,
 ) -> swage_config::ResolvedConfig {
     let mut config = previous.clone();
+    config.revision += 1;
     config.providers.default = next.default_provider;
     config.providers.entries = next.providers;
     config.models = swage_config::ModelCatalogConfig {
@@ -2283,6 +2296,10 @@ fn settings_response_from_saved_config(
         .collect();
 
     SettingsResponse {
+        revision: SettingsRevision {
+            gateway_run: state.gateway_run,
+            number: active_config.revision,
+        },
         providers,
         default_provider,
         models: models.into_iter().collect(),
@@ -2687,7 +2704,7 @@ mod tests {
             config.models.entries.insert(key.into(), entry);
         }
 
-        let settings = settings_from_config(config, false, false).unwrap();
+        let settings = settings_from_config(config, uuid::Uuid::nil(), false, false).unwrap();
         assert_eq!(
             settings.model_effort_choices["gpt"].levels,
             [

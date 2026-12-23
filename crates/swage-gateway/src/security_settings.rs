@@ -978,6 +978,7 @@ fn apply_to_active_config(state: &AppState, partial: &swage_config::PartialConfi
         .runtime_config
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    config.revision += 1;
     let defaults = swage_config::SandboxConfig::default();
     let sandbox = partial.sandbox.clone().unwrap_or_default();
     config.sandbox.enabled = sandbox.enabled.unwrap_or(defaults.enabled);
@@ -1250,6 +1251,7 @@ mod tests {
             "restart_required",
             "can_restart",
             "agent_set_addresses",
+            "revision",
         ] {
             fields.remove(field);
         }
@@ -1379,6 +1381,11 @@ mod tests {
         assert!(
             !state.active_config().sandbox.enabled,
             "the running gateway reads the relaxation without a restart"
+        );
+        assert_eq!(
+            state.active_config().revision,
+            1,
+            "the settings the relaxation changed are numbered later"
         );
         let written = std::fs::read_to_string(root.path().join("config.toml")).expect("file");
         assert!(

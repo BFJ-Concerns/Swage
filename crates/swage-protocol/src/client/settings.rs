@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+use uuid::Uuid;
 
 /// Reasoning effort as the user means it: one provider-neutral intent,
 /// ordered lowest to highest, resolved per model against that model's
@@ -927,9 +928,25 @@ pub use super::runtime_settings::{
     ToolPermissionUpdate,
 };
 
+/// Which state of the settings an answer tells. Answers can arrive in
+/// another order than the gateway gave them, and one page's tabs share what
+/// they keep, so whatever keeps settings it read compares revisions before
+/// it lets an answer replace them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SettingsRevision {
+    /// The run of the gateway that answered. Numbers from different runs
+    /// have no order between them.
+    pub gateway_run: Uuid,
+    /// Counts the changes of the settings within that run: of two answers,
+    /// the one with the higher number tells the later settings.
+    #[ts(type = "number")]
+    pub number: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct SettingsResponse {
+    pub revision: SettingsRevision,
     pub providers: BTreeMap<String, ProviderSettings>,
     /// How many models each provider's saved listing names as last read,
     /// including those it says answer no chat, which the listing alone

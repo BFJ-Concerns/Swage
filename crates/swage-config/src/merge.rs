@@ -165,7 +165,8 @@ impl From<ResolvedConfig> for PartialConfig {
     /// configuration, so a field left behind here would reset to its default
     /// on every turn. The exhaustive destructuring makes a new field a
     /// compile error until it is carried. Instructions and declared skills
-    /// are not configuration fields and are carried by the resolver.
+    /// are not configuration fields and are carried by the resolver; the
+    /// revision numbers the running configuration alone.
     fn from(r: ResolvedConfig) -> Self {
         let ResolvedConfig {
             server,
@@ -186,6 +187,7 @@ impl From<ResolvedConfig> for PartialConfig {
             default_agent,
             permission_preset,
             agent_set_endpoints,
+            revision: _,
         } = r;
         PartialConfig {
             server: Some(PartialServerConfig {
@@ -625,6 +627,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         default_agent: partial.default_agent,
         permission_preset: partial.permission_preset.unwrap_or_default(),
         agent_set_endpoints: partial.agent_set_endpoints.unwrap_or_default(),
+        revision: 0,
     }
 }
 

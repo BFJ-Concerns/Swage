@@ -11017,6 +11017,9 @@
         "restart_required": {
           "type": "boolean"
         },
+        "revision": {
+          "$ref": "#/$defs/SettingsRevision"
+        },
         "sandbox": {
           "$ref": "#/$defs/SandboxConfig"
         },
@@ -11031,6 +11034,7 @@
         }
       },
       "required": [
+        "revision",
         "providers",
         "listed_model_counts",
         "default_provider",
@@ -11054,6 +11058,27 @@
         "sessions",
         "restart_required",
         "can_restart"
+      ],
+      "type": "object"
+    },
+    "SettingsRevision": {
+      "description": "Which state of the settings an answer tells. Answers can arrive in\nanother order than the gateway gave them, and one page's tabs share what\nthey keep, so whatever keeps settings it read compares revisions before\nit lets an answer replace them.",
+      "properties": {
+        "gateway_run": {
+          "description": "The run of the gateway that answered. Numbers from different runs\nhave no order between them.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "number": {
+          "description": "Counts the changes of the settings within that run: of two answers,\nthe one with the higher number tells the later settings.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "gateway_run",
+        "number"
       ],
       "type": "object"
     },

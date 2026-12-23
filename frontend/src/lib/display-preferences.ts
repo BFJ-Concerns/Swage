@@ -1,3 +1,4 @@
+import type { SettingsRevision } from "./protocol/SettingsRevision";
 import type { ThemeMode } from "./theme";
 
 export type DisplayDensity = "compact" | "comfortable";
@@ -50,9 +51,30 @@ export const DEFAULT_DISPLAY_PREFERENCES: DisplayPreferences = {
   link_underlines: "on-hover",
 };
 
-export function readDisplayPreferences(): DisplayPreferences {
-  const stored = readStoredObject();
-  const legacyTheme = readLegacyTheme();
+/** What this browser stores, shared by its tabs. */
+export interface StoredDisplayPreferences {
+  preferences: DisplayPreferences;
+  /** The gateway's settings the choices were last taken from; null before any were. */
+  revision: SettingsRevision | null;
+}
+
+export function readDisplayPreferences(page: Window | undefined = globalThis.window): DisplayPreferences {
+  return readStoredDisplayPreferences(page).preferences;
+}
+
+export function readStoredDisplayPreferences(
+  page: Window | undefined = globalThis.window,
+): StoredDisplayPreferences {
+  const stored = readStoredObject(page);
+  return { preferences: readChoices(stored, readLegacyTheme(page)), revision: readRevision(stored?.revision) };
+}
+
+function readRevision(value: unknown): SettingsRevision | null {
+  const { gateway_run, number } = (value ?? {}) as Partial<SettingsRevision>;
+  return typeof gateway_run === "string" && typeof number === "number" ? { gateway_run, number } : null;
+}
+
+function readChoices(stored: Record<string, unknown> | null, legacyTheme: ThemeMode | null): DisplayPreferences {
   return {
     theme: readTheme(stored?.theme, legacyTheme),
     density: readOption(stored?.density, ["compact", "comfortable"], "comfortable"),
@@ -75,28 +97,38 @@ export function readDisplayPreferences(): DisplayPreferences {
   };
 }
 
-export function writeDisplayPreferences(preferences: DisplayPreferences): void {
-  if (typeof localStorage !== "undefined") {
-    localStorage.setItem(DISPLAY_PREFERENCES_KEY, JSON.stringify(preferences));
-    localStorage.setItem(LEGACY_THEME_KEY, preferences.theme);
-  }
-  announceDisplayPreferences(preferences);
+/** Store `preferences` as a change made in this browser, and draw them here. */
+export function writeDisplayPreferences(
+  preferences: DisplayPreferences,
+  page: Window | undefined = globalThis.window,
+): void {
+  storeDisplayPreferences({ preferences, revision: readStoredDisplayPreferences(page).revision }, page);
+  announceDisplayPreferences(preferences, page);
+}
+
+/** Store `next` for every tab of this browser, drawing nothing here. */
+export function storeDisplayPreferences(
+  { preferences, revision }: StoredDisplayPreferences,
+  page: Window | undefined = globalThis.window,
+): void {
+  page?.localStorage?.setItem(DISPLAY_PREFERENCES_KEY, JSON.stringify({ ...preferences, revision: revision ?? undefined }));
+  page?.localStorage?.setItem(LEGACY_THEME_KEY, preferences.theme);
 }
 
 /** Has everything that draws this page draw `preferences`, storing nothing. */
-export function announceDisplayPreferences(preferences: DisplayPreferences): void {
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(
-      new CustomEvent<DisplayPreferences>(DISPLAY_PREFERENCES_CHANGED, {
-        detail: preferences,
-      }),
-    );
-  }
+export function announceDisplayPreferences(
+  preferences: DisplayPreferences,
+  page: Window | undefined = globalThis.window,
+): void {
+  page?.dispatchEvent(
+    new CustomEvent<DisplayPreferences>(DISPLAY_PREFERENCES_CHANGED, {
+      detail: preferences,
+    }),
+  );
 }
 
-function readStoredObject(): Partial<DisplayPreferences> | null {
-  if (typeof localStorage === "undefined") return null;
-  const raw = localStorage.getItem(DISPLAY_PREFERENCES_KEY);
+function readStoredObject(page: Window | undefined): Record<string, unknown> | null {
+  const raw = page?.localStorage?.getItem(DISPLAY_PREFERENCES_KEY);
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw);
@@ -106,9 +138,8 @@ function readStoredObject(): Partial<DisplayPreferences> | null {
   }
 }
 
-function readLegacyTheme(): ThemeMode | null {
-  if (typeof localStorage === "undefined") return null;
-  return readTheme(localStorage.getItem(LEGACY_THEME_KEY), null);
+function readLegacyTheme(page: Window | undefined): ThemeMode | null {
+  return page?.localStorage ? readTheme(page.localStorage.getItem(LEGACY_THEME_KEY), null) : null;
 }
 
 function readTheme(value: unknown, fallback: ThemeMode | null): ThemeMode {
