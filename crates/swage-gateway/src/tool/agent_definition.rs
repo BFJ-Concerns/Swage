@@ -11,6 +11,8 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use swage_core::{GatewayError, ToolError};
+use swage_protocol::client::context::ToolWithoutEffect;
+use swage_protocol::client::settings_labels::SETTINGS_DOCUMENT;
 use swage_storage::{AgentDefinition, NewAgentDefinition};
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::{IgnoredArguments, without_ignored_arguments};
@@ -254,6 +256,31 @@ async fn without_effect_at_its_scope(
     )?))
 }
 
+/// What a create, update or list result says beside a definition's
+/// `tools_without_effect`, as `tools_without_effect_note`: the names, why
+/// each gives the agent nothing and where that is changed, and that the
+/// person is to be told. `None` for a definition that names nothing to no
+/// effect, which carries no note.
+///
+/// The calling agent reads this having just saved or listed the definition,
+/// and may be about to report the agent as made. The note leaves it nothing
+/// to try: what withholds a tool is the person's to change, and this tool
+/// reaches none of it.
+fn without_effect_note(tools: &[ToolWithoutEffect]) -> Option<String> {
+    if tools.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "As the installation stands, an agent run under this definition is not given these \
+         tools, though the definition names them:\n{}\n\
+         Tell the person which of these names have no effect, why, and where each is \
+         changed, and do not describe the agent as having them. What the installation's \
+         rules or a `config.toml` withhold is the person's to change: no call to `{NAME}` \
+         grants it.",
+        swage_context::tools_without_effect::lines(tools)
+    ))
+}
+
 /// The change the service reports, with the definition as it now stands.
 async fn changed(
     state: &AppState,
@@ -299,7 +326,7 @@ impl Tool for AgentDefinitionTool {
         "Create, update, delete or list agent definitions, and choose which agent new \
          conversations start with. An agent definition is a durable, named agent a person \
          can choose when starting a session, with its own instructions, preferred model, tool \
-         grants, skills and output contract. It applies when the person asks for an agent to \
+         limits, skills and output contract. It applies when the person asks for an agent to \
          be made, changed or removed for later sessions, asks which agents exist, or asks \
          which agent new conversations should open with. Nothing here changes the session \
          you are in: a definition governs sessions started under it, a change reaches a \
@@ -338,7 +365,14 @@ impl Tool for AgentDefinitionTool {
          and, when it is selectable, the one the new-session picker offers. The built-in \
          assistant agent and the memory curator cannot be changed or deleted. \
          `tool_permissions` can only narrow what the configuration already grants, never widen \
-         it, and approval requirements are set in configuration, not here. A `model_id` must \
+         it, and approval requirements are set in configuration, not here. A tool reaches an \
+         agent only where the installation's own tool rules grant it as well, and no call to \
+         this tool changes those rules, for the calling agent or for any other. Each \
+         definition that `create`, `update` and `list` return carries `tools_without_effect`: \
+         the names in its allow list that give the agent nothing as the installation stands. \
+         Beside a list that is not empty, `tools_without_effect_note` says what leaves each \
+         name without effect, where that is changed, and what to tell the person. \
+         A `model_id` must \
          be one the gateway's model catalogue configures; a refusal names the configured ids. \
          `light_work` marks the work other agents delegate to this one as light, so that it \
          runs on the installation's Light work model where the person has chosen one; a \
@@ -355,6 +389,12 @@ impl Tool for AgentDefinitionTool {
 
     fn parameters(&self) -> Value {
         let string_array = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
+        let allow_rules = SETTINGS_DOCUMENT.label(&["tools", "allow"]);
+        let named_grants = swage_tool::permission::EXPLICIT_GRANT_TOOLS
+            .iter()
+            .map(|tool| format!("`{tool}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
         json!({
             "type": "object",
             "properties": {
@@ -394,14 +434,14 @@ impl Tool for AgentDefinitionTool {
                 },
                 "tool_permissions": {
                     "type": ["object", "null"],
-                    "description": "Narrows the tools sessions under this agent may call. The result intersects with what the configuration grants: it can only remove tools, never add them. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
+                    "description": "Narrows the tools sessions under this agent may call. The result intersects with what the configuration grants: it can only remove tools, never add them, and a name here that the configuration does not grant gives the agent nothing, which the result reports under `tools_without_effect`. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
                     "properties": {
-                        "allow": string_array("Tool names, bundle names, or `*` for every tool the configuration grants."),
+                        "allow": string_array(&format!("The tools the agent keeps: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. `*` does not stand for these tools: {named_grants}. The agent keeps one of them only where this list and the installation's {allow_rules} each name it, directly or through a bundle of their own. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
                         "deny": string_array("Tool names withheld even when allowed."),
                         "bundles": {
                             "type": "object",
                             "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                            "description": "Bundle name to the tool names it stands for; an empty object when none are defined here."
+                            "description": "Bundle name to the tool names it stands for. These are the only bundles `allow` reads; an empty object when none are defined here."
                         }
                     },
                     "required": ["allow", "deny", "bundles"],
