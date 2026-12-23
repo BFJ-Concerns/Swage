@@ -225,7 +225,7 @@ built-in Codex app server is disabled, so no provider takes one, and
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
 | `model_provider` | `list`; `update`: see [Model settings](#model-settings) | The install's providers and models |
 | `session_effort` (in `session-authoring`, not in the `configuration` bundle) | `read`; `set`: see [The session's effort](#the-sessions-effort) | The calling session's chosen effort only |
-| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them, through those routes' handlers. `update_topic` is recorded as a `configuration_change` against the calling session. `GET /api/topics` answers an agent without `security` or `security_error` on any topic, since a topic's checks are `security_settings`'s grant (`handlers/topics.rs::list_topics`); a person's listing always attempts the reading. Attaching, trusting and relinking a folder, and `set_default_agent` (`PUT /api/agent-definitions/default`, the installation's starting agent with no `topic_id`, a topic's with one, recorded under `agent_definition` against the calling session), are `CallEffect::Admit` (`ResourceRoutes::admits`); the two listings (`GET /api/agent-definitions`, `GET /api/topics/{topic_id}/agent-definitions`) give the agents a starting agent is chosen from, by id and display name, with the current choice marked `is_default`, for any topic: they widen what later turns reach outside their sandbox, so a session that reviews calls reviews each whether or not the turn is sandboxed. `DELETE /api/topics/{id}` answers 409 to an agent whose own session is in that topic. |
+| `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them, through those routes' handlers. `update_topic` is recorded as a `configuration_change` against the calling session. `GET /api/topics` answers an agent without `security` or `security_error` on any topic, since a topic's checks are `security_settings`'s grant (`handlers/topics.rs::list_topics`); a person's listing always attempts the reading. Attaching, trusting and relinking a folder, and `set_default_agent` (`PUT /api/agent-definitions/default`, the installation's starting agent with no `topic_id`, a topic's with one, recorded under `agent_definition` against the calling session), are `CallEffect::Admit` (`ResourceRoutes::admits`): they widen what later turns reach outside their sandbox, so a session that reviews calls reviews each whether or not the turn is sandboxed. The two listings (`GET /api/agent-definitions`, `GET /api/topics/{topic_id}/agent-definitions`) give the agents a starting agent is chosen from, by id and display name, with the current choice marked `is_default`, for any topic. `DELETE /api/topics/{id}` answers 409 to an agent whose own session is in that topic. |
 | `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, the path a message's model choice takes over the WebSocket. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
 | `secret` (by name only) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret` | The secrets API. Handlers build `SecretManager::made_for(caller.config_change())`, so each management event (`created`, `generated`, `rotated`, `revoked`, `restored`) carries the calling session and `source`. For an agent, `create_secret` takes only `backend_kind` `managed` with `owner_kind` `agent` (`secret::AGENT_OWNER`), and `rotate_secret` only a managed secret and no `external_reference`: an `env` or `file` secret reads what the gateway's process can read, which the agent could then hand on. A value written by anyone but an agent makes an agent-owned secret `operator`-owned (`secret::PERSON_OWNER`, set by `SecretManager::rotate_secret` through `SecretStore::update_secret_value`), so `an_agent_may_hand_on` no longer grants it. No reading returns a value. `create_secret`, `generate_secret` and `rotate_secret` answer a `revealed_value`, but it reaches the model masked, as every registered secret value is in a tool result (`Agent::scan_output`), so a generated value is shown to no one and is used by `id` or `secret://` reference. |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and `made_in_session`, the forgetting agent's session, beside the answer's own `session_id`. |
@@ -805,8 +805,8 @@ current `deny` list. Changes saved in Settings apply to new turns.
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches
-   `security_settings`, `turn_graph`, `settings`, `channel` or a stand-in
-   tool (`EXPLICIT_GRANT_TOOLS`), each of which needs a direct or bundle
+   `security_settings`, `turn_graph`, `settings`, `channel`, `secret` or a
+   stand-in tool (`EXPLICIT_GRANT_TOOLS`), each of which needs a direct or bundle
    grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` carrying the
@@ -829,9 +829,8 @@ The file-config default (`ToolPermissionConfig::default()`, declared in
 `swage-protocol/src/client/runtime_settings/tool_settings.rs` and
 re-exported by `swage-config/src/model.rs`) is:
 
-- `allow: ["*"]` — all tools permitted but `security_settings`,
-  `conversation_turn` and `pending_question` (`EXPLICIT_GRANT_TOOLS`,
-  `swage-tool/src/permission.rs`)
+- `allow: ["*"]` — all tools permitted but those in
+  `EXPLICIT_GRANT_TOOLS` (`swage-tool/src/permission.rs`)
 - `deny: []`
 - `require_approval: []` — nothing asks by default; the sandbox and the
   session's preset decide what runs inside the workspace. A
@@ -4470,8 +4469,8 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 `model_provider`, `topic`, `conversation`, `conversation_turn`,
 `pending_question`, `surface`, `workflow`, `workflow_question`,
-`security_settings`, `plugin_settings`, `settings`, `skill`, `channel` and
-`turn_graph`: see
+`security_settings`, `plugin_settings`, `settings`, `skill`, `channel`,
+`turn_graph`, `secret`, `remembered_answer` and `recovery_export`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins

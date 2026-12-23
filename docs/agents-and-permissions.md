@@ -233,8 +233,8 @@ for every session; one that fails is recorded with the reason, and the
 revision before it goes on serving. No revision is edited or removed. See [The turn graph](interfaces-and-tooling.md#the-turn-graph).
 
 Each of `topic`, `conversation`, `conversation_turn`, `pending_question`,
-`surface`, `workflow`, `workflow_question`, `settings`, `skill`, `channel`
-and `turn_graph` makes its changes through the routes the screens call, so a
+`surface`, `workflow`, `workflow_question`, `settings`, `skill`, `channel`,
+`turn_graph`, `secret`, `remembered_answer` and `recovery_export` makes its changes through the routes the screens call, so a
 change made by an agent is checked, applied and recorded as the same change
 made on the screen is, and the screen opened afterwards shows it.
 
@@ -255,10 +255,11 @@ yours to grant on the Plugins page, because a
 plugin's code reads what it is granted and an agent can install the plugin
 it grants to. A plugin runs code outside
 the sandbox in every turn where it is enabled, so in a session that reviews
-actions the person is asked before each install or enablement, even in a
-sandboxed turn, with how the plugin runs, its grants, tools, hooks,
-placements and secrets in the question. A disablement is reviewed like any
-other action. Its changes are
+actions the person is asked before each install, enablement or secret
+grant, even in a sandboxed turn. The question for an install or enablement
+says how the plugin runs, its grants, tools, hooks, placements and secrets.
+A disablement, a removal or taking a grant away is reviewed like any other
+action. Its changes are
 recorded as plugin events against the session rather than in configuration
 history. See
 [Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
@@ -609,8 +610,8 @@ still refuses changes.
 ### Default grants
 
 A fresh configuration allows all tools (`allow: ["*"]`) but
-`security_settings`, `settings`, `channel`, `turn_graph`,
-`conversation_turn` and `pending_question`, which a wildcard never grants:
+`security_settings`, `settings`, `channel`, `turn_graph`, `secret`,
+`conversation_turn`, `pending_question` and `workflow_question`, which a wildcard never grants:
 grant each by name or through a bundle that lists it. It denies none and
 requires approval for none: inside the workspace, the sandbox and the preset
 decide what runs. A `require_approval` list adds a review to a granted tool
