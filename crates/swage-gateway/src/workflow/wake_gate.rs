@@ -113,6 +113,14 @@ async fn evaluate_run_gate(
             (origin, inherited.to_owned())
         }
         (None, None) => {
+            // With every model of the topic switched off there is no
+            // default, and the installation's provider is not the topic's.
+            crate::turn::ensure_some_model_offered(
+                &config.models,
+                "the wake check",
+                "Switch one on, or name an offered model for the check.",
+            )
+            .map_err(|error| gate_error(error.to_string()))?;
             let key = config.models.default.clone();
             (config, key)
         }

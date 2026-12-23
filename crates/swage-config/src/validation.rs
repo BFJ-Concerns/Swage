@@ -968,6 +968,21 @@ pub fn validate_resolved_catalog_references(
         ));
     }
 
+    // As for the default below: a listing key two providers could have
+    // written needs a row that settles which model it names.
+    if let Some(readings) = ambiguous_listing_name(light, config) {
+        problems.push(make_problem(
+            file_path,
+            Some("models.light".to_string()),
+            ConfigProblemKind::SemanticError {
+                message: format!(
+                    "models.light '{light}' could name {readings}; add a \
+                     [models.entries.\"{light}\"] row naming its provider_id and model_id"
+                ),
+            },
+        ));
+    }
+
     // The owner's default with no row of the owner's names its model by a
     // listing key alone; where two providers could have written that key,
     // whichever listing names it would decide the model, so it is refused

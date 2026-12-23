@@ -598,6 +598,17 @@ mod tests {
             config.models.serve(&both);
             assert!(config.models.entries.contains_key("local/sub/alpha"));
             assert!(refused(&config), "listed by {lister}");
+            config.models.light = "local/sub/alpha".into();
+            assert!(
+                crate::validation::validate_resolved_catalog_references(
+                    &config,
+                    std::path::Path::new("config.toml"),
+                )
+                .iter()
+                .any(|problem| problem.field_path.as_deref() == Some("models.light")),
+                "the Light work model likewise, listed by {lister}"
+            );
+            config.models.light.clear();
         }
 
         // A row of the owner's says which model it is, whatever is listed.

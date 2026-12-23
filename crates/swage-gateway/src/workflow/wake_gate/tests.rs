@@ -258,6 +258,48 @@ async fn gate_without_a_model_runs_on_its_topics_light_work_model() {
     assert_eq!(selected.calls.load(Ordering::SeqCst), 1);
 }
 
+/// A topic that switches every model off offers its wake checks none: the
+/// check is refused, not sent to the installation's provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_without_a_model_is_refused_where_its_topic_offers_none() {
+    let (storage, state, _run, default, selected) = configured_event_gate_fixture().await;
+    let topic_dir = state.config_root.join("topics/research");
+    std::fs::create_dir_all(&topic_dir).expect("topic config directory");
+    std::fs::write(
+        topic_dir.join("config.toml"),
+        "[models]\ndefault = \"\"\n\n\
+         [models.entries.default]\nprovider_id = \"default-provider\"\nmodel_id = \"d\"\noffered = false\n\n\
+         [models.entries.gate-alias]\nprovider_id = \"selected-provider\"\nmodel_id = \"s\"\noffered = false\n",
+    )
+    .expect("topic config");
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::NewTopic {
+            name: "research".into(),
+            slug: "research".into(),
+        },
+    )
+    .await
+    .expect("topic");
+    let run = run_with_a_pending_event(&state, topic.id, Default::default()).await;
+
+    let refused = evaluate_run_gate(
+        &state,
+        run.id,
+        &GateRequest {
+            criteria: "wake on completion".into(),
+            model: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("no model is offered");
+
+    assert!(refused.contains("switched off"), "{refused}");
+    assert_eq!(default.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(selected.calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn configured_gate_model_sends_the_catalogue_entries_model_id() {
     let (_storage, state, run, _default, selected) = configured_event_gate_fixture().await;
