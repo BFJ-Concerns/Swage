@@ -106,7 +106,8 @@ struct PlacedCall {
 
 /// Walk the recorded passages and calls together, splitting the reply at
 /// each reasoning passage and tool boundary. Only the final reply supplies
-/// answer text. A rewrite or an unknown boundary makes the order uncertain.
+/// answer text. A rewrite or an unknown boundary makes the text's place
+/// uncertain ([`parts_with_the_text_last`]).
 fn parts_in_recorded_order(
     content: &str,
     calls: &[PlacedCall],
@@ -153,6 +154,47 @@ fn parts_in_recorded_order(
     }
     passage(&mut parts, content.len())?;
     Some(parts)
+}
+
+/// What a turn thought and the calls it made, in the order of its rounds, and
+/// then `content`: for a reply whose text cannot be placed among them, as
+/// one that a hook rewrote or that answered an output schema at a later
+/// attempt.
+fn parts_with_the_text_last(
+    content: &str,
+    calls: &[PlacedCall],
+    round_text: &BTreeMap<i32, ProviderRoundText>,
+) -> Vec<MessagePart> {
+    let mut parts: Vec<(i32, MessagePart)> = round_text
+        .iter()
+        .flat_map(|(&round, kept)| {
+            kept.reasoning.iter().flatten().map(move |passage| {
+                (
+                    round,
+                    MessagePart::Reasoning {
+                        text: passage.text.clone(),
+                    },
+                )
+            })
+        })
+        .chain(calls.iter().map(|call| {
+            (
+                call.round,
+                MessagePart::ToolCall {
+                    call: Box::new(call.view.clone()),
+                },
+            )
+        }))
+        .collect();
+    parts.sort_by_key(|(round, _)| *round);
+    let text = (!content.is_empty()).then(|| MessagePart::Text {
+        text: content.to_owned(),
+    });
+    parts
+        .into_iter()
+        .map(|(_, part)| part)
+        .chain(text)
+        .collect()
 }
 
 /// A native replay record can supply readable reasoning for a round whose
@@ -401,49 +443,27 @@ impl TurnAccounts {
                     == Some(&message.id)
             })
             .and_then(|id| self.round_text.get(&id));
-        let mut parts = if message.role == Role::Assistant {
-            rounds
-                .and_then(|rounds| parts_in_recorded_order(&message.content, calls, rounds))
-                .unwrap_or_else(|| {
-                    let reasoning = rounds
-                        .into_iter()
-                        .flat_map(|rounds| rounds.values())
-                        .flat_map(|round| round.reasoning.iter().flatten())
-                        .map(|passage| MessagePart::Reasoning {
-                            text: passage.text.clone(),
-                        });
-                    reasoning
-                        .chain(parts_in_no_recorded_order(
-                            message.role,
-                            &message.content,
-                            calls.iter().map(|call| call.view.clone()).collect(),
-                        ))
-                        .collect()
-                })
+        // An unanswered turn carries its reasoning and tool calls on its last
+        // message, after the prompt text that started it.
+        let answers = message.role == Role::Assistant;
+        let reply = if answers {
+            message.content.as_str()
         } else {
-            // An unanswered turn carries its reasoning and tool calls on its
-            // last message after the prompt text that started it.
-            let text = (!message.content.is_empty()).then(|| MessagePart::Text {
-                text: message.content.clone(),
-            });
-            let turn_output = rounds
-                .and_then(|rounds| parts_in_recorded_order("", calls, rounds))
-                .unwrap_or_else(|| {
-                    let reasoning = rounds
-                        .into_iter()
-                        .flat_map(|rounds| rounds.values())
-                        .flat_map(|round| round.reasoning.iter().flatten())
-                        .map(|passage| MessagePart::Reasoning {
-                            text: passage.text.clone(),
-                        });
-                    reasoning
-                        .chain(calls.iter().map(|call| MessagePart::ToolCall {
-                            call: Box::new(call.view.clone()),
-                        }))
-                        .collect()
-                });
-            text.into_iter().chain(turn_output).collect()
+            ""
         };
+        let turn_output = match rounds {
+            Some(rounds) => parts_in_recorded_order(reply, calls, rounds)
+                .unwrap_or_else(|| parts_with_the_text_last(reply, calls, rounds)),
+            None => parts_in_no_recorded_order(
+                Role::Assistant,
+                reply,
+                calls.iter().map(|call| call.view.clone()).collect(),
+            ),
+        };
+        let prompt = (!answers && !message.content.is_empty()).then(|| MessagePart::Text {
+            text: message.content.clone(),
+        });
+        let mut parts: Vec<_> = prompt.into_iter().chain(turn_output).collect();
         if let Some(names) = self.loaded_skills.get(&message.id) {
             let index = usize::from(message.role != Role::Assistant && !message.content.is_empty());
             parts.insert(
@@ -1574,6 +1594,34 @@ mod message_part_tests {
         );
 
         assert!(order.is_none());
+    }
+
+    /// A hook or an output schema settled the reply on words the rounds did
+    /// not write: what the turn thought and did keeps its order, and the
+    /// reply follows it.
+    #[test]
+    fn a_reply_no_round_wrote_follows_the_reasoning_and_calls_in_their_order() {
+        use swage_storage::model::ReasoningPassage;
+        let mut kept = rounds(&[(0, "First passage. "), (1, "Second passage. ")]);
+        for (round, text) in [(0, "Check."), (1, "Compare.")] {
+            kept.get_mut(&round).unwrap().reasoning = Some(vec![ReasoningPassage {
+                after_bytes: 0,
+                text: text.into(),
+            }]);
+        }
+        let calls = [placed(0, "call-1"), placed(1, "call-2")];
+        let parts = parts_with_the_text_last("A reply written afresh.", &calls, &kept);
+
+        assert_eq!(
+            drawn(&parts),
+            [
+                "Check.",
+                "call-1",
+                "Compare.",
+                "call-2",
+                "A reply written afresh."
+            ]
+        );
     }
 
     #[test]

@@ -3,4 +3,10 @@
 /**
  * Browse folders on the gateway host. An omitted path opens its home directory.
  */
-export type DirectoryQuery = { path?: string | null, };
+export type DirectoryQuery = { path?: string | null,
+/**
+ * Where `path` cannot be opened, list the nearest folder above it that
+ * can be, or the home directory where none can. The listing's own
+ * `path` says which folder it is of.
+ */
+nearest?: boolean, };

@@ -70,7 +70,7 @@ vi.mock("../api/skills", () => ({
 vi.mock("../api/workflows", () => ({
   checkSpeechModel: vi.fn(),
   downloadRecoveryExport: vi.fn(),
-  exportRecoveryBundle: vi.fn(),
+  captureRecoveryExport: vi.fn(),
   listRecoveryExports: vi.fn(),
 }));
 
@@ -252,7 +252,10 @@ describe("SettingsPage", () => {
     vi.mocked(agentDefinitionsApi.agentCatalogue).mockResolvedValue({ definitions: [], default_agent: null });
     vi.mocked(skillsApi.listSkills).mockResolvedValue([]);
     vi.mocked(workflowApi.listRecoveryExports).mockResolvedValue({ exports: [] });
-    vi.mocked(workflowApi.exportRecoveryBundle).mockResolvedValue({});
+    vi.mocked(workflowApi.captureRecoveryExport).mockResolvedValue({
+      id: "export-1", created_at: "2026-12-20T12:00:00Z", size_bytes: 10, topics: 1, workspaces: 0,
+      sessions: 0, secrets: 0, channel_links: 0, devices: 0, schedules: 0,
+    });
     vi.mocked(workflowApi.downloadRecoveryExport).mockResolvedValue({});
   });
 
@@ -2387,7 +2390,7 @@ describe("SettingsPage", () => {
     buttonNamed("Export now").click();
     await flushUi();
 
-    expect(workflowApi.exportRecoveryBundle).toHaveBeenCalled();
+    expect(workflowApi.captureRecoveryExport).toHaveBeenCalled();
     expect(document.body.textContent).toContain("512 B");
 
     buttonNamed("Download").click();

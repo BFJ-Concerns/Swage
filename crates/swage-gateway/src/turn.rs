@@ -1446,7 +1446,17 @@ async fn coordinate_turn(
         }
     }
 
-    state.turn_followers.started(prepared_turn_id);
+    state.turn_followers.started(
+        prepared_turn_id,
+        if output_schema_override.is_some()
+            || config.output.schema.is_some()
+            || state.hook_registry.is_some()
+        {
+            crate::websocket::turn_follow::FollowedReply::MayBeReplaced
+        } else {
+            crate::websocket::turn_follow::FollowedReply::AsWritten
+        },
+    );
 
     Box::pin(crate::plugin::slot::observe(
         &turn_start_hooks,

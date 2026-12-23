@@ -3358,10 +3358,10 @@ pub struct ReasoningPassage {
 pub struct ProviderRoundText {
     pub round: i64,
     pub text: String,
-    /// The reply text sent to views since the previous recorded round, in the
-    /// form views received it. Empty when held back until a later round or the
-    /// turn's end; `None` when carried from a release that did not record
-    /// delivery order.
+    /// The reply text sent to views since the previous recorded round, masked
+    /// as the recorded reply is. Views were sent it as the model wrote it.
+    /// Empty when they were sent none; `None` when carried from a release
+    /// that did not record delivery order.
     pub emitted_text: Option<String>,
     /// None when the provider's native record is the only source.
     pub reasoning: Option<Vec<ReasoningPassage>>,

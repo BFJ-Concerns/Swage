@@ -691,12 +691,15 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError>;
     async fn list_secrets(&self) -> Result<Vec<SecretRecord>, StorageError>;
     async fn get_secret(&self, id: Uuid) -> Result<Option<SecretRecord>, StorageError>;
+    /// Replace a secret's value, where it is read from and its metadata, and
+    /// record `owner_kind` as its owner, in one write.
     async fn update_secret_value(
         &self,
         id: Uuid,
         value: Option<String>,
         external_reference: Option<String>,
         metadata: serde_json::Value,
+        owner_kind: &str,
     ) -> Result<SecretRecord, StorageError>;
     async fn revoke_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
     async fn restore_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
@@ -1519,8 +1522,15 @@ pub trait PluginStore: Send + Sync {
     async fn list_plugin_revisions(&self) -> Result<Vec<PluginRevisionRecord>, StorageError>;
 
     /// Archive the installed package at its latest revision and clear its
-    /// live configuration in the same transaction as the removal event.
-    async fn remove_plugin(&self, name: &str, revision: u32) -> Result<(), StorageError>;
+    /// live configuration in the same transaction as the removal event,
+    /// which names the surface (`source`) and the session that removed it.
+    async fn remove_plugin(
+        &self,
+        name: &str,
+        revision: u32,
+        source: &str,
+        session_id: Option<Uuid>,
+    ) -> Result<(), StorageError>;
 
     /// Set whether `plugin_name` is enabled for the install (`topic_id`
     /// absent) or for one topic. Record the prior and new decisions with the write.
@@ -1539,11 +1549,14 @@ pub trait PluginStore: Send + Sync {
     /// have since been revoked in the inventory.
     async fn list_plugin_secret_grants(&self) -> Result<Vec<PluginSecretGrant>, StorageError>;
 
-    /// Change the grant and record its old and new IDs in one transaction.
+    /// Change the grant and record its old and new IDs in one transaction,
+    /// with the surface (`source`) and the session that changed it.
     async fn set_plugin_secret_grant(
         &self,
         declaration: &PluginSecretDeclaration,
         secret_id: Option<Uuid>,
+        source: &str,
+        session_id: Option<Uuid>,
     ) -> Result<PluginSecretGrantChange, StorageError>;
 
     /// Find the reference only while this revision and grant can serve it.
@@ -1724,8 +1737,15 @@ pub trait ApprovalStore: Send + Sync {
     async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError>;
 
     /// Stop remembering an answer, so that what it allowed is asked about
-    /// again. Returns the deleted answer so callers can refresh its scope.
-    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError>;
+    /// again, recording the surface (`source`) and the session that forgot
+    /// it, where an agent did (`made_in`). Returns the deleted answer so
+    /// callers can refresh its scope.
+    async fn forget_answer(
+        &self,
+        id: Uuid,
+        source: &str,
+        made_in: Option<Uuid>,
+    ) -> Result<Option<RememberedAnswer>, StorageError>;
 }
 
 /// Persistent mailbox for inter-agent messages.
@@ -2262,8 +2282,9 @@ pub trait ProviderRoundStore: Send + Sync {
     /// reasoning, in the order the provider returned it, which may be none,
     /// and the text its reply settled on, in place of whatever an earlier
     /// run of the same round kept. `emitted_text` is the reply text sent to
-    /// views since the previous recorded round (`Some("")` when held back;
-    /// `None` when delivery order is unknown).
+    /// views since the previous recorded round, masked as the reply is, with
+    /// each passage placed in the masked text (`Some("")` when they were sent
+    /// none; `None` when delivery order is unknown).
     async fn record_provider_round_reply(
         &self,
         turn_id: Uuid,
@@ -3186,6 +3207,7 @@ mod tests {
             _: Option<String>,
             _: Option<String>,
             _: serde_json::Value,
+            _: &str,
         ) -> Result<SecretRecord, StorageError> {
             unimplemented!()
         }
@@ -3887,7 +3909,13 @@ mod tests {
         async fn list_plugin_revisions(&self) -> Result<Vec<PluginRevisionRecord>, StorageError> {
             unimplemented!()
         }
-        async fn remove_plugin(&self, _: &str, _: u32) -> Result<(), StorageError> {
+        async fn remove_plugin(
+            &self,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: Option<Uuid>,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn set_plugin_enablement(
@@ -3910,6 +3938,8 @@ mod tests {
         async fn set_plugin_secret_grant(
             &self,
             _: &PluginSecretDeclaration,
+            _: Option<Uuid>,
+            _: &str,
             _: Option<Uuid>,
         ) -> Result<PluginSecretGrantChange, StorageError> {
             Err(StorageError::QueryFailed(
@@ -4056,7 +4086,12 @@ mod tests {
         ) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
             unimplemented!()
         }
-        async fn forget_answer(&self, _: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
+        async fn forget_answer(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Option<Uuid>,
+        ) -> Result<Option<RememberedAnswer>, StorageError> {
             unimplemented!()
         }
     }
@@ -4743,6 +4778,7 @@ mod tests {
                 Some("rotated".into()),
                 None,
                 serde_json::json!({}),
+                "operator",
             ));
             std::mem::drop(t.revoke_secret(id));
             std::mem::drop(t.restore_secret(id));

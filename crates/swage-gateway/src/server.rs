@@ -77,7 +77,7 @@ async fn activity_recording_middleware(
 const UNMASKED_API_PATHS: &[&str] = &["/api/secrets", "/api/recovery", "/api/settings"];
 
 /// Mask registered secret values in every JSON answer the API gives
-/// ([`crate::answer_masking`]), as the conversation socket does. A handler
+/// ([`crate::answer_masking`]). A handler
 /// that answers with what it was sent, before or instead of what it stored,
 /// is covered here.
 async fn registered_value_masking_middleware(
@@ -448,7 +448,8 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             "/api/recovery/exports",
-            get(handlers::recovery::list_gateway_recovery_exports),
+            get(handlers::recovery::list_gateway_recovery_exports)
+                .post(handlers::recovery::capture_gateway_recovery_export),
         )
         .route(
             "/api/recovery/exports/{id}",

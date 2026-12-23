@@ -438,6 +438,7 @@ async fn provider_model_discovery_can_read_its_declared_secret() {
                 name: "catalogue".into(),
                 secret_id: secret.id,
             },
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await
         .unwrap();
@@ -582,6 +583,7 @@ async fn gateway_granting_a_secret(
                 name: "catalogue".into(),
                 secret_id: secret.id,
             },
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await
         .unwrap();

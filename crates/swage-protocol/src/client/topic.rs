@@ -21,6 +21,12 @@ pub struct SetDefaultAgentRequest {
 #[ts(optional_fields = nullable)]
 pub struct DirectoryQuery {
     pub path: Option<String>,
+    /// Where `path` cannot be opened, list the nearest folder above it that
+    /// can be, or the home directory where none can. The listing's own
+    /// `path` says which folder it is of.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub nearest: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -28,7 +34,8 @@ pub struct DirectoryQuery {
 pub struct DirectoryListing {
     pub path: String,
     pub parent: Option<String>,
-    /// Names of the child directories, relative to path.
+    /// Names of the child directories, relative to path, in alphabetical
+    /// order whatever their case. Hidden ones are included.
     pub directories: Vec<String>,
 }
 

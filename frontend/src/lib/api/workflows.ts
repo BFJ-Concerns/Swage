@@ -2,11 +2,13 @@ import type {
   AttachmentQueuedResponse,
   CreateAttachmentRequest,
   RecoveryExportListResponse,
+  RecoveryExportSummary,
 } from "../types";
 import type { VoiceCapabilitiesResponse } from "../protocol/VoiceCapabilitiesResponse";
 import type { SynthesiseSpeechRequest } from "../protocol/SynthesiseSpeechRequest";
 import type { CreateScheduleRequest } from "../protocol/CreateScheduleRequest";
 import type { Schedule } from "../protocol/Schedule";
+import * as generated from "../protocol/client";
 import { gatewayRequestInit } from "../protocol/client";
 import { ApiError } from "./error";
 
@@ -62,14 +64,13 @@ export async function checkSpeechModel(): Promise<void> {
   await request("/api/voice/speech", "POST", payload);
 }
 
-export async function exportRecoveryBundle(): Promise<Record<string, unknown>> {
-  const response = await request("/api/recovery/export", "GET");
-  return response.json() as Promise<Record<string, unknown>>;
+/** Capture a recovery export; the answer is its summary, not the bundle. */
+export async function captureRecoveryExport(): Promise<RecoveryExportSummary> {
+  return generated.createRecoveryExport();
 }
 
 export async function listRecoveryExports(): Promise<RecoveryExportListResponse> {
-  const response = await request("/api/recovery/exports", "GET");
-  return response.json() as Promise<RecoveryExportListResponse>;
+  return generated.listRecoveryExports();
 }
 
 export async function downloadRecoveryExport(exportId: string): Promise<Record<string, unknown>> {

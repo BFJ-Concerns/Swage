@@ -1436,9 +1436,10 @@ screen refetches when an entry is saved or removed anywhere.
 
 ## Workspace relinking
 
-In the topic's settings, open the **Folders** tab. On a row marked **Missing
-folder**, enter the replacement path on the gateway host and click
-**Relink**. Relinking updates the
+In the topic's settings, open the **Folders** tab. On the row of a folder
+that is no longer at its path, click **Browse folders…**, which opens at the
+nearest folder above the old path that is still there, or type the new path
+on the gateway host. Then click **Use this path**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 
@@ -2086,14 +2087,18 @@ the conversational route and its grant.
 change the install's settings from a conversation. `conversation`, `surface`
 and `workflow` work on conversations, surfaces and workflow runs, and
 `conversation_turn`, `pending_question` and `workflow_question` act in your
-place in another conversation or a workflow run that is waiting; see
+place in another conversation or a workflow run that is waiting. `secret`,
+`remembered_answer` and `recovery_export` manage the stored secrets, the
+remembered answers and the recovery exports; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 **Plugins** — `plugin_package` lists the installed plugins with where each
 is enabled and where it places itself in the turn, installs a package from
 a path on the gateway host and enables it, and enables or disables an
-installed plugin. A session that reviews actions asks the person before
-each install or enablement, with what the plugin would bring in. See
+installed plugin. It also removes one, and grants it a secret or takes the
+grant away. A session that reviews actions asks the person before each
+install or enablement, with what the plugin would bring in, and before each
+secret grant. See
 [Installing from a conversation](#installing-from-a-conversation).
 
 **Session and memory** — `skill_activate`, `session_values`,

@@ -1627,6 +1627,7 @@ mod tests {
             Duration::from_secs(10),
             crate::handlers::plugins::remove_plugin(
                 axum::extract::State(fixture.state.clone()),
+                crate::config_change::RouteCaller::default(),
                 crate::error::Path(fixture.plugin.to_owned()),
             ),
         )

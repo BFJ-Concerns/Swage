@@ -101,6 +101,9 @@ pub struct PermissionConfig {
 ///   then talk to an agent as the person does.
 /// - Each tool through which an agent stands in for the person in another
 ///   session ([`crate::configuration::STAND_INS`]).
+/// - `secret` replaces the value of a credential the install sends and
+///   revokes or restores one, so it chooses whose account a service is used
+///   on and what a plugin or tool may read.
 pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[
     crate::configuration::SECURITY_SETTINGS.kind(),
     crate::configuration::TURN_GRAPH.kind(),
@@ -108,6 +111,7 @@ pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[
     crate::configuration::CHANNEL.kind(),
     crate::configuration::CONVERSATION_TURN.kind(),
     crate::configuration::PENDING_QUESTION.kind(),
+    crate::configuration::SECRET.kind(),
     crate::configuration::WORKFLOW_QUESTION.kind(),
 ];
 

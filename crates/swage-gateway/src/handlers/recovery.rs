@@ -1,12 +1,16 @@
 //! Recovery bundles (`/api/recovery`): exporting the operator-managed state,
 //! reading past exports and importing a bundle into a fresh instance.
+//!
+//! A bundle carries every managed secret's value. Capturing an export and
+//! listing exports answer with summaries, and are what an allowed agent
+//! reaches; reading a bundle back is the person's.
 
 use axum::{extract::State, http::StatusCode};
 use uuid::Uuid;
 
 use crate::{
     error::{ApiError, Json, Path},
-    onboarding::{ImportGatewayRecoveryRequest, RecoveryExportListResponse},
+    onboarding::{ImportGatewayRecoveryRequest, RecoveryExportListResponse, RecoveryExportSummary},
     state::AppState,
 };
 
@@ -16,6 +20,17 @@ pub async fn export_gateway_recovery(
 ) -> Result<Json<crate::onboarding::GatewayRecoveryBundle>, ApiError> {
     Ok(Json(
         crate::onboarding::export_gateway_recovery_bundle(&state).await?,
+    ))
+}
+
+/// `POST /api/recovery/exports` — capture a recovery export and answer
+/// with its summary, which names the id it is downloaded by.
+pub async fn capture_gateway_recovery_export(
+    State(state): State<AppState>,
+) -> Result<(StatusCode, Json<RecoveryExportSummary>), ApiError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(crate::onboarding::capture_gateway_recovery_export(&state).await?),
     ))
 }
 

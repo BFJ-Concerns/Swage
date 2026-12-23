@@ -750,6 +750,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
         .unwrap();
         crate::handlers::secrets::create_secret(
             axum::extract::State(state.clone()),
+            crate::config_change::RouteCaller::default(),
             crate::error::Json(request),
         )
         .await
