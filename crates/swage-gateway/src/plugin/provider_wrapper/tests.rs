@@ -1937,6 +1937,7 @@ async fn a_wrapper_around_an_agents_address_is_handed_no_granted_secret() {
                     name: "proof".into(),
                     secret_id: secret.id,
                 },
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .unwrap();

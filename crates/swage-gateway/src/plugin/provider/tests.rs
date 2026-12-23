@@ -583,6 +583,7 @@ async fn gateway_granting_a_secret(
                 name: "catalogue".into(),
                 secret_id: secret.id,
             },
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await
         .unwrap();
