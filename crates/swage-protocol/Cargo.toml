@@ -15,5 +15,8 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 ts-rs = { workspace = true }
-schemars = { workspace = true }
+# The projections list an object's fields, and a route's query parameters, in
+# the order the type declares them. Without this feature schemars sorts them
+# by name, unless another crate in the same build turns it on in serde_json.
+schemars = { workspace = true, features = ["preserve_order"] }
 thiserror = { workspace = true }
