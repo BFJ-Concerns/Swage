@@ -1,0 +1,186 @@
+//! What Codex may do by itself in a turn, as the settings its thread is
+//! opened under.
+//!
+//! Codex runs commands and applies patches without a call the turn could
+//! judge, so what the session allows is put to it in its own terms: which of
+//! its actions exist, where its sandbox lets them reach, and which it asks
+//! about first. Each is a projection of something the turn already has: the
+//! reach of the session's own commands, and the review a call of the
+//! session's tool would meet.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+use swage_agent::{AgentError, HostedTurn};
+use swage_core::ToolError;
+use swage_sandbox::{CommandPlacement, SandboxConfig, constructed_environment};
+use swage_tool::dispatch::ToolDispatcher;
+
+use super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
+
+/// Requests for leave come to the turn, which asks the person. Codex's own
+/// default for some accounts has a model of its choosing answer them.
+pub(super) const APPROVALS_REVIEWER: &str = "user";
+
+/// The name of the permission profile a session's thread runs under.
+pub(super) const PROFILE: &str = "session";
+
+/// How the session stands on one of Codex's own actions, judged as a call of
+/// the tool of the session it amounts to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stance {
+    Refused,
+    Asks,
+    Allowed,
+}
+
+impl Stance {
+    fn on(tool: &str, dispatcher: &ToolDispatcher) -> Self {
+        if !dispatcher.offered_tools().contains(tool) {
+            return Self::Refused;
+        }
+        match dispatcher.review_action(tool, &json!({}), true) {
+            Ok(()) => Self::Allowed,
+            Err(ToolError::RequiresApproval { .. }) => Self::Asks,
+            Err(_) => Self::Refused,
+        }
+    }
+}
+
+/// What Codex's own actions may do in a turn.
+pub(super) struct Confinement {
+    /// Which of its actions Codex asks about: every one, or only those that
+    /// would leave its sandbox.
+    pub(super) approval_policy: &'static str,
+    /// The settings its thread is opened under. A thread keeps the ones it
+    /// started with while Codex has it loaded.
+    pub(super) config: Value,
+}
+
+impl Confinement {
+    /// `reach` is what the session's commands may reach on this machine, or
+    /// none where they run on another: Codex works on this one alone, so
+    /// none of its own actions is then the session's to allow.
+    pub(super) fn of(turn: &HostedTurn, reach: Option<&SandboxConfig>) -> Result<Self, AgentError> {
+        let stance = |tool| {
+            turn.dispatcher()
+                .filter(|_| reach.is_some())
+                .map_or(Stance::Refused, |dispatcher| Stance::on(tool, dispatcher))
+        };
+        let command = stance(COMMAND_TOOL);
+        let patches = [stance(EDIT_TOOL), stance(WRITE_TOOL)];
+        // Codex asks about every command and patch, or only about what its
+        // sandbox would refuse: it cannot be told to ask about one and not
+        // the other. So where the session asks about any of its actions
+        // Codex asks about all, and what the session has no question about
+        // is answered without one.
+        let asks_first = command == Stance::Asks || patches.contains(&Stance::Asks);
+        // Without those questions a patch inside the writable places is
+        // applied unasked. Where the session does not allow that, nothing is
+        // writable: every patch then comes to be judged, and a command that
+        // has to write asks for leave.
+        let writes = command != Stance::Refused
+            && (asks_first || patches.iter().all(|patch| *patch == Stance::Allowed));
+        let runs_commands = command != Stance::Refused;
+        let config = json!({
+            "default_permissions": PROFILE,
+            "permissions": { PROFILE: {
+                "filesystem": filesystem(reach, writes)?,
+                "network": { "enabled": false },
+            }},
+            "features": {
+                "shell_tool": runs_commands,
+                // Reads any file the sandbox shows, as a command does,
+                // without asking.
+                "view_image": command == Stance::Allowed,
+                // What an account or a plugin adds to Codex's tools, which
+                // the session's grants say nothing about.
+                "apps": false,
+                "plugins": false,
+            },
+            // The session's own search tool answers to its grants.
+            "web_search": "disabled",
+            "shell_environment_policy": {
+                "inherit": "all",
+                "ignore_default_excludes": true,
+                "include_only": command_variables(),
+            },
+        });
+        Ok(Self {
+            approval_policy: if runs_commands && asks_first {
+                "untrusted"
+            } else {
+                "on-request"
+            },
+            config,
+        })
+    }
+}
+
+/// The variables a command of the session is given, by name. Codex is
+/// started with the gateway's environment, keys and tokens included, and
+/// passes on only these.
+fn command_variables() -> Vec<String> {
+    constructed_environment(CommandPlacement::Sandboxed)
+        .into_iter()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .collect()
+}
+
+/// How far a place is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Hidden,
+    Write,
+    Read,
+}
+
+/// The places `reach` says something about, each with its access. The
+/// deepest place holding a path decides for it, and at one place a write
+/// grant wins over a mask and a read-only grant over both, as in the
+/// session's own sandbox.
+fn places(reach: &SandboxConfig) -> BTreeMap<&Path, Access> {
+    let paths = |paths| <[PathBuf]>::iter(paths).map(PathBuf::as_path);
+    let mut places = BTreeMap::new();
+    places.extend(paths(&reach.masked_paths).map(|path| (path, Access::Hidden)));
+    places.extend(paths(&reach.write_paths).map(|path| (path, Access::Write)));
+    places.extend(paths(&reach.read_only_paths).map(|path| (path, Access::Read)));
+    // The session's commands see another file in its place, which Codex
+    // cannot show.
+    places.extend(
+        reach
+            .substituted_files
+            .iter()
+            .map(|file| (file.path.as_path(), Access::Hidden)),
+    );
+    places
+}
+
+/// Whether the session may write `path`, with its links resolved.
+pub(super) fn may_write(reach: &SandboxConfig, path: &Path) -> bool {
+    let places = places(reach);
+    path.ancestors().find_map(|place| places.get(place)) == Some(&Access::Write)
+}
+
+/// The profile's filesystem: everything readable, as in the session's own
+/// sandbox, but for the places `reach` hides, and writable where it says so
+/// and `writes` allows.
+fn filesystem(reach: Option<&SandboxConfig>, writes: bool) -> Result<Value, AgentError> {
+    let mut filesystem = Map::from_iter([(":root".to_owned(), json!("read"))]);
+    for (path, access) in reach.map(places).unwrap_or_default() {
+        let access = match access {
+            Access::Hidden => "deny",
+            Access::Write if writes => "write",
+            Access::Write | Access::Read => "read",
+        };
+        let path = path.to_str().ok_or_else(|| {
+            AgentError::InvalidConfig(format!(
+                "Codex cannot be told what the session may do in {}, whose name is not valid text",
+                path.display()
+            ))
+        })?;
+        filesystem.insert(path.to_owned(), json!(access));
+    }
+    Ok(filesystem.into())
+}

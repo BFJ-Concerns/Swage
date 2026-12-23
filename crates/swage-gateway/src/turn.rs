@@ -105,7 +105,7 @@ use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
     request_sandbox_degradation_approval,
 };
-pub(crate) use sandbox_policy::{SandboxGrants, TurnSandbox};
+pub(crate) use sandbox_policy::{GrantedReach, SandboxGrants, TurnSandbox};
 pub use turn_input::TurnInput;
 pub(crate) use turn_input::*;
 use turn_release::{
@@ -1657,6 +1657,7 @@ async fn coordinate_turn(
         SettledDispatcher::Ended => return Ok(()),
     };
     let sandbox_guard = dispatcher_build.sandbox_guard;
+    let reach = dispatcher_build.reach;
     let mut environment =
         build_session_environment(&topic, &tool_root, &session, &workspace_policy);
     environment.sandboxed_ssh =
@@ -1880,6 +1881,7 @@ async fn coordinate_turn(
                 requested_effort,
                 agent_call_scope,
                 sandbox_guard: &sandbox_guard,
+                reach,
                 report_json: &mut report_json,
                 ws_tx: &ws_tx,
                 user_message: before_inbound.canonical_content.clone(),

@@ -78,6 +78,9 @@ pub(crate) struct GatewayDispatcherBuild {
     pub(crate) dispatcher: ToolDispatcher,
     pub(crate) sandbox_guard: Option<SandboxGuard>,
     pub(crate) isolation: ExecutionIsolation,
+    /// What the session's commands may reach on this machine, or none where
+    /// a remote device runs them.
+    pub(super) reach: Option<Arc<dyn super::GrantedReach>>,
     pub(crate) delegated_tools: Option<DelegatedTools>,
     /// The skill folders the build's calls and sandbox may read, which a
     /// caller that resolves the session's active skills after the build
@@ -1699,6 +1702,8 @@ pub(crate) async fn build_gateway_dispatcher(
         },
         sandboxed: calls_sandboxed(&isolation, device.as_ref()),
     };
+    let reach = runs_here(device.as_ref())
+        .then(|| Arc::clone(&turn_sandbox) as Arc<dyn super::GrantedReach>);
     let environment = Arc::new(DispatcherEnvironment {
         skill_files,
         call_policy,
@@ -1728,6 +1733,7 @@ pub(crate) async fn build_gateway_dispatcher(
         dispatcher,
         sandbox_guard,
         isolation,
+        reach,
         delegated_tools,
         skill_files: environment_skill_files,
     })
@@ -2230,8 +2236,12 @@ fn calls_sandboxed(
     isolation: &ExecutionIsolation,
     device: Option<&crate::device::RegisteredDevice>,
 ) -> bool {
-    *isolation == ExecutionIsolation::Isolated
-        && device.is_none_or(|host| host.kind == crate::device::DeviceKind::Local)
+    *isolation == ExecutionIsolation::Isolated && runs_here(device)
+}
+
+/// Whether a turn's calls run on this machine, not on a remote device.
+fn runs_here(device: Option<&crate::device::RegisteredDevice>) -> bool {
+    device.is_none_or(|host| host.kind == crate::device::DeviceKind::Local)
 }
 
 pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(

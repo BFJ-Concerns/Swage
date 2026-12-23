@@ -1,6 +1,8 @@
 //! Gateway policy adapter for Codex App Server turns.
 
+mod confinement;
 mod requests;
+mod turns;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -23,6 +25,8 @@ use swage_tool::dispatch::ToolDispatcher;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use self::confinement::{APPROVALS_REVIEWER, Confinement, PROFILE};
+use self::turns::CodexTurns;
 use crate::state::AppState;
 use swage_protocol::client::provider_signin::{
     ProviderAccount, ProviderSignInState, ProviderSignInStatus, SignInMethod,
@@ -142,6 +146,9 @@ pub struct CodexTurnRequest {
     /// The turn Codex runs the model of: its tools, questions, reply and
     /// record.
     pub turn: HostedTurn,
+    /// What the session's commands may reach on this machine, or none where
+    /// they run on another.
+    pub(crate) reach: Option<Arc<dyn crate::turn::GrantedReach>>,
     pub model: String,
     pub provider_id: Option<String>,
     pub effort: Option<ResolvedEffort>,
@@ -276,12 +283,6 @@ impl ReplySoFar<'_> {
     }
 }
 
-/// A Codex turn under way, as `turn/interrupt` names it.
-struct CodexTurn {
-    thread_id: String,
-    turn_id: String,
-}
-
 /// Why a Codex turn failed, as the person is told it, and the event that
 /// tells it.
 fn failure_account(
@@ -315,16 +316,17 @@ pub async fn run_turn(
         recorded: false,
     };
     let mut schema_failure = None;
-    let mut under_way = None;
-    let result = run_model(
+    let mut codex_turns = CodexTurns::default();
+    let result = Box::pin(run_model(
         &state,
         &request,
         &mut reply,
-        &mut under_way,
+        &mut codex_turns,
         &mut schema_failure,
-    )
+    ))
     .await;
     let Err(error) = &result else {
+        codex_turns.stop().await;
         return result;
     };
     turn.stop();
@@ -366,23 +368,18 @@ pub async fn run_turn(
     if let Some(failed) = failed.filter(|_| ended == Some(TurnState::Failed)) {
         turn.send(failed);
     }
-    // The ending is written before Codex is asked to interrupt: a shutdown
-    // does not wait on its answer.
-    if let Some((client, CodexTurn { thread_id, turn_id })) = under_way
-        && let Err(error) = client
-            .request(
-                "turn/interrupt",
-                json!({"threadId":thread_id,"turnId":turn_id}),
-            )
-            .await
-    {
-        tracing::debug!(%error, "Codex could not be asked to interrupt its turn");
-    }
+    // The ending is written before Codex is asked to stop: a shutdown does
+    // not wait on its answer.
+    codex_turns.stop().await;
     result
 }
 
 /// Start the turn's Codex thread, or resume the one its conversation has,
 /// and say which model Codex reports for it.
+///
+/// A thread keeps the tools and settings it started with while Codex has it
+/// loaded, so one that started with others is left behind for a new one,
+/// which is handed the conversation whole.
 async fn open_thread(
     state: &AppState,
     request: &CodexTurnRequest,
@@ -391,21 +388,23 @@ async fn open_thread(
     confinement: &Confinement,
 ) -> Result<(String, Option<TurnServingModel>), AgentError> {
     let tools = dynamic_tools(&request.turn);
-    let tools_json = serde_json::to_string(&tools).unwrap_or_default();
+    let setup_json = json!({"tools": tools, "config": confinement.config}).to_string();
     let stored_thread_id = state
         .storage
         .get_codex_thread_id(request.thread_id())
         .await?;
-    let stored_tools_json = state
+    let stored_setup_json = state
         .storage
-        .get_codex_tools_json(request.thread_id())
+        .get_codex_thread_setup_json(request.thread_id())
         .await?;
     let opened = swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 };
     if let Some(thread_id) =
-        stored_thread_id.filter(|_| stored_tools_json.as_deref() == Some(&tools_json))
+        stored_thread_id.filter(|_| stored_setup_json.as_deref() == Some(&setup_json))
     {
         let params = json!({
             "threadId": thread_id,
+            "config": confinement.config,
+            "permissions": PROFILE,
             "developerInstructions": developer_instructions,
             "approvalPolicy": confinement.approval_policy,
             "approvalsReviewer": APPROVALS_REVIEWER,
@@ -414,11 +413,13 @@ async fn open_thread(
             .ask_codex(client, 0, "thread/resume", params)
             .await?;
         request.settle_round(0, opened);
+        check_confined(&response)?;
         return Ok((thread_id, reported_model(request, &response)));
     }
     let params = json!({
         "model": request.model,
-        "sandbox": confinement.sandbox_mode(),
+        "config": confinement.config,
+        "permissions": PROFILE,
         "approvalPolicy": confinement.approval_policy,
         "approvalsReviewer": APPROVALS_REVIEWER,
         "cwd": request.turn.config().working_directory,
@@ -428,6 +429,7 @@ async fn open_thread(
     });
     let response = request.ask_codex(client, 0, "thread/start", params).await?;
     request.settle_round(0, opened);
+    check_confined(&response)?;
     let thread_id = response
         .pointer("/thread/id")
         .or_else(|| response.get("threadId"))
@@ -440,16 +442,28 @@ async fn open_thread(
         .await?;
     state
         .storage
-        .set_codex_tools_json(request.thread_id(), Some(&tools_json))
+        .set_codex_thread_setup_json(request.thread_id(), Some(&setup_json))
         .await?;
     Ok((thread_id, reported_model(request, &response)))
+}
+
+/// Refuse a thread Codex does not say runs under the session's permission
+/// profile: a Codex that knows no profiles would run it under its own
+/// defaults.
+fn check_confined(opened: &Value) -> Result<(), AgentError> {
+    if opened.pointer("/activePermissionProfile/id") == Some(&PROFILE.into()) {
+        return Ok(());
+    }
+    Err(provider_error(
+        "the installed Codex did not take the session's permissions, so its turn was not started. Update Codex",
+    ))
 }
 
 async fn run_model(
     state: &AppState,
     request: &CodexTurnRequest,
     reply: &mut ReplySoFar<'_>,
-    under_way: &mut Option<(AppServerClient, CodexTurn)>,
+    codex_turns: &mut CodexTurns,
     schema_failure: &mut Option<AgentEvent>,
 ) -> Result<OutboundMessage, AgentError> {
     let turn = &request.turn;
@@ -483,7 +497,15 @@ async fn run_model(
         None => turn.context().to_vec(),
     };
     request.required_step_error()?;
-    let confinement = Confinement::of(turn);
+    let reach = match &request.reach {
+        Some(reach) => Some(reach.reach().await.map_err(|error| {
+            AgentError::InvalidConfig(format!(
+                "what Codex may reach in this session could not be settled: {error}"
+            ))
+        })?),
+        None => None,
+    };
+    let confinement = Confinement::of(turn, reach.as_ref())?;
     let (codex_thread_id, thread_model) = open_thread(
         state,
         request,
@@ -530,7 +552,6 @@ async fn run_model(
         let mut params = json!({
             "threadId": codex_thread_id,
             "input": [{"type":"text", "text":input}],
-            "sandboxPolicy": confinement.sandbox_policy(&config.allowed_paths),
             "approvalPolicy": confinement.approval_policy,
             "approvalsReviewer": APPROVALS_REVIEWER,
             "cwd": config.working_directory,
@@ -555,15 +576,10 @@ async fn run_model(
             );
             return Err(error);
         };
-        *under_way = Some((
-            client.clone(),
-            CodexTurn {
-                thread_id: codex_thread_id.clone(),
-                turn_id: codex_turn_id.clone(),
-            },
-        ));
+        codex_turns.started(&client, &codex_thread_id, &codex_turn_id);
         // The thread also carries what is left of an earlier turn on it, and
-        // the turns of threads this one started.
+        // its events come with those of the agents Codex started for this
+        // one, whose requests are this turn's and whose words are not.
         let is_this_turn = |params: &Value| {
             params["threadId"] == codex_thread_id.as_str()
                 && params
@@ -587,7 +603,7 @@ async fn run_model(
         let mut streamed_messages = HashSet::<String>::new();
 
         let (asked, asks) = mpsc::unbounded_channel();
-        let serving = requests::serve(state, &client, turn, asks);
+        let serving = requests::serve(state, &client, turn, request.reach.as_deref(), asks);
         tokio::pin!(serving);
         let mut served = None;
         let outcome = loop {
@@ -603,6 +619,10 @@ async fn run_model(
             let notification = match event {
                 Some(ThreadEvent::Notification(notification)) => notification,
                 Some(ThreadEvent::Request(incoming)) => {
+                    if !codex_turns.include(&incoming.params) {
+                        client.refuse_stray(incoming);
+                        continue;
+                    }
                     if incoming.method == "item/tool/call" {
                         if is_this_turn(&incoming.params) {
                             record_output_model(&serving_model);
@@ -620,12 +640,14 @@ async fn run_model(
                     });
                     continue;
                 }
-                None => {
-                    *under_way = None;
-                    break Err(provider_error("Codex App Server transport closed mid-turn"));
-                }
+                None => break Err(provider_error("Codex App Server transport closed mid-turn")),
             };
+            codex_turns.note(&notification);
             let params = &notification.params;
+            if !codex_turns.include(params) {
+                tracing::debug!(method = %notification.method, "ignoring a Codex notification of another turn");
+                continue;
+            }
             match notification.method.as_str() {
                 "item/started" | "item/updated" => {
                     if let Some(key) = item_key(params, "/item/id") {
@@ -641,10 +663,26 @@ async fn run_model(
                     }
                     continue;
                 }
+                // What Codex did for the turn is in its record, whichever of
+                // its agents did it.
+                "item/completed" => {
+                    let _ = record_audit(
+                        &state.storage,
+                        turn.execution().session_id,
+                        turn_id,
+                        "codex_item",
+                        params["item"]["type"].as_str().unwrap_or("item"),
+                        json!({
+                            "codex_thread_id":params["threadId"],
+                            "codex_turn_id":params["turnId"],
+                            "item":params["item"],
+                        }),
+                    )
+                    .await;
+                }
                 _ => {}
             }
             if !is_this_turn(params) {
-                tracing::debug!(method = %notification.method, "ignoring a Codex notification of another turn");
                 continue;
             }
             match notification.method.as_str() {
@@ -678,19 +716,6 @@ async fn run_model(
                         record_output_model(&serving_model);
                         reply.push(text);
                     }
-                    let _ = record_audit(
-                        &state.storage,
-                        turn.execution().session_id,
-                        turn_id,
-                        "codex_item",
-                        item["type"].as_str().unwrap_or("item"),
-                        json!({
-                            "codex_thread_id":codex_thread_id,
-                            "codex_turn_id":codex_turn_id,
-                            "item":item,
-                        }),
-                    )
-                    .await;
                 }
                 "thread/tokenUsage/updated" => {
                     let last = params
@@ -706,7 +731,6 @@ async fn run_model(
                         .or(attempt_usage);
                 }
                 "turn/completed" => {
-                    *under_way = None;
                     if params.pointer("/turn/status").and_then(Value::as_str) != Some("completed") {
                         break Err(provider_error(
                             params
@@ -730,6 +754,13 @@ async fn run_model(
         // round completed, and stopped where the turn is ending.
         if outcome.is_err() {
             turn.stop();
+            // An agent Codex started just now is stopped with the rest.
+            while let Some(event) = events.unread() {
+                match event {
+                    ThreadEvent::Notification(notification) => codex_turns.note(&notification),
+                    ThreadEvent::Request(request) => client.refuse_stray(request),
+                }
+            }
         }
         drop(asked);
         let outcome = match served {
@@ -934,68 +965,6 @@ fn render_context(messages: &[ChatMessage]) -> String {
         .join("\n\n")
 }
 
-/// Requests for leave come to the turn, which asks the person. Codex's own
-/// default for some accounts has a model of its choosing answer them.
-const APPROVALS_REVIEWER: &str = "user";
-
-/// What Codex may do by itself this turn, and what it asks about.
-struct Confinement {
-    /// Whether its commands and patches may write in the workspace: where the
-    /// session's preset allows changes and a tool that makes them is granted,
-    /// asked about or not.
-    writes: bool,
-    approval_policy: &'static str,
-}
-
-impl Confinement {
-    fn of(turn: &HostedTurn) -> Self {
-        let own_actions = [
-            requests::COMMAND_TOOL,
-            requests::EDIT_TOOL,
-            requests::WRITE_TOOL,
-        ];
-        let dispatcher = turn.dispatcher();
-        let offered = dispatcher.map(ToolDispatcher::offered_tools);
-        let writes = turn.config().permission_preset.allows_changes()
-            && offered
-                .is_some_and(|offered| own_actions.iter().any(|tool| offered.contains(*tool)));
-        // Codex asks about everything it would do, or only about leaving its
-        // sandbox. It cannot be told to ask about commands and not patches,
-        // so where the session asks about either it asks about both, and
-        // what the session has no question about is allowed as it asks.
-        let asks = dispatcher.is_some_and(|dispatcher| {
-            dispatcher
-                .enforced_approvals()
-                .iter()
-                .any(|asked| own_actions.contains(&asked.tool_name.as_str()))
-        });
-        Self {
-            writes,
-            approval_policy: if writes && asks {
-                "untrusted"
-            } else {
-                "on-request"
-            },
-        }
-    }
-
-    fn sandbox_mode(&self) -> &'static str {
-        if self.writes {
-            "workspace-write"
-        } else {
-            "read-only"
-        }
-    }
-
-    fn sandbox_policy(&self, roots: &[std::path::PathBuf]) -> Value {
-        if self.writes {
-            json!({"type":"workspaceWrite","writableRoots":roots,"networkAccess":false,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true})
-        } else {
-            json!({"type":"readOnly","networkAccess":false})
-        }
-    }
-}
-
 async fn record_audit(
     storage: &Arc<dyn Storage>,
     session_id: Uuid,
@@ -1084,7 +1053,7 @@ async fn record_cache_use(
 }
 #[cfg(test)]
 mod tests {
-    use super::requests::path_allowed;
+    use super::requests::path_within;
     use super::*;
     use std::path::Path;
     use swage_agent::AgentConfig;
@@ -1154,11 +1123,31 @@ mod tests {
         AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()])
     }
 
+    /// What the commands of a session working in `/work` may reach.
+    fn workspace_reach() -> swage_sandbox::SandboxConfig {
+        swage_sandbox::SandboxConfig::builder()
+            .working_directory("/work")
+            .write_path("/work")
+            .build()
+            .unwrap()
+    }
+
+    /// A record whose grants do not change.
+    struct Granted(swage_sandbox::SandboxConfig);
+
+    #[async_trait::async_trait]
+    impl crate::turn::GrantedReach for Granted {
+        async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
+            Ok(self.0.clone())
+        }
+    }
+
     /// A turn run against a scripted App Server.
     struct Scripted {
         scenario: Value,
         dispatcher: ToolDispatcher,
         config: AgentConfig,
+        reach: swage_sandbox::SandboxConfig,
         effort: Option<ResolvedEffort>,
         fail_audit_writes: bool,
         cancellation: CancellationToken,
@@ -1169,6 +1158,9 @@ mod tests {
         answers: Vec<(ApprovalDecisionValue, AnswerScope)>,
         /// Stop the turn once a question is open that nobody answers.
         stops_at_an_open_question: bool,
+        /// The Codex thread the conversation has, and what it was started
+        /// with.
+        kept_thread: Option<(String, String)>,
     }
 
     struct Ran {
@@ -1218,6 +1210,7 @@ mod tests {
                 scenario,
                 dispatcher: ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
                 config: workspace_config(),
+                reach: workspace_reach(),
                 effort: None,
                 fail_audit_writes: false,
                 cancellation: CancellationToken::new(),
@@ -1225,6 +1218,7 @@ mod tests {
                 step_failures: None,
                 answers: Vec::new(),
                 stops_at_an_open_question: false,
+                kept_thread: None,
             }
         }
 
@@ -1252,6 +1246,17 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            if let Some((codex_thread, setup)) = &self.kept_thread {
+                let threads = &state.storage;
+                threads
+                    .set_codex_thread_id(thread.id, Some(codex_thread))
+                    .await
+                    .unwrap();
+                threads
+                    .set_codex_thread_setup_json(thread.id, Some(setup))
+                    .await
+                    .unwrap();
+            }
             if self.fail_audit_writes {
                 storage.fail_audit_writes();
             }
@@ -1302,6 +1307,7 @@ mod tests {
                     event_tx,
                     self.cancellation.clone(),
                 ),
+                reach: Some(Arc::new(Granted(self.reach))),
                 model: "fake-codex".to_string(),
                 provider_id: Some("test-codex".into()),
                 effort: self.effort,
@@ -2853,87 +2859,92 @@ mod tests {
         )
     }
 
-    /// What Codex may do by itself, and whether it asks about it, follow the
-    /// grants, the preset and who can answer.
+    /// Which of its own actions Codex has, whether it may write unasked and
+    /// what it asks about follow the grants, the preset and who can answer.
+    /// A grant for one of the actions is a grant for that one alone.
     #[tokio::test]
     async fn codex_is_confined_and_asks_as_the_session_does() {
         use PermissionPreset::{ReadOnly, Unrestricted, Workspace};
         use TurnAttendance::{Attended, Unattended};
-        let gated = ["shell", "file_edit"];
-        for (case, granted, asked, preset, attendance, sandbox, policy) in [
+        const COMMANDS: (bool, &str, &str) = (true, "write", "on-request");
+        const COMMANDS_THAT_ONLY_READ: (bool, &str, &str) = (true, "read", "on-request");
+        const COMMANDS_ASKED_ABOUT: (bool, &str, &str) = (true, "write", "untrusted");
+        const PATCHES_AT_MOST: (bool, &str, &str) = (false, "read", "on-request");
+        let every = ["shell", "file_edit", "file_write"];
+        for (granted, asked, preset, attendance, expected) in [
+            (&["*"][..], &[][..], Workspace, Attended, COMMANDS),
+            (&["*"], &[], Workspace, Unattended, COMMANDS),
+            (&["*"], &every, Workspace, Attended, COMMANDS_ASKED_ABOUT),
             (
-                "no grant to write",
-                &["file_read"][..],
-                &[][..],
+                &["*"],
+                &["shell"],
                 Workspace,
                 Attended,
-                "readOnly",
-                "on-request",
+                COMMANDS_ASKED_ABOUT,
             ),
             (
-                "gated but not granted",
-                &["file_read"],
-                &gated,
+                &["*"],
+                &["file_edit"],
                 Workspace,
                 Attended,
-                "readOnly",
-                "on-request",
+                COMMANDS_ASKED_ABOUT,
             ),
+            // Nobody to ask: what would be asked about runs confined.
+            (&["*"], &every, Workspace, Unattended, COMMANDS),
+            (&["*"], &every, Unrestricted, Attended, COMMANDS),
+            (&["*"], &every, ReadOnly, Attended, PATCHES_AT_MOST),
+            (&["*"], &[], ReadOnly, Unattended, PATCHES_AT_MOST),
+            // One action granted, the others not.
+            (&["file_write"], &[], Workspace, Attended, PATCHES_AT_MOST),
+            (&["file_write"], &[], Workspace, Unattended, PATCHES_AT_MOST),
+            (&["file_edit"], &[], Workspace, Attended, PATCHES_AT_MOST),
             (
-                "granted outright",
-                &["file_write"],
+                &["file_edit"],
+                &[],
+                Unrestricted,
+                Unattended,
+                PATCHES_AT_MOST,
+            ),
+            (&["file_edit"], &every, Workspace, Attended, PATCHES_AT_MOST),
+            (
+                &["shell"],
                 &[],
                 Workspace,
                 Attended,
-                "workspaceWrite",
-                "on-request",
+                COMMANDS_THAT_ONLY_READ,
             ),
             (
-                "granted and asked about",
-                &["*"],
-                &gated,
-                Workspace,
-                Attended,
-                "workspaceWrite",
-                "untrusted",
-            ),
-            (
-                "nobody to ask",
-                &["*"],
-                &gated,
+                &["shell"],
+                &[],
                 Workspace,
                 Unattended,
-                "workspaceWrite",
-                "on-request",
+                COMMANDS_THAT_ONLY_READ,
             ),
             (
-                "read-only",
-                &["*"],
-                &gated,
-                ReadOnly,
+                &["shell"],
+                &every,
+                Workspace,
                 Attended,
-                "readOnly",
-                "on-request",
+                COMMANDS_ASKED_ABOUT,
             ),
             (
-                "unrestricted",
-                &["*"],
-                &gated,
-                Unrestricted,
-                Attended,
-                "workspaceWrite",
-                "on-request",
-            ),
-            (
-                "unrestricted without a grant",
-                &["file_read"],
+                &["shell", "file_edit"],
                 &[],
+                Workspace,
+                Attended,
+                COMMANDS_THAT_ONLY_READ,
+            ),
+            // None of them.
+            (&["file_read"], &[], Workspace, Attended, PATCHES_AT_MOST),
+            (
+                &["file_read"],
+                &every,
                 Unrestricted,
                 Attended,
-                "readOnly",
-                "on-request",
+                PATCHES_AT_MOST,
             ),
         ] {
+            let case = format!("{granted:?} asking {asked:?} under {preset:?}, {attendance:?}");
             let turn = hosted_turn(
                 own_action_tools(),
                 permissions(granted, asked),
@@ -2941,17 +2952,113 @@ mod tests {
                 attendance,
             )
             .await;
-            let confinement = Confinement::of(&turn);
-            let written = confinement.sandbox_policy(&["/work".into()]);
-            assert_eq!(written["type"], sandbox, "{case}");
-            assert_eq!(written["networkAccess"], false, "{case}");
-            assert_eq!(confinement.approval_policy, policy, "{case}");
-            if sandbox == "workspaceWrite" {
-                assert_eq!(written["writableRoots"], json!(["/work"]), "{case}");
-                assert_eq!(written["excludeSlashTmp"], true, "{case}");
-                assert_eq!(written["excludeTmpdirEnvVar"], true, "{case}");
-            }
+            let confinement = Confinement::of(&turn, Some(&workspace_reach())).unwrap();
+            let settings = &confinement.config;
+            let profile = &settings["permissions"][PROFILE];
+            assert_eq!(
+                (
+                    settings["features"]["shell_tool"].as_bool().unwrap(),
+                    profile["filesystem"]["/work"].as_str().unwrap(),
+                    confinement.approval_policy,
+                ),
+                expected,
+                "{case}"
+            );
+            assert_eq!(settings["default_permissions"], PROFILE, "{case}");
+            assert_eq!(profile["network"]["enabled"], false, "{case}");
         }
+    }
+
+    /// Codex works on this machine, so a session whose tools run on another
+    /// gives it nothing to do itself.
+    #[tokio::test]
+    async fn codex_has_no_actions_of_its_own_where_the_session_works_elsewhere() {
+        let turn = hosted_turn(
+            own_action_tools(),
+            permissions(&["*"], &[]),
+            PermissionPreset::Workspace,
+            TurnAttendance::Attended,
+        )
+        .await;
+        let confinement = Confinement::of(&turn, None).unwrap();
+        assert_eq!(confinement.config["features"]["shell_tool"], false);
+        assert_eq!(confinement.config["features"]["view_image"], false);
+        assert_eq!(
+            confinement.config["permissions"][PROFILE]["filesystem"],
+            json!({":root":"read"})
+        );
+    }
+
+    /// Codex's sandbox opens and closes the places the session's own does:
+    /// the deepest place decides, and what is held read-only stays so
+    /// however it was also granted.
+    #[tokio::test]
+    async fn codex_s_sandbox_is_the_session_s_reach() {
+        let reach = swage_sandbox::SandboxConfig::builder()
+            .working_directory("/work")
+            .write_path("/work")
+            .write_path("/work/both")
+            .write_path("/home/me/private/open")
+            .read_only_path("/work/reference")
+            .read_only_path("/work/both")
+            .masked_path("/home/me/private")
+            .build()
+            .unwrap();
+        let turn = hosted_turn(
+            own_action_tools(),
+            permissions(&["*"], &[]),
+            PermissionPreset::Workspace,
+            TurnAttendance::Attended,
+        )
+        .await;
+        let confinement = Confinement::of(&turn, Some(&reach)).unwrap();
+        assert_eq!(
+            confinement.config["permissions"][PROFILE]["filesystem"],
+            json!({
+                ":root":"read",
+                "/work":"write",
+                "/work/reference":"read",
+                "/work/both":"read",
+                "/home/me/private":"deny",
+                "/home/me/private/open":"write",
+            })
+        );
+        for (path, writable) in [
+            ("/work/a", true),
+            ("/work/reference/a", false),
+            ("/work/both/a", false),
+            ("/home/me/private/a", false),
+            ("/home/me/private/open/a", true),
+            ("/elsewhere/a", false),
+        ] {
+            assert_eq!(
+                super::confinement::may_write(&reach, Path::new(path)),
+                writable,
+                "{path}"
+            );
+        }
+    }
+
+    /// Codex's commands are given the variables the session's own are, not
+    /// the gateway's.
+    #[tokio::test]
+    async fn codex_s_commands_are_not_given_the_gateway_s_environment() {
+        let turn = hosted_turn(
+            own_action_tools(),
+            permissions(&["*"], &[]),
+            PermissionPreset::Workspace,
+            TurnAttendance::Attended,
+        )
+        .await;
+        let confinement = Confinement::of(&turn, Some(&workspace_reach())).unwrap();
+        let given = confinement.config["shell_environment_policy"]["include_only"]
+            .as_array()
+            .unwrap();
+        assert!(given.contains(&json!("PATH")));
+        assert!(
+            !given.contains(&json!("CARGO_MANIFEST_DIR")),
+            "a variable of this process that no command of the session is given"
+        );
     }
 
     #[tokio::test]
@@ -2977,11 +3084,8 @@ mod tests {
 
     #[test]
     fn paths_outside_the_workspace_are_rejected() {
-        assert!(path_allowed(Path::new("/work/file"), &["/work".into()]));
-        assert!(!path_allowed(
-            Path::new("/elsewhere/file"),
-            &["/work".into()]
-        ));
+        assert!(path_within(Path::new("/work/file"), &["/work".into()]).is_some());
+        assert!(path_within(Path::new("/elsewhere/file"), &["/work".into()]).is_none());
     }
 
     #[cfg(unix)]
@@ -2993,10 +3097,13 @@ mod tests {
         let outside = tempfile::tempdir().expect("create outside directory");
         symlink(outside.path(), workspace.path().join("escape")).expect("create escape symlink");
 
-        assert!(!path_allowed(
-            &workspace.path().join("escape/new-file.txt"),
-            &[workspace.path().to_path_buf()],
-        ));
+        assert!(
+            path_within(
+                &workspace.path().join("escape/new-file.txt"),
+                &[workspace.path().to_path_buf()],
+            )
+            .is_none()
+        );
     }
 
     /// The grants of a session under the default approval list.
@@ -3064,7 +3171,8 @@ mod tests {
                 ..Scripted::new(json!({"keepOpen":true,"steps":[
                     {
                         "receive":{"method":"thread/start","params":{
-                            "approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":"workspace-write"
+                            "approvalPolicy":"untrusted","approvalsReviewer":"user","permissions":PROFILE,
+                            "config":{"permissions":{PROFILE:{"filesystem":{"/work":"write"}}}}
                         }},
                         "send":opening()["send"]
                     },
@@ -3182,7 +3290,10 @@ mod tests {
             },
             ..Scripted::new(json!({"keepOpen":true,"steps":[
                 {
-                    "receive":{"method":"thread/start","params":{"approvalPolicy":"on-request","sandbox":"workspace-write"}},
+                    "receive":{"method":"thread/start","params":{
+                        "approvalPolicy":"on-request","permissions":PROFILE,
+                        "config":{"permissions":{PROFILE:{"filesystem":{"/work":"write"}}}}
+                    }},
                     "send":opening()["send"]
                 },
                 turn_sending([command_request("command", "make")]),
@@ -3196,10 +3307,10 @@ mod tests {
     }
 
     /// A change is declined unasked where any path it touches, a moved
-    /// file's new place included, lies outside the workspace, or where the
-    /// paths are not known.
+    /// file's new place included, lies outside the workspace or somewhere
+    /// in it the session may only read, or where the paths are not known.
     #[tokio::test]
-    async fn a_patch_reaching_outside_the_workspace_is_declined_unasked() {
+    async fn a_patch_reaching_where_the_session_may_not_write_is_declined_unasked() {
         let patch = |id: &str, change: Value| {
             vec![
                 json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":id,"type":"fileChange","changes":[change]}}}),
@@ -3208,13 +3319,23 @@ mod tests {
         };
         let ran = Scripted {
             dispatcher: attended_workspace(asked_about()),
+            reach: swage_sandbox::SandboxConfig {
+                read_only_paths: vec!["/work/reference".into()],
+                ..workspace_reach()
+            },
             ..Scripted::new(json!({"keepOpen":true,"steps":[
                 opening(),
                 turn_sending(patch("outside", json!({"path":"/elsewhere/a","kind":{"type":"update"}}))),
                 answered("outside", "decline", patch("moved", json!({
                     "path":"/work/a","kind":{"type":"update","move_path":"/elsewhere/a"}
                 }))),
-                answered("moved", "decline", vec![
+                answered("moved", "decline", patch("reference", json!({
+                    "path":"/work/reference/a","kind":{"type":"update"}
+                }))),
+                answered("reference", "decline", patch("into-reference", json!({
+                    "path":"/work/a","kind":{"type":"update","move_path":"/work/reference/a"}
+                }))),
+                answered("into-reference", "decline", vec![
                     json!({"jsonrpc":"2.0","id":"unknown","method":"item/fileChange/requestApproval","params":{"itemId":"never-announced"}}),
                 ]),
                 answered("unknown", "decline", successful_turn_notifications()),
@@ -3316,6 +3437,188 @@ mod tests {
             .await;
         assert_eq!(ran.shown(), "done");
         assert_eq!(ran.result.expect("the turn completes").response, "done");
+    }
+
+    /// What another turn asks for on this turn's thread is refused: no
+    /// question is put for it, no tool runs, and nothing it said of its own
+    /// work is taken for what this turn asks about.
+    #[tokio::test]
+    async fn another_turn_s_requests_are_not_served_by_this_turn() {
+        let changes = json!([{"path":"/work/a","kind":{"type":"update"},"diff":"@@"}]);
+        let request = |id: &str, turn: Value, method: &str, extra: Value| {
+            let mut params = extra;
+            params["turnId"] = turn;
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        };
+        let refused = |id: &str| json!({"receive":{"id":id,"error":{"code":-32601}}});
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            ..Scripted::new(json!({"keepOpen":true,"steps":[
+                opening(),
+                turn_sending([
+                    request("command", json!("earlier-turn"), "item/commandExecution/requestApproval",
+                        json!({"itemId":"c","command":"make","cwd":"/work"})),
+                    json!({"jsonrpc":"2.0","method":"item/started","params":{
+                        "turnId":"earlier-turn","item":{"id":"patch","type":"fileChange","changes":changes}
+                    }}),
+                    request("change", json!("earlier-turn"), "item/fileChange/requestApproval",
+                        json!({"itemId":"patch"})),
+                    request("call", json!("earlier-turn"), "item/tool/call",
+                        json!({"callId":"t","tool":"file_edit","arguments":{}})),
+                    request("no-turn", Value::Null, "item/commandExecution/requestApproval",
+                        json!({"itemId":"n","command":"make","cwd":"/work"})),
+                    // This turn's, about an item only the earlier one showed.
+                    json!({"jsonrpc":"2.0","id":"unshown","method":"item/fileChange/requestApproval",
+                        "params":{"itemId":"patch"}}),
+                ]),
+                refused("command"),
+                refused("change"),
+                refused("call"),
+                refused("no-turn"),
+                answered("unshown", "decline", successful_turn_notifications()),
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(ran.questions().is_empty());
+        let done = ran.result.as_ref().expect("the turn completes");
+        assert_eq!(done.tool_calls_count, 0);
+        let answers = ran.storage.list_audit_events().await.unwrap();
+        assert_eq!(
+            answers
+                .iter()
+                .filter(|event| event.event_kind == "codex_approval")
+                .count(),
+            1,
+            "only this turn's own request is in its record"
+        );
+    }
+
+    /// An agent Codex starts for the turn works on a thread of its own: its
+    /// command is this turn's to ask about, its words are not the reply, and
+    /// what it still has going when the turn ends is stopped.
+    #[tokio::test]
+    async fn an_agent_codex_starts_asks_through_the_turn_and_ends_with_it() {
+        let started = |thread: &str, turn: &str| {
+            json!({"jsonrpc":"2.0","method":"turn/started","params":{
+                "threadId":thread,"turn":{"id":turn,"rootTurnId":"fake-turn"}
+            }})
+        };
+        let mut finishing = vec![
+            json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{
+                "threadId":"agent-thread","turnId":"agent-turn","delta":"to the lead"
+            }}),
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{
+                "threadId":"agent-thread","turnId":"agent-turn","item":{"id":"c","type":"commandExecution"}
+            }}),
+        ];
+        finishing.extend(successful_turn_notifications());
+        let asked_to = |method: &str, params: Value| {
+            json!({
+                "receive":{"method":method,"params":params},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+            })
+        };
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            answers: vec![(ApprovalDecisionValue::Approved, AnswerScope::Once)],
+            ..Scripted::new(json!({"steps":[
+                opening(),
+                turn_sending([
+                    started("fake-thread", "fake-turn"),
+                    started("agent-thread", "agent-turn"),
+                    json!({"jsonrpc":"2.0","id":"command","method":"item/commandExecution/requestApproval","params":{
+                        "threadId":"agent-thread","turnId":"agent-turn","itemId":"c","command":"make","cwd":"/work"
+                    }}),
+                ]),
+                answered("command", "accept", finishing),
+                asked_to("turn/interrupt", json!({"threadId":"agent-thread","turnId":"agent-turn"})),
+                asked_to("thread/backgroundTerminals/clean", json!({"threadId":"agent-thread"})),
+                asked_to("thread/backgroundTerminals/clean", json!({"threadId":"fake-thread"})),
+            ]}))
+        }
+        .run()
+        .await;
+        assert_eq!(
+            ran.questions(),
+            [("shell".to_owned(), json!({"command":"make","cwd":"/work"}))]
+        );
+        assert_eq!(
+            ran.result.as_ref().expect("the turn completes").response,
+            "done"
+        );
+        assert_eq!(ran.frames.len(), 6, "{:?}", ran.frames);
+        let recorded = ran.storage.list_audit_events().await.unwrap();
+        assert!(recorded.iter().any(|event| {
+            event.event_kind == "codex_item"
+                && event.summary == "commandExecution"
+                && event.metadata["codex_thread_id"] == "agent-thread"
+        }));
+    }
+
+    /// A conversation goes on with its Codex thread while the thread's tools
+    /// and settings are what the session now gives. One started under other
+    /// grants is left for a new one, since Codex keeps what a loaded thread
+    /// started with.
+    #[tokio::test]
+    async fn a_thread_started_under_other_grants_is_not_resumed() {
+        let run = |opening: Value, kept_thread, read_only_paths| {
+            Scripted {
+                dispatcher: attended_workspace(permissions(&["*"], &[])),
+                reach: swage_sandbox::SandboxConfig {
+                    read_only_paths,
+                    ..workspace_reach()
+                },
+                kept_thread,
+                ..Scripted::new(json!({"keepOpen":true,"steps":[
+                    opening,
+                    turn_sending(successful_turn_notifications()),
+                ]}))
+            }
+            .run()
+        };
+        let first = run(opening(), None, Vec::new()).await;
+        first.result.as_ref().expect("the first turn completes");
+        let setup = {
+            let db = first.storage.db.lock().await;
+            db.codex_thread_setup_json.values().next().cloned().unwrap()
+        };
+        let kept = Some(("fake-thread".to_owned(), setup));
+
+        let resumed = json!({
+            "receive":{"method":"thread/resume","params":{
+                "threadId":"fake-thread","permissions":PROFILE,
+                "config":{"permissions":{PROFILE:{"filesystem":{"/work":"write"}}}}
+            }},
+            "send":opening()["send"]
+        });
+        let same = run(resumed, kept.clone(), Vec::new()).await;
+        same.result.as_ref().expect("the thread is resumed");
+
+        let narrowed = json!({
+            "receive":{"method":"thread/start","params":{
+                "config":{"permissions":{PROFILE:{"filesystem":{"/work":"write","/work/reference":"read"}}}}
+            }},
+            "send":opening()["send"]
+        });
+        let changed = run(narrowed, kept, vec!["/work/reference".into()]).await;
+        changed.result.as_ref().expect("a new thread is started");
+    }
+
+    /// A Codex that does not say its thread runs under the session's
+    /// permissions is given nothing to do.
+    #[tokio::test]
+    async fn a_codex_that_does_not_take_the_session_s_permissions_is_given_no_turn() {
+        let ran = Scripted::new(json!({"steps":[{
+            "receive":{"method":"thread/start"},
+            "send":[{"jsonrpc":"2.0","id":"$request_id","result":{
+                "thread":{"id":"fake-thread"},"activePermissionProfile":null
+            }}]
+        }]}))
+        .run()
+        .await;
+        assert!(matches!(ran.result, Err(AgentError::ProviderFailed(_))));
+        assert_eq!(ran.frames.len(), 1);
     }
 
     /// The text a person was shown before Codex failed is kept with the

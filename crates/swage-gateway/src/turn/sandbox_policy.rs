@@ -202,6 +202,27 @@ impl TurnPolicy {
     }
 }
 
+/// What a turn's commands may reach as the record stands when it is asked,
+/// for a program that carries out actions of its own in the turn: what
+/// confines it is a projection of this one derivation, never a second
+/// account of the session's grants.
+#[async_trait::async_trait]
+pub(crate) trait GrantedReach: Send + Sync {
+    async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError>;
+}
+
+#[async_trait::async_trait]
+impl GrantedReach for TurnSandbox {
+    /// Given where the turn's own sandbox is switched off too: a program
+    /// that confines itself is still told where.
+    async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
+        match self.policy().await? {
+            Some(policy) => Ok(policy.reach().clone()),
+            None => self.source.reach().await,
+        }
+    }
+}
+
 /// Whether two derivations allow the same things. The policy is a wire type
 /// that carries no equality of its own; its serialised form is what a child
 /// is given, so equal forms are the same boundary.

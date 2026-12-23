@@ -1117,26 +1117,66 @@ take the paths of a native turn:
   The answer to Codex is always a plain `accept` or `decline`: remembered
   answers are Swage's.
 - Declined without a question: a command whose `cwd` is outside the
-  workspace, a change with any path, move target or `grantRoot` outside it, a
-  change whose files are unknown, network access, and
-  `item/permissions/requestApproval`.
+  workspace, a change with any path, move target or `grantRoot` outside it or
+  where the session may not write (`confinement::may_write`, over the turn's
+  reach derived at that moment), a change whose files are unknown, network
+  access, and `item/permissions/requestApproval`. Codex applies an accepted
+  patch whatever its sandbox says, so this check is the only one it meets.
 - Requests are served one at a time in arrival order. Each answer is recorded
   first as a `codex_approval` audit event (`reviewed_as` names the tool and
   arguments); if the record cannot be written, the answer is `decline`.
-- The `approvalPolicy` sent is `untrusted` (ask about every command and
-  change) where `shell`, `file_write` or `file_edit` is asked about in this
-  turn, otherwise `on-request` (ask only to leave the sandbox). An unattended
-  turn asks nobody: its commands and changes run in Codex's sandbox on their
-  grants, and a request to leave it is declined unless the preset is
-  unrestricted, questions are skipped, or the session's sandbox is off; a
-  remembered answer does not cover it.
+- Only this turn's requests are served (`codex/turns.rs`): those naming a
+  Codex turn it started, or a turn whose `rootTurnId` is one of those, which
+  is how the agents Codex spawns on threads of their own are known. Any other
+  gets a JSON-RPC error and touches nothing of the turn. When the turn ends,
+  however it ends, `turn/interrupt` goes to every Codex turn still running and
+  `thread/backgroundTerminals/clean` to every thread, since an interrupted
+  turn leaves its commands running.
+
+What Codex may do without a request is `Confinement`
+(`codex/confinement.rs`), sent as `config` and a permission profile named
+`session` when the thread starts or resumes:
+
+- The profile's filesystem is a projection of the turn's one derivation of
+  what its commands may reach (`GrantedReach`, `turn/sandbox_policy.rs`):
+  write, read-only and masked paths, the deepest deciding, with a read-only
+  grant over a write grant over a mask at one path. Network is off.
+- Each of `shell`, `file_edit` and `file_write` is judged alone, as a confined
+  call of that tool (`ToolDispatcher::review_action`) that the session offers:
+
+  | `shell` | `file_edit`, `file_write` | Commands | Profile | `approvalPolicy` |
+  |---|---|---|---|---|
+  | refused | any | none | read-only | `on-request` |
+  | allowed | both allowed | yes | writes | `on-request` |
+  | allowed | one refused, none asked about | yes | read-only | `on-request` |
+  | allowed or asked about | any of the three asked about | yes | writes | `untrusted` |
+
+  Codex applies a patch without a request where the profile lets it write,
+  except under `untrusted`, where every command and patch is a request. A
+  read-only profile therefore brings every patch to be reviewed as its own
+  tool.
+- An unattended turn asks nobody: its commands and changes run in Codex's
+  sandbox on their grants, and a request to leave it is declined unless the
+  preset is unrestricted, questions are skipped, or the session's sandbox is
+  off; a remembered answer does not cover it.
+- Where a paired remote device runs the session's tools there is no reach on
+  this machine, and Codex gets none of its own actions.
+- Codex's web search, apps and plugins are off, since no request is made for
+  them; its image viewer is on only where `shell` is allowed without a
+  question. Its commands get the variable names `constructed_environment`
+  gives a sandboxed command.
+- Codex ignores `config` on a thread it has loaded, so a thread is resumed only
+  while `threads.codex_thread_setup_json` (tools and settings) is unchanged;
+  otherwise a new one is started. A response that does not name the `session`
+  profile as active fails the turn before anything is sent to the model.
+- The profile is fixed for the turn. A grant withdrawn while the turn runs
+  reaches Codex's patches that ask at once, and its sandbox at the next turn.
 
 `require_approval` is empty by default, so by default only a request to
-leave the sandbox asks. Codex's own hosted tools, such as its web search,
-make no request and meet no Swage permission.
+leave the sandbox asks.
 
-Codex's own commands and file changes are recorded as `codex_item` audit
-events and do not appear as tool calls in the conversation.
+Codex's own commands and file changes, and those of the agents it starts,
+are recorded as `codex_item` audit events and do not appear as tool calls in the conversation.
 
 GPT/Codex-family models are also reachable by API key: `openai-responses`
 where they are served over Responses, `openai` only for an endpoint serving

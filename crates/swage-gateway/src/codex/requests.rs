@@ -15,8 +15,10 @@ use swage_codex::{AppServerClient, ContentItem, RequestId, ServerRequest, ToolCa
 use swage_core::ToolCall;
 use tokio::sync::mpsc;
 
+use super::confinement::may_write;
 use super::record_audit;
 use crate::state::AppState;
+use crate::turn::GrantedReach;
 
 /// Codex's own command runs as this tool of the session would.
 pub(super) const COMMAND_TOOL: &str = "shell";
@@ -41,6 +43,7 @@ pub(super) async fn serve(
     state: &AppState,
     client: &AppServerClient,
     turn: &HostedTurn,
+    reach: Option<&dyn GrantedReach>,
     mut asked: mpsc::UnboundedReceiver<Asked>,
 ) -> Result<(), AgentError> {
     while let Some(Asked {
@@ -53,7 +56,7 @@ pub(super) async fn serve(
             let response = call_tool(turn, &request.params, round).await?;
             answer(client, request.id, response);
         } else {
-            answer_approval(state, client, turn, request, item.as_ref()).await?;
+            answer_approval(state, client, turn, reach, request, item.as_ref()).await?;
         }
     }
     Ok(())
@@ -87,13 +90,14 @@ async fn answer_approval(
     state: &AppState,
     client: &AppServerClient,
     turn: &HostedTurn,
+    reach: Option<&dyn GrantedReach>,
     request: ServerRequest,
     item: Option<&Value>,
 ) -> Result<(), AgentError> {
     let roots = &turn.config().allowed_paths;
     let proposed = match request.method.as_str() {
         "item/commandExecution/requestApproval" => command(&request.params, roots),
-        "item/fileChange/requestApproval" => file_change(&request.params, item, roots),
+        "item/fileChange/requestApproval" => file_change(&request.params, item, roots, reach).await,
         "item/permissions/requestApproval" => Err("sandbox widening is never granted mid-turn"),
         _ => {
             let _ = record_answer(
@@ -149,7 +153,7 @@ fn command(params: &Value, roots: &[PathBuf]) -> Result<ProposedAction, &'static
     let given = |key: &str| params.get(key).filter(|value| !value.is_null());
     if given("cwd")
         .and_then(Value::as_str)
-        .is_some_and(|cwd| !path_allowed(Path::new(cwd), roots))
+        .is_some_and(|cwd| path_within(Path::new(cwd), roots).is_none())
     {
         return Err("the command would run outside the workspace");
     }
@@ -183,12 +187,20 @@ fn command(params: &Value, roots: &[PathBuf]) -> Result<ProposedAction, &'static
 }
 
 /// A patch Codex asks to apply, as a call of the session's file tools: every
-/// path it touches lies in the workspace, or it is declined.
-fn file_change(
+/// path it touches lies in the workspace and somewhere the session may write
+/// as the record stands now, or it is declined. Codex applies a patch it is
+/// given leave for wherever it reaches, its own sandbox notwithstanding.
+async fn file_change(
     params: &Value,
     item: Option<&Value>,
     roots: &[PathBuf],
+    reach: Option<&dyn GrantedReach>,
 ) -> Result<ProposedAction, &'static str> {
+    let reach = reach.ok_or("the session's files are on another machine")?;
+    let reach = reach.reach().await.map_err(|error| {
+        tracing::warn!(%error, "cannot settle where a Codex patch may write");
+        "where the session may write could not be settled"
+    })?;
     let changes = item
         .and_then(|item| item["changes"].as_array())
         .filter(|changes| !changes.is_empty())
@@ -201,11 +213,12 @@ fn file_change(
         .flatten()
         .filter(|path| !path.is_null());
     for path in touched {
-        if !path
+        let path = path
             .as_str()
-            .is_some_and(|path| path_allowed(Path::new(path), roots))
-        {
-            return Err("the change reaches outside the workspace");
+            .and_then(|path| path_within(Path::new(path), roots))
+            .ok_or("the change reaches outside the workspace")?;
+        if !may_write(&reach, &path) {
+            return Err("the change reaches a place the session may only read");
         }
     }
     let edits_only = changes.iter().all(|change| {
@@ -225,10 +238,11 @@ fn file_change(
     })
 }
 
-pub(super) fn path_allowed(path: &Path, roots: &[PathBuf]) -> bool {
+/// `path` with its links resolved, where it lies in one of `roots`.
+pub(super) fn path_within(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     roots
         .iter()
-        .any(|root| crate::tool::workspace::validate_path(root, path).is_ok())
+        .find_map(|root| crate::tool::workspace::validate_path(root, path).ok())
 }
 
 /// Record what was asked and how it was answered, before it is answered.

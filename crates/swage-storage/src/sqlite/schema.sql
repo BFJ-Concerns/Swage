@@ -208,7 +208,7 @@ CREATE TABLE threads (
     agent_id   TEXT NOT NULL,
     state      TEXT NOT NULL DEFAULT 'idle',
     codex_thread_id TEXT,
-    codex_tools_json TEXT,
+    codex_thread_setup_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

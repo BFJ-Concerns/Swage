@@ -1205,30 +1205,47 @@ A Codex provider (`protocol = "codex"`) runs the Codex program installed on
 the computer Swage runs on, on a ChatGPT sign-in, so it takes no address and
 no key. Add it in Settings → Providers, sign in there, then add a model.
 Codex runs the model and its own commands and file edits; Swage supplies the
-conversation and the session's tools. The session's permissions cover its
-tools and Codex's commands and file edits, but not Codex's own web search:
+conversation and the session's tools. The session's permissions cover both:
 
-- Codex works inside its own sandbox, which confines its writes to the
-  workspace and gives its commands no network. When it asks to run a command
-  outside that sandbox, an approval card is raised and the turn goes on by
-  your answer.
+- Codex works inside its own sandbox, which reaches what the session's own
+  commands may reach: it writes in the workspace, but not in a folder you
+  attached for reading only, and does not see the private files Swage hides
+  from commands. Its commands have no network and are not given Swage's own
+  environment variables. When it asks to run a command outside that sandbox,
+  an approval card is raised and the turn goes on by your answer.
+- Codex's commands need the `shell` tool, its edits to existing files
+  `file_edit`, and its creating, deleting or moving a file `file_write`. Each
+  is granted for itself. Without `shell`, Codex has no commands. With `shell`
+  but not both of the others, its sandbox is read-only, so a command that has
+  to write asks to leave it, and a file change is made only where its own tool
+  is granted.
 - With `shell`, `file_write` or `file_edit` on the session's
   `require_approval` list, every command and file change Codex wants to make
   is checked against the list first, and one that needs a review raises a
-  card. A command is asked about as `shell`; a change that only edits
-  existing files as `file_edit`; one that creates, deletes or moves a file as
-  `file_write`. While any of the three is listed, each command is asked about,
+  card. While any of the three is listed, each command is asked about,
   because Codex may run a command it was allowed outside its sandbox.
 - An answer you chose to have remembered covers later requests, and Codex's
   requests are put to you one at a time.
-- A file change that reaches outside the workspace is declined without
-  asking, and so is a request for network access or a wider sandbox.
-- Under the read-only preset, or with none of those three tools granted,
-  Codex's sandbox is read-only.
+- A file change that reaches outside the workspace, or into a folder attached
+  for reading only, is declined without asking, and so is a request for
+  network access or a wider sandbox.
+- Under the read-only preset, Codex runs no commands and changes no files.
 - A turn with nobody to ask, such as a scheduled one, runs commands and edits
   inside Codex's sandbox as its grants allow. A request to run a command
   outside that sandbox is declined unless the session's preset is
   unrestricted, its questions are skipped, or its sandbox is turned off.
+- Codex's own web search, and the apps and plugins of its account, are
+  switched off. It searches with the session's `web_search` where that is
+  granted.
+- In a session on a paired remote device, Codex runs no commands and changes
+  no files itself, because it could only do so on the computer Swage runs on.
+  The session's tools work on the device as usual.
+
+When a turn ends or you stop it, the commands and agents Codex still has
+running for it are stopped too. A change to what the session may do reaches
+Codex's sandbox at its next turn; a file change it asks to make is checked
+against the grants as they stand at that moment. If Swage says the installed
+Codex did not take the session's permissions, update Codex.
 
 A Codex model serves conversations only. Work that asks a model for one
 completion, and an agent a conversation delegates to, is refused on it, so

@@ -228,6 +228,9 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) requested_effort: Option<swage_core::Effort>,
     pub(super) agent_call_scope: Option<Uuid>,
     pub(super) sandbox_guard: &'a Option<SandboxGuard>,
+    /// What the session's commands may reach on this machine, or none where
+    /// a remote device runs them.
+    pub(super) reach: Option<Arc<dyn super::GrantedReach>>,
     pub(super) report_json: &'a mut serde_json::Value,
     pub(super) ws_tx: &'a mpsc::UnboundedSender<ServerEvent>,
     pub(super) user_message: String,
@@ -270,6 +273,7 @@ pub(super) async fn launch_turn_runtime(
         requested_effort,
         agent_call_scope,
         sandbox_guard,
+        reach,
         report_json,
         ws_tx,
         user_message,
@@ -399,6 +403,7 @@ pub(super) async fn launch_turn_runtime(
                 event_tx,
                 cancel_token,
             ),
+            reach,
             model: model_name.to_owned(),
             provider_id: config
                 .models
