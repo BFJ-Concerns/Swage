@@ -317,7 +317,18 @@ pub(super) async fn conversation_run_models(
                 Some(started_on),
             )
         }
-        (_, turn_model) => (turn_model, None, None),
+        (_, turn_model) => {
+            let started_on = match turn_model.as_deref() {
+                Some(key) => {
+                    let config = super::staffing::scoped_catalogue_config(state, &own)
+                        .await
+                        .map_err(|error| error.message().to_owned())?;
+                    super::agent_call::model_identity(&config, key)
+                }
+                None => None,
+            };
+            (turn_model, None, started_on)
+        }
     };
     Ok(swage_storage::WorkflowRunModels {
         catalogue_scope: Some(own),

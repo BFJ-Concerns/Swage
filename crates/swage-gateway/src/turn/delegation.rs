@@ -1512,7 +1512,8 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut selection = match fixed_selection {
             Some(selection) => {
                 super::restore_conversation_model(&self.state, &mut target_resolved, &selection)
-                    .await;
+                    .await
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 if !selection.model_key.is_empty() {
                     super::ensure_model_offered(
                         &target_resolved.models,

@@ -126,7 +126,8 @@ choose by then. A worker created on a catalogue other than its own records
 that scope in its session metadata (`model_catalogue_scope`), so its continued
 turns, delegations and workflows read its model, and that model's endpoint,
 from there. A worker also records the provider and model id its key named
-(`worker_model`); a continued turn is refused by the model's name, before
+(`worker_model`; a held worker's opening journals it as `opened_on`, for the
+first turn); a continued turn, or work the worker delegates, is refused by the model's name, before
 any other refusal, once that key is switched off, gone, or names another
 model. A worker on its fallback records the fallback's scope and model
 while that turn runs.

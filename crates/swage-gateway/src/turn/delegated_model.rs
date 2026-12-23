@@ -76,6 +76,24 @@ pub(crate) fn recorded_catalogue_scope(session: &Session) -> Option<ModelProvide
         .and_then(|scope| serde_json::from_value(scope).ok())
 }
 
+/// The session metadata key under which a workflow worker records which
+/// model its key named when it opened, so neither a continued turn nor work
+/// the worker sets going is sent to another model the key has since been
+/// pointed at.
+pub(crate) const WORKER_MODEL_METADATA_KEY: &str = "worker_model";
+
+/// The model a worker's key named when it opened, where recorded.
+pub(crate) fn recorded_worker_model(
+    session: &Session,
+) -> Option<swage_storage::WorkflowModelIdentity> {
+    session
+        .metadata
+        .as_ref()?
+        .get(WORKER_MODEL_METADATA_KEY)
+        .cloned()
+        .and_then(|identity| serde_json::from_value(identity).ok())
+}
+
 /// The model a delegated child settled on, and where it came from.
 #[derive(Debug, Clone)]
 pub(crate) struct SettledChildModel {
@@ -95,11 +113,16 @@ pub(crate) fn own_provider_scope(session: &Session) -> ModelProviderScope {
     }
 }
 
-/// `scope`'s configuration, read now. `None` where its topic is gone or the
-/// configuration cannot be read.
-async fn scope_config(state: &AppState, scope: &ModelProviderScope) -> Option<ResolvedConfig> {
-    let topic = state.topic_store.get(scope.topic_id).await.ok().flatten()?;
-    super::load_session_config(state, &topic.location(), &scope.agent_id).ok()
+/// `scope`'s configuration, read now, or `None` where its topic is gone. A
+/// configuration that cannot be read is an error, never another scope's.
+async fn scope_config(
+    state: &AppState,
+    scope: &ModelProviderScope,
+) -> Result<Option<ResolvedConfig>, GatewayError> {
+    let Some(topic) = state.topic_store.get(scope.topic_id).await? else {
+        return Ok(None);
+    };
+    super::load_session_config(state, &topic.location(), &scope.agent_id).map(Some)
 }
 
 /// What `scope`'s configuration, read now, says of catalogue key `key`.
@@ -107,11 +130,12 @@ pub(crate) async fn origin_model(
     state: &AppState,
     scope: &ModelProviderScope,
     key: &str,
-) -> ModelStanding {
-    let Some(config) = scope_config(state, scope).await else {
-        return ModelStanding::Gone;
-    };
-    catalogue_standing(&config, key)
+) -> Result<ModelStanding, GatewayError> {
+    Ok(scope_config(state, scope)
+        .await?
+        .map_or(ModelStanding::Gone, |config| {
+            catalogue_standing(&config, key)
+        }))
 }
 
 /// What `config`'s catalogue says of key `key`.
@@ -175,7 +199,7 @@ pub(crate) async fn conversation_model(
             .unwrap_or_else(|| own_provider_scope(session));
         // The model a child was handed stands only while the configuration
         // it came from still offers it, as the same model.
-        let standing = match origin_model(state, &provider_scope, &selection.model_key).await {
+        let standing = match origin_model(state, &provider_scope, &selection.model_key).await? {
             ModelStanding::Offered { entry: current, .. } if !same_model(&current, entry) => {
                 ModelStanding::Replaced(current)
             }
@@ -187,6 +211,16 @@ pub(crate) async fn conversation_model(
             standing,
             effort: chosen_effort
                 .or_else(|| selection.effort.as_ref().map(|effort| effort.requested)),
+        }));
+    }
+    // A choice an upgrade could not match is still the conversation's, so
+    // its work is refused by that name as its own turns are.
+    if let Some(choice) = &session.unmatched_model_choice {
+        return Ok(Some(ConversationModel {
+            key: choice.clone(),
+            provider_scope: own_provider_scope(session),
+            effort: chosen_effort,
+            standing: ModelStanding::Gone,
         }));
     }
     let topic = state
@@ -201,9 +235,9 @@ pub(crate) async fn conversation_model(
             .await?;
     // A workflow worker on its run's catalogue chose its model from that.
     let catalogue_scope = recorded_catalogue_scope(session);
-    if let Some(scope) = catalogue_scope.as_ref()
-        && let Some(scoped) = scope_config(state, scope).await
-    {
+    if let Some(scope) = catalogue_scope.as_ref() {
+        // A scope whose topic is gone offers nothing.
+        let scoped = scope_config(state, scope).await?.unwrap_or_default();
         super::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
     }
     let config = super::effective_session_config(
@@ -211,14 +245,26 @@ pub(crate) async fn conversation_model(
         session
             .selected_model_id
             .as_deref()
-            .filter(|key| session.unmatched_model_choice.is_none() && !key.is_empty()),
+            .filter(|key| !key.is_empty()),
     );
     let key = config.models.default.clone();
     if key.is_empty() {
         return Ok(None);
     }
+    let standing = match (
+        catalogue_standing(&config, &key),
+        recorded_worker_model(session),
+    ) {
+        (ModelStanding::Offered { entry, .. }, Some(opened_on))
+            if entry.provider_id != opened_on.provider_id
+                || entry.model_id != opened_on.model_id =>
+        {
+            ModelStanding::Replaced(entry)
+        }
+        (standing, _) => standing,
+    };
     Ok(Some(ConversationModel {
-        standing: catalogue_standing(&config, &key),
+        standing,
         key,
         provider_scope: catalogue_scope.unwrap_or_else(|| own_provider_scope(session)),
         effort: chosen_effort,
@@ -270,6 +316,13 @@ pub(crate) async fn agent_model_choice(
     let layer = scope
         .agent_dir(&state.config_root, agent_id)
         .join("config.toml");
+    // The reserved workflow worker has no agent configuration of its own.
+    if agent_id == swage_config::RESERVED_WORKFLOW_AGENT_ID {
+        return Ok(AgentModelChoice {
+            names_model: false,
+            light_work,
+        });
+    }
     // A layer that fails to load has already refused the agent's
     // configuration; this reads only whether one that loads names a model.
     let names_model =
@@ -375,14 +428,15 @@ pub(crate) async fn restore_conversation_model(
     state: &AppState,
     config: &mut ResolvedConfig,
     selection: &DelegatedSelection,
-) {
+) -> Result<(), GatewayError> {
     let (Some(DelegatedModelSource::Conversation), Some(scope)) =
         (selection.model_source, selection.provider_scope.as_ref())
     else {
-        return;
+        return Ok(());
     };
-    let standing = origin_model(state, scope, &selection.model_key).await;
+    let standing = origin_model(state, scope, &selection.model_key).await?;
     put_model_in_place(config, &selection.model_key, standing);
+    Ok(())
 }
 
 /// The selection record of a delegated child settled on `config`'s default.

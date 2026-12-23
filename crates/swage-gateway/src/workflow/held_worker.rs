@@ -192,14 +192,15 @@ pub(super) async fn held_worker_catalogues(
 }
 
 /// Settle a held worker's opening: its agent, and its model as `chosen`
-/// chose it, read in the catalogue that choice names.
+/// chose it, read in the catalogue that choice names, with which model that
+/// key names there now.
 pub(super) async fn resolve_held_worker_open(
     state: &AppState,
     topic_id: Uuid,
     run_models: &swage_storage::WorkflowRunModels,
     chosen: &super::agent_call::WorkerModel,
     mut open: HeldWorkerOpen,
-) -> Result<HeldWorkerOpen, String> {
+) -> Result<(HeldWorkerOpen, Option<swage_storage::WorkflowModelIdentity>), String> {
     let agent_id = super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref())
         .await
         .map_err(|error| error.to_string())?;
@@ -265,8 +266,11 @@ pub(super) async fn resolve_held_worker_open(
     if open.agent.is_some() {
         open.agent = Some(agent_id);
     }
+    let opened_on = model
+        .as_deref()
+        .and_then(|model| super::agent_call::model_identity(&config, model));
     open.model = model;
-    Ok(open)
+    Ok((open, opened_on))
 }
 
 /// Whether a replayed opening asks for what `recorded` settled, its names

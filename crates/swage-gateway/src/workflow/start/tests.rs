@@ -535,6 +535,19 @@ provider_id = "scoped"
             Some(calling_session.agent_id.as_str())
         );
         assert_eq!(run.models.roles["summary"], key);
+        let expected_wire = match key {
+            "reserve:reserve-wire" => "scoped-wire",
+            "topic-only" => "topic-only-wire",
+            _ => "agent-only-wire",
+        };
+        assert_eq!(
+            run.models
+                .inherited_model
+                .as_ref()
+                .map(|model| model.model_id.as_str()),
+            Some(expected_wire),
+            "the run records which model the turn's key named"
+        );
         let journal = storage.list_workflow_journal(run.id).await.unwrap();
         let calls: Vec<_> = journal
             .into_iter()

@@ -1034,6 +1034,127 @@ async fn a_worker_continued_after_its_model_is_withdrawn_is_refused_by_name() {
     }
 }
 
+/// A held worker opened on a model whose key then comes to name another,
+/// before its first send, is refused by the model's name: the opening
+/// fixed the model, whoever chose it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_workers_first_send_is_refused_once_its_key_names_another_model() {
+    let catalogues = SharedKeyCatalogues::answering().await;
+    let source = "const w = await session({model: 'shared'});\n\
+                  await hold({content: 'Carry on?', verdicts: ['ship', 'stop']});\n\
+                  return await send(w, 'x');";
+    GatewayWorkflowLauncher::new(catalogues.state.clone())
+        .start_inline(catalogues.child.id, source, Value::Null, None, false)
+        .await
+        .expect("start");
+    let run = catalogues.latest_run().await;
+    let hold_id = wait_for_open_hold(&catalogues.storage, run.id).await;
+    catalogues.withdraw_the_childs_shared_model(Withdrawal::Reassigned);
+    answer_open_hold(&catalogues.state, hold_id).await;
+    let run = wait_for_run_state(&catalogues.storage, run.id, "failed").await;
+
+    assert!(
+        run.error_message.as_deref().is_some_and(|message| {
+            message.contains("'shared'") && message.contains(Withdrawal::Reassigned.reason())
+        }),
+        "{:?}",
+        run.error_message
+    );
+    catalogues.assert_nothing_served("a reassigned held worker");
+}
+
+/// The bare workflow worker reads no agent configuration, so a file at the
+/// place its configuration would have names no model for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_file_for_the_bare_worker_chooses_no_model() {
+    let catalogues = SharedKeyCatalogues::answering().await;
+    catalogues.agent_layer(
+        swage_config::RESERVED_WORKFLOW_AGENT_ID,
+        "[models]\ndefault = \"install-default\"\n",
+    );
+
+    catalogues
+        .run_for_child("return await agent('x');")
+        .await
+        .expect("run");
+
+    assert_eq!(
+        served_models(&catalogues.root_endpoint),
+        vec!["handed-wire".to_owned()]
+    );
+    assert!(served_models(&catalogues.default_endpoint).is_empty());
+}
+
+/// Work a workflow worker sets going is on the worker's own model: refused
+/// once its key names another model, and never read in another catalogue
+/// where the one it was read in cannot be. A choice an upgrade could not
+/// match is refused by its name, not moved to the Default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sessions_model_is_never_replaced_for_the_work_it_sets_going() {
+    use crate::turn::ModelStanding;
+
+    let catalogues = SharedKeyCatalogues::new().await;
+    let state = &catalogues.state;
+    let id = catalogues.conversation_on_its_own_shared_model().await;
+    let set = async |key: &str, value: Value| {
+        catalogues
+            .storage
+            .set_session_metadata_key(id, key, value)
+            .await
+            .expect("metadata");
+    };
+    set(
+        crate::turn::MODEL_CATALOGUE_SCOPE_METADATA_KEY,
+        serde_json::json!({"topic_id": catalogues.topic_id, "agent_id": "root"}),
+    )
+    .await;
+    let standing = async || {
+        let session = catalogues
+            .storage
+            .get_session(id)
+            .await
+            .expect("session")
+            .expect("present");
+        crate::turn::conversation_model(state, &session)
+            .await
+            .map(|model| model.expect("a model"))
+    };
+    for (opened_on, replaced) in [("root-shared-wire", false), ("earlier-wire", true)] {
+        set(
+            crate::turn::WORKER_MODEL_METADATA_KEY,
+            serde_json::json!({"provider_id": "own", "model_id": opened_on}),
+        )
+        .await;
+        let model = standing().await.expect("readable");
+        assert_eq!(
+            matches!(model.standing, ModelStanding::Replaced(_)),
+            replaced,
+            "{opened_on}: {:?}",
+            model.standing
+        );
+    }
+
+    catalogues.agent_layer("root", "this is not a configuration");
+    standing()
+        .await
+        .expect_err("the child's own `shared` does not stand in");
+
+    let mut session = catalogues
+        .storage
+        .get_session(id)
+        .await
+        .expect("session")
+        .expect("present");
+    session.selected_model_id = None;
+    session.unmatched_model_choice = Some("earlier-choice".into());
+    let model = crate::turn::conversation_model(state, &session)
+        .await
+        .expect("readable")
+        .expect("a model");
+    assert_eq!(model.key, "earlier-choice");
+    assert!(matches!(model.standing, ModelStanding::Gone));
+}
+
 /// A task's own model is the worker's only where nothing else names one:
 /// a worker the script gives a model, directly or as its fallback, runs on
 /// that model under the task's other settings, even where the task names a

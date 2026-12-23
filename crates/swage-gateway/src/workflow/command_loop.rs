@@ -2164,6 +2164,11 @@ async fn run_host_commands_inner(
                         // The opening settled the worker's model, so what
                         // its task names now is left unread.
                         chosen.key.clone_from(&recorded.model);
+                        chosen.opened_on = entry
+                            .request
+                            .get("opened_on")
+                            .cloned()
+                            .and_then(|identity| serde_json::from_value(identity).ok());
                         // The script's names are read again in the
                         // catalogues the opening read them in.
                         let resolved_agent = entry.request["resolved_agent"]
@@ -2204,7 +2209,10 @@ async fn run_host_commands_inner(
                         match resolve_held_worker_open(&state, topic_id, &run_models, &chosen, open)
                             .await
                         {
-                            Ok(open) => open,
+                            Ok((open, opened_on)) => {
+                                chosen.opened_on = opened_on;
+                                open
+                            }
                             Err(error) => {
                                 let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
                                 continue;
@@ -2222,9 +2230,11 @@ async fn run_host_commands_inner(
                     request["resolved_agent"] = serde_json::json!(open.agent);
                 }
                 let hash = journal_args_hash(&request);
-                // Who chose the model is a record of the opening, not part
-                // of what the script asked for.
+                // Who chose the model, and which model its key named, are a
+                // record of the opening, not part of what the script asked
+                // for.
                 request["model_choice"] = serde_json::json!(chosen.choice);
+                request["opened_on"] = serde_json::json!(chosen.opened_on);
                 seq.fetch_add(1, Ordering::SeqCst);
                 let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
@@ -2273,6 +2283,7 @@ async fn run_host_commands_inner(
                             model: super::agent_call::WorkerModel {
                                 choice: chosen.choice,
                                 key: open.model.clone(),
+                                opened_on: chosen.opened_on,
                             },
                             selected_model: Arc::new(std::sync::Mutex::new(open.model.clone())),
                             open,

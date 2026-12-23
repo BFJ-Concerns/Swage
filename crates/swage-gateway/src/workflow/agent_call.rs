@@ -947,7 +947,7 @@ async fn run_ephemeral_agent_call_with_admission(
                         (
                             session.selected_model_id.clone(),
                             crate::turn::recorded_catalogue_scope(&session),
-                            recorded_worker_model(&session),
+                            crate::turn::recorded_worker_model(&session),
                         )
                     })
                     .unwrap_or_default();
@@ -989,14 +989,17 @@ async fn run_ephemeral_agent_call_with_admission(
                 },
                 fallback_admission.as_ref(),
             )
-            .await?;
-            if let (Err(_), Some((model, scope, identity))) =
-                (fallback.outcome.as_ref(), selected_before)
-            {
-                // Neither model answered: the worker keeps the selection it
-                // was created with.
+            .await;
+            let answered = fallback
+                .as_ref()
+                .is_ok_and(|attempt| attempt.outcome.is_ok());
+            if !answered && let Some((model, scope, identity)) = selected_before {
+                // Neither model answered, a fallback stopped or timed out
+                // included: the worker keeps the selection it was created
+                // with.
                 record_worker_model(state, session_id, model, scope.as_ref(), identity).await?;
             }
+            let fallback = fallback?;
             fallback.outcome.as_ref().map_err(|fallback_error| {
                 format!(
                     "AgentCallError: selected model failed before output ({error}); fallback model {fallback_model:?} failed: {fallback_error}"
@@ -1193,7 +1196,7 @@ async fn record_worker_model(
             scope.map_or(Value::Null, |scope| serde_json::json!(scope)),
         ),
         (
-            WORKER_MODEL_METADATA_KEY,
+            crate::turn::WORKER_MODEL_METADATA_KEY,
             identity.map_or(Value::Null, |identity| serde_json::json!(identity)),
         ),
     ] {
@@ -1204,18 +1207,6 @@ async fn record_worker_model(
             .map_err(|error| error.to_string())?;
     }
     Ok(())
-}
-
-/// The model a worker's key named when it was created, where recorded.
-fn recorded_worker_model(
-    session: &swage_storage::Session,
-) -> Option<swage_storage::WorkflowModelIdentity> {
-    session
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get(WORKER_MODEL_METADATA_KEY))
-        .cloned()
-        .and_then(|identity| serde_json::from_value(identity).ok())
 }
 
 /// Admit one dispatch attempt. A new worker's model is `worker_model`, as
@@ -1280,6 +1271,7 @@ pub(super) async fn resolve_agent_admission(
             })
         }
     };
+    let created_on = created_on.or_else(|| worker_model.and_then(|model| model.opened_on.clone()));
     let selected_model = selected_model
         .as_deref()
         .filter(|key| !key.trim().is_empty());
@@ -1470,6 +1462,9 @@ impl WorkerModelChoice {
 pub(super) struct WorkerModel {
     pub(super) choice: WorkerModelChoice,
     pub(super) key: Option<String>,
+    /// The model `key` named when a held worker opened on it, which its
+    /// first turn has no session to read from.
+    pub(super) opened_on: Option<swage_storage::WorkflowModelIdentity>,
 }
 
 impl WorkerModel {
@@ -1508,21 +1503,25 @@ pub(super) async fn choose_worker_model(
                 .values()
                 .any(|bound| bound == named)
                 .then(|| named.to_owned()),
+            opened_on: None,
         };
     }
     let unnamed = || match &run_models.inherited {
         Some(key) => WorkerModel {
             choice: WorkerModelChoice::Conversation,
             key: Some(key.clone()),
+            opened_on: None,
         },
         None => WorkerModel {
             choice: WorkerModelChoice::RunDefault,
             key: None,
+            opened_on: None,
         },
     };
     let left_to_agent = WorkerModel {
         choice: WorkerModelChoice::Agent,
         key: None,
+        opened_on: None,
     };
     if let Some(task) = task {
         let Ok(definition) =
@@ -1559,6 +1558,7 @@ pub(super) async fn choose_worker_model(
         return WorkerModel {
             choice: WorkerModelChoice::LightWork,
             key: Some(light.to_owned()),
+            opened_on: None,
         };
     }
     unnamed()
@@ -1629,7 +1629,7 @@ async fn resolve_agent_call_config(
                         agent_id: Some(scope.agent_id),
                     }
                 });
-                let created_on = recorded_worker_model(&session);
+                let created_on = crate::turn::recorded_worker_model(&session);
                 (
                     session.agent_id,
                     session.selected_model_id,
@@ -1705,13 +1705,8 @@ async fn resolve_agent_call_config(
     })
 }
 
-/// The session metadata key under which a workflow worker records which
-/// model its key named when it was created, so a continued turn is not
-/// sent to another model the key has since been pointed at.
-const WORKER_MODEL_METADATA_KEY: &str = "worker_model";
-
 /// Which model `key` names in `config`, where it names one.
-fn model_identity(
+pub(super) fn model_identity(
     config: &swage_config::ResolvedConfig,
     key: &str,
 ) -> Option<swage_storage::WorkflowModelIdentity> {
