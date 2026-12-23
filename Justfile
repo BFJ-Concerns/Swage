@@ -89,6 +89,24 @@ gather-changelog:
 record-release-schema version:
     python3 scripts/record-release-schema.py {{ quote(version) }}
 
+# Record the files a release's gateway writes beside its store, from a build
+# of this tree run on a data root made for it.
+record-release-data-root version: fetch-v8
+    cargo run -p xtask -- record-release-data-root {{ quote(version) }}
+
+# Build, upgrade and test the commit a release made from this checkout would
+# be, in a checkout of that commit alone, before it is tagged. `--hosted`
+# also has CI check it, on a branch pushed to origin for as long as that takes.
+[positional-arguments]
+check-release *args: fetch-v8
+    cargo run -p xtask -- check-release "$@"
+
+# Show a data root the latest release made, or the release named, opening
+# under a build of this tree with everything in it. The release is built from
+# its own source.
+check-upgrade release="": fetch-v8
+    cargo run -p xtask -- check-upgrade {{ quote(release) }}
+
 # Name the algorithm of each hash and key Swage keeps in a data root, and
 # fail on one its lines on cryptography do not allow.
 data-root-algorithms root:
