@@ -555,6 +555,7 @@ mod run_page_tests {
                 .expect("detail")
                 .0;
         let wire = serde_json::to_value(&detail).expect("wire");
+        let storage_state = state.clone();
         crate::workflow::cancel_run(
             axum::extract::State(state),
             crate::config_change::RouteCaller::default(),
@@ -562,6 +563,11 @@ mod run_page_tests {
         )
         .await
         .expect("cancel");
+        let started_by = crate::work_behind::kept(&storage_state, "workflow_run", id)
+            .await
+            .expect("read")
+            .expect("the work behind the run is kept as it starts");
+        assert_eq!(started_by.sessions, [session.id]);
         assert_eq!(result["view_url"], format!("/workflow-runs/{id}"));
         assert_eq!(wire["run"]["script_name"], "three-whys");
         assert_eq!(

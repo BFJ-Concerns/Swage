@@ -67,6 +67,22 @@
         }
       ]
     },
+    "AnswerWorkflowRunHoldRequest": {
+      "properties": {
+        "hold_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "verdict": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "hold_id",
+        "verdict"
+      ],
+      "type": "object"
+    },
     "AnswerWorkflowRunHoldResponse": {
       "properties": {
         "hold": {
@@ -16010,7 +16026,7 @@
       ]
     },
     "WorkflowRunHold": {
-      "description": "A decision a running script is waiting on: what is being decided and the\nclosed set of answers it will accept. A hold is raised by the script, is\nanswered by an agent through a granted tool, and is the validated shape\nover the run's event queue rather than a second queue.",
+      "description": "A decision a running script is waiting on: what is being decided and the\nclosed set of answers it will accept. A hold is raised by the script, is\nanswered by the person's client or by an agent through a granted tool, and is the validated shape\nover the run's event queue rather than a second queue.",
       "properties": {
         "answered_at": {
           "format": "date-time",
@@ -17116,6 +17132,9 @@
     "answer_pending_question": {
       "$ref": "#/$defs/ApprovalDecisionRequest"
     },
+    "answer_workflow_run_hold_request": {
+      "$ref": "#/$defs/AnswerWorkflowRunHoldRequest"
+    },
     "answer_workflow_run_hold_response": {
       "$ref": "#/$defs/AnswerWorkflowRunHoldResponse"
     },
@@ -17763,6 +17782,7 @@
     "workflow_run_list_query",
     "workflow_run_list",
     "workflow_run_ending_notice",
+    "answer_workflow_run_hold_request",
     "answer_workflow_run_hold_response",
     "workflow_worker_activity",
     "workflow_run_status_request",

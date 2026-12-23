@@ -46,13 +46,15 @@ async fn request_answered(
 /// that sends it again, made and recorded as the person's own send is.
 /// Refused while the conversation is answering, as "Ask again" is, and also
 /// while it holds queued messages, which "Ask again" does not check: this
-/// refusal is the control's own.
+/// refusal is the control's own. `work` is the work of the agent that ran
+/// the control, kept with the turn before it begins.
 pub(super) async fn start(
     state: &AppState,
     session: &swage_storage::Session,
     reply: &swage_storage::Message,
     request: ReplyControlRequest,
     asked: &FreshReply,
+    work: &crate::work_behind::Behind,
 ) -> Result<StartedReply, String> {
     let (anchor, input) = request_answered(state, reply).await?;
     let plan = crate::turn_graph::steps::StepFailurePlan::validate(
@@ -91,6 +93,21 @@ pub(super) async fn start(
         .await
         .map_err(|error| error.to_string())?;
     let turn_id = turn.id;
+    if let Err(error) = crate::work_behind::keep(
+        state,
+        Some(session.id),
+        crate::work_behind::TURN,
+        turn_id,
+        work,
+    )
+    .await
+    {
+        let reason = format!("whose work the reply is could not be recorded ({error})");
+        if let Err(error) = state.storage.fail_turn(turn_id, &reason).await {
+            tracing::warn!(%turn_id, %error, "cannot settle a fresh reply that was not started");
+        }
+        return Err(reason);
+    }
     let owner = claim.start(turn_id, tokio_util::sync::CancellationToken::new());
     let events = crate::turn_queue::deliver_turn_to_session(state, session.id, turn_id).await;
     let _ = events.send(ServerEvent::TurnStarted {

@@ -80,6 +80,22 @@
           }
         ]
       },
+      "AnswerWorkflowRunHoldRequest": {
+        "properties": {
+          "hold_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "hold_id",
+          "verdict"
+        ],
+        "type": "object"
+      },
       "AnswerWorkflowRunHoldResponse": {
         "properties": {
           "hold": {
@@ -16023,7 +16039,7 @@
         ]
       },
       "WorkflowRunHold": {
-        "description": "A decision a running script is waiting on: what is being decided and the\nclosed set of answers it will accept. A hold is raised by the script, is\nanswered by an agent through a granted tool, and is the validated shape\nover the run's event queue rather than a second queue.",
+        "description": "A decision a running script is waiting on: what is being decided and the\nclosed set of answers it will accept. A hold is raised by the script, is\nanswered by the person's client or by an agent through a granted tool, and is the validated shape\nover the run's event queue rather than a second queue.",
         "properties": {
           "answered_at": {
             "format": "date-time",
@@ -21120,6 +21136,48 @@
           }
         },
         "summary": "Post an event to a workflow run."
+      }
+    },
+    "/api/workflow-runs/{id}/holds": {
+      "post": {
+        "operationId": "answer_workflow_run_hold",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerWorkflowRunHoldRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnswerWorkflowRunHoldResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Answer a decision a workflow run is waiting on."
       }
     },
     "/api/workflow-runs/{id}/resume": {

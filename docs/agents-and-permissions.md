@@ -161,7 +161,7 @@ change made on the Settings page is, against the conversation that made it.
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, and choose the saved surfaces each new session in the topic opens with. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder widens what later sessions can reach, so a session that reviews actions asks you first, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. |
-| `security_settings` | The running session’s permission preset and the installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
+| `security_settings` | The installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
 | `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, and the settings for tools, memory, context and sessions, such as web search and when a session is archived, and how your browsers draw Swage under Appearance and Accessibility, such as the theme, text size, movement and contrast. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway. It reads an address, such as a provider's or the search backend's, by its origin alone, and a provider's key only as whether it has one. It cannot attach a key the installation already holds (an environment variable, a stored secret or a sign-in) to a provider, or change where or how a provider that holds one sends it, its address or whether the key may travel unencrypted: those stay on the Providers page. Nor can it choose a program the gateway runs on its own machine, such as the Python interpreter or the browser, or add hosts the browser may reach beyond its defaults. It can point a provider or web search only at a public address, or at a host and port you have already given a provider or web search. It can never reach any other address this machine holds, a global IPv6 address included, or a private, link-local or metadata address such as those a home or office network uses. Another machine on your network that holds a global address is reached as any public address is. Swage keeps to that on every later call, even if the address comes to lead somewhere else. No plugin that builds the requests to an address an agent set, or stands around them, is handed a secret you granted it, and Settings marks such an address until you choose **Trust this address**. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and the link codes not yet used. It can issue a link code, which sends the linked chat's replies back to that chat and nowhere else. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
@@ -175,10 +175,10 @@ material to one or removes it. It changes no conversation's agent, effort
 or permissions, and sends no message. An agent cannot stop or delete the
 conversation it is running in.
 
-Two tools let an agent act in your place in another conversation, where
-what it does runs with that conversation's agent and permissions rather
-than its own. Neither is in any bundle, and a wildcard grant never gives
-them: you grant each by name. In a session that reviews actions, each
+Three tools let an agent act in your place in another conversation or in a
+workflow run, where what it does runs with that conversation's or run's
+agents and permissions rather than its own. None is in any bundle, and a
+wildcard grant never gives them: you grant each by name. In a session that reviews actions, each
 change is asked about first, even in a sandboxed turn.
 
 - `conversation_turn` sends a message to another conversation, and with
@@ -189,12 +189,28 @@ change is asked about first, even in a sandboxed turn.
   question offers. An answer it remembers never applies to the agent's own
   work, so the agent's own later questions are still put to you; the
   remembered answers in Settings say whose work each such answer leaves
-  out.
+  out. It cannot allow a conversation's switch to unrestricted: that
+  question waits for you.
+- `workflow_question` answers a question a workflow run is waiting on, in
+  any topic: a [decision hold](workflow-engine.md#decision-holds), with one
+  of its verdicts, or an event the script is waiting for. The agent reads
+  what the run asks with `workflow`, so grant it both.
 
-Neither reaches the agent's own work: the conversation it is running in,
-one that started it, one it started, or one started by the same work.
-Everything either does is recorded in the other conversation's record as
-the agent's, not yours.
+None reaches the agent's own work: the conversation it is running in,
+one that started it, one it started, one started by the same work, or a
+workflow run any of those started. A conversation the agent opened with
+`conversation` is its own work too, so it cannot answer that conversation's
+questions or its workflow runs, though it can send messages there. A run
+also counts as the agent's own when a reply control the agent ran in
+another conversation started it, or when it began in a turn that the
+agent's message or reply control started there, or that a schedule the
+agent made, changed, resumed or ran started there. This is
+recorded as the run starts, so deleting the conversation or schedule on
+the way does not change it. Where the record is missing, no agent can
+answer. Everything they do is recorded as the agent's, not yours, in the
+record of the conversation acted in. The record of an answer to a workflow
+run, or of an answer remembered for a topic or everywhere, is kept even when
+the conversation it came from is deleted.
 
 `surface`, outside the bundle, lists and reads any conversation's
 surfaces and the surface library, and makes the changes the surface panel
@@ -211,7 +227,7 @@ an interrupted one. A Stop an agent asks for is recorded as that agent's,
 in its conversation.
 
 Each of `topic`, `conversation`, `conversation_turn`, `pending_question`,
-`surface` and `workflow` makes its changes through
+`surface`, `workflow` and `workflow_question` makes its changes through
 the routes the screens call, so a change made by an agent is checked,
 applied and recorded as the same change made on the screen is, and the
 screen opened afterwards shows it.
@@ -234,11 +250,10 @@ recorded as plugin events against the session rather than in configuration
 history. See
 [Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
-A granted agent can use `security_settings` with session scope to read its
-current preset or change it during a running turn. A tighter preset stops
-other work in the session and ends the turn’s ability to call tools. A
-looser preset takes effect on the next turn. You can also change the preset
-in the conversation.
+None of these tools changes the permission preset of a conversation, the
+agent's own or any other. You switch it from the **Permissions** menu in
+the conversation. An agent granted `security_settings` can read the preset it
+runs under, and one asked to change it tells you where to.
 
 Applied changes appear in configuration history with the prior and new
 values and the session that made the change. Provider credentials are
