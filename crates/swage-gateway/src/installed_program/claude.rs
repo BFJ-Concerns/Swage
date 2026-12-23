@@ -9,7 +9,7 @@
 
 use std::ffi::OsString;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use swage_protocol::client::settings::{DiscoveredModel, EffortCapability, ListedCapabilities};
 use tokio::io::AsyncWriteExt;
 
@@ -189,6 +189,8 @@ async fn listen(task: &Task<'_>, running: &mut Running) -> Result<(), Failure> {
 struct Said {
     message: String,
     block: u64,
+    /// The call's tokens as counted so far, by Anthropic's names for them.
+    usage: Map<String, Value>,
 }
 
 impl Said {
@@ -196,6 +198,8 @@ impl Said {
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => {
                 self.message = text(&event["message"], "id");
+                self.usage.clear();
+                self.count(&event["message"]["usage"]);
                 task.hear(Heard::Model(text(&event["message"], "model")));
             }
             "content_block_start" => self.block = event["index"].as_u64().unwrap_or_default(),
@@ -210,14 +214,28 @@ impl Said {
                     _ => {}
                 }
             }
-            // The only usage event that counts the whole call.
+            // Sent once, as the message ends.
             "message_delta" => {
-                if let Some(usage) = event.get("usage") {
-                    task.hear(Heard::ModelCall(call_usage(usage)));
+                self.count(&event["usage"]);
+                if !self.usage.is_empty() {
+                    let usage = std::mem::take(&mut self.usage);
+                    task.hear(Heard::ModelCall(call_usage(&usage.into())));
                 }
             }
             _ => {}
         }
+    }
+
+    /// Take in a count of the call's tokens. The prompt's come as the message
+    /// starts and the reply's as it ends, and a later count of the same thing
+    /// is of all of it so far.
+    fn count(&mut self, usage: &Value) {
+        let counted = usage.as_object().into_iter().flatten();
+        self.usage.extend(
+            counted
+                .filter(|(_, count)| !count.is_null())
+                .map(|(name, count)| (name.clone(), count.clone())),
+        );
     }
 }
 

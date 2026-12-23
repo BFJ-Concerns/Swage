@@ -466,12 +466,17 @@ fn claude_opens(conversation: &str) -> Value {
 
 async fn claude_says(stage: &mut Stage, message: &str, text: &str) {
     for event in [
-        json!({ "type": "message_start", "message": { "id": message, "model": "claude-a" } }),
+        json!({ "type": "message_start", "message": {
+            "id": message, "model": "claude-a",
+            "usage": {
+                "input_tokens": 10, "cache_read_input_tokens": 200,
+                "cache_creation_input_tokens": 30, "output_tokens": 1,
+            },
+        }}),
         json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text" } }),
         json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } }),
         json!({ "type": "message_delta", "usage": {
-            "input_tokens": 10, "cache_read_input_tokens": 200,
-            "cache_creation_input_tokens": 30, "output_tokens": 5,
+            "input_tokens": 10, "cache_read_input_tokens": null, "output_tokens": 5,
         }}),
     ] {
         stage
