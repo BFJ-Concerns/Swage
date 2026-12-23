@@ -1222,8 +1222,15 @@ One process per prompt: the program's agent owns the model loop and
   that fails before anything comes of it starts over once with the whole
   conversation.
 - Sign-in: `GET` of the provider's sign-in state runs `agy login --status` or
-  `claude auth status`. Starting a sign-in or signing out through Swage is
-  refused.
+  `claude --setting-sources "" auth status`. Starting a sign-in or signing out
+  through Swage is refused.
+- Billing: every run asks the same first (`account::ensure_on_plan`) and stops
+  with `Failure::NotOnPlan` unless the answer is `authMethod: "claude.ai"` with
+  `apiProvider: "firstParty"`, or `Signed in as … (Google OAuth)`. The
+  sign-in state is then `not_on_plan`. The programs are started with
+  `CommandPlacement::OperatorAccount`, which leaves out
+  `sandbox.environment_passthrough`. A Google sign-in that pays by use through
+  a Google Cloud project is not told apart from one on a plan.
 - Model listing: `agy models`, or Claude Code's `initialize` control request,
   which calls no model. Read on request only, not in the hourly refresh.
 

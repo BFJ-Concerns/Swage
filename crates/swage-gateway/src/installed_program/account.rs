@@ -6,6 +6,7 @@
 //! opens what the program keeps of it.
 
 use std::ffi::OsString;
+use std::path::Path;
 
 use serde_json::Value;
 use swage_config::ProviderEndpointConfig;
@@ -15,7 +16,7 @@ use swage_protocol::client::provider_signin::{
 use swage_protocol::client::settings::DiscoveredModel;
 
 use super::process::{Installed, Launch, Launcher};
-use super::program::{Failure, Program, start};
+use super::program::{Failure, Program, Task, start};
 use super::{antigravity, claude};
 
 /// How long a program has to answer about itself.
@@ -52,63 +53,130 @@ async fn state_from(
     program: Program,
     command: &str,
 ) -> Result<ProviderSignInState, String> {
-    let args: &[&str] = match program {
-        Program::Antigravity => &["login", "--status"],
-        Program::ClaudeCode => &["auth", "status"],
+    let (status, email) = match answered(program, sign_in(launcher, program, command, None)).await?
+    {
+        SignIn::OnPlan { email } => (ProviderSignInStatus::SignedIn, Some(email)),
+        SignIn::NotOnPlan { .. } => (ProviderSignInStatus::NotOnPlan, None),
+        SignIn::None => (ProviderSignInStatus::SignedOut, None),
     };
-    let asked = async {
-        let running = start(
-            launcher,
-            Launch {
-                command: command.to_owned(),
-                args: args.iter().map(OsString::from).collect(),
-                environment: Vec::new(),
-                directory: None,
-            },
-        )?;
-        running
-            .output()
-            .await
-            .map_err(|error| Failure::broken(&error))
-    };
-    let (output, errors) = answered(program, asked).await?;
-    let email = match program {
-        Program::Antigravity => {
-            antigravity_account(&output).or_else(|| antigravity_account(&errors))
-        }
-        Program::ClaudeCode => claude_account(&output)?,
-    };
-    Ok(match email {
-        Some(email) => ProviderSignInState {
-            status: ProviderSignInStatus::SignedIn,
-            account: Some(ProviderAccount { email, plan: None }),
-        },
-        None => ProviderSignInState {
-            status: ProviderSignInStatus::SignedOut,
-            account: None,
-        },
+    Ok(ProviderSignInState {
+        status,
+        account: email.map(|email| ProviderAccount { email, plan: None }),
     })
 }
 
-/// Who is signed in, and their address where the program gives one.
-type SignedIn = Option<Option<String>>;
-
-/// Read `Signed in as <address> (<how>).`
-fn antigravity_account(output: &str) -> SignedIn {
-    let who = output
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Signed in"))?;
-    Some(
-        who.split_whitespace()
-            .find(|word| word.contains('@'))
-            .map(str::to_owned),
-    )
+/// Stop a turn that would not run on the person's plan. A program works on
+/// whatever it is set up with, a key or a cloud account included, and says
+/// nothing of it while it works. One nobody is signed in to says so itself.
+pub(super) async fn ensure_on_plan(program: Program, task: &Task<'_>) -> Result<(), Failure> {
+    let asked = sign_in(task.launcher, program, task.command, Some(task.directory));
+    match tokio::time::timeout(ANSWER_LIMIT, asked).await {
+        Ok(Ok(SignIn::NotOnPlan { how })) => Err(Failure::NotOnPlan(how)),
+        Ok(Ok(SignIn::OnPlan { .. } | SignIn::None)) => Ok(()),
+        Ok(Err(failure)) => Err(failure),
+        Err(_) => Err(Failure::Failed(
+            "it did not say in time who is signed in to it".to_owned(),
+        )),
+    }
 }
 
-fn claude_account(output: &str) -> Result<SignedIn, String> {
-    let status: Value = serde_json::from_str(output)
-        .map_err(|_| "Claude Code did not say whether someone is signed in to it".to_owned())?;
-    Ok((status["loggedIn"] == true).then(|| status["email"].as_str().map(str::to_owned)))
+/// What a program works on.
+#[derive(Debug, PartialEq, Eq)]
+enum SignIn {
+    /// The person's own plan, with their address where the program gives it.
+    OnPlan {
+        email: Option<String>,
+    },
+    /// Something billed another way, as the program names it.
+    NotOnPlan {
+        how: String,
+    },
+    None,
+}
+
+/// Ask the program what it works on, set up as it is for a turn: which
+/// settings it reads and where it is started can each decide the answer.
+async fn sign_in(
+    launcher: &dyn Launcher,
+    program: Program,
+    command: &str,
+    directory: Option<&Path>,
+) -> Result<SignIn, Failure> {
+    let args: Vec<OsString> = match program {
+        Program::Antigravity => ["login", "--status"].map(Into::into).into(),
+        Program::ClaudeCode => claude::NO_SETTINGS
+            .iter()
+            .chain(&["auth", "status"])
+            .map(Into::into)
+            .collect(),
+    };
+    let running = start(
+        launcher,
+        Launch {
+            command: command.to_owned(),
+            args,
+            environment: Vec::new(),
+            directory: directory.map(Path::to_owned),
+        },
+    )?;
+    let (output, errors) = running
+        .output()
+        .await
+        .map_err(|error| Failure::broken(&error))?;
+    match program {
+        Program::Antigravity => Ok(antigravity_sign_in(&format!("{output}\n{errors}"))),
+        Program::ClaudeCode => claude_sign_in(&output),
+    }
+}
+
+/// Read `Signed in as <address> (Google OAuth).`, which the program words
+/// otherwise where it works on a key, a gateway or a cloud account.
+fn antigravity_sign_in(output: &str) -> SignIn {
+    let Some(who) = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Signed in "))
+    else {
+        return SignIn::None;
+    };
+    let who = who.trim_end_matches('.');
+    match who
+        .strip_prefix("as ")
+        .and_then(|who| who.strip_suffix("(Google OAuth)"))
+    {
+        Some(email) => SignIn::OnPlan {
+            email: Some(email.trim().to_owned()).filter(|email| !email.is_empty()),
+        },
+        None => SignIn::NotOnPlan {
+            how: who.strip_prefix("via ").unwrap_or(who).to_owned(),
+        },
+    }
+}
+
+/// Only a sign-in with a Claude account is named `claude.ai`. A key, a token
+/// in the environment, a Console account and a cloud provider are each
+/// signed in too, as the program tells it.
+fn claude_sign_in(output: &str) -> Result<SignIn, Failure> {
+    let status: Value = serde_json::from_str(output).map_err(|_| {
+        Failure::Failed("it did not say whether someone is signed in to it".to_owned())
+    })?;
+    if status["loggedIn"] != true {
+        return Ok(SignIn::None);
+    }
+    let service = status["apiProvider"].as_str();
+    let method = status["authMethod"].as_str();
+    if method == Some("claude.ai") && service == Some("firstParty") {
+        return Ok(SignIn::OnPlan {
+            email: status["email"].as_str().map(str::to_owned),
+        });
+    }
+    let how = status["apiKeySource"]
+        .as_str()
+        .or(service.filter(|service| *service != "firstParty"))
+        .or(method)
+        .unwrap_or("a sign-in it does not name");
+    Ok(SignIn::NotOnPlan {
+        how: how.to_owned(),
+    })
 }
 
 /// Every model the program offers, with the levels each takes.
@@ -134,6 +202,10 @@ async fn answered<T>(
             "{name} could not be started on the computer Swage runs on: {why}. Check that it is installed there"
         )),
         Ok(Err(Failure::SignedOut)) => Err(format!("{name} is not signed in")),
+        Ok(Err(Failure::NotOnPlan(how))) => Err(format!(
+            "{name} is signed in with '{how}' and not with your {}",
+            program.plan()
+        )),
         Ok(Err(Failure::Failed(why))) => Err(format!("{name} did not answer: {why}")),
         Err(_) => Err(format!("{name} did not answer in time")),
     }
@@ -142,25 +214,83 @@ async fn answered<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    fn at(email: &str) -> SignedIn {
-        Some(Some(email.to_owned()))
+    fn on_plan(email: Option<&str>) -> SignIn {
+        SignIn::OnPlan {
+            email: email.map(str::to_owned),
+        }
+    }
+
+    fn not_on_plan(how: &str) -> SignIn {
+        SignIn::NotOnPlan {
+            how: how.to_owned(),
+        }
     }
 
     #[test]
-    fn a_program_s_own_answer_says_who_is_signed_in() {
+    fn antigravity_is_on_the_plan_only_with_a_google_sign_in() {
+        for (said, sign_in) in [
+            (
+                "Signed in as someone@example.com (Google OAuth).\n",
+                on_plan(Some("someone@example.com")),
+            ),
+            (
+                "Signed in via Gemini API key (GEMINI_API_KEY).\n",
+                not_on_plan("Gemini API key (GEMINI_API_KEY)"),
+            ),
+            (
+                "Signed in via Enterprise LLM Gateway (https://gateway.example).\n",
+                not_on_plan("Enterprise LLM Gateway (https://gateway.example)"),
+            ),
+            (
+                "Signed in as someone@example.com (Application Default Credentials).\n",
+                not_on_plan("as someone@example.com (Application Default Credentials)"),
+            ),
+            (
+                "Error: not signed in; run 'agy login' to sign in\n",
+                SignIn::None,
+            ),
+        ] {
+            assert_eq!(antigravity_sign_in(said), sign_in, "{said}");
+        }
+    }
+
+    #[test]
+    fn claude_code_is_on_the_plan_only_with_a_claude_account() {
+        let read = |said: Value| claude_sign_in(&said.to_string()).unwrap();
+        let said = |method: &str, service: &str| json!({ "loggedIn": true, "authMethod": method, "apiProvider": service });
+        let with = |mut said: Value, name: &str, value: &str| {
+            said[name] = value.into();
+            said
+        };
+        let plan = said("claude.ai", "firstParty");
+        assert_eq!(read(plan.clone()), on_plan(None));
         assert_eq!(
-            antigravity_account("Signed in as someone@example.com (Google AI Pro).\n"),
-            at("someone@example.com")
+            read(with(plan, "email", "someone@example.com")),
+            on_plan(Some("someone@example.com"))
         );
-        assert_eq!(antigravity_account("Not signed in.\n"), None);
+        // A key in the environment, and one a Console sign-in left.
+        for source in ["ANTHROPIC_API_KEY", "/login managed key"] {
+            let key = with(said("api_key", "firstParty"), "apiKeySource", source);
+            assert_eq!(read(key), not_on_plan(source));
+        }
         assert_eq!(
-            claude_account(r#"{"loggedIn": true, "email": "someone@example.com"}"#),
-            Ok(at("someone@example.com"))
+            read(said("oauth_token", "firstParty")),
+            not_on_plan("oauth_token")
         );
-        assert_eq!(claude_account(r#"{"loggedIn": true}"#), Ok(Some(None)));
-        assert_eq!(claude_account(r#"{"loggedIn": false}"#), Ok(None));
-        assert!(claude_account("command not known").is_err());
+        for service in ["bedrock", "vertex", "foundry", "mantle"] {
+            assert_eq!(read(said("third_party", service)), not_on_plan(service));
+        }
+        assert!(matches!(
+            read(json!({ "loggedIn": true })),
+            SignIn::NotOnPlan { .. }
+        ));
+        assert_eq!(
+            read(json!({ "loggedIn": false, "authMethod": "none" })),
+            SignIn::None
+        );
+        assert!(claude_sign_in("command not known").is_err());
     }
 
     #[test]

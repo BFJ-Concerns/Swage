@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use super::link::ToolLink;
 use super::process::{Launcher, Running};
 use super::requests::Asked;
-use super::{antigravity, claude};
+use super::{account, antigravity, claude};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Program {
@@ -65,7 +65,17 @@ impl Program {
         }
     }
 
+    /// Who a person signs in to the program as for its turns to run on
+    /// their plan.
+    pub(super) fn plan(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Google account",
+            Self::ClaudeCode => "Claude subscription",
+        }
+    }
+
     pub(super) async fn run(self, task: &Task<'_>) -> Result<(), Failure> {
+        account::ensure_on_plan(self, task).await?;
         match self {
             Self::Antigravity => antigravity::run(task).await,
             Self::ClaudeCode => claude::run(task).await,
@@ -139,6 +149,9 @@ pub(super) enum Failure {
     NotStarted(String),
     /// Nobody is signed in to the program.
     SignedOut,
+    /// The program would work on something other than the person's plan,
+    /// which it names so.
+    NotOnPlan(String),
     /// The program, or its maker's service, gave up.
     Failed(String),
 }

@@ -37,16 +37,27 @@ fn environment() -> Vec<(&'static str, OsString)> {
     .into()
 }
 
-/// The arguments every run in lines of JSON shares.
+/// Leaves out the program's settings files, which can also choose what it
+/// signs in with.
+pub(super) const NO_SETTINGS: &[&str] = &["--setting-sources", ""];
+
+/// The arguments every run in lines of JSON shares, beside
+/// [`NO_SETTINGS`].
 const SPEAKS_JSON: &[&str] = &[
     "-p",
     "--verbose",
     "--output-format",
     "stream-json",
     "--strict-mcp-config",
-    "--setting-sources",
-    "",
 ];
+
+fn speaks_json() -> Vec<OsString> {
+    SPEAKS_JSON
+        .iter()
+        .chain(NO_SETTINGS)
+        .map(Into::into)
+        .collect()
+}
 
 fn mcp_config(link: &ToolLink) -> Value {
     json!({ "mcpServers": { SERVER_NAME: {
@@ -94,7 +105,7 @@ pub(super) async fn run(task: &Task<'_>) -> Result<(), Failure> {
         .await
         .map_err(unwritten)?;
 
-    let mut args: Vec<OsString> = SPEAKS_JSON.iter().map(Into::into).collect();
+    let mut args = speaks_json();
     let mut arg = |name: &str, value: OsString| args.extend([name.into(), value]);
     arg("--model", task.model.into());
     if let Some(effort) = task.effort {
@@ -253,7 +264,7 @@ pub(super) async fn models(
     launcher: &dyn Launcher,
     command: &str,
 ) -> Result<Vec<DiscoveredModel>, Failure> {
-    let mut args: Vec<OsString> = SPEAKS_JSON.iter().map(Into::into).collect();
+    let mut args = speaks_json();
     args.extend(["--input-format", "stream-json", "--no-session-persistence"].map(Into::into));
     let mut running = start(
         launcher,

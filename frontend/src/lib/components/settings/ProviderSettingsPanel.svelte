@@ -302,6 +302,8 @@
       signInByProvider[id] = state;
       if (state.status === "signed_in" && selectedProvider === id) void loadModels();
     } catch (err) {
+      // What an installed program said before may no longer hold.
+      if (installedProgram(provider.protocol)?.signInArguments) delete signInByProvider[id];
       error = err instanceof Error ? err.message : "The provider's sign-in state could not be read.";
     }
   }

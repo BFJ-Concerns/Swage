@@ -865,7 +865,10 @@ another variable, name it in `environment_passthrough`, in the install's
 `config.toml`; the list is read once, when the gateway starts, and a
 topic's or an agent's `config.toml` that sets it fails to load. Every name on
 the list is passed as it stands, with no exception for credentials: naming a
-provider key or the secret store's key there hands it to every command.
+provider key or the secret store's key there hands it to every command. The
+programs of an Antigravity or Claude subscription provider are the exception:
+they are given none of the list, so that a key on it is never billed for a
+turn meant to run on your subscription.
 
 ```toml
 [sandbox]

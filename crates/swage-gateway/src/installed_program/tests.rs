@@ -77,8 +77,12 @@ fn part<F: Future<Output = ()> + Send + 'static>(
     Box::new(|stage| Box::pin(play(stage)))
 }
 
-/// Plays each part in turn, one to a run of the program.
+/// Plays each part in turn, one to a run of the program, and answers for its
+/// sign-in in between.
 struct Playing {
+    /// What the program says of its sign-in, or none where it is not
+    /// installed.
+    sign_in: Option<&'static str>,
     parts: Mutex<VecDeque<Part>>,
     played: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     home: PathBuf,
@@ -86,8 +90,23 @@ struct Playing {
 
 impl Launcher for Playing {
     fn launch(&self, launch: Launch) -> std::io::Result<Running> {
-        let Some(part) = self.parts.lock().unwrap().pop_front() else {
+        let Some(sign_in) = self.sign_in else {
             return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let asks_of_sign_in = launch
+            .args
+            .last()
+            .is_some_and(|last| last == "status" || last == "--status");
+        let part = if asks_of_sign_in {
+            part(move |mut stage: Stage| async move {
+                let _ = stage.output.write_all(sign_in.as_bytes()).await;
+            })
+        } else {
+            self.parts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the program is run as often as expected")
         };
         let (input, heard) = duplex(64 * 1024);
         let (said, output) = duplex(64 * 1024);
@@ -135,6 +154,7 @@ struct Session {
     session_id: Uuid,
     thread_id: Uuid,
     program: Program,
+    sign_in: Option<&'static str>,
     /// Whether the session's files are on this machine.
     here: bool,
     schema: Option<(Value, u32)>,
@@ -192,6 +212,12 @@ impl Session {
             session_id,
             thread_id,
             program,
+            sign_in: Some(match program {
+                Program::Antigravity => "Signed in as someone@example.com (Google OAuth).\n",
+                Program::ClaudeCode => {
+                    r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#
+                }
+            }),
             here: true,
             schema: None,
             answers: Vec::new(),
@@ -262,6 +288,7 @@ impl Session {
                 .unwrap()
         };
         let playing = Arc::new(Playing {
+            sign_in: self.sign_in,
             parts: Mutex::new(parts.into_iter().collect()),
             played: Mutex::default(),
             home: self.folder.path().join("home"),
@@ -669,7 +696,8 @@ async fn a_conversation_the_program_no_longer_has_starts_over_whole() {
 
 #[tokio::test]
 async fn a_program_nobody_is_signed_in_to_says_what_to_run() {
-    let session = Session::new(Program::ClaudeCode).await;
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.sign_in = Some(r#"{"loggedIn":false,"authMethod":"none"}"#);
     let ran = session
         .run(
             vec![user("Hello?")],
@@ -693,12 +721,39 @@ async fn a_program_nobody_is_signed_in_to_says_what_to_run() {
         AgentEvent::Error { message, .. } if message.contains("`claude auth login`")
     )));
 
+    session.sign_in = None;
     let ran = session.run(vec![user("Hello?")], "Hello?", []).await;
     let error = ran.result.unwrap_err().to_string();
     assert!(
         error.contains("Check that it is installed there"),
         "{error}"
     );
+}
+
+/// A program signed in with a key or a cloud account works as well as on the
+/// person's plan, and bills them for it, so it is not started on the turn.
+#[tokio::test]
+async fn a_program_that_would_bill_another_way_is_not_given_the_turn() {
+    for (program, sign_in, how, command) in [
+        (
+            Program::ClaudeCode,
+            r#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}"#,
+            "'ANTHROPIC_API_KEY'",
+            "`claude auth login`",
+        ),
+        (
+            Program::Antigravity,
+            "Signed in via Gemini API key (GEMINI_API_KEY).\n",
+            "'Gemini API key (GEMINI_API_KEY)'",
+            "`agy login`",
+        ),
+    ] {
+        let mut session = Session::new(program).await;
+        session.sign_in = Some(sign_in);
+        let ran = session.run(vec![user("Hello?")], "Hello?", []).await;
+        let error = ran.result.unwrap_err().to_string();
+        assert!(error.contains(how) && error.contains(command), "{error}");
+    }
 }
 
 /// A reply of the wrong shape is corrected in the same conversation, so the

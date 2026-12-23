@@ -122,6 +122,11 @@ impl ProgramTurn {
                 "{name} is not signed in on the computer Swage runs on. Run `{}` in a terminal there, then send the message again",
                 account::sign_in_command(self.program, &self.command)
             ),
+            Failure::NotOnPlan(how) => format!(
+                "{name} would run this turn on '{how}' and not on your {plan}, so it was not run. Run `{}` in a terminal on the computer Swage runs on to sign in with your {plan}, then send the message again",
+                account::sign_in_command(self.program, &self.command),
+                plan = self.program.plan(),
+            ),
             Failure::Failed(why) => format!("{name} did not finish the turn: {why}"),
         };
         let error = AgentError::ProviderFailed(ProviderError::InvalidResponse(words.clone()));

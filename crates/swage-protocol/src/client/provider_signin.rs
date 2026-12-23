@@ -35,12 +35,16 @@ pub enum StartProviderSignInResponse {
     },
 }
 
+/// Where a provider's sign-in stands. `not_on_plan` is a program signed in
+/// with something other than the person's plan, such as an API key, which is
+/// given no turn.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderSignInStatus {
     SignedOut,
     SigningIn,
     SignedIn,
+    NotOnPlan,
     Expired,
 }
 

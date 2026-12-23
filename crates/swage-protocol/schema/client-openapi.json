@@ -6991,10 +6991,12 @@
         "type": "object"
       },
       "ProviderSignInStatus": {
+        "description": "Where a provider's sign-in stands. `not_on_plan` is a program signed in\nwith something other than the person's plan, such as an API key, which is\ngiven no turn.",
         "enum": [
           "signed_out",
           "signing_in",
           "signed_in",
+          "not_on_plan",
           "expired"
         ],
         "type": "string"

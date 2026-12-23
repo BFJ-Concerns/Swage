@@ -2342,6 +2342,22 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(section.textContent).toContain("Signed in as someone@example.com");
     expect(settingsApi.discoverModels).toHaveBeenCalledWith(id, undefined, undefined);
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "not_on_plan", account: null });
+    buttonNamed("Check now").click();
+    await flushUi();
+    expect(section.textContent).not.toContain("Signed in as");
+    expect(section.querySelector(".credential-status")?.textContent).toBe("Not on a subscription");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("billed another way");
+    expect(section.querySelector(".sign-in-guidance code")?.textContent).toBe(signIn);
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValueOnce({ status: "signed_in", account: null });
+    buttonNamed("Check now").click();
+    await flushUi();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockRejectedValue(new Error("the program did not answer"));
+    buttonNamed("Check now").click();
+    await flushUi();
+    expect(section.querySelector(".credential-status")?.textContent).toBe("Sign-in not checked");
   });
 
   it("asks every installed program where its sign-in stands, the providers not open included", async () => {

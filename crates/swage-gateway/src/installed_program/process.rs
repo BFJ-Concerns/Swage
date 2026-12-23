@@ -24,8 +24,8 @@ const ERROR_OUTPUT_KEPT: usize = 4 * 1024;
 pub(crate) struct Launch {
     pub(crate) command: String,
     pub(crate) args: Vec<OsString>,
-    /// What the program is given beyond the environment of any command run
-    /// on the host, which holds none of the gateway's own keys.
+    /// What the program is given beyond the environment of a program that
+    /// works on the person's own account, which holds no key.
     pub(crate) environment: Vec<(&'static str, OsString)>,
     pub(crate) directory: Option<PathBuf>,
 }
@@ -44,7 +44,7 @@ pub(crate) struct Installed;
 impl Launcher for Installed {
     fn launch(&self, launch: Launch) -> std::io::Result<Running> {
         let mut command = tokio::process::Command::new(&launch.command);
-        construct_environment(&mut command, CommandPlacement::Host);
+        construct_environment(&mut command, CommandPlacement::OperatorAccount);
         command
             .args(launch.args)
             .envs(launch.environment)

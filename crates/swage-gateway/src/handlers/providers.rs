@@ -142,8 +142,8 @@ mod tests {
     /// Stands in for Claude Code, answering what is asked of it between
     /// turns.
     const PROGRAM: &str = r#"#!/bin/sh
-case "$1" in
-auth) echo '{"loggedIn": true, "email": "someone@example.com"}' ;;
+case "$*" in
+*"auth status") echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.com"}' ;;
 *) read -r asked
    echo '{"type":"control_response","response":{"response":{"models":[{"value":"opus","displayName":"Opus"}]}}}' ;;
 esac

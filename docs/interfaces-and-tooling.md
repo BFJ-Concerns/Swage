@@ -1277,6 +1277,18 @@ models it offers, and never reads, keeps or passes on the sign-in itself. To
 sign out, use the program. A program that is not on Swage's path can be named
 by its full path in the provider's command.
 
+Both programs can also work on an API key, a cloud account or a gateway, and
+bill you there. Swage therefore asks the program what it is signed in with
+before each turn, and runs the turn only on a Claude subscription, or for
+Antigravity on a Google sign-in. Otherwise the turn fails, saying what the
+program would have used, and the provider's row says **Not on a
+subscription**. Variables you list in `sandbox.environment_passthrough` are
+not given to either program, nor to the commands Antigravity runs itself, so a
+key listed there for your agents' commands is never used for a turn. Swage
+does not check what a Google sign-in is billed to: if you chose to pay by use
+through a Google Cloud project when you signed in to Antigravity, its turns
+are billed to that project.
+
 Swage starts the program for each turn, hands it the conversation and serves
 it the session's tools while the turn runs. The program's own agent does the
 work from there and its reply becomes the turn's reply. Later turns go on in the

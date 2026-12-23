@@ -128,7 +128,7 @@
   const offeredSecrets = $derived(secrets.filter((secret) => secret.scope_kind === "global" || (secret.scope_kind === "provider" && secret.scope_id === id)));
   const advancedSet = $derived((provider.plaintext_credentials ?? "warn") !== "warn" || (!!provider.api_key_secret_ref && selectedSecret?.backend_kind !== "managed"));
   const program = $derived(installedProgram(provider.protocol));
-  const signInWords = $derived(signInState?.status === "signed_in" ? "Signed in" : signInState?.status === "signing_in" ? "Sign-in pending" : signInState?.status === "expired" ? "Sign-in expired" : !signInState && program?.signInArguments ? "Sign-in not checked" : "Signed out");
+  const signInWords = $derived(signInState?.status === "signed_in" ? "Signed in" : signInState?.status === "signing_in" ? "Sign-in pending" : signInState?.status === "expired" ? "Sign-in expired" : signInState?.status === "not_on_plan" ? "Not on a subscription" : !signInState && program?.signInArguments ? "Sign-in not checked" : "Signed out");
   const offeredModels = $derived(models.filter(([, model]) => model.offered !== false).length);
   function selectSecret(event: Event): void {
     provider.api_key_secret_ref = (event.currentTarget as HTMLSelectElement).value || null;

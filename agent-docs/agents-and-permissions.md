@@ -1069,7 +1069,10 @@ also their session bus, runtime directory and GnuPG home
 or an agent's `config.toml` that sets that list fails to load. Nothing filters
 that list: a provider key or the secret store's key named in
 `environment_passthrough` reaches every such process, so they are absent
-only while the install leaves them off it.
+only while the install leaves them off it. The exception is an installed
+program that runs turns on the operator's own account
+(`CommandPlacement::OperatorAccount`: Antigravity, Claude Code), which takes
+what a host process does without that list.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
