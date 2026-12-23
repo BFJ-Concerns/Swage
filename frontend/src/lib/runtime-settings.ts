@@ -151,6 +151,11 @@ export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSe
   return update;
 }
 
+/** Every runtime section of a settings answer or draft, by name. */
+export function runtimeSections(settings: RuntimeSettings): Record<string, object> {
+  return Object.fromEntries(settingsControls.map(({ section }) => [section, settings[section]]));
+}
+
 /** The accepted range a field's hint opens with, where it declares a unit. */
 export function rangeHint(schema: Field): string {
   if (!isIntegerField(schema) || schema.maximum == null || !schema["x-unit"]) return "";

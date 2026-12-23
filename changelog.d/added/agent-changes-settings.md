@@ -18,3 +18,5 @@
   plugin that builds the requests to such an address, or stands around
   them, is handed a secret the person granted it. Settings
   marks such an address until the person chooses to trust it. A wildcard grant does not include it.
+  A Settings page you have open shows an agent's change as it happens,
+  keeps what you are typing, and never saves the old value back.
