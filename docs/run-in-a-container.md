@@ -25,7 +25,7 @@ its agents run stay sandboxed there. It assumes you have a `swage` binary; the
    `-p 127.0.0.1:3000:3000`, so that no other machine can reach it.
 
 4. **Let the container create user namespaces.** The sandbox runs each command
-   under bubblewrap with every namespace unshared, which a container runtime's
+   under bubblewrap, in namespaces of its own, which a container runtime's
    default security profile commonly withholds. Give the container that
    permission. Install bubblewrap in it, and a set of CA certificates: without
    one the gateway cannot connect to any provider over HTTPS.

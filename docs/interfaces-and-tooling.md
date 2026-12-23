@@ -360,12 +360,13 @@ A call made outside a session carries no cache key.
 
 `GET /api/operator/prompt-cache` reports how it went for each provider and
 model over the last 30 days, or over the number of days given as `?days=`.
-It gives the calls made, the input tokens sent and how many of those the
-cache served or stored, and counts the calls by verdict:
+It gives the calls judged, the input tokens sent and how many of those the
+cache served or stored, and counts the calls by verdict. A call that failed
+before the provider reported any usage is left out.
 
 | Verdict | The call |
 |---|---|
-| `served` | Was served all but a little of the earlier request it extends |
+| `served` | Was served all but a little of the earlier request it extends or, with none to compare it with, was served anything |
 | `partly_served` | Was served some of that request, well short of all |
 | `missed` | Was served none of it, though its cache had not outlived any lifetime the provider stated |
 | `lapsed` | Was served none of it, after the lifetime the provider stated had run out |

@@ -279,8 +279,8 @@ Effort can be set in three places, checked in this order:
 3. **Model default** — the `default_effort` field on a model's catalogue
    entry, or, where the entry sets none, the default level the provider's
    [model listing](interfaces-and-tooling.md#what-a-model-listing-declares)
-   declares. Used at turn time when neither the call nor the session
-   supplies effort.
+   declares, unless the model's effort control excludes that level. Used at
+   turn time when neither the call nor the session supplies effort.
 
 Only an effort the person chose is stored with the session. A model's
 default effort is read from whichever model serves each turn, so a session

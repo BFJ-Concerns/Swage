@@ -155,13 +155,13 @@ Every option may be left out:
 | `task` | task definition id | none | Gives the worker this task definition; refused when the call continues an earlier session |
 | `model` | catalogue key or alias | the resolved default | The model to run on |
 | `fallbackModel` | catalogue key or alias | none | The model used when `model` cannot begin the call; see [Model fallback](#model-fallback) |
-| `effort` | effort level | the model's default | Reasoning effort, from `off` to `max` |
+| `effort` | effort level | the effort recorded on the session it continues, else the model's default | Reasoning effort, from `off` to `max` |
 | `minEffort` | effort level | none | Refuses the call where the model would serve less; see [Effort floor](#effort-floor) |
 | `tools` | array of tool names | the worker's grants | Narrows the worker to these tools. It never adds one the worker was not granted, and a call that continues a session keeps the list it began with |
 | `skills` | array of skill names | none | Skills loaded before the worker starts |
 | `cwd` | path | the worker's own | The worker's directory, inside the folders the run was granted |
 | `isolation` | `"worktree"` | none | Runs the worker in a fresh git worktree of the repository `cwd` names, so `cwd` is needed too |
-| `timeoutMs` | number | none | Time limit for the call, in milliseconds |
+| `timeoutMs` | number | none | Time limit in milliseconds. A `fallbackModel` attempt gets the same limit afresh |
 | `schema` | JSON Schema | none | The answer must validate against it; see [Structured output extraction](#structured-output-extraction) |
 | `maxAttempts` | number | `3` | Attempts at a valid answer, the first included |
 | `label` | string | none | Name shown in the run detail |
@@ -458,9 +458,9 @@ the estimate a second time would admit work the closing partition cannot fund.
 A closing call runs only if that larger estimate fits in what is left of the
 closing allowance. A reserve smaller than one estimate funds no closing
 call: the first is refused with `BudgetExceededError`. Set
-`reserved_closing_tokens` to at least `max_total_tokens` divided by
-`max_agent_calls`, or by `max_concurrent_agent_calls` (4 unless set) where
-you declare no total.
+`reserved_closing_tokens` to at least one estimate: `max_total_tokens` divided
+by `max_agent_calls`, or by `max_concurrent_agent_calls` (4 unless set, and 0
+counts as 1) where you declare no total, rounded down but never below 1.
 
 Wind-down triggers when a new agent call or a journalled `budgetSnapshot()`
 finds the working partition's remaining capacity has dropped below that

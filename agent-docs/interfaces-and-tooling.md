@@ -264,7 +264,8 @@ What each request asks of the provider's prompt cache, by protocol:
 A `completion` event's `prompt_cache` metadata holds `verdict`,
 `read_tokens`, `written_tokens`, `written_for_longer_tokens`, `changed_at`,
 `wait_ms`, `expected_tokens` and `stated_lifetime_seconds`; it is null for a
-call that failed having reported no usage. The same account is kept in
+call that failed having reported no usage, and the report below leaves such a
+call out of every count. Any other call's account is also kept in
 `prompt_cache_observations`, which `GET /api/operator/prompt-cache?days=`
 (`days` a whole number, default 30) sums into `PromptCacheRecordResponse`
 `{since, models}`. Each of `models` is one provider and model: `calls`,
@@ -275,7 +276,7 @@ call that failed having reported no usage. The same account is kept in
 
 | `verdict` | Meaning |
 |---|---|
-| `served` | The cache served the earlier request this one extends, short by no more than a tenth or 128 tokens, whichever is larger |
+| `served` | The cache served the earlier request this one extends, short by no more than a tenth or 128 tokens, whichever is larger; or, with no earlier request to compare, it served anything |
 | `partly_served` | It served some of that request, but less |
 | `missed` | It served nothing, within any lifetime the provider stated |
 | `lapsed` | It served nothing, past the stated lifetime |
@@ -285,8 +286,10 @@ call that failed having reported no usage. The same account is kept in
 
 A call is judged against earlier requests of the same conversation, provider
 and model held in memory (`crates/swage-gateway/src/prompt_cache.rs`: the
-latest 64 per conversation, 128 conversations), so a gateway restart leaves
-the next call `nothing_to_read` unless the cache served it.
+latest 64 per conversation, 128 conversations). A gateway restart forgets
+them, so the next call is judged on its own report: `served` if the cache
+served anything, `nothing_to_read` if it reported serving nothing, and
+`unreported` if it said nothing.
 
 ## Turn context inspector
 

@@ -196,12 +196,12 @@ effort chosen for it.
 
 | Field | Values | `null` clears it, so that what applies is | Refused |
 |---|---|---|---|
-| `default_effort` | an effort level | the listing's default, where it declares one | A new or changed level on a model served no effort control, naming the model; a level it already had is kept |
+| `default_effort` | an effort level | the listing's default, where it declares one the model's effort control does not exclude | A new or changed level on a model served no effort control, naming the model; a level it already had is kept |
 | `reasoning_replay` | `off`, `tool_rounds`, `every_request` | the listing's value, else the provider's default | For a `codex` or `plugin` provider, `null` included |
 | `accepts_supplied_reasoning` | `true`, `false` | false where the listing says the model does not reason, else the protocol's default | Never |
 | `drops_earlier_reasoning` | `true`, `false` | the protocol's default | Never |
 | `effort_change_costs_cache` | `true`, `false` | the listing's answer, else the protocol's for that model | Never |
-| `reads_images` | `true`, `false` | the listing's value, else the protocol's default | `true` for a provider whose protocol carries no images |
+| `reads_images` | `true`, `false` | the listing's value, else the protocol's default; always false where the provider's protocol carries no images | `true` for a provider whose protocol carries no images |
 | `supports_tools` | `true`, `false` | the listing's value, else the protocol's default | Never |
 | `make_default` | `true` | — | — |
 
@@ -214,7 +214,7 @@ effort chosen for it.
   `provider` for an output limit the endpoint stated, or null where no
   source gives a value. A model on a `codex` or `plugin` provider has
   `reasoning_replay` `off` from `protocol_default`.
-- They also give the model's own `capabilities`, and `missing_from_listing`
+- Only `list` gives the model's own `capabilities`, and `missing_from_listing`
   when the provider's listing no longer names it.
 - An `update` of one setting is recorded under that setting's action
   (`set_model_default_effort`, `set_model_reasoning_replay`,
@@ -230,8 +230,8 @@ effort chosen for it.
 `session_effort`'s `set` takes `effort`, a level or `null` for the model's
 default; leaving `effort` out is refused. A level the model does not list is
 kept, and clamped when a turn runs. The change is recorded as
-`set_session_effort` with source `session_effort`, as one from the Effort menu
-is.
+`set_session_effort` with source `session_effort`; one from the Effort menu
+has the same action with source `operator_http`.
 
 | Field in the answer | Value |
 |---|---|
@@ -325,8 +325,8 @@ Effort resolves through a three-step fallback:
 3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
    the row's own `default_effort` (`ModelEndpointConfig` in config,
    `ModelSettings` on the wire), else the listing's
-   `listed.default_effort`. Every turn using that model inherits it unless
-   overridden above.
+   `listed.default_effort` unless the model's effort control excludes that
+   level. Every turn using that model inherits it unless overridden above.
 
 When none of these supplies a value, the turn sends no effort control.
 

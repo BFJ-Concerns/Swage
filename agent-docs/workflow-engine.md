@@ -141,9 +141,9 @@ with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
 | `skills` | array of skill names | none | Skills resolved before the child starts; they add context, not tool authority. |
 | `model` | catalogue id or alias | the resolved default | Model to run on. |
 | `fallbackModel` | catalogue id or alias | none | Used only when `model` cannot begin the call. |
-| `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the model's default | Requested effort, mapped to what the model serves. |
+| `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the continued session's recorded effort, else the model's default | Requested effort, mapped to what the model serves. |
 | `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |
-| `timeoutMs` | number | none | Per-call deadline. |
+| `timeoutMs` | number | none | Deadline of each attempt: a `fallbackModel` attempt starts it afresh. |
 | `cwd` | path string | none (no placement; the worker resolves its own working directory) | Worker directory; must lie within the dispatching context's granted roots. |
 | `isolation` | `"worktree"` | none | Run the worker in a fresh git worktree of the repository `cwd` names; without `cwd` the call fails with `WorkerPlacementError`. See *Worktree completion*. |
 | `schema` | JSON Schema object | none | The worker's answer must validate; see *Structured output extraction*. |
@@ -491,9 +491,11 @@ and as the top-level ledger's wind-down begins.
   top-level ledger's alone, its `spent` included. Each `per_route` entry is
   that route's `{spent, remaining, closing_remaining,
   usage_unavailable_calls}`, and the map is empty without explicit route
-  budgets. A route's `closing_remaining` is what its closing calls may still
-  spend, before its wind-down and after. The terminal budget record carries
-  the same per-route shape.
+  budgets. Once a route has wound down, its `closing_remaining` is what its
+  closing calls may still spend. Before that it is the reserve or the rest of
+  `max_total_tokens`, whichever is smaller, and can be less than they will
+  get: the wind-down grants the whole reserve on top of what is spent by then.
+  The terminal budget record carries the same per-route shape.
 - **`remaining` and wind-down.** It counts down to `max_total_tokens` until
   the top-level ledger winds down, and to its closing limit from then on. The
   reading that begins the wind-down is already on the closing side: that
@@ -545,9 +547,9 @@ against `closing_limit`. That entry's balances are read from the
 Once `winding_down` is true, new agent calls are admitted against
 `closing_limit`. If `closing_limit - (spent + closing_reserved) <
 reservation`, the call is refused with `BudgetExceededError`. `reservation`
-here is the estimate over the whole `max_total_tokens`, so a
-`reserved_closing_tokens` below `max_total_tokens / calls` admits no closing
-call at all.
+here is the estimate over the whole `max_total_tokens`,
+`(max_total_tokens / calls).max(1)` in whole tokens, so a
+`reserved_closing_tokens` below it admits no closing call at all.
 
 A ledger with no `reserved_closing_tokens`, or with a reserve of zero, has
 no closing partition and never winds down. No `wind_down` entry is written
