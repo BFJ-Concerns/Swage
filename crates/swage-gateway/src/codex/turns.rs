@@ -85,25 +85,26 @@ impl CodexTurns {
         let Some(client) = &self.client else {
             return;
         };
-        let running = self.turns.iter_mut().filter(|(_, turn)| turn.running);
-        let interrupts: Vec<_> = running
-            .map(|(id, turn)| {
-                turn.running = false;
-                json!({"threadId": turn.thread_id, "turnId": id})
-            })
-            .map(|params| ("turn/interrupt", params))
-            .collect();
-        let threads: BTreeSet<_> = self.turns.values().map(|turn| &turn.thread_id).collect();
-        let commands = threads
-            .into_iter()
-            .map(|thread_id| json!({ "threadId": thread_id }))
-            .map(|params| ("thread/backgroundTerminals/clean", params));
-        let ask = async |(method, params)| {
-            if let Err(error) = client.request(method, params).await {
+        let ask = async |method, params| {
+            let asked = client.request(method, params).await;
+            if let Err(error) = &asked {
                 tracing::debug!(%error, method, "Codex could not be asked to stop its work");
             }
+            asked.is_ok()
         };
-        futures::future::join_all(interrupts.into_iter().map(&ask)).await;
-        futures::future::join_all(commands.map(&ask)).await;
+        let running = self.turns.iter_mut().filter(|(_, turn)| turn.running);
+        futures::future::join_all(running.map(async |(id, turn)| {
+            let params = json!({"threadId": turn.thread_id, "turnId": id});
+            turn.running = !ask("turn/interrupt", params).await;
+        }))
+        .await;
+        let threads: BTreeSet<_> = self.turns.values().map(|turn| &turn.thread_id).collect();
+        futures::future::join_all(threads.into_iter().map(|thread_id| {
+            ask(
+                "thread/backgroundTerminals/clean",
+                json!({ "threadId": thread_id }),
+            )
+        }))
+        .await;
     }
 }

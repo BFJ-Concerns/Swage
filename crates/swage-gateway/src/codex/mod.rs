@@ -3640,6 +3640,45 @@ mod tests {
         assert_eq!(ran.result.expect("the turn completes").response, "done");
     }
 
+    /// A turn Codex did not stop when it was asked to is asked again as the
+    /// turn ends.
+    #[tokio::test]
+    async fn an_interrupt_codex_refuses_is_asked_again() {
+        let changes = json!([{"path":"/work/a","kind":{"type":"update"},"diff":"@@"}]);
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            grants_change_at_a_question: true,
+            reach_once_asked: Some(swage_sandbox::SandboxConfig {
+                read_only_paths: vec!["/work/kept".into()],
+                ..workspace_reach()
+            }),
+            ..Scripted::new(json!({"steps":[
+                opening(),
+                turn_sending([
+                    json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":changes}}}),
+                    json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
+                ]),
+                {
+                    "receive":{"method":"turn/interrupt"},
+                    "send":[{"jsonrpc":"2.0","id":"$request_id","error":{"code":-32603,"message":"busy"}}]
+                },
+                {
+                    "receive":{"method":"thread/backgroundTerminals/clean"},
+                    "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+                },
+                interrupted(),
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(matches!(ran.result, Err(AgentError::AccessWithdrawn)));
+        let interrupts = ran
+            .frames
+            .iter()
+            .filter(|frame| frame["method"] == "turn/interrupt");
+        assert_eq!(interrupts.count(), 2, "{:?}", ran.frames);
+    }
+
     /// A change that names no file is of files not known.
     #[tokio::test]
     async fn a_patch_with_a_change_that_names_no_file_is_declined_unasked() {
