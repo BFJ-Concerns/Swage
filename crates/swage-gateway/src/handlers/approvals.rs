@@ -60,7 +60,8 @@ pub async fn list_approvals(
 /// Returns 200 on success, 404 if the approval doesn't exist, 409 if already decided.
 ///
 /// An agent answering in the person's place ([`crate::stand_in`]) is
-/// answered 409 for a question its own work raised. Its answer is
+/// answered 409 for a question its own work raised, and for allowing a
+/// conversation's switch to unrestricted. Its answer is
 /// recorded as its own, and where it is remembered, at any scope the
 /// question offers, it is kept with the agent's own work left out, so it
 /// never answers the agent's own later questions.
@@ -81,37 +82,49 @@ pub async fn decide_approval(
     stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
     let leaves_out = stand_in::work_left_out(&state, &caller).await?;
     let allows = req.decision == ApprovalDecisionValue::Approved;
+    crate::permission_preset::refuse_agents_switch(&caller, &approval, allows)?;
     let decision = ApprovalDecision {
         decision: req.decision,
         scope: req.scope,
         reason: req.reason.clone(),
     };
-    crate::approval_scope::decide_approval(&state, &approval, decision, &leaves_out).await?;
-    stand_in::record(
-        &state,
-        &caller,
-        stand_in::Act {
-            session_id: approval.session_id,
-            entity_kind: "approval",
-            entity_id: approval_id.to_string(),
-            action: "answer_pending_question",
-            summary: format!(
-                "{} {} a question {} asked",
-                caller.author(),
-                if allows { "allowed" } else { "refused" },
-                approval.agent_id
-            ),
-            detail: serde_json::json!({
-                "decision": req.decision,
-                "scope": req.scope,
-                "reason": req.reason,
-                "leaves_out": leaves_out,
-            }),
-        },
-    )
-    .await?;
-    Ok(Json(ApprovalDecisionResponse {
-        approval_id,
-        decision: req.decision,
-    }))
+    // An answer remembered beyond the session that asked outlasts it.
+    let outlasts = allows
+        && matches!(
+            req.scope,
+            swage_protocol::client::question::AnswerScope::Topic
+                | swage_protocol::client::question::AnswerScope::Everywhere
+        );
+    stand_in::to_its_end(async move {
+        crate::approval_scope::decide_approval(&state, &approval, decision, &leaves_out).await?;
+        stand_in::record(
+            &state,
+            &caller,
+            stand_in::Act {
+                session_id: approval.session_id.filter(|_| !outlasts),
+                entity_kind: "approval",
+                entity_id: approval_id.to_string(),
+                action: "answer_pending_question",
+                summary: format!(
+                    "{} {} a question {} asked",
+                    caller.author(),
+                    if allows { "allowed" } else { "refused" },
+                    approval.agent_id
+                ),
+                detail: serde_json::json!({
+                    "asking_session_id": approval.session_id,
+                    "decision": req.decision,
+                    "scope": req.scope,
+                    "reason": req.reason,
+                    "leaves_out": leaves_out,
+                }),
+            },
+        )
+        .await?;
+        Ok(Json(ApprovalDecisionResponse {
+            approval_id,
+            decision: req.decision,
+        }))
+    })
+    .await
 }

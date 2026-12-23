@@ -18,6 +18,8 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 | `POST /api/topics/{id}/workflow-runs` | `{source, args, budget?}`: inline JavaScript source, JSON arguments and optional `WorkflowBudget`. | `WorkflowRun`, including the new run's `id`. |
 | `POST /api/workflow-scripts/{id}/runs` | `{args, budget?}`: JSON arguments and optional `WorkflowBudget`. | `WorkflowRun` for the saved or carried script. |
 | `GET /api/workflow-runs/{id}` | None | `WorkflowRunDetailResponse`. Read `run.state` and, when present, `run.final_output`, `run.error_message`, `run.handover` and `run.terminal_account`. The response also includes `journal`, `timer_wake_at`, `wake_metrics`, `holds` and `hold_metrics`. |
+| `POST /api/workflow-runs/{id}/holds` | `{hold_id, verdict}`: an open hold of this run and one of its `verdicts`. | `AnswerWorkflowRunHoldResponse`. A verdict outside the set is refused with 422 and kept in the hold's `rejections`; a hold of another run is 404. |
+| `POST /api/workflow-runs/{id}/events` | `{kind, payload}`: a namespaced kind and JSON. | `PostWorkflowRunEventResponse`. |
 
 For an argument-free script send `"args": {}`. The `workflow_run` tool
 starts a workflow by name. A saved workflow can also fill the turn graph's
@@ -77,10 +79,60 @@ present (it must be a non-blank string, or the start is refused) and
 role that does not resolve refuses the start with
 "model role '<name>': <reason>". Resolved keys are stored in the run's
 `models.roles`, apart from the arguments, and reused on resume; each child
-run captures its own roles. A saved graph workflow resolves against the
-calling turn's catalogue and records the turn's selected key as
-`models.inherited`, used by calls with no model; a start whose inherited key
-is no longer configured is refused.
+run captures its own roles.
+
+A run a conversation starts (`workflow_run`, through `conversation_run_models`
+in `workflow/launcher.rs`) and a saved graph workflow run for a
+conversation's turn take their models by two rules:
+
+- **A model that is named is read in its namer's catalogue.** Every model
+  the run names (a role, a gate's `model`, a call's `model`, a held
+  worker's `model` or `workerModel(role)`, and a declared `fallbackModel`,
+  whichever catalogue the primary came from) is read in the catalogue of the
+  conversation that started the run, recorded as `models.catalogue_scope`.
+  For a delegated child that is the child's own, never the catalogue its
+  handed model came from, so a key both hold reaches the child's endpoint.
+  A model a call names wins over the called agent's own model and its
+  `light_work` mark, for a held worker as for `agent()`. A model an agent's
+  definition, its agent configuration or a task names is read in that
+  agent's own catalogue. A task's model is the worker's only where nothing
+  else names one: where the call names a model, and for its fallback, the
+  task's other settings apply and its model is left unread, as it is on
+  every turn of a session that holds its own model.
+- **Work a conversation owns never falls to the Default.** Work that names
+  no model runs on the conversation's model, recorded as `models.inherited`
+  with the scope it came from as `models.inherited_scope` and the provider
+  and model id it named as `models.inherited_model`, and is sent to that
+  scope's endpoint. Where that scope no longer offers it as that model
+  (switched off, removed, or the key now naming another model), the start,
+  the worker or the gate is refused by the model's name (in the run's
+  failure, for a worker) before any other refusal, even where it was the
+  last model offered, and including when the model is withdrawn while the
+  run waits. A step run whose turn model is not the conversation's model
+  takes the turn's model from the conversation's own catalogue.
+
+A run no conversation started keeps its topic's catalogue and the Default.
+A new call, or held worker opening, settles its model in
+`choose_worker_model` (`workflow/agent_call.rs`), which records who chose it
+(`WorkerModelChoice`) where the choice is made; the choice names the
+catalogue the model is read in and the source the worker's turn records
+(`request`, `light_work`, `conversation`, `configured_default`). The
+journal records the choice beside the request (`model_choice`, outside the
+request's hash), so a replayed call or held worker opening reads its names
+again in the catalogues it read them in (`held_worker_catalogues`) whatever
+its agent's settings say by then. Every worker's session records the model it
+opened on as its selection (`selected_model_id`), whoever chose it, so a held
+worker's later `send()` and a call continuing its `session` run on that model
+whatever its task, its agent's definition or the configured default would
+choose by then. A worker created on a catalogue other than its own records
+that scope in its session metadata (`model_catalogue_scope`), so its continued
+turns, delegations and workflows read its model, and that model's endpoint,
+from there. A worker also records the provider and model id its key named
+(`worker_model`; a held worker's opening journals it as `opened_on`, for the
+first turn); a continued turn, or work the worker delegates, is refused by the model's name, before
+any other refusal, once that key is switched off, gone, or names another
+model. A worker on its fallback records the fallback's scope and model
+while that turn runs.
 
 `workerModel(role)` returns a captured key and is defined before the
 defaults header is evaluated, so the header may call it. A name that is not
@@ -106,8 +158,8 @@ override, but `undefined` at the call site falls back to the default.
 | `staleness(worker)` | `Promise<StalenessReading>` | Returns `{stale, idleMs, thresholdMs, route}` from a journalled reading. |
 | `close(worker)` | `Promise<void>` | Closes a held worker. Repeated calls with the same JS worker object are no-ops. |
 | `wait({ watches?, timerMs? })` | `Promise<WakeResult>` | Races handle completions against a journalled timer. Returns `{wake: "completion", handle, value/error}` or `{wake: "timer"}`. |
-| `workflow(name, args?)` | `Promise<Value>` | Child workflow call. Only present when `capabilities.composition` is true. |
-| `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present when `capabilities.delivery` is true, which the script's `delivery_grant` (`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`: an array of targets, each with `kind` `webhook` (`url`, optional `secret_ref`) or `surface` (`surface_id`, a surface in the run's topic), and a `name`) makes it. `payload` is `{content: string, metadata?: Value}`; `options` is `{target?: string}`, the `name` of a granted target, defaulting to the first granted `webhook` target. A target not granted rejects with `DeliveryNotGrantedError` (`workflow_delivery::capability_from_grant`). Resolves to `{delivered: bool, target: string, effect_seq: number}`. |
+| `workflow(name, args?)` | `Promise<Value>` | Child workflow call. Present in every run but a child run. |
+| `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present where the script has a `delivery_grant` (`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`: an array of targets, each with `kind` `webhook` (`url`, optional `secret_ref`) or `surface` (`surface_id`, a surface in the run's topic), and a `name`). `payload` is `{content: string, metadata?: Value}`; `options` is `{target?: string}`, the `name` of a granted target, defaulting to the first granted `webhook` target. A target not granted rejects with `DeliveryNotGrantedError` (`workflow_delivery::capability_from_grant`). Resolves to `{delivered: bool, target: string, effect_seq: number}`. |
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
 | `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once an agent holding the `workflow_hold` tool answers; see *Decision holds*. |
@@ -115,11 +167,11 @@ override, but `undefined` at the call site falls back to the default.
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
-| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The top-level fields are the fallback ledger's; each configured route's balance is its entry in `per_route`, which is empty without explicit route budgets. Await it before reading a field: `(await budgetSnapshot()).remaining`; a field read off the unawaited promise is `undefined`. |
+| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. See [Budget reads](#budget-reads). Await it before reading a field: `(await budgetSnapshot()).remaining`; a field read off the unawaited promise is `undefined`. |
 | `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
-| `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present when `capabilities.captured_sources` is true. |
-| `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching (replay sees end-state values). |
-| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `(await budgetSnapshot()).remaining`: counted to that ledger's closing limit once it winds down, and `undefined` without a fallback ceiling or with fallback usage unavailable. A configured route's wind-down does not move it; a route's balance is in `(await budgetSnapshot()).per_route`. Synchronous, not journalled — NOT safe for branching. |
+| `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present where the script has `captured_sources_grant` (see [Composition bounds](#composition-bounds)). |
+| `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching. See [Budget reads](#budget-reads). |
+| `budget.remaining()` | `number \| undefined` | The top-level ledger's unused allowance, or `undefined` where there is no figure. Synchronous, not journalled — NOT safe for branching. See [Budget reads](#budget-reads). |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
 | `phase(title)` | — | Records via `host.record("phase", ...)`. |
 
@@ -141,9 +193,9 @@ with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
 | `skills` | array of skill names | none | Skills resolved before the child starts; they add context, not tool authority. |
 | `model` | catalogue id or alias | the resolved default | Model to run on. |
 | `fallbackModel` | catalogue id or alias | none | Used only when `model` cannot begin the call. |
-| `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the model's default | Requested effort, mapped to what the model serves. |
+| `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the continued session's recorded effort, else the model's default | Requested effort, mapped to what the model serves. |
 | `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |
-| `timeoutMs` | number | none | Per-call deadline. |
+| `timeoutMs` | number | none | Deadline of each attempt: a `fallbackModel` attempt starts it afresh. |
 | `cwd` | path string | none (no placement; the worker resolves its own working directory) | Worker directory; must lie within the dispatching context's granted roots. |
 | `isolation` | `"worktree"` | none | Run the worker in a fresh git worktree of the repository `cwd` names; without `cwd` the call fails with `WorkerPlacementError`. See *Worktree completion*. |
 | `schema` | JSON Schema object | none | The worker's answer must validate; see *Structured output extraction*. |
@@ -166,10 +218,8 @@ is unavailable or the provider refuses or fails it before any output; schema
 exhaustion and failures after output do not fall back. A completed `agent_call`
 result records `served_model`, the catalogue model that actually served the
 call. Continuation calls ignore `fallbackModel` and never make a fallback
-attempt. Continuations use a persisted selection, including a selected
-fallback, when present. An ordinary `agentStart()` worker with neither
-can follow a changed configured default. Held workers resolve their model
-when opened.
+attempt. A continuation runs on the model the worker's session records: the
+one it opened on, or the fallback that served it.
 
 A fallback attempt is admitted against the ledger for the fallback model's
 own route before it runs. A refusal there fails the call with the requested
@@ -249,11 +299,11 @@ opening a worker; per-turn defaults such as `maxAttempts` do not make
 `task` is a creation option: give it to `session()`, never to `send()`.
 The worker's first turn opens its session with that task definition
 applied. Every later `send()` forwards the creation options again,
-`task` included, together with the continuation token, and the gateway
-refuses any continued turn that names a task (`AgentCallError: task …
-cannot be selected on a continued session`). A worker opened with `task`
-therefore takes one turn; open a worker that will take several turns
-without `task`.
+`task` included, together with the continuation token, and runs under the
+task's instructions, permissions and output schema as they then stand, on the
+model the worker opened on. `agent()` and `agentStart()` continuing a
+`session` cannot name a task (`AgentCallError: task … cannot be selected on a
+continued session`); the worker keeps the one it was created with.
 
 `send()` accepts only `schema`, `maxAttempts`, `timeoutMs`, and `label` for the
 new turn. A worker takes one turn at a time; a concurrent `send()` is refused
@@ -315,68 +365,26 @@ out and fails the run — it is never swallowed as a `null` worker slot.
 ### Composition bounds
 
 `ScriptCapabilities { delivery: bool, composition: bool, captured_sources: bool }`.
-Child runs have `composition: false` and receive separate copies of the
+`composition` is true for every run without a parent run, however it was
+started, and false for a child run. Child runs receive separate copies of the
 parent's budget settings. `workflow(name, args)` waits while the child
 is `running`, `parked` or `interrupted` and returns its output on
 completion; a child that ends any other way rejects the call with
 `WorkflowCompositionError`. A replaying parent relaunches an interrupted
 child, and ends one owed an ending (see Cancellation) rather than
 waiting on it.
-`delivery` and `captured_sources` default to `false` and are controlled by
-their respective workflow grants.
+`delivery` is true where the saved script has a `delivery_grant`: never for
+inline source, a workflow a skill carries, or a script saved from a
+conversation. `captured_sources` is true where the script was saved with
+`captured_sources_grant: true` (`CreateWorkflowScriptRequest`,
+`UpdateWorkflowScriptRequest`; default false) or is a shipped workflow that
+declares it; false for inline source.
 
 ## Journal and replay
 
 Every host call that could produce a different result on replay is
-journalled as a write-ahead intent — with one deliberate exception:
-`budget.spent()` and `budget.remaining()` are live synchronous reads of
-a reading the command loop refreshes as each agent call settles and as the
-fallback ledger's wind-down begins, not journalled commands.
-`budget.spent()` adds the settled spend of the fallback ledger and every
-configured route ledger.
-`budget.remaining()` is the fallback ledger's unused allowance, the figure
-`budgetSnapshot()` gives as its top-level `remaining`. A route's unused
-allowance is never added into it and is read from that route's entry in
-`per_route`.
-
-`budget.remaining()` and the snapshot's `remaining` follow the fallback
-ledger's wind-down and no other (`budget.spent()` only grows, and includes
-every route). They count down to the top-level `max_total_tokens` until
-that ledger winds down
-and to its closing limit from then on. The reading that begins the wind-down
-is already on the closing side: a `budgetSnapshot()` that begins one returns
-the closing allowance in `remaining` and in `closing_remaining`, with
-`working_remaining: 0`, and `budget.remaining()` gives that figure from then
-on, as it does after an agent call on the fallback ledger is refused with
-`BudgetWindDownError`. A working call that settles after the wind-down raises
-the closing limit by what it spent, so it leaves `remaining` where it was.
-
-A configured route's wind-down refuses its call with the same
-`BudgetWindDownError` and moves neither reading: `budget.remaining()`, and
-the snapshot's top-level `remaining`, `working_remaining`,
-`closing_remaining` and `winding_down`, stay where the fallback ledger has
-them. The route's balance is read from its entry in `per_route`
-(*Per-route budgets*).
-
-`budget.remaining()` is `undefined` in two cases: the run has no top-level
-`max_total_tokens`, or the fallback ledger's usage is unavailable, because an
-attempt it admitted sent a provider request that reported no usage (*Attempt
-attribution*). The ledger's spend is then missing tokens, and the read gives
-no figure in place of one that is too high. A call that failed, fell back,
-was cut short or was dispatched again does not make usage unavailable where
-its providers reported what they spent. The snapshot gives `remaining: null`
-in the same two cases and counts the second in `usage_unavailable_calls`.
-Unavailable usage on a route's ledger leaves `budget.remaining()` as it was
-and makes that route's `per_route` balances `null`.
-
-The live reads exist for informational display. Branching on them is unsafe
-because replay sees end-state values: a resumed run starts them from all
-the spend its journal holds, and from any fallback wind-down recorded there,
-before the script has replayed a single call. A script branches on
-`budgetSnapshot()`, the journalled read: its `budget` entry records the
-whole reading, `per_route` included, and replay returns that recorded
-reading in place of a fresh one, so the branch goes the way it went in the
-original run.
+journalled as a write-ahead intent, except the live reads `budget.spent()`
+and `budget.remaining()` (see [Budget reads](#budget-reads)):
 
 1. **Intent** — `create_workflow_journal_intent` creates a row in status
    `started`.
@@ -442,7 +450,7 @@ the release order.
 | `worker_placement` | Worker placement and `workerPlacements()` | Records placement operations and the run's worktree listing. |
 | `captured_sources` | `capturedSources()` | Records the source-list reading. |
 | `budget` | `budgetSnapshot()` | Recorded reading replayed, not re-read, to preserve branch determinism. |
-| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. The completed entry names the ledger that wound down, `{"kind":"fallback"}` or `{"kind":"provider_route","provider_route":"…"}`, which the error does not. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
+| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. The completed entry names the ledger that wound down, `{"kind":"fallback"}` for the top-level ledger (unrelated to `fallbackModel`) or `{"kind":"provider_route","provider_route":"…"}`, which the error does not. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
 
 ### Effect recovery
 
@@ -463,7 +471,7 @@ recovery strategy depends on `EffectKind`:
 |---|---|---|
 | `max_agent_calls` | `Option<u32>` | Hard cap on agent call count (excluding budget-refused calls). |
 | `per_route` | `BTreeMap<String, WorkflowRouteBudget>` | Per-provider-entry token ledgers. A model resolves to the provider entry named by its catalogue configuration; calls on one entry never consume another entry's allowance. |
-| `max_total_tokens` | `Option<u64>` | Fallback token ceiling for provider routes without a `per_route` entry. |
+| `max_total_tokens` | `Option<u64>` | Token ceiling of the top-level ledger: the one ledger shared by every provider route without a `per_route` entry. |
 | `reserved_closing_tokens` | `Option<u64>` | Tokens held back from ordinary work for calls after wind-down. Part of, not in addition to, `max_total_tokens`. |
 | `max_concurrent_agent_calls` | `Option<u32>` | Concurrency semaphore size (default 4). |
 
@@ -491,14 +499,8 @@ and a closing reserve is configured, it records `wind_down`, latches
 `closing_limit`. `budgetSnapshot()` reports explicit route balances without
 latching their wind-down.
 
-A route's wind-down is that route's alone. Calls on other routes and on the
-fallback ledger are admitted as before, and the fallback readings do not
-move: `budget.remaining()` and the snapshot's top-level `remaining`,
-`working_remaining`, `closing_remaining` and `winding_down` describe the
-fallback ledger whichever route has wound down. The refusal's error does not
-say which ledger raised it. A `budgetSnapshot()` taken after the refusal that
-reads `winding_down: false` shows it was a route's, and the completed
-`wind_down` journal entry names the ledger.
+A route's wind-down is that route's alone: calls on other routes and on the
+top-level ledger are admitted as before.
 
 A ledger is charged the usage that providers reported for the attempts it
 admitted, whether the call completed, failed or was cut short (*Attempt
@@ -514,21 +516,55 @@ closing allowance is spent where it has a closing reserve, and as soon as
 its ceiling is reached where it has none, since such a ledger never winds
 down (*Wind-down trigger*).
 
-`budgetSnapshot()` reports balances for explicit routes in its `per_route`
-map. Each entry reports `{spent, remaining,
-closing_remaining, usage_unavailable_calls}` for that route's ledger alone:
-the top-level `spent` leaves route spend out, and `budget.spent()` is the
-one figure that adds every ledger's. `closing_remaining` is what the route's
-closing calls may still spend, before its wind-down and after. `remaining`
-and `closing_remaining` are `null` while the route's usage is unavailable.
-The terminal budget record written at run completion carries the same
-per-route shape.
-
 Validation at `start_run` (`validate_budget`): a `per_route` key must not be
 blank, and `reserved_closing_tokens` on a route requires `max_total_tokens`
 on the same route and cannot exceed it. Keys are not checked against the
 topic's provider entries; a key that names none is accepted and never
 matches a call.
+
+### Budget reads
+
+| Read | Journalled | Gives |
+|---|---|---|
+| `await budgetSnapshot()` | yes, as a `budget` entry that replay returns | `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}` |
+| `budget.spent()` | no | Settled spend of the top-level ledger and every configured route ledger |
+| `budget.remaining()` | no | The top-level ledger's unused allowance, the figure the snapshot gives as `remaining` |
+
+Branch only on `budgetSnapshot()`. The two live reads show end-state values
+on replay: a resumed run starts them from all the spend its journal holds,
+and from any top-level wind-down recorded there, before the script has
+replayed a call. The command loop refreshes them as each agent call settles
+and as the top-level ledger's wind-down begins.
+
+- **Whose balances.** The snapshot's fields outside `per_route` are the
+  top-level ledger's alone, its `spent` included. Each `per_route` entry is
+  that route's `{spent, remaining, closing_remaining,
+  usage_unavailable_calls}`, and the map is empty without explicit route
+  budgets. Once a route has wound down, its `closing_remaining` is what its
+  closing calls may still spend. Before that it is the reserve or the rest of
+  `max_total_tokens`, whichever is smaller, and can be less than they will
+  get: the wind-down grants the whole reserve on top of what is spent by then.
+  The terminal budget record carries the same per-route shape.
+- **`remaining` and wind-down.** It counts down to `max_total_tokens` until
+  the top-level ledger winds down, and to its closing limit from then on. The
+  reading that begins the wind-down is already on the closing side: that
+  `budgetSnapshot()` returns the closing allowance in `remaining` and in
+  `closing_remaining`, with `working_remaining: 0`. A working call that
+  settles after the wind-down raises the closing limit by what it spent, so
+  `remaining` stays where it was.
+- **A route's wind-down** moves none of the top-level fields and not
+  `budget.remaining()`. Its refusal is the same `BudgetWindDownError`, which
+  does not say which ledger raised it: a `budgetSnapshot()` taken afterwards
+  that reads `winding_down: false` shows it was a route's, and the completed
+  `wind_down` entry names the ledger.
+- **No figure.** `budget.remaining()` is `undefined`, and the snapshot's
+  `remaining` `null`, where the run has no top-level `max_total_tokens`, or
+  where the top-level ledger's usage is unavailable because an attempt it
+  admitted sent a provider request that reported no usage (*Attempt
+  attribution*); the snapshot counts such calls in
+  `usage_unavailable_calls`. A route's unavailable usage makes that route's
+  `remaining` and `closing_remaining` `null` and leaves the top-level fields
+  alone.
 
 ### Two partitions
 
@@ -555,11 +591,14 @@ is written with a budget reading and that call is refused with
 entry is written: the snapshot completes its `budget` entry with
 `winding_down: true` and succeeds, and the next agent call is admitted
 against `closing_limit`. That entry's balances are read from the
-`closing_limit` it latches, as *Journal and replay* describes.
+`closing_limit` it latches, as [Budget reads](#budget-reads) describes.
 
 Once `winding_down` is true, new agent calls are admitted against
 `closing_limit`. If `closing_limit - (spent + closing_reserved) <
-reservation`, the call is refused with `BudgetExceededError`.
+reservation`, the call is refused with `BudgetExceededError`. `reservation`
+here is the estimate over the whole `max_total_tokens`,
+`(max_total_tokens / calls).max(1)` in whole tokens, so a
+`reserved_closing_tokens` below it admits no closing call at all.
 
 A ledger with no `reserved_closing_tokens`, or with a reserve of zero, has
 no closing partition and never winds down. No `wind_down` entry is written
@@ -585,7 +624,7 @@ reaches the recorded wind-down transition. The `replayed_working_credit`
 field accumulates this spend and is folded into `closing_limit` when
 wind-down latches.
 
-Replay constructs the shared ledger's `closing_limit` from
+Replay constructs the top-level ledger's `closing_limit` from
 `fallback_agent_usage_before(replay, transition_seq) +
 reserved_closing_tokens + replayed_working_credit` (`workflow/budget.rs`),
 not from the live `accounting.spent` counter. `working_usage` scans the
@@ -604,7 +643,7 @@ record's `attempts` with its cause (*Dispatch record*): `first`,
 budget admits and charges the attempt, not the call.
 
 - **Ledger.** An attempt belongs to the ledger for the route its own model
-  resolves to: that route's `per_route` ledger, or the fallback ledger where
+  resolves to: that route's `per_route` ledger, or the top-level ledger where
   the route has none. A declared fallback on another route belongs to that
   route's ledger, and so does a re-dispatch made after the catalogue has
   moved the call's model to another route.
@@ -771,6 +810,9 @@ event posted from an agent worker through `run_event_post`. Pass
 `{action: "post", run_id, kind, payload}` with the target run UUID. The tool
 reaches only runs in the calling session's topic: `post_external_run_event`
 takes that topic as its scope and answers a run outside it as not found.
+`workflow_question` posts to a run in any topic through
+`POST /api/workflow-runs/{id}/events`, in the person's place
+(`stand_in::refuse_own_run`).
 
 ### Awaiting events
 
@@ -793,7 +835,10 @@ hold with fewer is refused at raise and never reaches a decider. The hold is
 registered on the run: the run page shows it and takes no answer, and an
 agent granted the `workflow_hold` tool lists the open holds in its topic
 (`action: "list"`) and answers one (`action: "answer"` with the `hold_id` and a `verdict` from
-the set), the answering session recorded; the script names no decider. An
+the set), the answering session recorded; the script names no decider.
+`POST /api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`)
+answers one in any topic, for the person's client and for an agent granted
+`workflow_question`. An
 answer outside the set is refused with feedback and the hold keeps waiting.
 The run resumes with `{ verdict }`; cancelling the run releases its holds.
 The raise and the answer are journalled (the `hold` entry, settled by the
@@ -813,8 +858,11 @@ script's criteria:
 1. Loads pending (undelivered) events from storage.
 2. If no events: returns `{wake: false, reasoning: "no pending events"}`.
 3. Builds a prompt with the criteria and a JSON array of pending events.
-4. Calls a model (the gate model override, or the default model) with
-   `max_tokens: 500`.
+4. Calls a model: the gate's `model`, read in the run's own catalogue;
+   else that catalogue's Light work model; else `models.inherited`, read in
+   `models.inherited_scope` and refused by its name where that scope no
+   longer offers it; else, for a run no conversation started, the run
+   catalogue's default. The call is bounded by `max_tokens: 500`.
 5. Parses a `{wake: bool, reasoning: string}` JSON from the response.
 6. On parse failure, fails open: `wake: true`.
 7. Returns `{wake, reasoning, events, read_up_to_seq}`.
@@ -951,8 +999,9 @@ form:
 Each of `events` is `{ id, seq, kind, journal_entry_id, delivery }`, where
 `delivery` is `"delivered_to_failed_call"` (delivered between the previous
 agent call and the failed one) or `"pending"` (not yet delivered).
-`last_journal_seq` is the highest journal `seq` at failure, where replay
-would resume.
+`last_journal_seq` is the highest `seq` at failure among the entries a
+replay repeats; the `terminal_budget` entry, which can carry a higher one,
+is not counted.
 
 ### Classification values
 
@@ -1252,9 +1301,13 @@ the topic's saved scripts plus the workflows carried by every skill
 activated. Discovery leaves out a skill switched off
 (`skill::switches::SkillSwitches::is_on`), so its workflows are not listed
 and do not start; the development-process skills ship off
-(`ShippedSkill::on_by_default`). `workflow_list` projects that list, and `workflow_run` starts
-any entry by `name`. Starting a carried workflow does not activate its
-skill. The research skill (`shipped/skills/research/`) carries
+(`ShippedSkill::on_by_default`). `workflow_list` projects that list, and
+`workflow_run` starts any entry by `name`. Starting a carried workflow with
+`workflow_run` activates its skill in the calling session. `activated_skill`
+in the result names the skill when this start activated it, and is null when
+it was already active or could not be activated; a failed activation is
+logged and the run goes on. The research skill (`shipped/skills/research/`)
+carries
 `research-sweep`.
 
 ### Running a research sweep

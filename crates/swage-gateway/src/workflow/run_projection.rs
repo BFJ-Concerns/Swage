@@ -238,20 +238,30 @@ pub(crate) async fn dispatching_session(
     state: &AppState,
     run: &WorkflowRunRecord,
 ) -> Result<Option<Uuid>, swage_core::StorageError> {
-    if run.dispatching_session_id.is_some() {
-        return Ok(run.dispatching_session_id);
-    }
+    // Boxed, since the walk holds whole run records and every reading of a
+    // session's lineage awaits it.
+    Ok(Box::pin(originating_run(state, run))
+        .await?
+        .and_then(|run| run.dispatching_session_id))
+}
+
+/// The run `run`'s chain began with: itself, or the run it was composed
+/// from, followed up to the one a session dispatched or nothing composed.
+/// `None` where a run between them is no longer stored.
+pub(crate) async fn originating_run(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+) -> Result<Option<WorkflowRunRecord>, swage_core::StorageError> {
+    let mut origin = run.clone();
     // A run's parent is recorded when the run starts and names a run that
     // already exists, so the chain ends.
-    let mut parent = run.parent_run_id;
-    while let Some(id) = parent {
-        let Some(record) = state.storage.get_workflow_run(id).await? else {
+    while origin.dispatching_session_id.is_none()
+        && let Some(parent) = origin.parent_run_id
+    {
+        let Some(record) = state.storage.get_workflow_run(parent).await? else {
             return Ok(None);
         };
-        if record.dispatching_session_id.is_some() {
-            return Ok(record.dispatching_session_id);
-        }
-        parent = record.parent_run_id;
+        origin = record;
     }
-    Ok(None)
+    Ok(Some(origin))
 }

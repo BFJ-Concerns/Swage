@@ -1231,6 +1231,10 @@ pub struct AgentDefinition {
     pub output_schema: Option<serde_json::Value>,
     /// Definition-specific validation retry limit.
     pub output_max_retries: Option<u32>,
+    /// The agent's work is light: a session another agent delegates to it
+    /// runs on the Light work model where one is chosen and no model is
+    /// named for it.
+    pub light_work: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1251,6 +1255,8 @@ pub struct NewAgentDefinition {
     pub skills: Vec<String>,
     pub output_schema: Option<serde_json::Value>,
     pub output_max_retries: Option<u32>,
+    #[serde(default)]
+    pub light_work: bool,
 }
 
 /// A durable named work contract resolved when a child is dispatched.
@@ -3030,17 +3036,36 @@ pub struct WorkflowRunWorkerPlacement {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkflowRunModels {
     pub roles: std::collections::BTreeMap<String, String>,
-    /// The scope supplying the catalogue when the run serves a graph step.
+    /// The scope whose catalogue the run's own model names are read in: the
+    /// conversation that started the run, for a run a conversation started.
     pub catalogue_scope: Option<WorkflowCatalogueScope>,
-    /// The calling turn's catalogue key when the run serves a graph step.
+    /// The model of the conversation that started the run, which its work
+    /// that names no model runs on.
     pub inherited: Option<String>,
+    /// The scope whose catalogue `inherited` is a key of, where that is not
+    /// `catalogue_scope`: a delegated child's model, handed to it from
+    /// another agent's configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_scope: Option<WorkflowCatalogueScope>,
+    /// The model `inherited` named when the run started, so a key its
+    /// catalogue later points at another model is not taken for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_model: Option<WorkflowModelIdentity>,
     /// The id of the graph step the run serves. Its workers' turns, and
     /// those of the runs it composes, run without that step, so a step never
     /// starts itself again.
     pub graph_step: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Which model a catalogue key names: its provider and the model id sent
+/// to that provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowModelIdentity {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowCatalogueScope {
     pub topic_id: Uuid,
     pub agent_id: Option<String>,

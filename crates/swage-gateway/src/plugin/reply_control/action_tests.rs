@@ -87,6 +87,7 @@ async fn a_control_call_handed_over_as_normalised_records_what_it_ran_as() {
 
     let ran = invoke(
         &fixture.state,
+        &RouteCaller::default(),
         call_for(&fixture, fixture.reply_id, "read_with_extra", 1, None),
     )
     .await
@@ -228,7 +229,8 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
         .await;
     let state = fixture.state.clone();
     let call = call_for(&fixture, fixture.reply_id, "visit", 1, None);
-    let mut pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let mut pressed =
+        tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
     let (id, owner, subject, _) = tokio::select! {
         question = super::tests::next_question(&mut listened) => question,
         result = &mut pressed => panic!("reply action ended before asking: {result:?}"),
@@ -256,7 +258,7 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
     assert_eq!(
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            invoke(&fixture.state, call())
+            invoke(&fixture.state, &RouteCaller::default(), call())
         )
         .await
         .unwrap()
@@ -276,7 +278,10 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
     let kept = fixture.storage.every_remembered_answer().await.unwrap();
     fixture.storage.forget_answer(kept[0].id).await.unwrap();
     assert_eq!(
-        invoke(&fixture.state, call()).await.unwrap().message,
+        invoke(&fixture.state, &RouteCaller::default(), call())
+            .await
+            .unwrap()
+            .message,
         "example.org"
     );
     let events = fixture.storage.list_audit_events().await.unwrap();
@@ -356,6 +361,7 @@ async fn a_reply_action_reads_stored_results_of_the_reply_thread_only() {
 
     let read = invoke(
         &fixture.state,
+        &RouteCaller::default(),
         call_for(&fixture, fixture.reply_id, "read_result", 1, Some(&own)),
     )
     .await
@@ -364,6 +370,7 @@ async fn a_reply_action_reads_stored_results_of_the_reply_thread_only() {
 
     let error = invoke(
         &fixture.state,
+        &RouteCaller::default(),
         call_for(&fixture, fixture.reply_id, "read_result", 1, Some(&other)),
     )
     .await
@@ -412,6 +419,7 @@ async fn a_python_program_run_from_a_reply_action_records_its_calls_with_the_act
     let program = r#"print(swage.shell("echo from python")["output"])"#;
     let ran = invoke(
         &fixture.state,
+        &RouteCaller::default(),
         call_for(&fixture, fixture.reply_id, "run_python", 1, Some(program)),
     )
     .await
@@ -468,7 +476,7 @@ async fn a_python_program_asks_about_a_location_outside_the_session() {
     );
     let state = fixture.state.clone();
     let call = call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program));
-    let pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let pressed = tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
     let (approval_id, _, subject, _) = super::tests::next_question(&mut listened).await;
     assert!(
         matches!(&subject, QuestionSubject::Location { path, .. } if destination.starts_with(path)),
@@ -563,6 +571,7 @@ async fn a_lapsed_question_under_the_interrupt_policy_interrupts_the_action() {
 
     let error = invoke(
         &fixture.state,
+        &RouteCaller::default(),
         call_for(&fixture, fixture.reply_id, "write_then_read", 1, None),
     )
     .await
@@ -632,6 +641,7 @@ async fn a_lapsed_question_under_the_reject_policy_fails_only_its_call() {
 
     let result = invoke(
         &fixture.state,
+        &RouteCaller::default(),
         call_for(&fixture, fixture.reply_id, "write_then_read", 1, None),
     )
     .await
@@ -665,7 +675,7 @@ async fn shutdown_settles_a_reply_completion_after_the_request_is_dropped() {
         )));
     let state = fixture.state.clone();
     let call = call_for(&fixture, fixture.reply_id, "summarise", 1, None);
-    let request = tokio::spawn(async move { invoke(&state, call).await });
+    let request = tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
     let (_connection, _) = timeout(Duration::from_secs(10), endpoint.accept())
         .await
         .expect("the provider sees the completion")
@@ -699,6 +709,7 @@ async fn a_failed_reply_completion_is_recorded_with_its_action() {
     ));
     invoke(
         &fixture.state,
+        &RouteCaller::default(),
         call_for(&fixture, fixture.reply_id, "summarise", 1, None),
     )
     .await
@@ -729,7 +740,7 @@ async fn concurrent_reply_completions_name_the_control_and_the_action() {
     let first = tokio::spawn({
         let state = fixture.state.clone();
         let call = call_for(&fixture, fixture.reply_id, "summarise", 1, None);
-        async move { invoke(&state, call).await }
+        async move { invoke(&state, &RouteCaller::default(), call).await }
     });
     let (connection, _) = timeout(Duration::from_secs(5), endpoint.accept())
         .await
@@ -738,7 +749,7 @@ async fn concurrent_reply_completions_name_the_control_and_the_action() {
     let second = tokio::spawn({
         let state = fixture.state.clone();
         let call = call_for(&fixture, fixture.reply_id, "second_summary", 1, None);
-        async move { invoke(&state, call).await }
+        async move { invoke(&state, &RouteCaller::default(), call).await }
     });
     let (first_start, second_start, attempt) = timeout(Duration::from_secs(5), async {
         loop {
@@ -841,7 +852,7 @@ async fn an_action_finishes_and_is_recorded_after_its_request_is_dropped() {
             text: None,
         },
     };
-    let request = tokio::spawn(async move { invoke(&state, call).await });
+    let request = tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
     let approval = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if let Some(approval) = fixture.storage.list_all_pending().await.unwrap().pop() {
@@ -965,9 +976,11 @@ async fn reply_location_reach_follows_the_session_preset() {
         .set_session_permission_preset(fixture.session_id, PermissionPreset::ReadOnly)
         .await
         .unwrap();
+    let person = RouteCaller::default();
     let read = || {
         invoke(
             &fixture.state,
+            &person,
             call_for(&fixture, fixture.reply_id, "read", 1, Some(path)),
         )
     };
@@ -1010,7 +1023,7 @@ async fn reply_location_reach_follows_the_session_preset() {
     let program = format!("print(swage.read_file({path:?}))");
     for (control, input) in [("read", path), ("run_python", program.as_str())] {
         let result = tokio::select! {
-            result = invoke(&fixture.state, call_for(&fixture, fixture.reply_id, control, 1, Some(input))) => {
+            result = invoke(&fixture.state, &person, call_for(&fixture, fixture.reply_id, control, 1, Some(input))) => {
                 result.unwrap()
             }
             question = super::tests::next_question(&mut listened) => {
@@ -1117,6 +1130,7 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
         std::time::Duration::from_secs(20),
         invoke(
             &fixture.state,
+            &RouteCaller::default(),
             call_for(
                 &fixture,
                 fixture.reply_id,
@@ -1160,7 +1174,8 @@ async fn a_parent_answer_does_not_open_the_data_root_to_a_reply_action() {
     for (control, text) in cases {
         let state = fixture.state.clone();
         let call = call_for(&fixture, fixture.reply_id, control, 1, Some(&text));
-        let pressed = tokio::spawn(async move { invoke(&state, call).await });
+        let pressed =
+            tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
         let (approval_id, _, subject, _) = super::tests::next_question(&mut listened).await;
         let QuestionSubject::Location { path, .. } = &subject else {
             panic!("{control} asks about the location: {subject:?}");
@@ -1225,7 +1240,7 @@ async fn a_python_question_waits_beyond_the_program_time_limit() {
     );
     let state = fixture.state.clone();
     let call = call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program));
-    let pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let pressed = tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
     let (approval_id, _, subject, _) = super::tests::next_question(&mut listened).await;
     assert!(
         matches!(subject, QuestionSubject::Location { .. }),
@@ -1420,6 +1435,7 @@ async fn an_interrupt_ends_a_python_program_that_catches_its_failed_call() {
     );
     let error = invoke(
         &fixture.state,
+        &RouteCaller::default(),
         call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program)),
     )
     .await
@@ -1469,7 +1485,7 @@ async fn shutdown_ends_an_action_waiting_on_an_untimed_question() {
         .await;
     let state = fixture.state.clone();
     let call = call_for(&fixture, fixture.reply_id, "write_then_read", 1, None);
-    let pressed = tokio::spawn(async move { invoke(&state, call).await });
+    let pressed = tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
     let (approval_id, _, _, _) = super::tests::next_question(&mut listened).await;
     let question = fixture
         .storage
@@ -1691,7 +1707,8 @@ async fn a_reply_tool_without_a_listed_action_offers_only_the_stored_once_answer
     ] {
         let state = fixture.state.clone();
         let call = call_for(&fixture, fixture.reply_id, "ask", 1, Some(operation));
-        let mut pressed = tokio::spawn(async move { invoke(&state, call).await });
+        let mut pressed =
+            tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
         let next_question = async {
             loop {
                 if let crate::websocket::ServerEvent::ApprovalRequired {
@@ -1788,6 +1805,7 @@ async fn a_control_reads_the_folders_of_the_sessions_active_skills() {
         std::time::Duration::from_secs(10),
         invoke(
             &fixture.state,
+            &RouteCaller::default(),
             call_for(
                 &fixture,
                 fixture.reply_id,
@@ -2127,4 +2145,129 @@ async fn a_call_dropped_while_its_settlement_is_written_keeps_its_outcome() {
         serde_json::to_value(&accounted[0]).unwrap()["result"]["output"],
         "half written"
     );
+}
+
+/// A control an agent runs in a conversation that is not its own, by either
+/// way of naming one: a workflow it starts itself, with no turn, is known
+/// for the agent's, and what the conversation does afterwards is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_an_agents_control_starts_is_that_agents() {
+    use crate::config_change::AgentCaller;
+    use swage_storage::store::{SessionStore, TopicStore, WorkflowStore};
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval.clear();
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "run-starter",
+            manifest: r#"
+                name = "run-starter"
+                version = "1.0.0"
+                description = "Start a workflow from a reply."
+                script = "plugin.js"
+                grants = ["tools"]
+
+                [[provides.reply_controls]]
+                name = "start_run"
+                label = "Start a run"
+            "#,
+            script: r#"
+                swage.provide.replyControl("start_run", async () => {
+                  const run = await swage.callTool("workflow_run", {
+                    source: 'export const meta = { name: "waits" }; await wait({ timerMs: 600000 }); return 1;',
+                  });
+                  return { message: run.id };
+                });
+            "#,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    )
+    .await;
+    let state = &fixture.state;
+    let topic = fixture.storage.general_scope().await.unwrap();
+    let agents_session = fixture
+        .storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let agent: RouteCaller = AgentCaller {
+        tool: "conversation_turn",
+        session_id: agents_session,
+        agent_id: "gateway".into(),
+    }
+    .into();
+    let person = RouteCaller::default();
+
+    let mut started = Vec::new();
+    for caller in [&agent, &person] {
+        let private = invoke(
+            state,
+            caller,
+            call_for(&fixture, fixture.reply_id, "start_run", 1, None),
+        )
+        .await
+        .expect("the control runs");
+        let offer = list_offered(state, fixture.session_id)
+            .await
+            .unwrap()
+            .controls
+            .remove(0);
+        let offered = invoke_offered(
+            state,
+            caller,
+            fixture.session_id,
+            fixture.reply_id,
+            &offer.function,
+            InvokeOfferedReplyControlRequest {
+                binding: offer.binding,
+                text: None,
+            },
+        )
+        .await
+        .expect("the offered control runs");
+        started.push([private, offered].map(|ran| ran.message.parse::<Uuid>().expect("a run id")));
+    }
+
+    for (runs, agents) in started.into_iter().zip([true, false]) {
+        for id in runs {
+            let run = fixture
+                .storage
+                .get_workflow_run(id)
+                .await
+                .unwrap()
+                .expect("the run");
+            assert_eq!(run.dispatching_session_id, Some(fixture.session_id));
+            let behind = crate::work_behind::of_run(state, &run).await.unwrap();
+            assert_eq!(behind.sessions.contains(&agents_session), agents);
+            assert_eq!(
+                crate::stand_in::refuse_own_run(state, &agent, &run)
+                    .await
+                    .is_err(),
+                agents,
+                "only the run its control started is its own to be kept from"
+            );
+        }
+    }
+    let stood_in: Vec<_> = fixture
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == crate::stand_in::EVENT_KIND)
+        .collect();
+    assert_eq!(
+        stood_in.len(),
+        2,
+        "the agent's two and none of the person's"
+    );
+    for act in stood_in {
+        assert_eq!(act.entity_id, fixture.reply_id.to_string());
+        assert_eq!(act.metadata["agent_session_id"], json!(agents_session));
+        assert_eq!(act.metadata["detail"]["control"], "run-starter/start_run");
+    }
 }

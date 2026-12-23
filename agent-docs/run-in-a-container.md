@@ -1,0 +1,41 @@
+---
+description: Running a gateway in a container — data volume, bind address and published port, client pairing, what the per-turn sandbox needs, and the settings that deny commands where it cannot run
+---
+
+# Run in a container
+
+| Setting | Value |
+|---|---|
+| `SWAGE_HOME` | A directory on a mounted volume; holds the store, `config.toml`, the log and `run/` |
+| `[server] host`, `port` | `0.0.0.0` and the port to publish |
+| Published port | To the host's loopback only: `-p 127.0.0.1:3000:3000` |
+| Container permissions | Creating user namespaces, which bubblewrap needs and a runtime's default security profile commonly withholds |
+| Installed in the container | `bwrap`, and a CA certificate store, without which no HTTPS connection can be made |
+
+- The gateway reports at start whether the machine can sandbox.
+- Every client pairs, a browser on the host included: bound to `0.0.0.0` the
+  access gate exempts loopback only, and a request through the published port
+  arrives from the container's network. Issue a code with
+  `swage gateway pair` inside the container. `[server] access = "off"` skips
+  pairing for everything that can reach the port. See [Access gate beyond
+  loopback](interfaces-and-tooling.md#access-gate-beyond-loopback).
+- The container does not replace the sandbox: commands run as the gateway's
+  user beside the mounted data root, which only the sandbox hides. A
+  sandboxed command with the network open still reaches the gateway's API over
+  loopback.
+
+Where the container cannot sandbox, set both:
+
+```toml
+[sandbox]
+enabled = false
+
+[tools]
+deny = ["shell", "python_execute"]
+```
+
+`enabled = false` alone leaves commands free to read and change the data root;
+turns record `sandbox_disabled`. The install's `deny` holds for every turn. A
+`read_only` `permission_preset` does not replace it (a session's preset can be
+switched, and a topic's own replaces it), nor does `require_approval` (it
+pauses attended turns only).

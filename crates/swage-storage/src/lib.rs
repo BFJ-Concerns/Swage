@@ -11,7 +11,9 @@ pub use message_attachments::mask_message_attachments;
 pub mod fixtures;
 pub mod model;
 mod session_selection;
-pub use session_selection::{DelegatedSelection, SelectionReason, VariantDecision};
+pub use session_selection::{
+    DelegatedModelSource, DelegatedSelection, ModelProviderScope, SelectionReason, VariantDecision,
+};
 pub mod sqlite;
 pub mod store;
 pub mod turn_input_account;
@@ -47,9 +49,10 @@ pub use model::{
     SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
     TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
     TurnGraphRevisionRecord, TurnIsolation, TurnState, UpdateSchedule, WorkflowCatalogueScope,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
-    WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
+    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity, WorkflowRunEventRecord,
+    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    WorkflowRunModels, WorkflowRunRecord, WorkflowRunWorkerPlacement, WorkflowScriptRecord,
+    WorkflowScriptVersion, WorkspaceAttachment,
 };
 pub use sqlite::{CommittedStore, PreparedStore, SqliteStorage};
 pub use store::{

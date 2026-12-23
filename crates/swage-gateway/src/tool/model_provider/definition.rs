@@ -6,7 +6,7 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      reasoning is sent back to it, whether it takes reasoning a plugin supplies, whether its \
      provider drops reasoning from earlier replies, whether a change of effort loses its \
      provider's prompt cache, whether it reads images, whether it takes tools, and whether it \
-     is the installation's default model.\n\n\
+     is the installation's default model or its Light work model.\n\n\
      `list` returns every provider under its id with its display name, protocol, endpoint and \
      whether a credential is stored for it, and under each provider its models: every model the \
      person has set up on it and every model named by the provider's own model listing, which \
@@ -17,7 +17,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      itself, and `offered`, which is false for a model the person has switched off and true for \
      every other. A switched-off model keeps everything set on it and is offered nowhere a \
      model is chosen: not for a session, not to an agent definition or a workflow call that \
-     names it, and not as the installation's default model. `model_list` leaves it out. Each \
+     names it, and not as the installation's default model or its Light work model. \
+     `model_list` leaves it out. Each \
      model also carries what it is served with as things stand, each value beside a `_source` \
      field naming where it comes from: `model` where it was set for the model, `listing` where \
      the provider's own model listing declares it, and `protocol_default` where neither says \
@@ -50,24 +51,41 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      or `plugin`: every model on one is listed as `off` and as reading no images, from \
      `protocol_default`, and no call changes that. A model the provider's listing no longer \
      names carries `missing_from_listing: true` and keeps what the listing last declared. \
-     `list` also names, as `default_model`, the installation's default model: the one a session \
-     uses unless the person or its agent definition picks another. A topic whose own \
-     configuration names a model overrides this default for its sessions; this tool neither \
-     shows nor changes a topic's own model, and `topic`'s `list_topics` gives the model each \
-     topic's sessions use by default. No provider is a default in its own right: a session on the installation's \
-     default model is served by the provider that model belongs to.\n\n\
+     `list` also names the two models the installation has chosen. `default_model` is the \
+     installation's default model: the one a new conversation opens on, unless the person or \
+     its agent's definition picks another, and the one work that belongs to no conversation \
+     runs on, such as a message sent to an agent from outside any conversation. It decides \
+     nothing else: a conversation keeps the model it is on, and the work it sets going, such \
+     as an agent it delegates to, runs on that model too. `light_model` is the installation's \
+     Light work model, null where the person has chosen none: the one work marked light runs \
+     on, in place of the model it would otherwise run on. Work is light where an agent \
+     definition marks the agent's delegated work so and where a `delegate` call marks its \
+     task so, and a workflow's check on whether events sent to it should wake it is light \
+     where it names no model. Work for which a model is named, by an agent definition or a \
+     task definition, runs on that model whether or not it is marked. With no Light work \
+     model chosen, light work runs as unmarked work \
+     does, on its conversation's model, or on the default model where it belongs to no \
+     conversation, and is never refused for want of one. A topic whose own configuration \
+     names a default model or a Light work model overrides the installation's for its \
+     conversations; this tool neither shows nor changes a topic's own, and `topic`'s \
+     `list_topics` gives the model each topic's conversations open on by default. No provider is a default in its own \
+     right: a conversation on the installation's default model is served by the provider that \
+     model belongs to.\n\n\
      `update` changes one model's default effort, changes how far its earlier reasoning is sent \
      back, sets any of the five answers or clears the model's own, makes the model the \
-     installation's default model, or does any of these in one call. It returns the values the \
-     model is then served with, each with its source as `list` gives them, and the \
-     installation's default model as it then stands. An `update` is refused whole, changing \
+     installation's default model, makes it the Light work model or leaves the installation \
+     with none, or does any of these in one call. It returns the values the model is then \
+     served with, each with its source as `list` gives them, and the installation's \
+     `default_model` and `light_model` as they then stand. \
+     An `update` is refused whole, changing \
      nothing it named, in four cases, and in each a call that leaves the refused argument out \
      still changes the model's other settings. One that carries `reasoning_replay` for a model \
      on a `codex` or `plugin` provider is refused whatever value it gives, null included. One \
      that sets `reads_images` to true for a model on such a provider is refused. One that \
-     carries `make_default` for a switched-off model is refused, since only the person switches \
-     a model back on, in Settings; an `update` changes a switched-off model's other settings as \
-     it does any model's. One that sets `default_effort` to a level, or changes the level a \
+     carries `make_default`, or sets `make_light_work` to true, for a switched-off model is \
+     refused, since only the person switches a model back on, in Settings; an `update` changes \
+     a switched-off model's other settings as it does any model's. \
+     One that sets `default_effort` to a level, or changes the level a \
      model has, is refused where the model is served no effort control as things then stand, so \
      that no request to it would carry an effort setting; the error names the model and says to \
      remove the setting. Whether a model is served an effort control is settled by its own \
@@ -85,7 +103,9 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      It applies when the person asks which providers or models are configured, or asks for one \
      of these settings to be changed. A request to make a provider the default is a request for \
      one of its models to become the installation's default model; where the provider serves \
-     more than one and the person has not said which, ask them. Whether a model reasons, and \
+     more than one and the person has not said which, ask them. A request for a second model \
+     to take the simpler work, beside the one conversations run on, is a request for a Light \
+     work model, which `make_light_work` sets. Whether a model reasons, and \
      how hard, is `default_effort`. `reasoning_replay` governs only what is done with reasoning \
      the model has already produced, and is the one to change when a provider refuses or \
      mishandles requests that carry that reasoning, or when a model that reasons is not getting \
@@ -105,11 +125,14 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      the person says a model's endpoint refuses requests that offer tools, or that a model \
      listed as taking none does take them: a turn on a model that takes no tools runs with none \
      offered. For the model ids an agent definition or a workflow call may name, and the effort \
-     levels each model is served at, use `model_list`; to give one agent its own model, use \
-     `agent_definition`; to read or change the effort of this session alone, use \
+     levels each model is served at, use `model_list`; to give one agent its own model, or to \
+     mark the work delegated to it as light, use `agent_definition`; to read or change the \
+     effort of this session alone, use \
      `session_effort`.\n\n\
      An `update` changes Settings for the whole installation, not only this session. It is in \
      force for turns that start after it: a session keeps a model or an effort chosen for it, \
+     so that a new default model reaches only conversations opened after the change and a \
+     new Light work model only light work started after it, \
      while a change to `reasoning_replay`, `accepts_supplied_reasoning`, \
      `drops_earlier_reasoning`, `reads_images` or `supports_tools` reaches every session on the \
      model from its next turn, and a change to `effort_change_costs_cache` governs every change \
@@ -133,6 +156,7 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "reads_images",
         "supports_tools",
         "make_default",
+        "make_light_work",
     ],
 }];
 
@@ -143,7 +167,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider with its models, switched-off ones included, and the installation's default model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images`, `supports_tools` and `make_default`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`, sets `reads_images` to true for such a model, carries `make_default` for a switched-off model, or sets or changes a `default_effort` level on a model that is served no effort control."
+                "description": "Use list alone to read every provider with its models, switched-off ones included, and the installation's default model and Light work model. Use update to change one model's settings; it needs `provider`, `model` and at least one of `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images`, `supports_tools`, `make_default` and `make_light_work`. It is refused whole where it carries `reasoning_replay` for a model on a provider whose `protocol` is `codex` or `plugin`, sets `reads_images` to true for such a model, carries `make_default` or sets `make_light_work` to true for a switched-off model, or sets or changes a `default_effort` level on a model that is served no effort control."
             },
             "provider": {
                 "type": "string",
@@ -185,7 +209,11 @@ pub(super) fn parameters() -> Value {
             },
             "make_default": {
                 "const": true,
-                "description": "For update: makes the model the installation's default model, so a session that picks no model runs on it, served by its provider, except in a topic whose own configuration names a model. The model that was the default stops being it. To move the default, call update on the model that should become it. It is refused, with nothing else in the call applied, for a model whose `offered` is false in list: a switched-off model cannot be the default until the person switches it back on in Settings."
+                "description": "For update: makes the model the installation's default model, so that a new conversation opens on it unless the person or its agent's definition picks another, and work that belongs to no conversation runs on it, served by its provider, except in a topic whose own configuration names a model. A conversation already open keeps the model it is on, and so does the work it sets going. The model that was the default stops being it. To move the default, call update on the model that should become it. It is refused, with nothing else in the call applied, for a model whose `offered` is false in list: a switched-off model cannot be the default until the person switches it back on in Settings."
+            },
+            "make_light_work": {
+                "type": "boolean",
+                "description": "For update: true makes the model the installation's Light work model, the one work marked light runs on in place of the model it would otherwise run on, except in a topic whose own configuration names one. The model that was the Light work model stops being it, and the default model stays as it is: the two are chosen separately, and one model can be both. False, given for the model that is the Light work model, leaves the installation with none, so that light work runs as unmarked work does; false for any other model changes nothing. The result gives the Light work model as it then stands in `light_model`, null where there is none. True is refused, with nothing else in the call applied, for a model whose `offered` is false in list: a switched-off model cannot be the Light work model until the person switches it back on in Settings."
             }
         },
         "required": ["action"],
@@ -203,7 +231,8 @@ pub(super) fn parameters() -> Value {
                     { "required": ["effort_change_costs_cache"] },
                     { "required": ["reads_images"] },
                     { "required": ["supports_tools"] },
-                    { "required": ["make_default"] }
+                    { "required": ["make_default"] },
+                    { "required": ["make_light_work"] }
                 ]
             }
         ]

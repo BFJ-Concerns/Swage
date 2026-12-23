@@ -147,6 +147,7 @@ fn plain_words(key: &str) -> String {
 const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
     ("default_model", "Default model"),
     ("default_model_automatic", "Default model"),
+    ("light_model", "Light work model"),
     ("tools.search", "Web search"),
     ("tools.search.provider_type", "Search provider"),
     ("tools.search.base_url", "Base URL (required)"),

@@ -91,77 +91,28 @@ forwarded request. Enforce downstream access at that proxy.
 
 ## Outbound TLS
 
-The `swage-outbound-tls` crate (`crates/swage-outbound-tls`) holds the TLS
-of the connections Swage opens. A client that dials out is built through
-it, by one of three functions, each given the `PeerTrust` its peer is
-verified by:
-
-| Client | Built with |
-|---|---|
-| A reqwest client | `http_client_builder(&trust)`, which returns a `reqwest::ClientBuilder` for the caller's timeouts, headers, redirects and proxy; it offers HTTP/2 and HTTP/1.1 |
-| A tokio-tungstenite socket | `websocket_connector(&trust)`, handed to `connect_async_tls_with_config` |
-| A connection the caller secures itself | `client_config(&trust)`, a `rustls::ClientConfig` with no application protocol set |
-
-`reqwest::Client::new`, `reqwest::Client::builder` and
-`tokio_tungstenite::connect_async` configure their own TLS and are not for
-a connection that leaves the machine; a test's client on loopback may use
-them. Every client in the `swage` binary is built through the crate:
-
-| Client | How |
-|---|---|
-| Provider calls, model listings, the fetch and search tools, Telegram, deliveries, the DevTools client | `swage_provider::http::build_client_for(address, configure)`, which hands `configure` an `http_client_builder` on `machine_store()` and, where the store cannot be read and `address` is plain HTTP, one on `no_certificate()` |
-| Webhooks | `http_client_builder(&PeerTrust::machine_store())`, since one client serves every address |
-| `swage-client`'s `GatewayClient` and `GatewayWebSocket`; `swage-device`'s registration and link | `http_client_builder` and `websocket_connector` on `PeerTrust::for_address`, following no redirect |
-| A provider call under a wrapper | `client_config`, on the `PeerTrust` the wrapper names (`CallWrapper::peer_trust`), with resumption disabled and HTTP/1.1 alone set on it (`swage-provider`'s `call_wrapper/connection/tls.rs`) |
-
-`PeerTrust` is where a client says whose certificate it accepts; reqwest
-ignores `add_root_certificate` and `tls_certs_only` on a builder that
-carries a configuration.
-
-| `PeerTrust` | Accepts |
-|---|---|
-| `machine_store()` | A peer the machine's certificate store vouches for, checked by rustls-platform-verifier |
-| `machine_store_and(roots)` | The same, and a peer one of `roots` signed; how a test trusts its own peer |
-| `no_certificate()` | No peer. For a client that speaks only plain HTTP or WebSocket, so that it is made on a machine with no certificate store |
-| `for_address(address)` | `machine_store()` for an `https` or `wss` address and `no_certificate()` for any other; for a client that follows no redirect to another scheme |
-
-A function returns `PeerVerificationUnavailable` where the machine's store
-cannot be read.
-
-Every configuration the crate makes is built on `provider()`
-(`src/provider.rs`), a rustls crypto provider on aws-lc-rs, and keeps its
-own session store (`src/session_store.rs`). The store resumes sessions and
-never names the key exchange group a peer chose before, so every connection
-opens with the provider's first key share.
-
-`install()` runs first in `main` and also makes `provider()` the process
-default. No client in the binary depends on it; it covers a client built
-any other way, since reqwest 0.13 on its `rustls` feature reads the default
-each time a client is built and tokio-tungstenite builds its own
-configuration from it. Such a client keeps rustls's own session store,
-which opens the next connection to a name with the group its peer last
-chose. Where a provider is already installed, `install()` accepts that
-provider if its key-exchange groups have the same names in the same order,
-comparing nothing else (cipher suites, signature algorithms and group
-implementations are not checked), and otherwise returns
-`OtherProviderInstalled`.
-
-OpenSSL is not in the build, so a peer that offers only finite-field DHE or
-RSA key exchange, only CBC suites, or only TLS 1.0 or 1.1 is refused.
-
-`provider()` keeps everything aws-lc-rs offers and reorders it:
+Every HTTPS and secure WebSocket connection the `swage` binary opens (provider
+calls, model listings, the fetch and search tools, channels, deliveries,
+webhooks, `swage run` and a device's link to its gateway) offers:
 
 | What | Order |
 |---|---|
+| Versions | TLS 1.2 and 1.3 |
 | Key exchange groups | X25519MLKEM768, SECP256R1MLKEM768, MLKEM1024, MLKEM768, P-384, P-521, X25519, P-256 |
-| First key share | X25519MLKEM768 alone, without its X25519 share; a TLS 1.3 peer without ML-KEM answers with a HelloRetryRequest, one extra round trip; a TLS 1.2 peer (the `tls12` feature is on) picks from `supported_groups` with none |
-| Signature verification | rustls-webpki's ML-DSA-44, -65 and -87 added; schemes asked for in the order ML-DSA, ECDSA P-384 and P-521, then the rest |
-| Cipher suites | SHA-384 suites before SHA-256 ones; ciphers as aws-lc-rs ships them |
+| First key share | X25519MLKEM768 alone, on every connection, whatever the peer chose last time; a TLS 1.3 peer without ML-KEM costs one extra round trip |
+| Signature schemes | ML-DSA, then ECDSA P-384 and P-521, then the rest |
+| Cipher suites | AEAD suites only, SHA-384 before SHA-256 |
 
-P-521 is a group of the crate's own (`SECP521R1`), built on aws-lc-rs's
-agreement API.
+- A peer that offers only finite-field DHE or RSA key exchange, only CBC
+  suites, or only TLS 1.0 or 1.1 is refused.
+- A peer's certificate is checked against the machine's certificate store.
+  Where that store cannot be read, HTTPS and `wss` connections cannot be
+  made, nor can a delivery to a webhook target at any address; other plain
+  HTTP and `ws` ones still can.
+- The command line's and a device's connection to a gateway follows no
+  redirect.
 
-Outside the provider:
+These connections use their own TLS instead:
 
 - The desktop shell's connection to a gateway is Chromium's, inside
   Electron.
@@ -175,8 +126,8 @@ root it reads:
 
 | Command | Does | Exit |
 |---|---|---|
-| `just secured-connection-peers [swage]` | Starts four `openssl s_server` peers on loopback (post-quantum only; post-quantum and classical; classical with P-384; classical with neither P-384 nor P-521), points a gateway on a fresh data root at each through a model listing, and prints what each peer recorded. The binary defaults to `debug/swage` under Cargo's target directory; build it first (`just build-dev`). A peer the machine's OpenSSL cannot provide is named and skipped. Its directory is under `$TMPDIR` or `SWAGE_PEERS_DIR`, and kept | 0 when every peer provided connected and the second and third show the expected exchange and certificate; 1 otherwise, or when no peer can be provided; 2 when the gateway cannot start |
-| `just data-root-algorithms <data root>` | Names the algorithm of each hash and key Swage keeps in the data root to protect something, and how it was read | 0 when every hash is SHA-384 or SHA-512 and every public-key algorithm Swage chose is post-quantum, P-384 or P-521; 1 otherwise; 2 when the data root cannot be read |
+| `just secured-connection-peers [swage]` | Starts four `openssl s_server` peers on loopback (post-quantum only; post-quantum and classical; classical with P-384; classical with neither P-384 nor P-521), points a gateway on a fresh data root at each through a model listing, and prints what each peer recorded. The binary defaults to `debug/swage` under Cargo's target directory; build it first (`just build-dev`). A peer the machine's OpenSSL cannot provide is named and skipped. Its directory is under `$TMPDIR` or `SWAGE_PEERS_DIR`, and kept | 0 when every peer the OpenSSL provides was started and served its whole listing, and each of the first three provided recorded one handshake with its expected exchange and certificate (post-quantum exchange and ML-DSA for the first two; P-384 or P-521 exchange and ECDSA for the third); 1 otherwise, when a certificate the OpenSSL offers could not be made, or when no peer can be provided; 2 when the binary, `openssl` or `curl` is missing or the gateway cannot start |
+| `just data-root-algorithms <data root>` | Names the algorithm of each hash and key Swage keeps in the data root to protect something, and how it was read | 0 when every algorithm it read is allowed: SHA-384 or SHA-512 for a hash, post-quantum, P-384 or P-521 for a public-key algorithm Swage chose. Digests, files and keys it could not read are listed and counted in the last line without failing it, so 0 with an unread count above zero does not cover the whole data root; the operator's own keys under `secrets` never fail it. 1 when one it read is not allowed; 2 when the data root cannot be read |
 
 ## Settings memory view
 
@@ -287,13 +238,62 @@ its retry, so each attempt is recorded under the model that served it:
 one event per `complete`, `complete_with_tools` or `stream` call, carrying the
 model, `max_tokens`, `finish_reason`, an `outcome` (`cut off at its length
 limit`, `interrupted` for a stream dropped before it ended, `failed`, …),
-tokens, cost and the returned content, reasoning and tool calls, masked of
-registered secret values. Its session and turn come from
+tokens, cost, the call's `prompt_cache` account (see
+[Prompt cache](#prompt-cache)) and the returned content, reasoning and tool
+calls, masked of registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
 `Agent::process_turn_streaming` sets around each turn. An off-turn plugin
 completion can carry a session ID with no turn ID. **What it returned**
 shows tool results and completion content or tool calls, when present.
 A completion error appears in a separate **Error** paragraph.
+
+### Prompt cache
+
+What each request asks of the provider's prompt cache, by protocol:
+
+| Protocol | Request |
+|---|---|
+| `anthropic` | `cache_control` `{type: "ephemeral", ttl: "1h"}` on the system prompt, the message before the latest reply and the last message |
+| `openrouter` | The same breakpoints for every model but `google/gemini…`: `ttl` `1h` for Claude models, plain `ephemeral` for others. `prompt_cache_key` for every model |
+| `openai-responses` | `prompt_cache_key` |
+| `openai` | `prompt_cache_key` where the endpoint's host is `api.openai.com`; nothing for any other |
+| `google` | Nothing |
+
+`prompt_cache_key` is the session id; a call outside a session sends none.
+
+A `completion` event's `prompt_cache` metadata holds `verdict`,
+`read_tokens`, `written_tokens`, `written_for_longer_tokens`, `changed_at`,
+`wait_ms`, `expected_tokens` and `stated_lifetime_seconds`; it is null for a
+call that failed having reported no usage, and the report below leaves such a
+call out of every count. Any other call's account is also kept in
+`prompt_cache_observations`, which `GET /api/operator/prompt-cache?days=`
+(`days` a whole number, default 30) sums into `PromptCacheRecordResponse`
+`{since, models}`. Each of `models` is one provider and model: `calls`,
+`input_tokens`, `cache_read_tokens`, `cache_write_tokens`,
+`cache_write_long_tokens`, `verdicts` (`{verdict, calls}`), `changes`
+(`{changed_at, calls}`), `longest_wait_served_seconds`,
+`shortest_wait_missed_seconds` and `stated_lifetime_seconds`.
+
+| `verdict` | Meaning |
+|---|---|
+| `served` | The cache served `expected_tokens`, short by no more than a tenth or 128 tokens, whichever is larger; or, where that is null, anything |
+| `partly_served` | It served something, but less than that |
+| `missed` | It served nothing, within any lifetime the provider stated |
+| `lapsed` | It served nothing, past the stated lifetime |
+| `changed` | The request shares only its opening with an earlier one; `changed_at` is the first part that differs: `tools`, `system`, `settings` or `message <n>` from 0 |
+| `nothing_to_read` | It served nothing and no earlier request is known to have left anything to read |
+| `unreported` | The provider said nothing of its cache |
+
+`expected_tokens` is the most that any earlier request this one extends is
+known to have left in the cache or, where none is known to have left any, the
+largest input among them. It is null with no such request to compare.
+
+A call is judged against earlier requests of the same conversation, provider
+and model held in memory (`crates/swage-gateway/src/prompt_cache.rs`: the
+latest 64 per conversation, 128 conversations). A gateway restart forgets
+them, so the next call is judged on its own report: `served` if the cache
+served anything, `nothing_to_read` if it reported serving nothing, and
+`unreported` if it said nothing.
 
 ## Turn context inspector
 
@@ -707,26 +707,43 @@ provider-specific parts described above.
 
 ## Reference material
 
-The composer's **Attach files** and **Attach folder** controls give a session
-material to work from. A PNG or JPEG image (chosen, or pasted into the message
-field) goes with the next message as an [image attachment](#image-attachments).
-A text file, and each text file of a chosen folder, is registered at once as
-the session's reference material through `POST /api/materials`, titled by its
-name or, for a folder, by its path within the folder. When attaching a folder,
-the composer skips files with any path segment starting with a dot. It rejects the whole folder
-if more than 500 files remain, before checking their size or content. For
-an accepted folder it skips empty files, files over 1 MiB and decoded files
-containing a NUL character. The list under the message field shows the
-session's active material, and **Remove** archives one.
+Reference material is text registered against a session or a topic for its
+agents to read.
 
-Each turn's context carries the active material of its session and, inside a
-topic, of that topic: one entry per material with its title, type, size and
-id. The context quotes materials with a `text/` MIME type whole when
-they fit the 4 KiB per-material limit and the space left in the turn's
-16 KiB quote budget. Other materials remain listed by ID. The agent reads
-material by ID with `material_read`, in parts when it exceeds the tool output limit
-(`[tools] max_output_bytes`). Archived material, and material of another
-session or topic, is neither listed nor readable.
+| Request | Does |
+|---|---|
+| `POST /api/materials` | Registers material and answers `201` with a `MaterialResponse`, whose `id` the other requests take |
+| `GET /api/sessions/{id}/materials`, `GET /api/topics/{id}/materials` | Lists a session's or a topic's material, `{"materials": […]}`, each with its `status` |
+| `GET /api/materials/{id}` | Reads one, with its `content_text` |
+| `POST /api/materials/{id}/archive`, `POST /api/materials/{id}/restore` | Takes one out of context, or puts it back |
+
+`CreateMaterialRequest`:
+
+| Field | Value |
+|---|---|
+| `scope_kind` | `session` or `topic` |
+| `session_id`, `topic_id` | The one `scope_kind` names is required, and the other is refused |
+| `title` | Required, not blank |
+| `relative_path` | Required, not blank: where the text is kept under the scope's own materials directory |
+| `mime_type` | Optional, default `text/markdown` |
+| `content_text` | Required, not empty |
+
+From a conversation, the `conversation` tool's `create_material`,
+`list_session_materials` and `archive_material` make the same requests.
+
+Each turn's context lists the active material of its session and of its
+topic: title, type, size and id. A material with a `text/` MIME type is
+quoted whole when it fits 4 KiB and what is left of the turn's 16 KiB quote
+budget. Read any other with `material_read`: `id`, optional `offset_bytes`
+(the last result's `next_offset_bytes`) and optional `max_output_bytes`,
+bounded by `[tools] max_output_bytes`. Archived material, and material of
+another session or topic, is neither listed nor readable.
+
+The composer's **Attach files** and **Attach folder** register text files as
+session material. A folder of more than 500 files, dot-paths aside, is
+rejected whole; empty files, files over 1 MiB and files holding a NUL
+character are skipped. A PNG or JPEG goes with the next message as an
+[image attachment](#image-attachments) instead.
 
 ## Provider setup
 
@@ -1156,8 +1173,8 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
 | `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. |
 | `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
-| `scope_kind` | Yes | Scope category — `"provider"`, `"global"`, etc. |
-| `scope_id` | No | Scope within the category |
+| `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. |
+| `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
 | `external_reference` | No | File path (for `file`) or env var name (for `env`) |
 | `metadata` | No | Backend-specific; `{"json_pointer": "..."}` for `file` |
 | `value` | No | The secret material (for `managed` backend) |
@@ -1204,6 +1221,31 @@ kind's minimum it is raised to it. By `material_kind`: `token`,
 `swg-` and lower-case hex (minimum 20); `password` is `Pw!` and hex
 (minimum 19); `totp_secret` is base32 with no prefix (minimum 20). Any
 other kind is refused.
+
+### Where a tool may use a secret
+
+A tool that takes a secret by reference lists the parameter in
+`Tool::device_secret_keys` and says where the value would go in
+`Tool::secret_destination`; `browser_act` does both for `text`, and its
+destination is the document holding the field `ref` names. The gateway
+(`GatewayExecutionStrategy::secret_use`) resolves a reference for that
+origin alone, through `SecretManager::resolve_for_site`, and refuses the
+call before anyone is asked where the secret's scope does not cover it:
+
+| Secret | Origins it is handed to |
+|---|---|
+| `scope_kind` `site` | The one in `scope_id` |
+| `scope_kind` `global` | Any |
+| Any other `scope_kind` | None |
+| `material_kind` in `KINDS_SWAGE_PRESENTS` (`provider_key`, `channel_token`, `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`, `oauth_refresh_token`), at any scope | None |
+
+An origin is scheme, host and port. A call names one secret at most. A tool
+that names no destination has no reference resolved. A reviewed call is
+bound to the secret and origin the person was asked about (a `secret`
+question) and is refused if the page has left that origin; the browser
+checks the field's own `location.origin` again as it types. A use is
+audited as `accessed` and a refusal as `access_failed` with `reason`
+`outside_scope`, each with `site`, in the event's `metadata.detail`.
 
 ### Codex auth store registration
 
@@ -1828,7 +1870,7 @@ Answer it with `approval_decision` (`approval_id`, `decision` `approved` or
 | `approval_decision_error` `not_found` | No question has that `approval_id` |
 | `approval_decision_error` `already_decided` (`current_state`) | The question was already settled |
 | `error` `request_failed` | The answer could not be recorded, or the frame did not parse: a frame missing `approval_id` or `decision`, or with an `approval_id` that is not a UUID, names no question, and the question stays open |
-| `approval_expired` (`approval_id`, `timeout_policy` `reject` or `interrupt`) | Nobody answered before `timeout_at`; where that ends the turn, `error` `approval_timeout` follows |
+| `approval_expired` (`approval_id`, `timeout_policy` `reject` or `interrupt`) | Nobody answered before `timeout_at`; where that ends the turn under `interrupt`, `error` `approval_timeout` follows, or `turn_interrupted` with code `approval_timeout` where the question was one to run a call unsandboxed |
 
 Wait for `attached` before submitting over HTTP.
 
@@ -1963,11 +2005,11 @@ Run these from the repository root; each needs `just`.
 | Command | Does |
 |---|---|
 | `just test` | The Rust workspace, frontend and desktop-shell suites. The Rust runner is cargo-nextest; `SWAGE_TEST_RUNNER=cargo` uses Cargo alone. `SWAGE_BROWSER_TESTS=required` fails the Rust browser tool tests where no Chromium is found, where they would otherwise skip. Electron smoke checks need a graphical session and skip without one |
-| `just test-e2e [args]` | The browser journeys, which neither `just test` nor `just verify` runs: builds the gateway with the frontend embedded, starts it on disposable data, installs the Playwright-pinned headless Chromium where missing, and passes `args` to Playwright; `just test-e2e -g "<journey title>"` runs one journey |
-| `just check-gate` | The static checks of `just verify` alone, stopping at the first failure |
-| `just verify` (`just ci`) | The whole gate |
+| `just test-e2e [args]` | The browser journeys, which `just test` does not run: builds the gateway with the frontend embedded, starts it on disposable data, installs the Playwright-pinned headless Chromium where missing, and passes `args` to Playwright; `just test-e2e -g "<journey title>"` runs one journey |
 | `just fetch-v8` | Downloads the V8 static library pinned in `v8-archive.toml` and checks its checksum; the build and test recipes run it first |
 | `just build-dev-embedded` | Builds the gateway with the current frontend embedded |
+| `just install [prefix]` | Builds a release gateway with the frontend embedded, replaces `<prefix>/swage` (default `~/.local/bin`) and runs `gateway restart` where a gateway is running and healthy |
+| `just install-lan [prefix] [host] [port]` | The same, and saves the binding with `swage gateway set-defaults` in the data root's `service.json`; an omitted host or port keeps the saved value, else takes `0.0.0.0` and `3000` |
 
 `SWAGE_TEST_SCRATCH_DIR` sets the parent directory of browser and desktop
 test state and of the gateway integration tests that use the shared scratch
@@ -2406,7 +2448,7 @@ local device, the tool executes in the gateway process
 | `supported_voices` | string[] | Available synthesis voices |
 | `unavailable_reason` | optional string | A configuration gap or recorded failure; omitted when no reason is available |
 
-`unavailable_reason` can identify missing default provider configuration,
+`unavailable_reason` can identify a missing or undecided voice provider,
 unavailable credentials, an incompatible provider protocol, or an unset
 `[voice]` model id. For a configured speech model, an unchecked status gives
 a reason directing the operator to check the model in Voice settings. A
@@ -2416,7 +2458,7 @@ the configured speech model's status is `Available`. See
 for the configuration keys.
 
 The voice routes (`POST /api/voice/transcriptions`, `POST /api/voice/speech`)
-use the configured model ids against the default provider's OpenAI-protocol
+use the configured model ids against the voice provider's OpenAI-protocol
 audio endpoints. The transcription route checks the advertised capability
 first and returns 422 `validation_error` when transcription is unavailable.
 The speech route does not: it refuses only empty `text` (422) and otherwise
@@ -2471,11 +2513,16 @@ page, which can repeat a search or fetch. An HTML `url_fetch` result has no
 `follow_up` and refuses a positive `offset_bytes`; it reports the saved raw
 body in `raw_body_artifact_path`, and where the body ran past the part
 rendered (`truncated: true`, `total_bytes`), `raw_body_follow_up` is a
-`file_read` call for the whole saved body.
+`file_read` call that opens the saved body at its start; follow that call's
+own `follow_up` for the rest.
 
 Python keeps `output` on failure (`success: false`), with `traceback`
 for exceptions. Stop and time limits set `partial`, and a time limit
-also sets `timed_out`; either ends every process the program started.
+also sets `timed_out`; either ends every process the program started, and
+what a program leaves running ends when it finishes. `shell` ends only the
+command's process group: a process that left it, as `setsid` does, runs on.
+A program that finished but whose interpreter then exited abnormally is
+`success: false` and `partial`, with the reason in `diagnostic`.
 A stopped program that cannot answer within the Stop's moment returns
 no printout, though what it changed stays changed. A printout that
 could not all be collected sets `partial` and `output_incomplete`, the
@@ -2503,7 +2550,9 @@ Set `action` to `click`, `type`, `select` or `scroll`. Use the latest
 snapshot's `ref` to click an element, type `text` into a field or choose
 an `option` by exact label or value. To scroll, pass `direction` (`up` or
 `down`) or bring an element into view by passing its `ref`. The
-`browser_actions` permission bundle grants `browser_act`.
+`browser_actions` permission bundle grants `browser_act`. A `text` that is
+a `secret://` reference is typed as the secret's value, only where
+[its scope covers the page](#where-a-tool-may-use-a-secret).
 
 Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 (`[tools.browser]`, default `40000`) the snapshot is elided
@@ -2578,8 +2627,10 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 ### Configuration
 
-`model_provider`, `topic`, `conversation`, `workflow`, `security_settings`,
-`plugin_settings`, `settings`, `skill`, `channel` and `turn_graph`: see
+`model_provider`, `topic`, `conversation`, `conversation_turn`,
+`pending_question`, `surface`, `workflow`, `workflow_question`,
+`security_settings`, `plugin_settings`, `settings`, `skill`, `channel` and
+`turn_graph`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins
@@ -2607,7 +2658,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). Its model comes from `settle_child_model` (`turn/delegated_model.rs`): a model named for the work, else the Light work model where `light_work` is set on the call or the agent's definition and one is offered, else the conversation's model with the effort it chose. A continued named child keeps its first selection and does not read `light_work`. |
 
 ### External
 
@@ -3039,7 +3090,8 @@ A request passes the wrappers in file order and its reply in reverse
 entry. Handlers get the `plugin-provider-call` schema's
 `ProviderCallRequest` and `ProviderCallReply` (head, body parts, then
 `end`, or `unfinished` for a call that ended any other way, under one
-`call_id`; `unfinished` goes only to readers still open, from
+`call_id`; the request's `purpose` is `listing`, `count_tokens`, `round` or
+`speech` (`ProviderCallPurpose`); `unfinished` goes only to readers still open, from
 `WrappedCallState`'s drop through `tell_unfinished`: a reader that vetoed
 at the head or a body part is still open and is handed it, one that
 vetoed at `end` is not, and nor is one whose program has ended, or any
@@ -3240,8 +3292,8 @@ names a wrapper from the start of its evidence gathering, and its
 `entered` id stays zero, so no termination is recorded, until its handler
 runs. The attempt reaches `dispatch` only once the connection is handed
 the request (`Watched::dispatching` reads `Connecting::was_handed`), so a
-call let go while it waits for the connection ends at `admission`. A
-held connection whose request did not leave on it is closed on every way
+call let go while it waits for the connection is recorded with `stopped_at`
+`request`. A held connection whose request did not leave on it is closed on every way
 out of `send_observed` (`Unsent`, `HeldConnection::close`), whatever the
 wrapper kept of the call. All are against the
 plugin, with `call_id`, `wrapper`, `revision`, `provider`, `url`,
@@ -3275,7 +3327,8 @@ is already deciding on, and recording, is given up to `CLOSING_LIMIT` (two
 seconds) more, so a stop decided in time is not lost to the time its record
 takes.
 `GET /api/plugins` carries `provider_calls` (file path, each placed
-wrapper with `problem`) for Settings → Providers, which shows the path
+wrapper with `problem` and `evidence`, the `name`, `path` and
+`max_age_seconds` of each source it reads) for Settings → Providers, which shows the path
 and the placement, read-only, also when it places nothing
 (`ProviderCallWrappers.svelte`).
 `require_runtime_read_only` refuses file-tool writes to the file's path

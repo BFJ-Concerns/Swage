@@ -491,6 +491,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Detach,
+            false,
         )
         .await
         .expect("detached delegation should start");
@@ -531,6 +532,7 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
     {
@@ -1238,6 +1240,7 @@ async fn exercise_nested_detached_ending(mode: DelegateCompletionMode) {
                 topic.id,
                 CancellationToken::new(),
                 mode,
+                false,
             )
             .await
             .map(|_| ())
