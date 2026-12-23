@@ -1572,7 +1572,10 @@ beneath their source (`entries[].automated` under a `conversation`,
 `schedule` or `workflow_run` source). `?topic_id=`
 narrows the list to a topic; `?archived=` (boolean) lists the sessions the
 inactivity sweep has hidden (`[sessions] archive_after_days`, default 7;
-a turn on an archived session unarchives it). Every session records its
+a turn on an archived session unarchives it). An archived conversation
+stays in the default list, as the `source` of its entry, while an automated
+session it heads is not archived.
+Every session records its
 origin (`SessionOrigin`: `direct`, `schedule_run`, `workflow_worker`,
 `delegation`, `memory_curation`).
 Selecting an entry resumes it (`/conversations/{id}`, or
