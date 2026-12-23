@@ -243,7 +243,7 @@ pub(crate) async fn refresh_every_listing(
         .providers
         .entries
         .iter()
-        .filter(|(_, provider)| provider.protocol != swage_config::Protocol::Codex)
+        .filter(|(_, provider)| !provider.protocol.runs_installed_program())
         .map(|(id, _)| id)
         .collect();
     provider_ids.sort();

@@ -6749,6 +6749,16 @@
           "type": "string"
         },
         {
+          "const": "antigravity",
+          "description": "Google's Antigravity CLI installed beside the gateway, on the sign-in\nit holds itself.",
+          "type": "string"
+        },
+        {
+          "const": "claude-subscription",
+          "description": "Anthropic's Claude Code installed beside the gateway, on the Claude\nsubscription it is signed in to itself.",
+          "type": "string"
+        },
+        {
           "const": "plugin",
           "description": "An endpoint an installed plugin's provider adapter speaks for.",
           "type": "string"

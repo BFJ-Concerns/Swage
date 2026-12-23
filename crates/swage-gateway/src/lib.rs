@@ -68,6 +68,7 @@ pub mod fixtures;
 pub mod handlers;
 mod heap_future;
 pub mod host_sandbox;
+mod installed_program;
 pub mod knowledge;
 pub mod knowledge_mirror;
 pub mod launch;

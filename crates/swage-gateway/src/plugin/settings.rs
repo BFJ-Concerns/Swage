@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use swage_config::{ModelCatalogConfig, Protocol, ResolvedConfig};
+use swage_config::{ModelCatalogConfig, ResolvedConfig};
 use swage_core::StorageError;
 use swage_protocol::client::plugin::{
     PluginSettingSelector, PluginSettingValue, PluginSettingsDimension, PluginSettingsEdit,
@@ -144,7 +144,7 @@ pub(crate) fn is_completion_model(config: &ResolvedConfig, key: &str) -> bool {
         .entries
         .get(key)
         .and_then(|model| config.providers.entries.get(&model.provider_id))
-        .is_some_and(|provider| provider.protocol != Protocol::Codex)
+        .is_some_and(|provider| !provider.protocol.runs_installed_program())
 }
 
 fn read_values(

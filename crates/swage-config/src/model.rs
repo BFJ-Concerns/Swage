@@ -45,6 +45,13 @@ pub enum Protocol {
     Google,
     OpenRouter,
     Codex,
+    /// Google's Antigravity CLI installed on this machine, on the sign-in it
+    /// holds itself.
+    Antigravity,
+    /// Anthropic's Claude Code installed on this machine, on the Claude
+    /// subscription it is signed in to itself.
+    #[serde(rename = "claude-subscription")]
+    ClaudeSubscription,
     /// An endpoint an installed plugin's provider adapter speaks for; the
     /// entry's `adapter` names it.
     Plugin,
@@ -485,20 +492,39 @@ impl<T> Sourced<T> {
 
 impl ProviderEndpointConfig {
     /// The base a turn's adapter joins its request paths to: the configured
-    /// Base URL, else the protocol's own public endpoint. Empty for Codex and
-    /// plugin providers, which have no default.
+    /// Base URL, else the protocol's own public endpoint. Empty for an
+    /// installed program and for plugin providers, which have no default.
     pub fn request_base_url(&self) -> &str {
         self.base_url.as_deref().unwrap_or(match self.protocol {
             Protocol::OpenAi | Protocol::OpenAiResponses => "https://api.openai.com/v1",
             Protocol::Anthropic => "https://api.anthropic.com",
             Protocol::Google => "https://generativelanguage.googleapis.com",
             Protocol::OpenRouter => "https://openrouter.ai/api/v1",
-            Protocol::Codex | Protocol::Plugin => "",
+            Protocol::Codex
+            | Protocol::Antigravity
+            | Protocol::ClaudeSubscription
+            | Protocol::Plugin => "",
         })
     }
 }
 
 impl Protocol {
+    /// Whether turns run whole in a maker's own program installed on this
+    /// machine, which holds its sign-in and talks to its service itself. Such
+    /// a provider has no address, no key, and no single completion to offer:
+    /// nothing but a turn can be asked of it.
+    pub fn runs_installed_program(&self) -> bool {
+        match self {
+            Self::Codex | Self::Antigravity | Self::ClaudeSubscription => true,
+            Self::OpenAi
+            | Self::OpenAiResponses
+            | Self::Anthropic
+            | Self::Google
+            | Self::OpenRouter
+            | Self::Plugin => false,
+        }
+    }
+
     /// Whether this protocol's adapter can put an image on its provider's
     /// wire at all: the ceiling on what any model it serves may be set to
     /// read.
@@ -527,6 +553,9 @@ impl Protocol {
                 "the OpenRouter adapter carries images as image_url parts",
             ),
             Self::Codex => (false, "Swage's Codex integration sends text only"),
+            Self::Antigravity | Self::ClaudeSubscription => {
+                (false, "Swage hands the installed program text only")
+            }
             Self::Plugin => (
                 false,
                 "a plugin's adapter declares no way to carry an image",
@@ -542,14 +571,14 @@ impl Protocol {
             | Self::Anthropic
             | Self::Google
             | Self::OpenRouter => true,
-            Self::Codex | Self::Plugin => false,
+            Self::Codex | Self::Antigravity | Self::ClaudeSubscription | Self::Plugin => false,
         }
     }
 
     /// Whether this protocol's adapter puts the effort control `capability`
     /// describes into a request. The Anthropic and OpenAI-family adapters
-    /// send a named level, Gemini a thinking budget, and Codex a named level
-    /// with no off switch; a plugin's adapter is handed the resolved control
+    /// send a named level, Gemini a thinking budget, and an installed program a
+    /// named level with no off switch; a plugin's adapter is handed the resolved control
     /// whatever its shape. A capability the adapter would drop is one the
     /// product cannot honour.
     /// A switch-only control is carried by a Chat Completions adapter
@@ -575,7 +604,10 @@ impl Protocol {
                 EffortCapability::Levels { .. },
             ) => true,
             (Self::Google, EffortCapability::Budget { .. }) => true,
-            (Self::Codex, EffortCapability::Levels { can_disable, .. }) => !can_disable,
+            (
+                Self::Codex | Self::Antigravity | Self::ClaudeSubscription,
+                EffortCapability::Levels { can_disable, .. },
+            ) => !can_disable,
             _ => false,
         }
     }
@@ -989,6 +1021,11 @@ impl Protocol {
                 false,
                 "the Codex runtime keeps its own thread, which Swage does not write into",
             ),
+            Self::Antigravity | Self::ClaudeSubscription => (
+                false,
+                "the installed program keeps its own conversation, which Swage does not \
+                 write into",
+            ),
             Self::Plugin => (
                 false,
                 "a plugin's adapter builds the request, and is not known to carry \
@@ -1048,7 +1085,7 @@ impl Protocol {
                 "most routed reasoning models drop reasoning from before the latest \
                  user message",
             ),
-            Self::Codex | Self::Plugin => (
+            Self::Codex | Self::Antigravity | Self::ClaudeSubscription | Self::Plugin => (
                 true,
                 "Swage cannot tell what this provider keeps, so it takes the reasoning \
                  as dropped",
@@ -1854,6 +1891,8 @@ mod tests {
             (Protocol::Google, false, true),
             (Protocol::OpenRouter, false, true),
             (Protocol::Codex, false, true),
+            (Protocol::Antigravity, false, true),
+            (Protocol::ClaudeSubscription, false, true),
             (Protocol::Plugin, false, true),
         ] {
             let accepted = unset.accepts_supplied_reasoning(&protocol);
@@ -1901,6 +1940,8 @@ mod tests {
             (Protocol::Google, true),
             (Protocol::OpenRouter, true),
             (Protocol::Codex, false),
+            (Protocol::Antigravity, false),
+            (Protocol::ClaudeSubscription, false),
             (Protocol::Plugin, false),
         ] {
             assert_eq!(protocol.carries_images(), reads, "{protocol:?}");

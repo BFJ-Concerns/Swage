@@ -22,7 +22,8 @@ impl Protocol {
             }
             Self::Google => google_effort_capability(model),
             Self::Codex => codex_effort_capability(model),
-            Self::Plugin => None,
+            // Their listings give each model's own levels.
+            Self::Antigravity | Self::ClaudeSubscription | Self::Plugin => None,
         }
     }
 

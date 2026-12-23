@@ -1,0 +1,567 @@
+//! Google's Antigravity CLI, driven over the Agent Client Protocol it speaks
+//! to editors.
+//!
+//! The program's own tools cannot be told to stand down, so beside the
+//! session's tools its model also has the program's for commands and files.
+//! The program is started under settings that have it ask leave for each of
+//! them, and every request comes to the turn. The settings are kept in a
+//! folder of their own beside the person's, which are left as they are.
+
+use std::path::{Path, PathBuf};
+
+use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
+use serde_json::{Value, json};
+use swage_core::{Effort, ToolCall};
+use swage_protocol::client::settings::{DiscoveredModel, EffortCapability, ListedCapabilities};
+use tokio::sync::oneshot;
+
+use super::link::SERVER_NAME;
+use super::process::{Launch, Launcher, Running};
+use super::program::{CallUsage, Failure, Heard, Task, count, start};
+use super::requests::{ActionKind, Asked, OwnAction};
+
+/// The program's folder of settings for turns run here, beside its others.
+const SETTINGS_FOLDER: &str = "swage";
+
+/// The answer the program gives where nobody is signed in.
+const AUTHENTICATION_REQUIRED: i64 = -32000;
+
+/// Where the program keeps what is its own, in the person's home.
+const PROGRAM_HOME: &str = ".gemini/antigravity-cli";
+
+/// Have the program ask leave for everything it can be told to ask about,
+/// and keep its commands in its sandbox where they do not ask to leave it.
+fn settings() -> Value {
+    json!({
+        "enableTerminalSandbox": true,
+        "permissions": {
+            "allow": [],
+            "deny": [],
+            "ask": [
+                "command(*)",
+                "unsandboxed(*)",
+                "read_file(*)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "mcp(*)",
+            ],
+        },
+    })
+}
+
+/// Write the settings where they are not already as they should be. The
+/// file is put in place whole, since another turn may be starting on it.
+fn put_settings(home: &Path) -> std::io::Result<()> {
+    let folder = home.join(SETTINGS_FOLDER);
+    let path = folder.join("settings.json");
+    let wanted = settings();
+    let current = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    if current.as_ref() == Some(&wanted) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&folder)?;
+    let file = tempfile::NamedTempFile::new_in(&folder)?;
+    serde_json::to_writer_pretty(&file, &wanted)?;
+    file.persist(&path)?;
+    Ok(())
+}
+
+pub(super) async fn run(task: &Task<'_>) -> Result<(), Failure> {
+    let home = task
+        .launcher
+        .home()
+        .ok_or_else(|| Failure::NotStarted("the gateway has no home folder set".to_owned()))?
+        .join(PROGRAM_HOME);
+    put_settings(&home).map_err(|error| {
+        Failure::NotStarted(format!(
+            "its settings for this turn could not be written: {error}"
+        ))
+    })?;
+    let mut args: Vec<_> = ["acp", "--sandbox", "--cli_dir_name", SETTINGS_FOLDER]
+        .map(Into::into)
+        .into();
+    for root in task.roots.iter().filter(|root| *root != task.directory) {
+        args.extend(["--add-dir".into(), root.into()]);
+    }
+    let running = start(
+        task.launcher,
+        Launch {
+            command: task.command.to_owned(),
+            args,
+            environment: Vec::new(),
+            directory: Some(task.directory.to_owned()),
+        },
+    )?;
+    let mut work = Work {
+        task,
+        running,
+        home,
+        conversation: String::new(),
+        answering: false,
+        counted: CallUsage::default(),
+        requests: 0,
+        answers: FuturesUnordered::new(),
+    };
+    let done = work.through().await;
+    work.running.finish().await;
+    done
+}
+
+/// An answer to one of the program's requests, once there is one. None
+/// where the turn is ending.
+type Answer<'a> = BoxFuture<'a, Option<Value>>;
+
+struct Work<'a> {
+    task: &'a Task<'a>,
+    running: Running,
+    home: PathBuf,
+    conversation: String,
+    /// Whether the prompt is being worked on: what the program says before
+    /// it is about other things.
+    answering: bool,
+    /// What the program has counted for the prompt so far.
+    counted: CallUsage,
+    requests: u64,
+    answers: FuturesUnordered<Answer<'a>>,
+}
+
+impl Work<'_> {
+    async fn through(&mut self) -> Result<(), Failure> {
+        let task = self.task;
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false,
+                },
+            }),
+        )
+        .await?;
+        let mut opening = json!({
+            "cwd": task.directory,
+            "mcpServers": [{
+                "type": "http",
+                "name": SERVER_NAME,
+                "url": task.link.url,
+                "headers": [{ "name": "Authorization", "value": task.link.authorization }],
+            }],
+            "_meta": { "antigravity": { "systemPrompt": { "append": task.instructions } } },
+        });
+        let opened = match task.conversation {
+            Some(conversation) => {
+                opening["sessionId"] = conversation.into();
+                self.request("session/resume", opening).await?;
+                conversation.to_owned()
+            }
+            None => self.request("session/new", opening).await?["sessionId"]
+                .as_str()
+                .ok_or_else(|| Failure::Failed("it named no conversation".to_owned()))?
+                .to_owned(),
+        };
+        self.conversation = opened;
+        task.hear(Heard::Conversation(self.conversation.clone()));
+        let options = self.choose("model", task.model).await?;
+        self.note_model(&options);
+        if let Some(effort) = task.effort {
+            self.choose("thought_level", effort.as_str()).await?;
+        }
+        self.answering = true;
+        let ended = self
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId": self.conversation,
+                    "prompt": [{ "type": "text", "text": task.prompt }],
+                }),
+            )
+            .await?;
+        self.count_calls(&ended["usage"]);
+        match ended["stopReason"].as_str() {
+            Some("end_turn") => Ok(()),
+            reason => Err(Failure::Failed(format!(
+                "it stopped short of a reply ('{}')",
+                reason.unwrap_or("no reason given")
+            ))),
+        }
+    }
+
+    async fn choose(&mut self, option: &str, value: &str) -> Result<Value, Failure> {
+        self.request(
+            "session/set_config_option",
+            json!({ "sessionId": self.conversation, "configId": option, "value": value }),
+        )
+        .await
+    }
+
+    /// Ask something of the program, serving what it says and asks until its
+    /// answer comes.
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        self.requests += 1;
+        let id = self.requests;
+        self.running
+            .send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+            .await
+            .map_err(|_| Failure::closed(&self.running))?;
+        loop {
+            let message = tokio::select! {
+                Some(answer) = self.answers.next() => {
+                    if let Some(answer) = answer {
+                        self.running
+                            .send(&answer)
+                            .await
+                            .map_err(|_| Failure::closed(&self.running))?;
+                    }
+                    continue;
+                }
+                message = self.running.next() => message
+                    .map_err(|error| Failure::broken(&error))?
+                    .ok_or_else(|| Failure::closed(&self.running))?,
+            };
+            match (message["method"].as_str(), message.get("id")) {
+                (Some("session/request_permission"), Some(_)) => self.asked_leave(&message),
+                (Some(_), Some(asked)) => {
+                    let refusal = json!({
+                        "jsonrpc": "2.0",
+                        "id": asked,
+                        "error": { "code": -32601, "message": "not supported" },
+                    });
+                    self.answers.push(Box::pin(async move { Some(refusal) }));
+                }
+                (Some("session/update"), None) if self.answering => {
+                    self.heard(&message["params"]["update"]);
+                }
+                (None, Some(answered)) if *answered == id => {
+                    return match message.get("error") {
+                        None => Ok(message["result"].clone()),
+                        Some(error) if error["code"] == AUTHENTICATION_REQUIRED => {
+                            Err(Failure::SignedOut)
+                        }
+                        Some(error) => Err(Failure::Failed(
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("it gave no reason")
+                                .to_owned(),
+                        )),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn heard(&mut self, update: &Value) {
+        let said = || update["content"]["text"].as_str().unwrap_or_default();
+        match update["sessionUpdate"].as_str().unwrap_or_default() {
+            "agent_message_chunk" => self.task.hear(Heard::Text {
+                message: update["messageId"].as_str().unwrap_or_default().to_owned(),
+                text: said().to_owned(),
+            }),
+            "agent_thought_chunk" => self.task.hear(Heard::Reasoning(said().to_owned())),
+            "usage_update" => self.count_calls(&update["_meta"]["antigravity"]["turnUsage"]),
+            "config_option_update" => self.note_model(update),
+            // A call of the session's own tool is in the turn's record
+            // already.
+            "tool_call_update"
+                if matches!(update["status"].as_str(), Some("completed" | "failed"))
+                    && !is_session_call(update) =>
+            {
+                self.task.hear(Heard::Did(json!({
+                    "id": update["toolCallId"],
+                    "name": update["name"],
+                    "input": update["rawInput"],
+                    "output": update["rawOutput"],
+                    "status": update["status"],
+                })));
+            }
+            _ => {}
+        }
+    }
+
+    fn note_model(&self, options: &Value) {
+        let options = options["configOptions"].as_array().into_iter().flatten();
+        for option in options.filter(|option| option["id"] == "model") {
+            if let Some(model) = option["currentValue"].as_str() {
+                self.task.hear(Heard::Model(model.to_owned()));
+            }
+        }
+    }
+
+    /// The program counts the prompt's calls together, so each count is one
+    /// more call than the last where it has grown.
+    fn count_calls(&mut self, counted: &Value) {
+        let Some(fresh) = count(counted, "inputTokens") else {
+            return;
+        };
+        let cache_read = count(counted, "cachedReadTokens");
+        let cache_write = count(counted, "cachedWriteTokens");
+        let now = CallUsage {
+            input: [cache_read, cache_write]
+                .into_iter()
+                .flatten()
+                .fold(fresh, u32::saturating_add),
+            output: count(counted, "outputTokens").unwrap_or_default(),
+            cache_read,
+            cache_write,
+        };
+        let before = std::mem::replace(&mut self.counted, now);
+        if now == before {
+            return;
+        }
+        let since = |now: Option<u32>, before: Option<u32>| {
+            now.map(|now| now.saturating_sub(before.unwrap_or_default()))
+        };
+        self.task.hear(Heard::ModelCall(CallUsage {
+            input: now.input.saturating_sub(before.input),
+            output: now.output.saturating_sub(before.output),
+            cache_read: since(now.cache_read, before.cache_read),
+            cache_write: since(now.cache_write, before.cache_write),
+        }));
+    }
+
+    /// Answer a request for leave once the turn has.
+    fn asked_leave(&mut self, message: &Value) {
+        let id = message["id"].clone();
+        let params = &message["params"];
+        let option = |kind: &str| {
+            let options = params["options"].as_array()?;
+            let option = options.iter().find(|option| option["kind"] == kind)?;
+            Some(option["optionId"].clone())
+        };
+        let (allow, reject) = (option("allow_once"), option("reject_once"));
+        let answer = move |allowed: bool| {
+            let outcome = match if allowed { allow } else { reject } {
+                Some(option) => json!({ "outcome": "selected", "optionId": option }),
+                None => json!({ "outcome": "cancelled" }),
+            };
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } })
+        };
+        let call = &params["toolCall"];
+        if is_session_call(call) {
+            // The program allows a call three minutes and leave for one as
+            // long as it takes, so the call is done before leave is given.
+            let input = &call["rawInput"];
+            let tool = ToolCall {
+                call_id: call["toolCallId"].as_str().unwrap_or_default().to_owned(),
+                name: input["ToolName"].as_str().unwrap_or_default().to_owned(),
+                arguments: match &input["Arguments"] {
+                    Value::Null => json!({}),
+                    arguments => arguments.clone(),
+                },
+            };
+            let link = self.task.link;
+            self.answers.push(Box::pin(async move {
+                link.run_ahead(tool).await.then(|| answer(true))
+            }));
+            return;
+        }
+        if self.is_own_business(call) {
+            self.answers
+                .push(Box::pin(async move { Some(answer(true)) }));
+            return;
+        }
+        let (sender, decided) = oneshot::channel();
+        let asked = self.task.asks.send(Asked::Action {
+            action: OwnAction {
+                kind: self.action(call),
+                request: call.clone(),
+            },
+            answer: sender,
+        });
+        if asked.is_ok() {
+            self.answers
+                .push(Box::pin(async move { decided.await.ok().map(answer) }));
+        }
+    }
+
+    /// Whether `call` touches only files the program keeps for itself: the
+    /// description of a tool of the session, which its model reads before
+    /// calling one, and its notes on this conversation.
+    fn is_own_business(&self, call: &Value) -> bool {
+        let tools = self.home.join("mcp").join(SERVER_NAME);
+        let notes = self.home.join("brain").join(&self.conversation);
+        let paths = touched(call);
+        let within = |folder: &Path| {
+            !paths.is_empty()
+                && paths.iter().all(|path| {
+                    path.is_absolute()
+                        && crate::tool::workspace::validate_path(folder, path).is_ok()
+                })
+        };
+        match call["kind"].as_str() {
+            Some("read") => within(&tools) || within(&notes),
+            Some("edit") => within(&notes),
+            _ => false,
+        }
+    }
+
+    /// `call` as something the turn can judge.
+    fn action(&self, call: &Value) -> ActionKind {
+        let input = &call["rawInput"];
+        match (call["name"].as_str(), call["kind"].as_str()) {
+            (Some("run_command"), _) => ActionKind::Command {
+                shown: json!({ "command": input["CommandLine"] }),
+                confined: self.task.roots_are_whole && input["BypassSandbox"] != true,
+            },
+            (Some("read_file"), _) => ActionKind::Read {
+                paths: touched(call),
+            },
+            (Some("write_file"), _) => ActionKind::Write {
+                paths: touched(call),
+                shown: json!({ "path": input["Path"], "content": input["Content"] }),
+            },
+            (_, Some("edit")) => ActionKind::Edit {
+                paths: touched(call),
+                shown: json!({ "changes": call["content"] }),
+            },
+            _ => ActionKind::Other,
+        }
+    }
+}
+
+/// Whether `call` is one of a tool the turn serves.
+fn is_session_call(call: &Value) -> bool {
+    call["name"] == "call_mcp_tool" && call["rawInput"]["ServerName"] == SERVER_NAME
+}
+
+/// The files `call` says it touches.
+fn touched(call: &Value) -> Vec<PathBuf> {
+    call["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|location| location["path"].as_str())
+        .chain(call["rawInput"]["Path"].as_str())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The models the program offers the person signed in to it, each with the
+/// levels it is listed at.
+pub(super) async fn models(
+    launcher: &dyn Launcher,
+    command: &str,
+) -> Result<Vec<DiscoveredModel>, Failure> {
+    let running = start(
+        launcher,
+        Launch {
+            command: command.to_owned(),
+            args: vec!["models".into()],
+            environment: Vec::new(),
+            directory: None,
+        },
+    )?;
+    let (listing, errors) = running
+        .output()
+        .await
+        .map_err(|error| Failure::broken(&error))?;
+    let models = listed_models(&listing);
+    if models.is_empty() {
+        return Err(Failure::Failed(if errors.is_empty() {
+            "it gave no list of its models".to_owned()
+        } else {
+            errors
+        }));
+    }
+    Ok(models)
+}
+
+/// Read a listing of one model at one level to a line, as
+/// `<model>-<level>`, a tab, and `<name> (<Level>)`, or without a level for
+/// a model that takes none.
+fn listed_models(listing: &str) -> Vec<DiscoveredModel> {
+    let mut models: Vec<(String, String, Vec<Effort>)> = Vec::new();
+    for (id, name) in listing.lines().filter_map(|line| line.split_once('\t')) {
+        let at_level = name
+            .trim()
+            .strip_suffix(')')
+            .and_then(|name| name.rsplit_once(" ("))
+            .and_then(|(name, level)| {
+                let level = level.to_ascii_lowercase();
+                let id = id.strip_suffix(&level)?.strip_suffix('-')?;
+                let effort = serde_json::from_value::<Effort>(Value::String(level)).ok()?;
+                Some((id, name, effort))
+            });
+        let (id, name, level) = match at_level {
+            Some((id, name, level)) => (id, name, Some(level)),
+            None => (id, name.trim(), None),
+        };
+        let at = models
+            .iter()
+            .position(|(listed, _, _)| listed == id)
+            .unwrap_or_else(|| {
+                models.push((id.to_owned(), name.to_owned(), Vec::new()));
+                models.len() - 1
+            });
+        models[at].2.extend(level);
+    }
+    models
+        .into_iter()
+        .map(|(id, name, levels)| DiscoveredModel {
+            id,
+            listed: ListedCapabilities {
+                name: Some(name),
+                effort: Some(if levels.is_empty() {
+                    EffortCapability::None
+                } else {
+                    EffortCapability::Levels {
+                        levels,
+                        can_disable: false,
+                    }
+                }),
+                ..ListedCapabilities::default()
+            },
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listing_of_models_by_level_gives_each_model_once_with_its_levels() {
+        let listed = listed_models(
+            "Available models\n\
+             gemini-a-low\tGemini A (Low)\n\
+             gemini-a-high\tGemini A (High)\n\
+             other-b\tOther B (Thinking)\n",
+        );
+        let levels = |levels: &[Effort]| EffortCapability::Levels {
+            levels: levels.to_vec(),
+            can_disable: false,
+        };
+        let read: Vec<_> = listed
+            .into_iter()
+            .map(|model| {
+                (
+                    model.id,
+                    model.listed.name.unwrap(),
+                    model.listed.effort.unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    "gemini-a".to_owned(),
+                    "Gemini A".to_owned(),
+                    levels(&[Effort::Low, Effort::High])
+                ),
+                (
+                    "other-b".to_owned(),
+                    "Other B (Thinking)".to_owned(),
+                    EffortCapability::None
+                ),
+            ]
+        );
+    }
+}

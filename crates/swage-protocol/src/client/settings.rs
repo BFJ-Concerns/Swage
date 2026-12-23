@@ -518,6 +518,13 @@ pub enum ProviderProtocol {
     Google,
     OpenRouter,
     Codex,
+    /// Google's Antigravity CLI installed beside the gateway, on the sign-in
+    /// it holds itself.
+    Antigravity,
+    /// Anthropic's Claude Code installed beside the gateway, on the Claude
+    /// subscription it is signed in to itself.
+    #[serde(rename = "claude-subscription")]
+    ClaudeSubscription,
     /// An endpoint an installed plugin's provider adapter speaks for.
     Plugin,
 }

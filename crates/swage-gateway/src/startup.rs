@@ -21,7 +21,10 @@ use swage_config::LogLevel;
 use swage_storage::{ChannelQueueStore, WorkflowStore};
 use tokio_util::sync::CancellationToken;
 
-const CODEX_COMPLETION_UNSUPPORTED_REASON: &str = "Codex turns run through the App Server harness";
+/// Why a provider whose turns run in an installed program answers no single
+/// completion ([`swage_config::Protocol::runs_installed_program`]).
+const INSTALLED_PROGRAM_COMPLETION_REFUSAL: &str =
+    "this model runs whole turns in its maker's installed program, which answers no other request";
 
 /// The store's file name under the data root.
 pub(crate) const STORE_FILE: &str = "swage.db";
@@ -858,6 +861,8 @@ pub(crate) async fn create_voice_provider(
         swage_config::Protocol::Anthropic
         | swage_config::Protocol::Google
         | swage_config::Protocol::Codex
+        | swage_config::Protocol::Antigravity
+        | swage_config::Protocol::ClaudeSubscription
         | swage_config::Protocol::Plugin => {
             Arc::new(swage_provider::UnsupportedVoiceProvider::new(format!(
                 "voice needs a provider that speaks OpenAI's audio API; provider protocol {:?} serves none",
@@ -1734,29 +1739,29 @@ async fn selected_model_provider_now(
     .await
 }
 
-/// The completion provider for a conversation. Codex uses the app server
-/// for turns and has no completion adapter, so no other endpoint may receive
-/// its history for a summary.
+/// The completion provider for a conversation. An installed program runs
+/// whole turns and has no completion adapter, so no other endpoint may
+/// receive its history for a summary.
 pub(crate) async fn conversation_completion_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    if config.default_provider_protocol() != swage_config::Protocol::Codex {
+    if !config.default_provider_protocol().runs_installed_program() {
         return selected_model_provider(state, config).await;
     }
-    codex_completion_refusal(state, config.default_model_id())
+    installed_program_completion_refusal(state, config.default_model_id())
 }
 
-/// What a completion asking for a Codex model is answered by: Codex's
-/// refusal, recorded like any other completion, since no other endpoint may
+/// What a completion asking for an installed program's model is answered by:
+/// a refusal, recorded like any other completion, since no other endpoint may
 /// be sent the request.
-fn codex_completion_refusal(
+fn installed_program_completion_refusal(
     state: &crate::state::AppState,
     model_id: &str,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     Arc::new(crate::completion_record::RecordingProvider::new(
         Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
-            CODEX_COMPLETION_UNSUPPORTED_REASON,
+            INSTALLED_PROGRAM_COMPLETION_REFUSAL,
             model_id,
         )),
         Arc::clone(&state.storage),
@@ -1774,16 +1779,17 @@ pub(crate) async fn catalogue_entry_provider(
     config: &swage_config::ResolvedConfig,
     entry_key: &str,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    // A Codex entry has no completion adapter; built as the selected entry
-    // it would leave the request to another provider's, under Codex's id.
+    // An installed program's entry has no completion adapter; built as the
+    // selected entry it would leave the request to another provider's, under
+    // this model's id.
     if let Some(model) = config.models.entries.get(entry_key)
         && config
             .providers
             .entries
             .get(&model.provider_id)
-            .is_some_and(|provider| provider.protocol == swage_config::Protocol::Codex)
+            .is_some_and(|provider| provider.protocol.runs_installed_program())
     {
-        return codex_completion_refusal(state, &model.model_id);
+        return installed_program_completion_refusal(state, &model.model_id);
     }
     if config.models.default == entry_key {
         return selected_model_provider(state, config).await;
@@ -1802,10 +1808,10 @@ pub(crate) async fn pinned_completion_provider(
 ) -> Result<Arc<dyn swage_provider::LlmProvider>, swage_core::ProviderError> {
     use swage_core::ProviderError;
 
-    if route.endpoint.protocol == swage_config::Protocol::Codex {
+    if route.endpoint.protocol.runs_installed_program() {
         return Err(ProviderError::InvalidConfig {
             message: format!(
-                "model '{}' cannot serve completions: {CODEX_COMPLETION_UNSUPPORTED_REASON}",
+                "model '{}' cannot serve completions: {INSTALLED_PROGRAM_COMPLETION_REFUSAL}",
                 route.model_key
             ),
         });
@@ -1985,7 +1991,7 @@ fn same_connection(
 pub(crate) fn selected_provider_route(config: &swage_config::ResolvedConfig) -> Option<String> {
     let model = config.models.entries.get(&config.models.default)?;
     let provider = config.providers.entries.get(&model.provider_id)?;
-    if provider.protocol == swage_config::Protocol::Codex {
+    if provider.protocol.runs_installed_program() {
         return None;
     }
     Some(format!(
@@ -2081,9 +2087,10 @@ async fn create_provider_with_retry(
             continue;
         };
 
-        // Codex is thread/turn-shaped and runs below the provider-parity
-        // selection surface. It must never enter the completion router.
-        if provider_endpoint.protocol == swage_config::Protocol::Codex {
+        // An installed program is turn-shaped and runs below the
+        // provider-parity selection surface. It must never enter the
+        // completion router.
+        if provider_endpoint.protocol.runs_installed_program() {
             continue;
         }
 
@@ -2191,7 +2198,7 @@ async fn create_provider_with_retry(
 
     if providers.is_empty() {
         return Arc::new(swage_provider::UnsupportedLlmProvider::new(
-            CODEX_COMPLETION_UNSUPPORTED_REASON,
+            INSTALLED_PROGRAM_COMPLETION_REFUSAL,
         ));
     }
 
@@ -2320,9 +2327,11 @@ fn concrete_provider(
         swage_config::Protocol::Google => Box::new(
             swage_provider::google::GoogleProvider::from_config(provider_config),
         ),
-        swage_config::Protocol::Codex => Box::new(swage_provider::UnsupportedLlmProvider::new(
-            CODEX_COMPLETION_UNSUPPORTED_REASON,
-        )),
+        swage_config::Protocol::Codex
+        | swage_config::Protocol::Antigravity
+        | swage_config::Protocol::ClaudeSubscription => Box::new(
+            swage_provider::UnsupportedLlmProvider::new(INSTALLED_PROGRAM_COMPLETION_REFUSAL),
+        ),
         swage_config::Protocol::Plugin => {
             let model = provider_config.model.clone();
             let Some(adapter) = endpoint
@@ -3551,7 +3560,7 @@ mod tests {
         assert!(matches!(
             completion_error,
             swage_core::ProviderError::InvalidConfig { message }
-                if message == CODEX_COMPLETION_UNSUPPORTED_REASON
+                if message == INSTALLED_PROGRAM_COMPLETION_REFUSAL
         ));
     }
 
@@ -4478,7 +4487,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains(CODEX_COMPLETION_UNSUPPORTED_REASON),
+                .contains(INSTALLED_PROGRAM_COMPLETION_REFUSAL),
             "{error}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);

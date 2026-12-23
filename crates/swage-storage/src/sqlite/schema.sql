@@ -209,6 +209,9 @@ CREATE TABLE threads (
     state      TEXT NOT NULL DEFAULT 'idle',
     codex_thread_id TEXT,
     codex_thread_setup_json TEXT,
+    -- The conversation a maker's program keeps of this thread, as a
+    -- `ProgramConversation`.
+    program_conversation_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
