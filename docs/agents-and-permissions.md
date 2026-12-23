@@ -171,9 +171,10 @@ conversation it is running in.
 
 Two tools let an agent act in your place in another conversation, where
 what it does runs with that conversation's agent and permissions rather
-than its own. Neither is in any bundle, and a wildcard grant never gives
-them: you grant each by name. In a session that reviews actions, each
-change is asked about first, even in a sandboxed turn.
+than its own. No shipped bundle holds either, and a wildcard grant never
+gives them: grant each by name, or through a bundle of your own that lists
+it. In a session that reviews actions, each change is asked about first,
+even in a sandboxed turn.
 
 - `conversation_turn` sends a message to another conversation, and with
   `conversation`'s branching does what Edit and resend, Ask again and
@@ -185,8 +186,10 @@ change is asked about first, even in a sandboxed turn.
   remembered answers in Settings say whose work each such answer leaves
   out.
 
-Neither reaches the agent's own work: the conversation it is running in,
-one that started it, one it started, or one started by the same work.
+Neither changes anything in the agent's own work: the conversation it is
+running in, one that started it, one it started, or one started by the same
+work. The agent can still read the turns, controls and waiting questions
+there.
 Everything either does is recorded in the other conversation's record as
 the agent's, not yours.
 
@@ -204,8 +207,16 @@ and reads workflow runs as Activity shows them, stops a run, and resumes
 an interrupted one. A Stop an agent asks for is recorded as that agent's,
 in its conversation.
 
+`turn_graph`, outside the bundle, reads and changes the turn graph, as
+**Settings → Turn graph** does: it reads the revision that serves and the
+earlier ones, compares two of them, proposes a new graph and puts an
+earlier revision back into service. A proposal that passes its checks
+serves at once, for every session; one that fails is recorded with the
+reason, and the revision before it goes on serving. No revision is edited
+or removed. See [The turn graph](interfaces-and-tooling.md#the-turn-graph).
+
 Each of `topic`, `conversation`, `conversation_turn`, `pending_question`,
-`surface` and `workflow` makes its changes through
+`surface`, `workflow` and `turn_graph` makes its changes through
 the routes the screens call, so a change made by an agent is checked,
 applied and recorded as the same change made on the screen is, and the
 screen opened afterwards shows it.
@@ -551,9 +562,10 @@ still refuses changes.
 ### Default grants
 
 A fresh configuration allows all tools (`allow: ["*"]`) but
-`security_settings`, which a wildcard never grants and must be granted by
-name or bundle; it denies none and requires approval for none: inside the workspace, the sandbox and the preset
-decide what runs. A `require_approval` list adds a review to a granted tool
+`security_settings`, `conversation_turn` and `pending_question`, which a
+wildcard never grants: grant each by name or through a bundle that lists it.
+It denies none and requires approval for none: inside the workspace, the
+sandbox and the preset decide what runs. A `require_approval` list adds a review to a granted tool
 — an attended session pauses each call until you approve or reject it. A
 Python program's own calls through the `swage` module meet the same review:
 a call that needs one asks its own question, apart from the answer given
