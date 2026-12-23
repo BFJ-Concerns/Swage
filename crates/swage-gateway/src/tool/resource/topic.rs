@@ -40,6 +40,7 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         "update_topic",
         "delete_topic",
         "list_topic_workspaces",
+        "list_directories",
         "attach_topic_workspace",
         "update_topic_workspace_trust",
         "relink_topic_workspace",
@@ -49,6 +50,7 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         "remove_topic_default_surface",
     ],
     admits: &[
+        "list_directories",
         "attach_topic_workspace",
         "update_topic_workspace_trust",
         "relink_topic_workspace",
