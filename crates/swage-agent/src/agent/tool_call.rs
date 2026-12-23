@@ -28,8 +28,10 @@ impl Agent {
     /// Run `call`, the turn's `position`th, raised in `round`, over
     /// `current_context`, which a delegate it starts may be handed.
     ///
-    /// An error ends the turn: a Stop, a question nobody answered in time, a
-    /// required step that failed, or a record that could not be written.
+    /// An error ends the turn: a Stop, a question nobody answered in time, or
+    /// a required step that failed. A call whose record cannot be opened does
+    /// not run, and one whose result cannot be recorded fails; either is
+    /// given back as the call's result, and the turn goes on.
     /// What the call had done by then is in `ending_calls` where the turn's
     /// ending is to write it, and on its own record otherwise.
     #[allow(clippy::too_many_arguments)]
@@ -316,7 +318,8 @@ impl Agent {
         // replays. A settlement that fails fails the call with the
         // record failure named, never a result the trail omits —
         // for the model and the client alike, so ToolEnd follows
-        // the settlement and carries its outcome.
+        // the settlement and carries its outcome. A call whose question
+        // ran out of time is settled by the turn's ending instead.
         let mut safe_result = safe_result;
         let mut end_result = result_value;
         let mut end_status = status.clone();

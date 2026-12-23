@@ -1218,11 +1218,12 @@ conversation and the session's tools. The session's permissions cover both:
 - Codex's commands need the `shell` tool, its edits to existing files
   `file_edit`, and its creating, deleting or moving a file `file_write`. Each
   is granted for itself. Without `shell`, Codex has no commands. With `shell`
-  but not both of the others, its sandbox is read-only, so a command that has
-  to write asks to leave it, and a file change is made only where its own tool
-  is granted. Codex makes a change to several files whole or not at all, so
-  one that edits a file and also creates, deletes or moves one needs both
-  tools, and may raise a card for each.
+  but not both of the others, a file change is made only where its own tool is
+  granted, and the sandbox is read-only unless each command is checked with
+  you first (see the next point), so a command that has to write asks to leave
+  it. Codex makes a change to several files whole or not at all, so one that
+  edits a file and also creates, deletes or moves one needs both tools, and
+  may raise a card for each.
 - With `shell`, `file_write` or `file_edit` on the session's
   `require_approval` list, every command and file change Codex wants to make
   is checked against the list first, and one that needs a review raises a
@@ -1251,12 +1252,12 @@ conversation and the session's tools. The session's permissions cover both:
   The session's tools work on the device as usual.
 
 When a turn ends or you stop it, the commands and agents Codex still has
-running for it are stopped too. If you take away access to a folder while
-Codex is working, its turn is stopped, and the next one works within the
-access that is left. Access you add reaches Codex's sandbox at its next turn;
-a file change it asks to make is checked against the grants as they stand at
-that moment. If Swage says the installed Codex did not take the session's
-permissions, update Codex.
+running for it are stopped too. If you take away access that Codex's commands
+could use while it is working, its turn is stopped, and the next one works
+within the access that is left. Access you add reaches Codex's sandbox at its
+next turn; a file change it asks to make is checked against the grants as they
+stand at that moment. If Swage says the installed Codex did not take the
+session's permissions, update Codex.
 
 Swage runs one Codex, on one sign-in. A second Codex provider that names
 another program or sign-in folder in the configuration file is refused.
@@ -1385,16 +1386,17 @@ entered. Each use and each refusal is in the audit trail with the site.
 
 ### Codex auth store
 
-The file backend is how the gateway governs credentials that a companion
-tool manages itself. The Codex CLI keeps its ChatGPT OAuth tokens in an
-`auth.json` file. Swage runs Codex with `~/.swage/codex/auth.json`, or
-`$SWAGE_HOME/codex/auth.json` when that data root is set; it does not read
-`~/.codex/auth.json`, so a sign-in made with the Codex CLI outside Swage is
-not used. At startup, the gateway registers file-backed access-token and
-refresh-token records pointing into that document, whether or not a Codex
-provider is configured. Signing in is a separate step, in Settings →
-Providers. These OAuth-token records cannot be used as `provider_key`
-secrets for API providers.
+The file backend is how the gateway governs credentials that a companion tool
+manages itself. The Codex CLI keeps its ChatGPT OAuth tokens in an `auth.json`
+file. Swage runs Codex with `~/.swage/codex/auth.json`, or
+`$SWAGE_HOME/codex/auth.json` when that data root is set. A sign-in made with
+the Codex CLI outside Swage is in `~/.codex/auth.json` and is not used. To
+keep the sign-in in another folder, name the folder as the Codex provider's
+`state_dir` in the configuration file. At startup, the gateway registers
+file-backed access-token and refresh-token records pointing into that
+document, whether or not a Codex provider is configured. Signing in is a
+separate step, in Settings → Providers. These OAuth-token records cannot be
+used as `provider_key` secrets for API providers.
 
 ## Surfaces
 

@@ -16,8 +16,11 @@
 //! - **The reply** is shown to views through [`HostedTurn::show`], and kept as
 //!   [`HostedTurn::safe_reply`] gives it.
 //!
-//! The adapter translates: it says which tool an action amounts to, and
-//! tells the program the answer. It decides nothing about what is allowed.
+//! The adapter says which tool an action amounts to, and tells the program
+//! the answer. A review judges the action as that tool's call and no more, so
+//! what the call cannot express is the adapter's to refuse, before the review
+//! or after it: a wider sandbox, network access, a path outside what the
+//! session may write. It never allows what a review refused.
 //!
 //! Calls and reviews are served one at a time, in the order they are asked
 //! for: a turn waits on one question at a time, and its recorded state says
