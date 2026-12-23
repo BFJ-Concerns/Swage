@@ -2,6 +2,8 @@
 import type { ToolWithoutEffectReason } from "./ToolWithoutEffectReason";
 
 /**
- * A name in an agent definition's allow list that gives the agent nothing.
+ * A name in an agent definition's allow list that gives the agent nothing,
+ * with one rule that has to change before it does. A name that takes
+ * changes to several rules is listed once for each.
  */
 export type ToolWithoutEffect = { name: string, reason: ToolWithoutEffectReason, };

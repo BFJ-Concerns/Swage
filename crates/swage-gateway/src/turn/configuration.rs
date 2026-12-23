@@ -670,6 +670,7 @@ pub(crate) fn apply_agent_definition(
             &permissions,
             &config.runtime.tools.permissions,
             &install.runtime.tools.permissions,
+            config.scoped_tool_lists,
             tools,
         );
         config = apply_tool_permission_bound(config, &permissions);
@@ -687,78 +688,101 @@ pub(crate) fn apply_agent_definition(
 }
 
 /// The tools a definition's allow list names, bundles of its own expanded,
-/// that an agent run under it is not given, each with why; its `*` among
-/// them where the agent is given none of the `tools` that stands for. `grants` is what
-/// the agent has before the definition narrows it: the `install`'s rules, or
-/// those a topic's or an agent's configuration file puts in their place. A
-/// tool the definition denies as well is left out, since the definition
-/// itself says the agent is without it.
+/// that an agent run under it is not given, once for each rule that has to
+/// change before it is; its `*` among them where the agent is given none of
+/// the `tools` that stands for. `grants` is what the agent has before the
+/// definition narrows it: the `install`'s rules, with the lists a topic's or
+/// an agent's file sets (`scoped`) in place of its own. A tool the definition
+/// denies as well is left out, since the definition itself says the agent is
+/// without it.
 fn tools_without_effect(
     definition: &swage_config::model::ToolPermissionConfig,
     grants: &swage_config::model::ToolPermissionConfig,
     install: &swage_config::model::ToolPermissionConfig,
+    scoped: swage_config::ScopedToolLists,
     tools: &swage_tool::registry::ToolRegistry,
 ) -> Vec<ToolWithoutEffect> {
     use swage_tool::permission::denies_name;
 
-    let withheld = |tool: &str| {
-        if denies_name(&install.deny, tool) {
-            Some(ToolWithoutEffectReason::Denied)
-        } else if grants_tool(grants, tool) && !denies_name(&grants.deny, tool) {
-            None
-        } else if grants_tool(install, tool) {
-            Some(ToolWithoutEffectReason::WithheldByFile)
-        } else {
-            Some(ToolWithoutEffectReason::NotAllowed)
+    // Every rule that has to change before the agent is given `tool`, none
+    // where it is given it: a grant past a denial is no use, nor is lifting
+    // the denial of a tool nothing grants.
+    let rules_against = |tool: &str| {
+        let mut rules = Vec::new();
+        let ungranted = !grants_tool(grants, tool);
+        // Where a file sets the allow list, or its bundles take a tool out of
+        // what the installation grants, no installation rule gives it back.
+        let ungranted_by_file = ungranted && (scoped.allow || grants_tool(install, tool));
+        if ungranted && !ungranted_by_file {
+            rules.push(ToolWithoutEffectReason::NotAllowed);
         }
+        if ungranted_by_file || (scoped.deny && denies_name(&grants.deny, tool)) {
+            rules.push(ToolWithoutEffectReason::WithheldByFile);
+        }
+        if denies_name(&install.deny, tool) {
+            rules.push(ToolWithoutEffectReason::Denied);
+        }
+        rules
+    };
+    // A name that stands for several tools gives the agent something as soon
+    // as one of them has no rule against it, so it is explained by the tool
+    // that takes fewest changes. A missing grant comes before a denial: that
+    // grant can be the name's own, which reaches the rest. Tools the
+    // definition denies do not count, and with none left nothing is said.
+    let rules_against_all = |tools: &mut dyn Iterator<Item = &str>| {
+        tools
+            .filter(|tool| !denies_name(&definition.deny, tool))
+            .map(rules_against)
+            .min_by_key(|rules| {
+                let granted = !rules.contains(&ToolWithoutEffectReason::NotAllowed);
+                let denied = rules.contains(&ToolWithoutEffectReason::Denied);
+                (rules.len(), granted, denied)
+            })
     };
     let wildcard = definition
         .allow
         .iter()
-        .find(|name| *name == "*")
-        .and_then(|name| {
-            let reasons = wildcard_tools(tools)
-                .filter(|tool| !denies_name(&definition.deny, tool))
-                .map(withheld)
-                .collect::<Option<Vec<_>>>()?;
-            // Its tools may be withheld for different reasons. A denial is
-            // given first, since no grant gets past one.
-            let reason = [
-                ToolWithoutEffectReason::Denied,
-                ToolWithoutEffectReason::WithheldByFile,
-                ToolWithoutEffectReason::NotAllowed,
-            ]
-            .into_iter()
-            .find(|reason| reasons.contains(reason))?;
-            Some(ToolWithoutEffect {
-                name: name.clone(),
-                reason,
-            })
-        });
+        .any(|name| name == "*")
+        .then(|| rules_against_all(&mut wildcard_tools(tools)))
+        .flatten()
+        .map(|rules| ("*".to_owned(), rules));
     let named = definition.allow.iter().filter(|name| *name != "*").cloned();
     let named = expanded_names(named, &definition.bundles)
         .into_iter()
         .filter(|name| !denies_name(&definition.deny, name))
-        .filter_map(|name| {
+        .map(|name| {
             // A bundle may hold a tool of the bundle's own name, and that
             // name reaches the tool.
             let bundle = grants
                 .bundles
                 .get(&name)
                 .filter(|members| !members.contains(&name));
-            let reason = if let Some(members) = bundle {
-                // The definition's `*`, or its other names, may give the
-                // agent everything the bundle holds.
-                if members.iter().all(|tool| grants_tool(definition, tool)) {
-                    return None;
-                }
-                ToolWithoutEffectReason::InstallationBundle
+            let rules = if let Some(members) = bundle {
+                // The definition's `*`, or its other names, may reach
+                // everything the bundle holds. Where they do not, naming the
+                // rest is not enough if a rule is against them as well.
+                let mut unnamed = members
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|tool| !grants_tool(definition, tool));
+                rules_against_all(&mut unnamed).map_or_else(Vec::new, |rules| {
+                    [vec![ToolWithoutEffectReason::InstallationBundle], rules].concat()
+                })
             } else {
-                withheld(&name)?
+                rules_against(&name)
             };
-            Some(ToolWithoutEffect { name, reason })
+            (name, rules)
         });
-    wildcard.into_iter().chain(named).collect()
+    wildcard
+        .into_iter()
+        .chain(named)
+        .flat_map(|(name, rules)| {
+            rules.into_iter().map(move |reason| ToolWithoutEffect {
+                name: name.clone(),
+                reason,
+            })
+        })
+        .collect()
 }
 
 /// Apply a resolved task definition as a final, narrowing child overlay.
@@ -1809,7 +1833,7 @@ mod tests {
         );
     }
 
-    /// A definition's allow list, and what it names to no effect under
+    /// What a definition with this allow list names to no effect under
     /// `install`'s rules with `file`'s, if any, in their place.
     fn named_without_effect(
         allow: &[&str],
@@ -1852,6 +1876,35 @@ mod tests {
         config
     }
 
+    /// The configuration of a scope whose file sets these lists over an
+    /// installation that allows and denies what `install` does.
+    fn scoped_over(
+        install: &swage_config::ResolvedConfig,
+        allow: Option<&[&str]>,
+        deny: Option<&[&str]>,
+    ) -> swage_config::ResolvedConfig {
+        let list = |tools: &[&str]| tools.iter().map(|tool| (*tool).to_owned()).collect();
+        let mut config = install.clone();
+        config.scoped_tool_lists = swage_config::ScopedToolLists {
+            allow: allow.is_some(),
+            deny: deny.is_some(),
+        };
+        if let Some(allow) = allow {
+            config.runtime.tools.permissions.allow = list(allow);
+        }
+        if let Some(deny) = deny {
+            config.runtime.tools.permissions.deny = list(deny);
+        }
+        config
+    }
+
+    fn ruled(allow: &[&str], deny: &[&str]) -> swage_config::ResolvedConfig {
+        let mut config = allowing(allow);
+        config.runtime.tools.permissions.deny =
+            deny.iter().map(|tool| (*tool).to_owned()).collect();
+        config
+    }
+
     #[test]
     fn a_tool_a_definition_names_takes_effect_once_the_installation_names_it_too() {
         use ToolWithoutEffectReason::NotAllowed;
@@ -1885,10 +1938,9 @@ mod tests {
 
     #[test]
     fn a_name_without_effect_says_which_rule_left_it_so() {
-        use ToolWithoutEffectReason::{Denied, InstallationBundle, WithheldByFile};
+        use ToolWithoutEffectReason::{Denied, InstallationBundle, NotAllowed, WithheldByFile};
 
-        let mut denying = allowing(&["*", "settings"]);
-        denying.runtime.tools.permissions.deny = vec!["sett*".into()];
+        let denying = ruled(&["*", "settings"], &["sett*"]);
         assert_eq!(
             named_without_effect(&["settings"], &denying, None),
             [("settings".into(), Denied)]
@@ -1896,14 +1948,19 @@ mod tests {
         // A topic's own deny list replaces the installation's in its
         // configuration, and the dispatcher still keeps the installation's.
         assert_eq!(
-            named_without_effect(&["settings"], &denying, Some(&allowing(&["*", "settings"]))),
+            named_without_effect(
+                &["settings"],
+                &denying,
+                Some(&scoped_over(&denying, None, Some(&[])))
+            ),
             [("settings".into(), Denied)]
         );
+        let install = allowing(&["*", "settings"]);
         assert_eq!(
             named_without_effect(
                 &["settings"],
-                &allowing(&["*", "settings"]),
-                Some(&allowing(&["*"]))
+                &install,
+                Some(&scoped_over(&install, Some(&["*"]), None))
             ),
             [("settings".into(), WithheldByFile)]
         );
@@ -1913,6 +1970,18 @@ mod tests {
         );
         assert_eq!(
             named_without_effect(&["*", "configuration"], &allowing(&["*"]), None),
+            [
+                ("configuration".into(), InstallationBundle),
+                ("configuration".into(), NotAllowed),
+            ],
+            "naming the bundle's tools leaves them for the installation to allow"
+        );
+        assert_eq!(
+            named_without_effect(
+                &["*", "configuration"],
+                &allowing(&["*", "configuration"]),
+                None
+            ),
             [("configuration".into(), InstallationBundle)]
         );
         assert_eq!(
@@ -1922,42 +1991,127 @@ mod tests {
         );
     }
 
+    /// A tool is explained by every rule that has to change before the agent
+    /// gets it, and by no other.
+    #[test]
+    fn a_name_without_effect_is_given_every_rule_that_has_to_change() {
+        use ToolWithoutEffectReason::{Denied, NotAllowed, WithheldByFile};
+
+        // An installation's allow and deny lists, those a file sets over
+        // them, and the rules against `settings`.
+        type List = &'static [&'static str];
+        type Case = (
+            List,
+            List,
+            Option<List>,
+            Option<List>,
+            &'static [ToolWithoutEffectReason],
+        );
+        let cases: [Case; 9] = [
+            (&["*"], &["settings"], None, None, &[NotAllowed, Denied]),
+            (&["*"], &[], Some(&["*"]), None, &[WithheldByFile]),
+            (&["*"], &[], Some(&["*", "settings"]), None, &[]),
+            (
+                &["*"],
+                &["settings"],
+                Some(&["*"]),
+                None,
+                &[WithheldByFile, Denied],
+            ),
+            (&["*"], &["settings"], Some(&["settings"]), None, &[Denied]),
+            (
+                &["*"],
+                &[],
+                None,
+                Some(&["settings"]),
+                &[NotAllowed, WithheldByFile],
+            ),
+            (
+                &["settings"],
+                &[],
+                None,
+                Some(&["settings"]),
+                &[WithheldByFile],
+            ),
+            (
+                &["settings"],
+                &["settings"],
+                None,
+                Some(&["sett*"]),
+                &[WithheldByFile, Denied],
+            ),
+            (
+                &["*"],
+                &["settings"],
+                Some(&["*"]),
+                Some(&["settings"]),
+                &[WithheldByFile, Denied],
+            ),
+        ];
+        for (allow, deny, file_allow, file_deny, rules) in cases {
+            let install = ruled(allow, deny);
+            let scoped = scoped_over(&install, file_allow, file_deny);
+            assert_eq!(
+                named_without_effect(&["settings"], &install, Some(&scoped)),
+                rules
+                    .iter()
+                    .map(|rule| ("settings".to_owned(), *rule))
+                    .collect::<Vec<_>>(),
+                "{allow:?} {deny:?} {file_allow:?} {file_deny:?}"
+            );
+        }
+    }
+
     /// A wildcard that gives the agent no tool is named like any other name,
-    /// and one that gives it any is not.
+    /// with the fewest rules that have to change before it gives one.
     #[test]
     fn a_wildcard_that_gives_no_tool_is_named_without_effect() {
         use ToolWithoutEffectReason::{Denied, NotAllowed, WithheldByFile};
 
-        let denying = |deny: &[&str]| {
-            let mut config = allowing(&["*"]);
-            config.runtime.tools.permissions.deny =
-                deny.iter().map(|entry| (*entry).to_owned()).collect();
-            config
+        type List = &'static [&'static str];
+        let cases: [(List, List, &[ToolWithoutEffectReason]); 11] = [
+            (&["*"], &["file_*"], &[]),
+            (&["*"], &["*"], &[Denied]),
+            (&["*"], &["[a-z]*"], &[Denied]),
+            (&["*"], &["file_*", "sh*"], &[Denied]),
+            (&["shell"], &[], &[]),
+            // A wildcard does not stand for the one tool granted here.
+            (&["settings"], &[], &[NotAllowed]),
+            // Lifting this denial would leave the wildcard as it is.
+            (&["settings"], &["shell"], &[NotAllowed]),
+            (&["settings"], &["file_*"], &[NotAllowed]),
+            (&["shell"], &["shell"], &[NotAllowed]),
+            (&["settings"], &["*"], &[NotAllowed, Denied]),
+            (&["shell"], &["*"], &[Denied]),
+        ];
+        let named = |rules: &[ToolWithoutEffectReason]| {
+            rules
+                .iter()
+                .map(|rule| ("*".to_owned(), *rule))
+                .collect::<Vec<_>>()
         };
-        for deny in [&["*"][..], &["[a-z]*"], &["file_*", "sh*"]] {
+        for (allow, deny, rules) in cases {
             assert_eq!(
-                named_without_effect(&["*"], &denying(deny), None),
-                [("*".into(), Denied)],
-                "{deny:?}"
+                named_without_effect(&["*"], &ruled(allow, deny), None),
+                named(rules),
+                "{allow:?} {deny:?}"
             );
         }
-        assert_eq!(
-            named_without_effect(&["*"], &denying(&["file_*"]), None),
-            []
-        );
-        assert_eq!(
-            named_without_effect(&["*"], &allowing(&["settings"]), None),
-            [("*".into(), NotAllowed)],
-            "a wildcard does not stand for the one tool granted"
-        );
-        assert_eq!(
-            named_without_effect(&["*"], &allowing(&["shell"]), None),
-            []
-        );
-        assert_eq!(
-            named_without_effect(&["*"], &allowing(&["*"]), Some(&denying(&["*"]))),
-            [("*".into(), WithheldByFile)]
-        );
+
+        let install = ruled(&["*"], &["shell"]);
+        for (allow, deny, rules) in [
+            (None, Some(&["*"][..]), &[WithheldByFile][..]),
+            (Some(&["settings"][..]), None, &[WithheldByFile]),
+            (Some(&["shell"]), None, &[WithheldByFile]),
+            (Some(&["file_read"]), None, &[]),
+        ] {
+            let scoped = scoped_over(&install, allow, deny);
+            assert_eq!(
+                named_without_effect(&["*"], &install, Some(&scoped)),
+                named(rules),
+                "{allow:?} {deny:?}"
+            );
+        }
     }
 
     /// Denials that withhold every tool leave nothing recorded as allowed or

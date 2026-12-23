@@ -69,7 +69,9 @@ pub struct EffectiveToolPermissions {
     pub require_approval: Vec<RequireApprovalEntry>,
 }
 
-/// A name in an agent definition's allow list that gives the agent nothing.
+/// A name in an agent definition's allow list that gives the agent nothing,
+/// with one rule that has to change before it does. A name that takes
+/// changes to several rules is listed once for each.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub struct ToolWithoutEffect {
     pub name: String,
@@ -85,8 +87,9 @@ pub enum ToolWithoutEffectReason {
     NotAllowed,
     /// One of the installation's deny rules withholds the tool.
     Denied,
-    /// The installation's rules grant the tool, and the configuration file
-    /// of the topic or of the agent does not.
+    /// The configuration file of the topic or of the agent withholds the
+    /// tool: by an allow list, which stands in place of the installation's
+    /// and leaves the tool out, or by a deny list.
     WithheldByFile,
     /// The name is a tool bundle of the installation's. A definition reads
     /// only the bundles it defines itself.

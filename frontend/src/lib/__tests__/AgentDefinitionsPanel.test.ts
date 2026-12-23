@@ -51,6 +51,7 @@ describe("AgentDefinitionsPanel", () => {
       tools_without_effect: [
         { name: "scheduling", reason: "installation_bundle" },
         { name: "settings", reason: "not_allowed" },
+        { name: "settings", reason: "denied" },
         { name: "shell", reason: "denied" },
         { name: "topic", reason: "withheld_by_file" },
       ],
@@ -64,9 +65,9 @@ describe("AgentDefinitionsPanel", () => {
     const said = Array.from(document.querySelectorAll("article li"), (item) => item.textContent);
     expect(said).toEqual([
       "scheduling: one of the Tool bundles under Settings → Tools, which an agent's own list cannot use. The agent needs the tools named one by one.",
-      "settings: not allowed on this installation. To allow it, name it in Tool allow rules under Settings → Tools.",
+      "settings: not allowed on this installation. To allow it, name it in Tool allow rules under Settings → Tools. Also withheld by Tool deny rules under Settings → Tools.",
       "shell: withheld by Tool deny rules under Settings → Tools.",
-      "topic: allowed under Settings → Tools, but not by the configuration file of this topic or agent.",
+      "topic: withheld by the tool rules in the configuration file of this topic or agent.",
     ]);
   });
 

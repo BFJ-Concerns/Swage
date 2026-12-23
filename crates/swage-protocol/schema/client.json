@@ -12684,7 +12684,7 @@
       "type": "object"
     },
     "ToolWithoutEffect": {
-      "description": "A name in an agent definition's allow list that gives the agent nothing.",
+      "description": "A name in an agent definition's allow list that gives the agent nothing,\nwith one rule that has to change before it does. A name that takes\nchanges to several rules is listed once for each.",
       "properties": {
         "name": {
           "type": "string"
@@ -12714,7 +12714,7 @@
         },
         {
           "const": "withheld_by_file",
-          "description": "The installation's rules grant the tool, and the configuration file\nof the topic or of the agent does not.",
+          "description": "The configuration file of the topic or of the agent withholds the\ntool: by an allow list, which stands in place of the installation's\nand leaves the tool out, or by a deny list.",
           "type": "string"
         },
         {

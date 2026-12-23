@@ -1365,6 +1365,14 @@ fn default_telegram_poll_timeout_secs() -> u64 {
     25
 }
 
+/// The tool lists a topic's or an agent's configuration file sets, each of
+/// which stands in place of the installation's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScopedToolLists {
+    pub allow: bool,
+    pub deny: bool,
+}
+
 /// Fully resolved configuration — the merged output of all hierarchy levels.
 ///
 /// This is what consumers receive after discovery, loading, validation, and
@@ -1397,6 +1405,11 @@ pub struct ResolvedConfig {
     /// as `declared_skills` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
+    /// Which of the tool lists this configuration carries come from a topic's
+    /// or an agent's file and not from the installation. Runtime-only, set as
+    /// the layers are merged.
+    #[serde(skip)]
+    pub scoped_tool_lists: ScopedToolLists,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
     /// The declared runtime sections, such as `[judge]`, `[voice]` and

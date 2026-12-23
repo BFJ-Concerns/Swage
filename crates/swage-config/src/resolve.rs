@@ -3,7 +3,7 @@ use crate::discovery;
 use crate::error::{ConfigError, ConfigProblem, ConfigProblemKind};
 use crate::instructions;
 use crate::merge::{self, PartialConfig};
-use crate::model::{HierarchyLevel, ResolvedConfig};
+use crate::model::{HierarchyLevel, ResolvedConfig, ScopedToolLists};
 use crate::validation;
 use std::fs;
 use std::path::Path;
@@ -197,11 +197,18 @@ fn resolve_layers(
     // chain, so a catalogue refusal can be named against the file that
     // brought it.
     let mut overlay_files: Vec<(usize, PathBuf)> = Vec::new();
+    let mut scoped_tool_lists = ScopedToolLists::default();
     for (level, directory) in layers {
         let path = directory.join("config.toml");
         match load_config_layer(&path, level) {
             Ok(Some(partial)) => {
                 has_layer_config = true;
+                if *level != HierarchyLevel::Global
+                    && let Some(tools) = &partial.runtime.tools
+                {
+                    scoped_tool_lists.allow |= tools.permissions.allow.is_some();
+                    scoped_tool_lists.deny |= tools.permissions.deny.is_some();
+                }
                 config_chain.push(partial);
                 if has_base {
                     overlay_files.push((config_chain.len(), path.clone()));
@@ -253,6 +260,7 @@ fn resolve_layers(
 
     let overlay_chain = (!overlay_files.is_empty()).then(|| config_chain.clone());
     let mut resolved = merge::resolve(merge::merge_chain(config_chain));
+    resolved.scoped_tool_lists = scoped_tool_lists;
     // A full load starts with a default whatever the files hold: with none
     // the owner chose and no choice of Swage's still offered, Swage settles
     // one from what is offered, as a save does. An overlay keeps the
@@ -724,6 +732,45 @@ mod tests {
             cfg.default_model_id(),
             "claude-opus",
             "topic model should apply"
+        );
+    }
+
+    /// A scope's file is known to have set a tool list even where the list is
+    /// the installation's word for word, and the installation's own file
+    /// counts for none.
+    #[test]
+    fn the_tool_lists_a_scopes_files_set_are_known() {
+        let lists = |topic: Option<&str>, agent: Option<&str>| {
+            let tmp = TempDir::new().unwrap();
+            build_fixture(
+                tmp.path(),
+                Some("[tools]\nallow = [\"*\"]\ndeny = [\"shell\"]\n"),
+                "proj",
+                topic,
+                "bot",
+                agent,
+            );
+            load_resolved_config_from(tmp.path(), &ScopeLocation::topic("proj"), "bot")
+                .expect("should succeed")
+                .scoped_tool_lists
+        };
+        let set = |allow, deny| ScopedToolLists { allow, deny };
+
+        assert_eq!(lists(None, None), set(false, false));
+        assert_eq!(
+            lists(Some("[tools]\nallow = [\"*\"]\n"), None),
+            set(true, false)
+        );
+        assert_eq!(
+            lists(
+                Some("[tools]\nallow = [\"*\"]\n"),
+                Some("[tools]\ndeny = []\n")
+            ),
+            set(true, true)
+        );
+        assert_eq!(
+            lists(Some("[tools]\nshell_timeout_secs = 60\n"), None),
+            set(false, false)
         );
     }
 
