@@ -256,7 +256,11 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_EVENTS_PATH,
-            post(workflow::post_operator_run_event),
+            post(workflow::post_run_event),
+        )
+        .route(
+            swage_protocol::client::routes::WORKFLOW_RUN_HOLDS_PATH,
+            post(workflow::answer_hold),
         )
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_CANCEL_PATH,

@@ -3,6 +3,8 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
+import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldResponse";
 import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
 import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
@@ -390,6 +392,11 @@ export async function postWorkflowRunEvent(id: string, body: PostWorkflowRunEven
   return request<PostWorkflowRunEventResponse>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/events`, body);
 }
 
+/** Answer a decision a workflow run is waiting on. */
+export async function answerWorkflowRunHold(id: string, body: AnswerWorkflowRunHoldRequest): Promise<AnswerWorkflowRunHoldResponse> {
+  return request<AnswerWorkflowRunHoldResponse>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/holds`, body);
+}
+
 /** Request cancellation of a workflow run. */
 export async function cancelWorkflowRun(id: string): Promise<WorkflowRun> {
   return request<WorkflowRun>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/cancel`);
@@ -687,10 +694,10 @@ export async function saveSettings(body: SaveSettingsRequest): Promise<SettingsR
 }
 
 /** Read the skills a topic, or the general scope without one, resolves to, each with whether it is switched on. */
-export async function listSkills(agentId?: string | null, topicId?: string | null): Promise<SkillListResponse> {
+export async function listSkills(topicId?: string | null, agentId?: string | null): Promise<SkillListResponse> {
   const query = new URLSearchParams();
-  if (agentId != null) query.set("agent_id", agentId);
   if (topicId != null) query.set("topic_id", topicId);
+  if (agentId != null) query.set("agent_id", agentId);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<SkillListResponse>("GET", `/api/skills${suffix}`);
 }

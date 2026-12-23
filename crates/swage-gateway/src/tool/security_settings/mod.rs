@@ -1,4 +1,5 @@
-//! The installation and topic security settings and the calling session’s preset.
+//! The installation and topic security settings, and a reading of the calling
+//! session's preset.
 //!
 //! A conversational front on `crate::security_settings`, the service the
 //! settings surface reads and saves through.
@@ -55,7 +56,9 @@ impl super::Tool for SecuritySettingsTool {
     }
 
     fn effect(&self, params: &Value) -> CallEffect {
-        if params["action"] == "read" {
+        // Nothing at session scope changes anything: a save there is refused,
+        // so nobody is asked about it first.
+        if params["action"] == "read" || params["scope"] == "session" {
             CallEffect::Observe
         } else {
             CallEffect::Act
@@ -77,7 +80,7 @@ impl super::Tool for SecuritySettingsTool {
             "Security settings require a gateway session.",
         )?;
         let scope = match scope {
-            Scope::Session => return session::settings(state, context, fields).await,
+            Scope::Session => return session::read(state, context, fields).await,
             Scope::Install => {
                 if fields.remove("topic_id").is_some_and(|id| !id.is_null()) {
                     return Err(super::invalid_configuration_call(

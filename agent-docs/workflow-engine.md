@@ -18,6 +18,8 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 | `POST /api/topics/{id}/workflow-runs` | `{source, args, budget?}`: inline JavaScript source, JSON arguments and optional `WorkflowBudget`. | `WorkflowRun`, including the new run's `id`. |
 | `POST /api/workflow-scripts/{id}/runs` | `{args, budget?}`: JSON arguments and optional `WorkflowBudget`. | `WorkflowRun` for the saved or carried script. |
 | `GET /api/workflow-runs/{id}` | None | `WorkflowRunDetailResponse`. Read `run.state` and, when present, `run.final_output`, `run.error_message`, `run.handover` and `run.terminal_account`. The response also includes `journal`, `timer_wake_at`, `wake_metrics`, `holds` and `hold_metrics`. |
+| `POST /api/workflow-runs/{id}/holds` | `{hold_id, verdict}`: an open hold of this run and one of its `verdicts`. | `AnswerWorkflowRunHoldResponse`. A verdict outside the set is refused with 422 and kept in the hold's `rejections`; a hold of another run is 404. |
+| `POST /api/workflow-runs/{id}/events` | `{kind, payload}`: a namespaced kind and JSON. | `PostWorkflowRunEventResponse`. |
 
 For an argument-free script send `"args": {}`. The `workflow_run` tool
 starts a workflow by name. A saved workflow can also fill the turn graph's
@@ -77,10 +79,60 @@ present (it must be a non-blank string, or the start is refused) and
 role that does not resolve refuses the start with
 "model role '<name>': <reason>". Resolved keys are stored in the run's
 `models.roles`, apart from the arguments, and reused on resume; each child
-run captures its own roles. A saved graph workflow resolves against the
-calling turn's catalogue and records the turn's selected key as
-`models.inherited`, used by calls with no model; a start whose inherited key
-is no longer configured is refused.
+run captures its own roles.
+
+A run a conversation starts (`workflow_run`, through `conversation_run_models`
+in `workflow/launcher.rs`) and a saved graph workflow run for a
+conversation's turn take their models by two rules:
+
+- **A model that is named is read in its namer's catalogue.** Every model
+  the run names (a role, a gate's `model`, a call's `model`, a held
+  worker's `model` or `workerModel(role)`, and a declared `fallbackModel`,
+  whichever catalogue the primary came from) is read in the catalogue of the
+  conversation that started the run, recorded as `models.catalogue_scope`.
+  For a delegated child that is the child's own, never the catalogue its
+  handed model came from, so a key both hold reaches the child's endpoint.
+  A model a call names wins over the called agent's own model and its
+  `light_work` mark, for a held worker as for `agent()`. A model an agent's
+  definition, its agent configuration or a task names is read in that
+  agent's own catalogue. A task's model is the worker's only where nothing
+  else names one: where the call names a model, and for its fallback, the
+  task's other settings apply and its model is left unread, as it is on
+  every turn of a session that holds its own model.
+- **Work a conversation owns never falls to the Default.** Work that names
+  no model runs on the conversation's model, recorded as `models.inherited`
+  with the scope it came from as `models.inherited_scope` and the provider
+  and model id it named as `models.inherited_model`, and is sent to that
+  scope's endpoint. Where that scope no longer offers it as that model
+  (switched off, removed, or the key now naming another model), the start,
+  the worker or the gate is refused by the model's name (in the run's
+  failure, for a worker) before any other refusal, even where it was the
+  last model offered, and including when the model is withdrawn while the
+  run waits. A step run whose turn model is not the conversation's model
+  takes the turn's model from the conversation's own catalogue.
+
+A run no conversation started keeps its topic's catalogue and the Default.
+A new call, or held worker opening, settles its model in
+`choose_worker_model` (`workflow/agent_call.rs`), which records who chose it
+(`WorkerModelChoice`) where the choice is made; the choice names the
+catalogue the model is read in and the source the worker's turn records
+(`request`, `light_work`, `conversation`, `configured_default`). The
+journal records the choice beside the request (`model_choice`, outside the
+request's hash), so a replayed call or held worker opening reads its names
+again in the catalogues it read them in (`held_worker_catalogues`) whatever
+its agent's settings say by then. Every worker's session records the model it
+opened on as its selection (`selected_model_id`), whoever chose it, so a held
+worker's later `send()` and a call continuing its `session` run on that model
+whatever its task, its agent's definition or the configured default would
+choose by then. A worker created on a catalogue other than its own records
+that scope in its session metadata (`model_catalogue_scope`), so its continued
+turns, delegations and workflows read its model, and that model's endpoint,
+from there. A worker also records the provider and model id its key named
+(`worker_model`; a held worker's opening journals it as `opened_on`, for the
+first turn); a continued turn, or work the worker delegates, is refused by the model's name, before
+any other refusal, once that key is switched off, gone, or names another
+model. A worker on its fallback records the fallback's scope and model
+while that turn runs.
 
 `workerModel(role)` returns a captured key and is defined before the
 defaults header is evaluated, so the header may call it. A name that is not
@@ -166,10 +218,8 @@ is unavailable or the provider refuses or fails it before any output; schema
 exhaustion and failures after output do not fall back. A completed `agent_call`
 result records `served_model`, the catalogue model that actually served the
 call. Continuation calls ignore `fallbackModel` and never make a fallback
-attempt. Continuations use a persisted selection, including a selected
-fallback, when present. An ordinary `agentStart()` worker with neither
-can follow a changed configured default. Held workers resolve their model
-when opened.
+attempt. A continuation runs on the model the worker's session records: the
+one it opened on, or the fallback that served it.
 
 A fallback attempt is admitted against the ledger for the fallback model's
 own route before it runs. A refusal there fails the call with the requested
@@ -249,11 +299,11 @@ opening a worker; per-turn defaults such as `maxAttempts` do not make
 `task` is a creation option: give it to `session()`, never to `send()`.
 The worker's first turn opens its session with that task definition
 applied. Every later `send()` forwards the creation options again,
-`task` included, together with the continuation token, and the gateway
-refuses any continued turn that names a task (`AgentCallError: task …
-cannot be selected on a continued session`). A worker opened with `task`
-therefore takes one turn; open a worker that will take several turns
-without `task`.
+`task` included, together with the continuation token, and runs under the
+task's instructions, permissions and output schema as they then stand, on the
+model the worker opened on. `agent()` and `agentStart()` continuing a
+`session` cannot name a task (`AgentCallError: task … cannot be selected on a
+continued session`); the worker keeps the one it was created with.
 
 `send()` accepts only `schema`, `maxAttempts`, `timeoutMs`, and `label` for the
 new turn. A worker takes one turn at a time; a concurrent `send()` is refused
@@ -771,6 +821,9 @@ event posted from an agent worker through `run_event_post`. Pass
 `{action: "post", run_id, kind, payload}` with the target run UUID. The tool
 reaches only runs in the calling session's topic: `post_external_run_event`
 takes that topic as its scope and answers a run outside it as not found.
+`workflow_question` posts to a run in any topic through
+`POST /api/workflow-runs/{id}/events`, in the person's place
+(`stand_in::refuse_own_run`).
 
 ### Awaiting events
 
@@ -793,7 +846,10 @@ hold with fewer is refused at raise and never reaches a decider. The hold is
 registered on the run: the run page shows it and takes no answer, and an
 agent granted the `workflow_hold` tool lists the open holds in its topic
 (`action: "list"`) and answers one (`action: "answer"` with the `hold_id` and a `verdict` from
-the set), the answering session recorded; the script names no decider. An
+the set), the answering session recorded; the script names no decider.
+`POST /api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`)
+answers one in any topic, for the person's client and for an agent granted
+`workflow_question`. An
 answer outside the set is refused with feedback and the hold keeps waiting.
 The run resumes with `{ verdict }`; cancelling the run releases its holds.
 The raise and the answer are journalled (the `hold` entry, settled by the
@@ -813,8 +869,11 @@ script's criteria:
 1. Loads pending (undelivered) events from storage.
 2. If no events: returns `{wake: false, reasoning: "no pending events"}`.
 3. Builds a prompt with the criteria and a JSON array of pending events.
-4. Calls a model (the gate model override, or the default model) with
-   `max_tokens: 500`.
+4. Calls a model: the gate's `model`, read in the run's own catalogue;
+   else that catalogue's Light work model; else `models.inherited`, read in
+   `models.inherited_scope` and refused by its name where that scope no
+   longer offers it; else, for a run no conversation started, the run
+   catalogue's default. The call is bounded by `max_tokens: 500`.
 5. Parses a `{wake: bool, reasoning: string}` JSON from the response.
 6. On parse failure, fails open: `wake: true`.
 7. Returns `{wake, reasoning, events, read_up_to_seq}`.

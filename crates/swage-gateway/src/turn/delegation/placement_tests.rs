@@ -140,6 +140,7 @@ async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .expect("read-only delegation should complete");
@@ -317,6 +318,7 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .expect("nested delegation should complete");
@@ -494,6 +496,7 @@ async fn placed_delegate_keeps_exact_read_only_authority_when_delegating_again()
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .expect("nested delegation should complete");
@@ -658,6 +661,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .expect("wait-mode worktree delegation should complete");
@@ -702,6 +706,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Detach,
+            false,
         )
         .await
         .expect("worktree delegation should start");
@@ -809,6 +814,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Detach,
+            false,
         )
         .await
         .expect("failing worktree delegation should start");
@@ -950,6 +956,7 @@ async fn delegated_child_names_parent_selected_non_default_workspace() {
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .expect("delegation completes");

@@ -85,14 +85,16 @@ pub trait ToolExecutionStrategy: Send + Sync {
     }
 
     /// Narrow a pending tool review to the specific resource this call uses.
-    /// Execution must honour the binding in the call's admission.
+    /// Execution must honour the binding in the call's admission. An error
+    /// refuses the call before anyone is asked about it: the resource is one
+    /// no answer could let it use.
     async fn review_subject(
         &self,
-        _tool_name: &str,
+        _tool: &dyn Tool,
         _params: &Value,
         _ctx: &dyn ToolContext,
-    ) -> Option<QuestionSubject> {
-        None
+    ) -> Result<Option<QuestionSubject>, ToolError> {
+        Ok(None)
     }
 
     /// The tool's note for a person asked to allow a call
@@ -388,6 +390,62 @@ impl ToolDispatcher {
         }
     }
 
+    /// The subject of a review held before `dispatch` has the call, as
+    /// [`Self::approval_subject`] gives it, narrowed to the specific resource
+    /// the call uses and bound to the call as `dispatch` narrows and binds
+    /// the subject of a call it pauses. An error refuses the call: nobody is
+    /// to be asked about it.
+    pub async fn review_subject(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<QuestionSubject, ToolError> {
+        match self.registry.get(tool_name) {
+            Some(tool) => {
+                let params = tool.normalise_call(arguments.clone());
+                self.bound_subject(tool.as_ref(), &params, ctx).await
+            }
+            None => Ok(self.approval_subject(tool_name, arguments)),
+        }
+    }
+
+    /// What a review of a call of `tool` with `params`, in canonical form,
+    /// asks about: the resource the execution strategy names, bound to the
+    /// call so execution honours it, or the tool's own subject.
+    async fn bound_subject(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<QuestionSubject, ToolError> {
+        if let (Some(strategy), Some(admission)) = (&self.execution_strategy, ctx.call_admission())
+            && let Some(subject) = strategy.review_subject(tool, params, ctx).await?
+        {
+            admission.bind_review(subject.clone());
+            return Ok(subject);
+        }
+        Ok(crate::approval_subject::approval_subject(tool, params))
+    }
+
+    /// What a person is told beneath the question about a held call of
+    /// `tool_name` with `arguments` (`Tool::approval_note`), where there is
+    /// anything to tell.
+    pub async fn approval_note(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Option<String> {
+        let tool = self.registry.get(tool_name)?;
+        let note = match &self.execution_strategy {
+            Some(strategy) => strategy.approval_note(tool.as_ref(), arguments, ctx).await,
+            None => tool.approval_note(arguments, ctx).await,
+        }?;
+        let note = note.trim();
+        (!note.is_empty()).then(|| note.to_owned())
+    }
+
     /// The question a person is asked before a held call of `tool_name`
     /// with `arguments` runs: the standard line, `qualifier` after the tool's
     /// name where the call needs telling apart, and the tool's note on what
@@ -403,16 +461,9 @@ impl ToolDispatcher {
         if let Some(qualifier) = qualifier {
             prompt.push_str(&format!(" ({qualifier})"));
         }
-        let note = match self.registry.get(tool_name) {
-            Some(tool) => match &self.execution_strategy {
-                Some(strategy) => strategy.approval_note(tool.as_ref(), arguments, ctx).await,
-                None => tool.approval_note(arguments, ctx).await,
-            },
-            None => None,
-        };
-        if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
+        if let Some(note) = self.approval_note(tool_name, arguments, ctx).await {
             prompt.push_str("\n\n");
-            prompt.push_str(note.trim());
+            prompt.push_str(&note);
         }
         prompt
     }
@@ -584,16 +635,7 @@ impl ToolDispatcher {
                 timeout_secs,
                 timeout_policy,
             } => {
-                let resource = match (&self.execution_strategy, ctx.call_admission()) {
-                    (Some(strategy), Some(admission)) => strategy
-                        .review_subject(tool_name, &params, ctx)
-                        .await
-                        .filter(|subject| admission.bind_review(subject.clone())),
-                    _ => None,
-                };
-                let subject = resource.unwrap_or_else(|| {
-                    crate::approval_subject::approval_subject(tool.as_ref(), &params)
-                });
+                let subject = self.bound_subject(tool.as_ref(), &params, ctx).await?;
                 return Err(ToolError::from(swage_core::PausedCall {
                     name: tool_name.to_owned(),
                     subject,

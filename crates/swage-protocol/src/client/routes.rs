@@ -82,9 +82,9 @@ use super::{
     },
     turn_graph::{ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse, TurnGraphRevision},
     workflow::{
-        PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRun,
-        WorkflowRunDetailResponse, WorkflowRunListQuery, WorkflowRunListResponse,
-        WorkflowScriptDetail, WorkflowScriptListResponse,
+        AnswerWorkflowRunHoldRequest, AnswerWorkflowRunHoldResponse, PostWorkflowRunEventRequest,
+        PostWorkflowRunEventResponse, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunListQuery,
+        WorkflowRunListResponse, WorkflowScriptDetail, WorkflowScriptListResponse,
     },
 };
 
@@ -94,6 +94,7 @@ pub const PAGE_TOKEN_PATH: &str = "/api/page-token";
 pub const WORKFLOW_RUN_LIST_PATH: &str = "/api/topics/{id}/workflow-runs";
 pub const WORKFLOW_RUN_PATH: &str = "/api/workflow-runs/{id}";
 pub const WORKFLOW_RUN_EVENTS_PATH: &str = "/api/workflow-runs/{id}/events";
+pub const WORKFLOW_RUN_HOLDS_PATH: &str = "/api/workflow-runs/{id}/holds";
 pub const WORKFLOW_RUN_CANCEL_PATH: &str = "/api/workflow-runs/{id}/cancel";
 pub const WORKFLOW_RUN_RESUME_PATH: &str = "/api/workflow-runs/{id}/resume";
 
@@ -1081,6 +1082,23 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PostWorkflowRunEventResponse>(),
+            },
+        },
+        Route {
+            operation_id: "answer_workflow_run_hold",
+            method: Method::Post,
+            path: WORKFLOW_RUN_HOLDS_PATH,
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Answer a decision a workflow run is waiting on.",
+            request_optional: false,
+            request: schema::<AnswerWorkflowRunHoldRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<AnswerWorkflowRunHoldResponse>(),
             },
         },
         Route {

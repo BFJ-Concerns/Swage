@@ -1132,8 +1132,8 @@ separator, as a generated key is written. (Which parts of an address are
 masked where it is recorded or shown to a wrapper is a separate, broader
 rule.) A
 route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
-carries none. The voice provider shares
-the default provider's route and follows the same setting.
+carries none. The voice provider follows
+the setting of the provider that serves voice.
 
 The built-in Codex app server (`protocol = "codex"`) is temporarily
 disabled: a configuration naming it does not load, until Swage can ask you
@@ -1222,6 +1222,41 @@ the key inline in the JSON body:
 Replace the placeholder with the key. Use the returned `reference` verbatim
 in `api_key_secret_ref`. The create response includes the submitted value
 in `revealed_value`; keep the response out of logs and reports.
+
+### Where a tool may use a secret
+
+An agent can have the browser type a stored secret into a page without
+seeing it, by giving the secret's `reference` as the text to type. Swage
+enters it only where the secret's scope covers the website holding the
+field, and otherwise refuses the call, says why and asks nobody:
+
+| Secret | Websites it is typed on |
+|---|---|
+| `scope_kind` `site`, with `scope_id` a site's address such as `https://example.org` | That site only |
+| `scope_kind` `global` | Any site the browser may open |
+| Any other scope, such as `provider` or `plugin` | None |
+| A credential Swage presents itself, whatever its scope: `material_kind` `provider_key`, `channel_token`, `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token` or `oauth_refresh_token` | None |
+
+A site is a scheme, a host and a port: `https://example.org` covers neither
+`http://example.org` nor `https://accounts.example.org`. Keep a password an
+agent signs in with at the `site` scope:
+
+```json
+{
+  "name": "Library card",
+  "material_kind": "password",
+  "owner_kind": "operator",
+  "backend_kind": "managed",
+  "scope_kind": "site",
+  "scope_id": "https://example.org",
+  "value": "<password>"
+}
+```
+
+Where typing needs your review, the question names the secret and the
+address of the page, and allowing it covers that secret on that site alone.
+If the page moves to another site before you answer, the secret is not
+entered. Each use and each refusal is in the audit trail with the site.
 
 ### Codex auth store
 
@@ -1863,7 +1898,7 @@ audio. `GET /api/voice/capabilities` returns:
 - **`transcription`** and **`synthesis`** — booleans for whether speech-to-text
   and text-to-speech are available.
 - **`unavailable_reason`** — why either capability is unavailable. It can
-  identify a missing default provider, unavailable credentials, an
+  identify a missing or undecided voice provider, unavailable credentials, an
   incompatible provider protocol, an unset `[voice]` model id or a speech
   model that has yet to be checked. After a speech request fails, it reports
   the provider error. The field is absent when both capabilities are available.
@@ -1872,7 +1907,7 @@ audio. `GET /api/voice/capabilities` returns:
   regardless of whether synthesis is configured.
 
 The two audio routes — `POST /api/voice/transcriptions` and
-`POST /api/voice/speech` — send requests to the default provider's
+`POST /api/voice/speech` — send requests to the voice provider's
 OpenAI-protocol audio endpoints using the model ids configured in `[voice]`.
 The transcription route returns a 422 validation error when transcription
 is unavailable. The speech route accepts requests before synthesis is
@@ -1964,7 +1999,9 @@ and approval settings use `browser_act` for all four actions. The
 `browser_actions` bundle grants that tool. A remembered approval applies
 to the action shown on the approval card and within the scope you choose.
 For example, allowing clicks for the session leaves typing subject to its
-own review.
+own review. Typing a stored secret is a question of its own, which names
+the secret and the page (see
+[Where a tool may use a secret](#where-a-tool-may-use-a-secret)).
 
 **Knowledge base** — `knowledge_search`, `knowledge_record`, `knowledge_curate`,
 `knowledge_cite`, `knowledge_orient`, and `knowledge_curate_orientation`.
@@ -1996,8 +2033,9 @@ definitions](agents-and-permissions.md#creating-and-editing-definitions) for
 the conversational route and its grant.
 
 **Configuration** — `model_provider`, `topic`, `security_settings`, `plugin_settings`, `settings`, `skill`, `channel` and `turn_graph` read and change the
-install's settings from a conversation, and `conversation` and `workflow`
-the conversations and workflow runs; see
+install's settings from a conversation, `conversation` and `workflow`
+the conversations and workflow runs, and `workflow_question` answers a run
+that is waiting; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 **Plugins** — `plugin_package` lists the installed plugins with where each
@@ -2027,7 +2065,9 @@ granted (see [Settings memory view](#settings-memory-view)).
 **Delegation** — `delegate` dispatches a child turn to a named agent:
 **Assistant** or a selectable definition visible in the session's
 scope. The child also runs under that agent's configuration files, where
-it has any.
+it has any. It runs on the conversation's model unless its agent names one.
+The call or the agent's definition can mark the work light, so that it runs
+on the Light work model chosen in **Settings → Providers**.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that

@@ -43,6 +43,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         .unwrap();
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "reader".into(),
             topic_id: Some(topic.id),
             display_name: "Reader".into(),
@@ -116,6 +117,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
                 topic.id,
                 CancellationToken::new(),
                 DelegateCompletionMode::Wait,
+                false,
             )
             .await
             .expect("named child completes");
@@ -224,6 +226,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
     for agent_id in ["agent-a", "agent-b", "agent-c"] {
         storage
             .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                light_work: false,
                 id: agent_id.into(),
                 topic_id: Some(topic.id),
                 display_name: agent_id.into(),
@@ -313,6 +316,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .expect("first delegation completes");
@@ -390,6 +394,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
                 topic.id,
                 CancellationToken::new(),
                 DelegateCompletionMode::Wait,
+                false,
             )
             .await;
         assert!(
@@ -431,6 +436,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .expect("second delegation completes");
@@ -543,6 +549,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .expect("third delegation completes");
@@ -615,6 +622,7 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await;
     let mismatch = match mismatch {
@@ -777,6 +785,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
             topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .unwrap();
@@ -828,6 +837,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
             topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await;
     assert!(
@@ -870,6 +880,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
                 topic,
                 CancellationToken::new(),
                 DelegateCompletionMode::Wait,
+                false,
             )
             .await
             .unwrap();
@@ -915,6 +926,7 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
             topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .err()
@@ -1010,6 +1022,7 @@ async fn a_continued_named_child_runs_under_its_own_sessions_preset() {
             topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
     };
     delegate("first").await.unwrap();
@@ -1119,6 +1132,7 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
     .await;
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "a".into(),
             topic_id: Some(topic),
             display_name: "Worker".into(),
@@ -1210,6 +1224,7 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
             topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .unwrap();
@@ -1295,6 +1310,7 @@ async fn a_delegation_in_a_scope_with_every_model_switched_off_reaches_no_provid
             topic.id,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .err()

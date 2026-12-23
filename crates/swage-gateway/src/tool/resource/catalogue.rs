@@ -1,12 +1,12 @@
 //! Which resource each route belongs to.
 //!
-//! Every manifest route that changes something is in exactly one of four
+//! Every manifest route that changes something is in exactly one of five
 //! places, and the tests here hold the manifest to that: a resource in
 //! [`RESOURCES`], whose tool offers it to an allowed agent;
 //! [`SERVED_BY_A_SIBLING`], where a sibling route in a resource makes the
-//! same change in a shape an agent can call; [`NOT_A_PERSONS_CHANGE`], with
-//! the reason; or [`WITHOUT_A_RESOURCE`]. A route added to the manifest
-//! therefore cannot be left out unnoticed.
+//! same change in a shape an agent can call; [`NOT_A_PERSONS_CHANGE`] or
+//! [`THE_PERSONS_ALONE`], each with the reason; or [`WITHOUT_A_RESOURCE`].
+//! A route added to the manifest therefore cannot be left out unnoticed.
 
 use super::ResourceRoutes;
 
@@ -25,6 +25,7 @@ pub(super) const RESOURCES: &[ResourceRoutes] = &[
     super::topic::TOPIC,
     super::turn_graph::TURN_GRAPH,
     super::workflow::WORKFLOW,
+    super::workflow_question::WORKFLOW_QUESTION,
 ];
 
 /// Routes whose change an agent makes through a sibling route, each with
@@ -43,6 +44,17 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
      The code is the person's to issue, with `issue_pairing_code`.",
 )];
 
+/// Changes the person makes that no agent makes for them, whatever it is
+/// granted, each with why. None is owed a resource, and none may be reached
+/// through a tool written by hand either.
+#[cfg(test)]
+const THE_PERSONS_ALONE: &[(&str, &str)] = &[(
+    "switch_permission_preset",
+    "The preset is what holds a conversation's agent to what the person allowed. \
+     One an agent could lift, from its own conversation or from another's, \
+     would check nothing.",
+)];
+
 /// Changing routes no resource here calls. A person can make each of these
 /// changes, so each is owed a resource. Some are open to an agent through a
 /// tool written by hand over the route's service (`security_settings`,
@@ -50,8 +62,6 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
 /// agent reaches.
 #[cfg(test)]
 const WITHOUT_A_RESOURCE: &[&str] = &[
-    "switch_permission_preset",
-    "post_workflow_run_event",
     "apply_memory_instruction",
     "install_plugin",
     "remove_plugin",
@@ -106,6 +116,12 @@ mod tests {
                 .or_default()
                 .push("NOT_A_PERSONS_CHANGE");
         }
+        for (operation, _) in THE_PERSONS_ALONE {
+            placed
+                .entry(operation)
+                .or_default()
+                .push("THE_PERSONS_ALONE");
+        }
         for operation in WITHOUT_A_RESOURCE {
             placed
                 .entry(operation)
@@ -150,7 +166,8 @@ mod tests {
             assert!(
                 placed.contains_key(route.operation_id),
                 "{} changes something and is in no resource: add it to the resource whose \
-                 screen calls it, or say in NOT_A_PERSONS_CHANGE why no person makes this change",
+                 screen calls it, say in NOT_A_PERSONS_CHANGE why no person makes this change, or in \
+                 THE_PERSONS_ALONE why no agent makes it for them",
                 route.operation_id
             );
         }

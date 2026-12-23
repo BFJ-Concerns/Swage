@@ -123,8 +123,11 @@ them on resume. Each child run captures its own applicable roles. If the
 parent catches a role refusal, replay returns the recorded refusal even if
 the model becomes available later.
 
-A saved graph workflow uses the calling turn's catalogue for role resolution
-and inherits its selected key for calls without a model. The run stays in
+A workflow a conversation starts, and a saved graph workflow, use the
+calling conversation's catalogue for role resolution, and calls without a
+model run on the model that conversation is on. A call whose agent or task
+names a model runs on that model instead, and an agent whose definition
+marks its work light runs on the Light work model where one is chosen. The run stays in
 the saved workflow's execution scope. Read the captured keys under
 `run.models` in the run detail response, or under `metadata.models` in the
 `workflow_run` start event.
@@ -179,9 +182,9 @@ if (reading.stale !== true) {
 await close(reviewer);
 ```
 
-Leave `task` unset for repeated sends. A task-bound worker can take its
-first turn, but the gateway rejects the next send once the worker has a
-continuation token.
+A worker opened with a `task` keeps it for every send: each turn runs under
+the task's instructions, permissions and output schema as they then stand, on
+the model the worker opened on.
 
 `send()` accepts `schema`, `maxAttempts`, `timeoutMs`, and `label`. Turns are
 sequential: a second turn cannot start while the worker is busy. Effective
@@ -221,10 +224,10 @@ is unavailable or the provider refuses or fails it before output; schema
 exhaustion and failures after output still return the established `null` result
 or throw. The completed call record's `served_model` names the model that
 actually served the call. Continuation calls ignore `fallbackModel` and never
-make a fallback attempt. A persisted selection, including a selected
-fallback, carries forward. An ordinary `agentStart()` worker with neither
-can use the current configured default on continuation. Held workers
-resolve their model when opened.
+make a fallback attempt. A continued worker stays on the model it opened on,
+or on the fallback that served it, whatever its task, its agent or the
+Default names by then. If that model has since been switched off or removed,
+or its key now names another model, the turn is refused by the model's name.
 
 ### Effort floor
 
@@ -516,7 +519,9 @@ A workflow script appends to its run's pending queue with
 sends `action: "post"`, the target run UUID in `run_id`, a `kind` and a JSON
 `payload`. The run must be in the topic of the session that calls the tool: a
 run in another topic is answered as not found, as a run that does not exist
-is.
+is. An agent granted `workflow_question` can post to a run in any topic in
+your place, except one its own work started; see [Configuration in
+conversation](agents-and-permissions.md#configuration-in-conversation).
 
 Event kinds are namespaced. Use two or more non-empty segments of ASCII
 letters, digits, `_` and `-`, joined by `.`, `:` or `/` (for example,
@@ -574,7 +579,10 @@ hold with fewer is refused at raise and never reaches a decider. The hold is
 registered on the run: the run page lists it, and an agent granted the
 `workflow_hold` tool lists the open holds in its topic (`action: "list"`) and
 answers one (`action: "answer"` with the `hold_id` and a `verdict` from the
-set), the answering session recorded; the script names no decider. An answer outside the
+set), the answering session recorded; the script names no decider. An agent
+granted `workflow_question` can answer one in any topic in your place, except
+on a run its own work started, and `POST /api/workflow-runs/{id}/holds` with
+`{hold_id, verdict}` takes your own answer. An answer outside the
 set is refused with feedback and the hold keeps waiting. The run resumes with
 `{ verdict }`; cancelling the run releases its holds. The raise and the answer
 are journalled, each refused answer is kept on the hold's record with its

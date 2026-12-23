@@ -20,4 +20,13 @@ action?: string | null, } | { "kind": "skill", name: string, directory: string,
  * The lowercase hex SHA-384 of the whole bundle, every file's path,
  * mode and bytes, so that a changed file is asked about again.
  */
-digest: string, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };
+digest: string, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "secret", secret_id: string,
+/**
+ * The secret's name, as the person stored it.
+ */
+name: string,
+/**
+ * The site's origin: its scheme, host and any port of its own,
+ * such as `https://example.org`.
+ */
+site: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };

@@ -112,6 +112,7 @@ pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[
     crate::configuration::CONVERSATION_TURN.kind(),
     crate::configuration::PENDING_QUESTION.kind(),
     crate::configuration::SECRET.kind(),
+    crate::configuration::WORKFLOW_QUESTION.kind(),
 ];
 
 pub fn allows_name(

@@ -16,6 +16,7 @@ export function makeAgentDefinition(
     skills: [],
     output_schema: null,
     output_max_retries: null,
+    light_work: false,
     is_builtin: sourceScope === "built_in",
     selectable: true,
     is_default: false,

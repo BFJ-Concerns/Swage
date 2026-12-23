@@ -50,7 +50,8 @@ pub(super) const CONVERSATION_TURN: ResourceRoutes = ResourceRoutes {
         replies; running one runs plugin code against that reply and can start a fresh reply \
         on a branch of its own.\n\n\
         Your own work is not reached from here: this conversation, one that started it, one \
-        it started, or one started by the same work. Talk in this conversation by replying. \
+        it started, or one started by the same work. A conversation you opened with \
+        `conversation` is reached like any other. Talk in this conversation by replying. \
         Every message sent and control run here is recorded as yours, not as the person's.",
     operations: &[
         "submit_turn",

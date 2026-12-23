@@ -216,6 +216,7 @@ pub(crate) async fn forget_remembered_answer(
         }
         QuestionSubject::ToolCall { .. }
         | QuestionSubject::Skill { .. }
+        | QuestionSubject::Secret { .. }
         | QuestionSubject::Unsandboxed
         | QuestionSubject::Unrestricted => {}
     }
@@ -356,6 +357,7 @@ impl SessionAnswers {
                 QuestionSubject::ToolCall { .. }
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Site { .. }
+                | QuestionSubject::Secret { .. }
                 | QuestionSubject::Unsandboxed
                 | QuestionSubject::Unrestricted => None,
             })

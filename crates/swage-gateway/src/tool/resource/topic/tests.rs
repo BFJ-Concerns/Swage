@@ -244,6 +244,7 @@ async fn an_agent_chooses_another_topics_own_agent_by_its_name() {
             description: String::new(),
             instructions: "Keep the plots.".into(),
             model_id: None,
+            light_work: false,
             tool_permissions: None,
             skills: vec![],
             output_schema: None,

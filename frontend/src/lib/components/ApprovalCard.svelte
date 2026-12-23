@@ -57,6 +57,7 @@
     skill: "Skill",
     location: "Folder access",
     site: "Website",
+    secret: "Secret",
     unsandboxed: "Outside the sandbox",
     unrestricted: "Permissions",
   };

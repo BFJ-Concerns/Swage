@@ -33,6 +33,7 @@ fn agent_definition_response(
         skills: definition.skills,
         output_schema: definition.output_schema,
         output_max_retries: definition.output_max_retries,
+        light_work: definition.light_work,
         created_at: definition.created_at,
         updated_at: definition.updated_at,
     }
@@ -157,6 +158,7 @@ async fn effective_agent_definitions_for_scope(
             skills: Vec::new(),
             output_schema: None,
             output_max_retries: None,
+            light_work: false,
             is_builtin: false,
             selectable: false,
             is_default: false,
@@ -196,6 +198,7 @@ fn effective_agent_definition_response(
         skills: definition.skills,
         output_schema: definition.output_schema,
         output_max_retries: definition.output_max_retries,
+        light_work: definition.light_work,
         is_builtin: effective.is_builtin,
         selectable: effective.selectable,
         is_default: false,
@@ -258,6 +261,7 @@ fn new_agent_definition(
     request: UpdateAgentDefinitionRequest,
 ) -> swage_storage::NewAgentDefinition {
     swage_storage::NewAgentDefinition {
+        light_work: request.light_work,
         id,
         topic_id: request.topic_id,
         display_name: request.display_name,
@@ -298,6 +302,7 @@ pub async fn create_agent_definition(
             skills: request.skills,
             output_schema: request.output_schema,
             output_max_retries: request.output_max_retries,
+            light_work: request.light_work,
         },
     );
     let change =

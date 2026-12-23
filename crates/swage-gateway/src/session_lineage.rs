@@ -3,9 +3,15 @@
 //! A session a person opened has no lineage beyond itself. Any other was
 //! started by work in another session: a turn that delegated to it, a
 //! workflow run a turn dispatched, a schedule an agent created, the
-//! conversation a memory curator attends. That session is its parent
-//! ([`parent_session`]), and the parents above it, in order, are its
-//! lineage ([`lineage`]).
+//! conversation a memory curator attends, an agent that opened a
+//! conversation. That session is the one above it, and the sessions
+//! above that, in order, complete its lineage ([`lineage`]).
+//!
+//! A conversation an agent opened is the person's to read and carry on like
+//! any other, and its origin is `Direct`. The work it was opened in is kept
+//! with it ([`crate::work_behind`]) and counts in its lineage, except for a
+//! rule about sending to a conversation ([`Openers::Apart`]): an agent opens
+//! one in order to send to it.
 //!
 //! Two sessions that share any session in their lineages are parts of one
 //! piece of work ([`share_lineage`]): one started the other, or something
@@ -30,6 +36,13 @@ use crate::state::AppState;
 /// far below this, so a longer chain is a fault in the stored origins and
 /// not a deep one.
 const MAX_LINEAGE_HOPS: usize = 16;
+
+/// Whether the agent that opened a conversation is above it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Openers {
+    Counted,
+    Apart,
+}
 
 /// The session whose work started a session of this origin, where a
 /// session's did.
@@ -82,22 +95,50 @@ pub(crate) async fn parent_session(
 struct Lineage {
     sessions: Vec<Uuid>,
     /// Whether the chain was followed to a session nothing started. It is
-    /// not where the chain outran [`MAX_LINEAGE_HOPS`].
+    /// not where the chain outran [`MAX_LINEAGE_HOPS`], or came to a
+    /// session that is no longer stored.
     whole: bool,
 }
 
 /// `session_id` and each session above it, nearest first. A parent that is
-/// no longer stored is the last one named: nothing above it can be read.
-async fn lineage(state: &AppState, session_id: Uuid) -> Result<Lineage, GatewayError> {
+/// no longer stored is the last one named, since nothing above it can be
+/// read. What is kept with a conversation an agent opened, or with a session
+/// a schedule opened, names the rest of the chain whatever has been deleted
+/// since.
+async fn lineage(
+    state: &AppState,
+    session_id: Uuid,
+    openers: Openers,
+) -> Result<Lineage, GatewayError> {
     let mut sessions = vec![session_id];
     let mut current = session_id;
     for _ in 0..MAX_LINEAGE_HOPS {
         let Some(session) = state.storage.get_session(current).await? else {
             return Ok(Lineage {
                 sessions,
-                whole: true,
+                whole: false,
             });
         };
+        let kept = match &session.origin {
+            SessionOrigin::Direct if openers == Openers::Counted => {
+                crate::work_behind::opened_in(&session)
+            }
+            SessionOrigin::ScheduleRun { .. } => {
+                crate::work_behind::of_scheduled_session(state, current).await?
+            }
+            _ => None,
+        };
+        if let Some(kept) = kept {
+            for above in kept.sessions {
+                if !sessions.contains(&above) {
+                    sessions.push(above);
+                }
+            }
+            return Ok(Lineage {
+                sessions,
+                whole: kept.whole,
+            });
+        }
         match parent_session(state, &session.origin).await? {
             // A stored cycle ends where it closes.
             Some(parent) if !sessions.contains(&parent) => {
@@ -129,7 +170,7 @@ pub(crate) async fn whole_lineage(
     state: &AppState,
     session_id: Uuid,
 ) -> Result<Option<Vec<Uuid>>, GatewayError> {
-    let lineage = lineage(state, session_id).await?;
+    let lineage = lineage(state, session_id, Openers::Counted).await?;
     Ok(lineage.whole.then_some(lineage.sessions))
 }
 
@@ -138,17 +179,19 @@ pub(crate) async fn whole_lineage(
 ///
 /// A lineage that could not be followed to its end is taken to be shared
 /// with any other. The callers are rules that refuse an agent its own
-/// work, and a chain too long to read is not evidence of a stranger.
+/// work, and a chain that is too long, or whose sessions are gone, is not
+/// evidence of a stranger.
 pub(crate) async fn share_lineage(
     state: &AppState,
     one: Uuid,
     other: Uuid,
+    openers: Openers,
 ) -> Result<bool, GatewayError> {
     if one == other {
         return Ok(true);
     }
-    let one = lineage(state, one).await?;
-    let other = lineage(state, other).await?;
+    let one = lineage(state, one, openers).await?;
+    let other = lineage(state, other, openers).await?;
     Ok(!one.whole
         || !other.whole
         || one
@@ -217,7 +260,11 @@ mod tests {
             (conversation, grandchild),
             (grandchild, conversation),
         ] {
-            assert!(share_lineage(&state, one, other).await.unwrap());
+            assert!(
+                share_lineage(&state, one, other, Openers::Counted)
+                    .await
+                    .unwrap()
+            );
         }
     }
 
@@ -228,7 +275,11 @@ mod tests {
         let one = delegated(&storage, topic, conversation).await;
         let other = delegated(&storage, topic, conversation).await;
 
-        assert!(share_lineage(&state, one, other).await.unwrap());
+        assert!(
+            share_lineage(&state, one, other, Openers::Counted)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -254,7 +305,11 @@ mod tests {
         )
         .await;
 
-        assert!(share_lineage(&state, conversation, worker).await.unwrap());
+        assert!(
+            share_lineage(&state, conversation, worker, Openers::Counted)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -264,9 +319,21 @@ mod tests {
         let other = open(&storage, topic, SessionOrigin::Direct).await;
         let child_of_other = delegated(&storage, topic, other).await;
 
-        assert!(!share_lineage(&state, one, other).await.unwrap());
-        assert!(!share_lineage(&state, one, child_of_other).await.unwrap());
-        assert!(!share_lineage(&state, child_of_other, one).await.unwrap());
+        assert!(
+            !share_lineage(&state, one, other, Openers::Counted)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !share_lineage(&state, one, child_of_other, Openers::Counted)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !share_lineage(&state, child_of_other, one, Openers::Counted)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -286,6 +353,47 @@ mod tests {
         );
     }
 
+    /// A conversation an agent opened is that agent's work and its chain
+    /// goes on above the agent, but sending to it is no reach into its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_an_agent_opened_has_its_opener_above_it() {
+        let (state, storage, topic) = state().await;
+        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let agent = delegated(&storage, topic, conversation).await;
+        let opened = storage
+            .create_session(NewSession {
+                metadata: Some(serde_json::json!({
+                    crate::work_behind::METADATA_KEY: {
+                        "sessions": [agent, conversation], "runs": [], "whole": true,
+                    }
+                })),
+                ..swage_storage::fixtures::new_session(topic)
+            })
+            .await
+            .expect("session")
+            .id;
+        let child = delegated(&storage, topic, opened).await;
+
+        assert_eq!(
+            whole_lineage(&state, child).await.unwrap(),
+            Some(vec![child, opened, agent, conversation])
+        );
+        for own in [agent, conversation] {
+            for other in [opened, child] {
+                assert!(
+                    share_lineage(&state, own, other, Openers::Counted)
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !share_lineage(&state, own, other, Openers::Apart)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lineage_too_long_to_follow_is_taken_as_shared() {
         let (state, storage, topic) = state().await;
@@ -295,7 +403,11 @@ mod tests {
             deepest = delegated(&storage, topic, deepest).await;
         }
 
-        assert!(share_lineage(&state, stranger, deepest).await.unwrap());
+        assert!(
+            share_lineage(&state, stranger, deepest, Openers::Counted)
+                .await
+                .unwrap()
+        );
         assert_eq!(whole_lineage(&state, deepest).await.unwrap(), None);
     }
 }

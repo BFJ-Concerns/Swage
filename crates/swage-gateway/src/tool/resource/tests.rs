@@ -78,6 +78,16 @@ pub(super) async fn started_conversation(state: &AppState, from: Uuid) -> Uuid {
         .expect("a uuid")
 }
 
+/// A conversation the person started from the sidebar, with its first
+/// thread.
+pub(super) async fn persons_conversation(state: &AppState) -> Uuid {
+    crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone())
+        .create_conversation()
+        .await
+        .expect("a conversation is started")
+        .id
+}
+
 /// A graph that is valid with no plugin installed.
 fn builtin_graph() -> Value {
     let mut graph = TurnGraph::shipped();
@@ -1058,6 +1068,7 @@ async fn a_skill_only_one_agent_has_can_be_switched_off() {
             skills: vec![],
             output_schema: None,
             output_max_retries: None,
+            light_work: false,
         })
         .await
         .expect("an agent definition");

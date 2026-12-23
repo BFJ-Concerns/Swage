@@ -21,7 +21,10 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         `tool_name` and `tool_arguments` before answering it, and allow only what the person \
         has told you they want allowed. Refuse only what they have told you to refuse. A \
         question their instructions do not cover is left waiting: tell them it is there. \
-        Which calls are asked about at all is `security_settings`'s to change.\n\n\
+        A switch to unrestricted permissions is always the person's to allow, and an allowing \
+        answer to one is refused. \
+        Which calls are asked about at all is `security_settings`'s to change, and a \
+        question a workflow run is waiting on is `workflow_question`'s to answer.\n\n\
         An allowing answer carries one of the scopes the question lists under `offered`. \
         `once` allows this one question. `session` is remembered by the conversation that \
         asked, which stops asking about the same thing. `topic` is remembered for every \
@@ -32,8 +35,8 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         without `scope` is taken as `once`, which a question that does not offer it refuses. \
         A refusal takes no scope; `reason` is kept with either answer.\n\n\
         A question raised by your own work cannot be answered from here: one from this \
-        conversation, from a conversation that started it, or from one it started. An \
-        answer you have remembered never answers your own work's later questions, whatever \
+        conversation, from a conversation that started it, or from one it started or \
+        opened. An answer you have remembered never answers your own work's later questions, whatever \
         its scope: those are still asked, and are the person's. Every answer given here is \
         recorded as yours, not as the person's.",
     operations: &["list_pending_questions", "answer_pending_question"],

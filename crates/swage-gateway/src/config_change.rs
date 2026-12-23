@@ -172,7 +172,7 @@ impl AgentCaller {
 /// ```
 ///
 /// A route that must answer an agent differently from a person, as a
-/// session switching its own preset must, decides that from the caller
+/// question the agent's own work raised must, decides that from the caller
 /// here, in the handler both reach, and never in the tool.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteCaller(Option<AgentCaller>);

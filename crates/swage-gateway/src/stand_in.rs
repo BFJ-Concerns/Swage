@@ -1,9 +1,11 @@
 //! An agent standing in for the person in a session that is not its own.
 //!
 //! Some of what a person does by hand carries their authority into a
-//! session. A message they send starts a turn that runs with that
+//! session, or into a workflow run a session started. A message they send starts a turn that runs with that
 //! session's agent and grants. An answer they give to a question a session
-//! is waiting on lets through a call that session's own checks held back.
+//! is waiting on lets through a call that session's own checks held back,
+//! and one they give to a question a run is waiting on decides what the
+//! run's workers do next.
 //! An agent the person allows can do these things in their place, and what
 //! it does then runs on the other session's authority and not on its own.
 //! So every such act is held to four things, each kept in one place:
@@ -19,9 +21,13 @@
 //! - **Never the agent's own work.** The route's handler refuses an agent
 //!   whose session shares a lineage with the session acted on
 //!   ([`refuse_own_work`]): the agent's own session, one that started it,
-//!   one it started, or one started by the same work. An agent that could
-//!   answer its own question, or its child's, would hold no question at
-//!   all.
+//!   one it started or opened, or one started by the same work. A workflow
+//!   run is the work of the session that dispatched it, of whatever started
+//!   the turn it was dispatched in, and of its own workers
+//!   ([`refuse_own_run`]). An agent that could answer its own question, or
+//!   its child's, would hold no question at all. Sending to a conversation
+//!   the agent opened is the one act its opening does not rule out
+//!   ([`refuse_sending_to_own_work`]).
 //! - **Recorded as the agent's.** The handler records the act against the
 //!   thing acted on, naming the agent and the session it called from
 //!   ([`record`]), so that nothing done this way reads afterwards as the
@@ -41,10 +47,13 @@
 //!     let approval = /* read what is to be acted on */;
 //!     stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
 //!     let leaves_out = stand_in::work_left_out(&state, &caller).await?;
-//!     /* act, as for the person, keeping what outlasts the session with
-//!     `leaves_out` */
-//!     stand_in::record(&state, &caller, Act { /* what was done */ }).await?;
-//!     Ok(Json(response))
+//!     stand_in::to_its_end(async move {
+//!         /* act, as for the person, keeping what outlasts the session with
+//!         `leaves_out` */
+//!         stand_in::record(&state, &caller, Act { /* what was done */ }).await?;
+//!         Ok(Json(response))
+//!     })
+//!     .await
 //! }
 //! ```
 //!
@@ -54,8 +63,11 @@
 //! ([`crate::tool::resource`]), with these besides: its kind joins
 //! `STAND_INS` and `EXPLICIT_GRANT_TOOLS`; every changing operation is
 //! named in its `admits`; and each changing route's handler takes
-//! [`RouteCaller`], refuses the agent's own work before it acts and records
-//! the act after. `pending_question` is the one to copy.
+//! [`RouteCaller`], refuses the agent's own work before it acts, and acts
+//! and records the act inside [`to_its_end`]. `pending_question` is the one
+//! to copy, and `workflow_question` where what is acted on is a run. An act
+//! that itself goes on to do more, as a reply control does, is recorded
+//! before it begins.
 //!
 //! # An act that reaches beyond the one session
 //!
@@ -75,9 +87,13 @@
 //! lineage with whatever it stores and is read the same way.
 
 use serde_json::json;
+use swage_storage::WorkflowRunRecord;
 use uuid::Uuid;
 
-use crate::{config_change::RouteCaller, error::ApiError, state::AppState};
+use crate::{
+    config_change::RouteCaller, error::ApiError, session_lineage::Openers, state::AppState,
+    work_behind,
+};
 
 /// Refuse an agent an act in `session_id` where that session is its own
 /// work: its own, or one sharing its lineage
@@ -89,17 +105,100 @@ pub(crate) async fn refuse_own_work(
     caller: &RouteCaller,
     session_id: Option<Uuid>,
 ) -> Result<(), ApiError> {
+    refuse_shared(state, caller, session_id, Openers::Counted).await
+}
+
+/// Refuse an agent a message to a session of its own work, or a control run
+/// on a reply there. A conversation the agent opened is not refused: it was
+/// opened empty, to be sent to, and what the agent sends there is recorded
+/// as its own.
+pub(crate) async fn refuse_sending_to_own_work(
+    state: &AppState,
+    caller: &RouteCaller,
+    session_id: Uuid,
+) -> Result<(), ApiError> {
+    refuse_shared(state, caller, Some(session_id), Openers::Apart).await
+}
+
+async fn refuse_shared(
+    state: &AppState,
+    caller: &RouteCaller,
+    session_id: Option<Uuid>,
+    openers: Openers,
+) -> Result<(), ApiError> {
     let Some(own) = caller.session_id() else {
         return Ok(());
     };
     let own_work = match session_id {
-        Some(session_id) => crate::session_lineage::share_lineage(state, own, session_id).await?,
+        // A session that is not stored is the handler's to answer for.
+        Some(session_id)
+            if state
+                .storage
+                .get_session(session_id)
+                .await
+                .map_err(storage)?
+                .is_none() =>
+        {
+            false
+        }
+        Some(session_id) => {
+            crate::session_lineage::share_lineage(state, own, session_id, openers).await?
+        }
         None => true,
     };
     if own_work {
         return Err(not_for_own_work());
     }
     Ok(())
+}
+
+/// Refuse an agent an act on `run` where the run is its own work: its chain
+/// was dispatched in work the agent's own is part of, or the agent works in
+/// it. The person is never refused.
+///
+/// Both sides are the whole of the work, as [`crate::work_behind`] has it:
+/// the run's as it was kept when the run was dispatched, so nothing deleted
+/// since changes the answer, and the agent's as it stands. Each counts what
+/// started the turn at work as well as the session, so a run made on an
+/// agent's message, reply control or schedule in another conversation is
+/// that agent's.
+///
+/// A run nothing dispatched is one the person started, and is the work of
+/// its workers alone. An agent is refused a run whose chain, or the session
+/// that dispatched it, is no longer stored, since nothing shows whose work
+/// it was.
+pub(crate) async fn refuse_own_run(
+    state: &AppState,
+    caller: &RouteCaller,
+    run: &WorkflowRunRecord,
+) -> Result<(), ApiError> {
+    if caller.agent().is_none() {
+        return Ok(());
+    }
+    let origin = crate::workflow::originating_run(state, run)
+        .await
+        .map_err(storage)?
+        .ok_or_else(not_for_own_work)?;
+    if let Some(dispatching) = origin.dispatching_session_id
+        && state
+            .storage
+            .get_session(dispatching)
+            .await
+            .map_err(storage)?
+            .is_none()
+    {
+        return Err(not_for_own_work());
+    }
+    let own = work_behind::of_caller(state, caller).await?;
+    let runs = work_behind::of_run(state, &origin).await?;
+    if own.runs.contains(&origin.id) || own.meets(&runs) {
+        return Err(not_for_own_work());
+    }
+    Ok(())
+}
+
+fn storage(error: swage_core::StorageError) -> ApiError {
+    ApiError::internal(error.to_string())
 }
 
 /// The work an act of `caller`'s leaves out where it reaches beyond the
@@ -126,19 +225,34 @@ pub(crate) async fn work_left_out(
 pub(crate) fn not_for_own_work() -> ApiError {
     ApiError::conflict(
         "This belongs to your own work: the conversation you are running in, one that started \
-         it, or one it started. You can act in the person's place only in work that is not \
-         yours, so leave this for the person and tell them it is waiting."
+         it, one it started or opened, or a workflow run any of them started. You can act in \
+         the person's place only in work that is not yours, so leave this for the person and \
+         tell them it is waiting."
             .into(),
     )
 }
 
+/// Carry an act and its record through together, whether or not the caller
+/// is still waiting: an agent stopped part-way through its call leaves no
+/// act without the record that it was an agent's.
+pub(crate) async fn to_its_end<T: Send + 'static>(
+    act: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(Box::pin(act))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+}
+
 /// One thing an agent did in the person's place.
 pub(crate) struct Act<'a> {
-    /// The session it was done in.
+    /// The session it was done in, where what was done goes when that
+    /// session is deleted, since the record goes then too. `None` for what
+    /// outlasts it: an answer to a workflow run, or one remembered beyond
+    /// its session. Its `detail` then names the session.
     pub session_id: Option<Uuid>,
     /// What was acted on, by the kind and id its other audit events carry
-    /// (`approval` and the question's id, `turn` and the turn's), so that
-    /// this event reads beside them.
+    /// (`approval` and the question's id, `turn` and the turn's,
+    /// `workflow_run` and the run's), so that this event reads beside them.
     pub entity_kind: &'a str,
     pub entity_id: String,
     /// The operation, by its route's `operation_id`.
@@ -153,8 +267,9 @@ pub(crate) struct Act<'a> {
 /// Record an act as the agent's. A person's own act keeps the record it
 /// always had, and nothing is added to it here.
 ///
-/// The event is kept in the audit trail of the session acted in, against
-/// the thing acted on, and names the agent, the session it called from and
+/// The event is kept against the thing acted on for as long as what was done
+/// is, in the audit trail of the session acted in where that is as long, and
+/// names the agent, the session it called from and
 /// the tool it called. Like a configuration change's record
 /// ([`crate::config_change`]), it is part of the act: one that cannot be
 /// recorded is answered as the error it is, naming the act as done.
@@ -203,7 +318,8 @@ mod tests {
     use std::sync::Arc;
 
     use swage_storage::{
-        AuditStore, NewSession, SessionOrigin, SessionStore, SqliteStorage, TopicStore,
+        AuditStore, NewSession, NewWorkflowRun, SessionOrigin, SessionStore, SqliteStorage,
+        TopicStore, WorkflowStore,
     };
 
     use super::*;
@@ -268,6 +384,70 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_is_the_work_of_the_session_that_dispatched_it_and_of_its_workers() {
+        let (state, storage, topic) = state().await;
+        let run = async |dispatching: Option<Uuid>, parent: Option<Uuid>| {
+            let run = storage
+                .create_workflow_run(NewWorkflowRun {
+                    dispatching_session_id: dispatching,
+                    parent_run_id: parent,
+                    parent_seq: parent.map(|_| 1),
+                    ..swage_storage::fixtures::new_workflow_run(topic)
+                })
+                .await
+                .expect("run");
+            work_behind::keep_as_dispatched(&state, &run).await;
+            run
+        };
+        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let stranger = open(&storage, topic, SessionOrigin::Direct).await;
+        let dispatched = run(Some(conversation), None).await;
+        let composed = run(None, Some(dispatched.id)).await;
+        let the_persons = run(None, None).await;
+        let composed_of_the_persons = run(None, Some(the_persons.id)).await;
+        let worker = open(
+            &storage,
+            topic,
+            SessionOrigin::WorkflowWorker {
+                run_id: composed_of_the_persons.id,
+            },
+        )
+        .await;
+        let helper = open(
+            &storage,
+            topic,
+            SessionOrigin::Delegation {
+                parent_session_id: worker,
+            },
+        )
+        .await;
+        let gone = run(Some(Uuid::new_v4()), None).await;
+
+        let refused = async |session: Uuid, run: &WorkflowRunRecord| {
+            refuse_own_run(&state, &agent_in(session), run)
+                .await
+                .is_err()
+        };
+        for run in [&dispatched, &composed] {
+            assert!(refused(conversation, run).await);
+            assert!(!refused(stranger, run).await);
+        }
+        for run in [&the_persons, &composed_of_the_persons] {
+            assert!(refused(worker, run).await);
+            assert!(refused(helper, run).await);
+            assert!(!refused(stranger, run).await);
+        }
+        assert!(refused(stranger, &gone).await);
+        for run in [&dispatched, &the_persons, &gone] {
+            assert!(
+                refuse_own_run(&state, &RouteCaller::default(), run)
+                    .await
+                    .is_ok()
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
