@@ -4341,6 +4341,7 @@ mod tests {
             },
             ..Default::default()
         };
+        config.runtime.voice.provider = Some("agent".into());
         config.runtime.voice.speech_model = Some("served-model".into());
         config
             .agent_set_endpoints
