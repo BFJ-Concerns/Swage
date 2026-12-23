@@ -550,9 +550,9 @@ A background loop ticks every five seconds. Each pass first ends the parked
 runs that are not due but are owed an ending: one the engine reached, or a
 cancellation (see Cancellation). It then takes the interrupted runs, and after
 them the parked runs whose `wake_at` has arrived, and ends each one that is
-owed an ending or relaunches it by replaying its journal. A relaunch that
-fails before the script starts returns the run to interrupted for the next
-pass, trying that write again until it succeeds. The first pass runs
+owed an ending or relaunches it by replaying its journal. Where the engine
+cannot be prepared for a relaunch, the run returns to interrupted for the next
+pass, and that write is tried again until it succeeds. The first pass runs
 immediately at gateway startup — the boot resume — picking up both stale
 interrupted runs and any parked runs that became due while the gateway was
 down.

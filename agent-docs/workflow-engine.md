@@ -259,10 +259,12 @@ provider `model` name, `aliases` where it has any and vendor `family`
 `effort_levels`, the levels the model serves as asked, lowest first and
 including `off` where the model can switch reasoning off. Its `default`, left
 out where the catalogue does not offer it, is the scope's configured Default:
-the id a call that gives no `model`, `agent` or `task`, in itself or in the
-`defaults` header, runs on in a run no conversation started. In a run a
-conversation started, such a call runs on that conversation's model. The ids
-it lists are the ones `model` and `fallbackModel` accept.
+the id a call that opens a new worker and gives no `model`, `agent` or `task`,
+in itself or in the `defaults` header, runs on in a run no conversation
+started. In a run a conversation started, such a call runs on that
+conversation's model. A call that continues a worker with `session` keeps that
+worker's model. The ids it lists are the ones `model` and `fallbackModel`
+accept.
 
 ### Structured output extraction
 
@@ -757,7 +759,7 @@ The gateway looks for runs to resume every 5 seconds. Each pass first ends the
 `parked` runs not yet due that are owed an ending. It then takes every
 `interrupted` run, and after them every `parked` run whose `wake_at` has come:
 each is ended if it is owed an ending, or set to `running` and continued by
-replaying its journal. A run whose engine cannot be started returns to
+replaying its journal. A run whose engine cannot be prepared returns to
 `interrupted` for the next pass and gets no account.
 
 Only a run that cannot be resumed at all (its source is gone or no longer

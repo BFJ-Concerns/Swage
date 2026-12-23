@@ -220,7 +220,7 @@ tool-call record either way.
 | By a stand-in | `agent_stood_in` | `source`, `agent_id`, `agent_session_id`; `session_id` is the conversation acted in, where there is one |
 | By `surface` | The surface's own events | `author` (the agent's id), except `surface_created`; `session_id` is the surface's session, where there is one |
 | `add_topic_default_surface`, `remove_topic_default_surface` | `default_surface_designated`, `default_surface_withdrawn` | Nothing |
-| `cancel_workflow_run` | The run's cancellation | `actor` (the tool) and `session_id` in the event's metadata; `source` is `agent request` |
+| `cancel_workflow_run` | `cancellation_requested` on the run, or `drain_stop_requested` where its script had already returned or thrown | `actor` (the tool) and `session_id` in the event's metadata; `source` is `agent request` |
 | `create_conversation_branch`, `abandon_thread` | `thread_branched`, `thread_abandoned` | Nothing |
 | `cancel_conversation_turn` | The turn's `state_transition` | Nothing |
 | `resume_workflow_run` | `started` on the run | Nothing |

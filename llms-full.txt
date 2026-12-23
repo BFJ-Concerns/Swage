@@ -221,7 +221,7 @@ tool-call record either way.
 | By a stand-in | `agent_stood_in` | `source`, `agent_id`, `agent_session_id`; `session_id` is the conversation acted in, where there is one |
 | By `surface` | The surface's own events | `author` (the agent's id), except `surface_created`; `session_id` is the surface's session, where there is one |
 | `add_topic_default_surface`, `remove_topic_default_surface` | `default_surface_designated`, `default_surface_withdrawn` | Nothing |
-| `cancel_workflow_run` | The run's cancellation | `actor` (the tool) and `session_id` in the event's metadata; `source` is `agent request` |
+| `cancel_workflow_run` | `cancellation_requested` on the run, or `drain_stop_requested` where its script had already returned or thrown | `actor` (the tool) and `session_id` in the event's metadata; `source` is `agent request` |
 | `create_conversation_branch`, `abandon_thread` | `thread_branched`, `thread_abandoned` | Nothing |
 | `cancel_conversation_turn` | The turn's `state_transition` | Nothing |
 | `resume_workflow_run` | `started` on the run | Nothing |
@@ -5352,10 +5352,11 @@ ends the action as `interrupted`.
   sandbox while the install's `[sandbox] enabled` is true, or where the kernel
   leaves a gap for some turn that is sandboxed. Where the sandbox works but
   the SSH agent offered to commands holds no key, they say so in a separate
-  notice: load a key with `ssh-add` if commands need Git over SSH, else ignore it.
-  They say nothing otherwise. `GET /api/host/sandbox` answers either way: `problem` is
-  absent where the sandbox can run, `sandbox_enabled` is the install's setting,
-  and `limits` lists the gaps.
+  notice: load a key with `ssh-add` if commands need Git over SSH, else ignore
+  it. With `enabled` false on a machine that cannot sandbox, `status` does not
+  mention it and the log says so at info level. `GET /api/host/sandbox`
+  answers either way: `problem` is absent where the sandbox can run,
+  `sandbox_enabled` is the install's setting, and `limits` lists the gaps.
 - Every client pairs, a browser on the host included: bound to `0.0.0.0` the
   access gate exempts loopback only, and a request through the published port
   arrives from the container's network. Issue a code with
@@ -5645,10 +5646,12 @@ provider `model` name, `aliases` where it has any and vendor `family`
 `effort_levels`, the levels the model serves as asked, lowest first and
 including `off` where the model can switch reasoning off. Its `default`, left
 out where the catalogue does not offer it, is the scope's configured Default:
-the id a call that gives no `model`, `agent` or `task`, in itself or in the
-`defaults` header, runs on in a run no conversation started. In a run a
-conversation started, such a call runs on that conversation's model. The ids
-it lists are the ones `model` and `fallbackModel` accept.
+the id a call that opens a new worker and gives no `model`, `agent` or `task`,
+in itself or in the `defaults` header, runs on in a run no conversation
+started. In a run a conversation started, such a call runs on that
+conversation's model. A call that continues a worker with `session` keeps that
+worker's model. The ids it lists are the ones `model` and `fallbackModel`
+accept.
 
 ### Structured output extraction
 
@@ -6143,7 +6146,7 @@ The gateway looks for runs to resume every 5 seconds. Each pass first ends the
 `parked` runs not yet due that are owed an ending. It then takes every
 `interrupted` run, and after them every `parked` run whose `wake_at` has come:
 each is ended if it is owed an ending, or set to `running` and continued by
-replaying its journal. A run whose engine cannot be started returns to
+replaying its journal. A run whose engine cannot be prepared returns to
 `interrupted` for the next pass and gets no account.
 
 Only a run that cannot be resumed at all (its source is gone or no longer
