@@ -117,7 +117,7 @@ pub async fn submit_turn(
     caller: RouteCaller,
     Json(req): Json<SubmitTurnRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    crate::stand_in::refuse_own_work(&state, &caller, Some(req.conversation_id)).await?;
+    crate::stand_in::refuse_sending_to_own_work(&state, &caller, req.conversation_id).await?;
     let storage = state.storage.clone();
     let conversation_id = req.conversation_id;
     let detail = serde_json::json!({

@@ -142,7 +142,7 @@ pub async fn invoke_offered_reply_control(
     Path((session_id, message_id, function)): Path<(Uuid, Uuid, String)>,
     Json(request): Json<InvokeOfferedReplyControlRequest>,
 ) -> Result<Json<ReplyControlOutcome>, ApiError> {
-    crate::stand_in::refuse_own_work(&state, &caller, Some(session_id)).await?;
+    crate::stand_in::refuse_sending_to_own_work(&state, &caller, session_id).await?;
     let outcome = crate::plugin::reply_control::invoke_offered(
         &state, session_id, message_id, &function, request,
     )
@@ -160,7 +160,7 @@ pub async fn invoke_reply_control(
     Path((session_id, message_id, plugin, control)): Path<(Uuid, Uuid, String, String)>,
     Json(request): Json<InvokeReplyControlRequest>,
 ) -> Result<Json<ReplyControlOutcome>, ApiError> {
-    crate::stand_in::refuse_own_work(&state, &caller, Some(session_id)).await?;
+    crate::stand_in::refuse_sending_to_own_work(&state, &caller, session_id).await?;
     use crate::plugin::reply_control::{ReplyControlCall, invoke};
     let outcome = invoke(
         &state,

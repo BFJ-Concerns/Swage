@@ -8,7 +8,7 @@ use swage_storage::{
 use uuid::Uuid;
 
 use super::super::tests::{
-    context, resource_tool, sqlite_state_with_session, started_conversation,
+    context, persons_conversation, resource_tool, sqlite_state_with_session, started_conversation,
 };
 use crate::state::AppState;
 
@@ -90,7 +90,7 @@ async fn stood_in(state: &AppState, run: &WorkflowRunRecord) -> Vec<swage_storag
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_answers_a_run_in_another_topic_and_it_is_recorded_as_the_agents() {
     let (state, session_id) = sqlite_state_with_session().await;
-    let other = started_conversation(&state, session_id).await;
+    let other = persons_conversation(&state).await;
     let run = run_elsewhere(&state, Some(other)).await;
     let hold = open_hold(&state, &run).await;
     let tool = resource_tool("workflow_question");
@@ -166,6 +166,54 @@ async fn an_agent_cannot_answer_a_run_its_own_work_started() {
     let held = state.storage.get_workflow_run_hold(hold).await.unwrap();
     assert_eq!(held.expect("the hold").state, "open");
     assert!(stood_in(&state, &run).await.is_empty());
+}
+
+/// Opened either way an agent can open one, and whether the conversation
+/// or an agent it delegated to dispatched the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_answer_a_run_from_a_conversation_it_opened() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let in_general = started_conversation(&state, session_id).await;
+    let topic = run_elsewhere(&state, None).await.topic_id;
+    let context = context(&state, session_id);
+    let in_topic: Uuid = resource_tool("conversation")
+        .execute(
+            json!({"operation": "create_topic_session", "path": {"topic_id": topic},
+                   "body": {"effort": "low"}}),
+            &context,
+        )
+        .await
+        .expect("a conversation is started in the topic")["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("an id");
+    let delegated = state
+        .storage
+        .create_session(swage_storage::NewSession {
+            origin: swage_storage::SessionOrigin::Delegation {
+                parent_session_id: in_topic,
+            },
+            ..swage_storage::fixtures::new_session(topic)
+        })
+        .await
+        .expect("a delegated session")
+        .id;
+
+    for dispatching in [in_general, in_topic, delegated] {
+        let run = run_elsewhere(&state, Some(dispatching)).await;
+        let hold = open_hold(&state, &run).await;
+        for call in [event(&run), answer(&run, hold, "ship")] {
+            let error = resource_tool("workflow_question")
+                .execute(call, &context)
+                .await
+                .expect_err("the run is its own work's");
+            assert!(
+                error.to_string().contains("belongs to your own work"),
+                "{error}"
+            );
+        }
+        assert!(stood_in(&state, &run).await.is_empty());
+    }
 }
 
 /// The run a call names is the one weighed as the agent's own work or not,

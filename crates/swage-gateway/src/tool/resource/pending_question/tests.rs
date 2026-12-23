@@ -66,7 +66,7 @@ async fn waiting_question(
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_answers_another_conversations_question_once_and_it_is_recorded() {
     let (state, session_id) = sqlite_state_with_session().await;
-    let other = super::super::tests::started_conversation(&state, session_id).await;
+    let other = super::super::tests::persons_conversation(&state).await;
     let (question, waiter) = waiting_question(&state, other).await;
     let tool = resource_tool("pending_question");
     let context = context(&state, session_id);
@@ -111,8 +111,8 @@ async fn an_agent_answers_another_conversations_question_once_and_it_is_recorded
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agents_answer_remembered_everywhere_leaves_its_own_work_out() {
     let (state, session_id) = sqlite_state_with_session().await;
-    let other = super::super::tests::started_conversation(&state, session_id).await;
-    let third = super::super::tests::started_conversation(&state, session_id).await;
+    let other = super::super::tests::persons_conversation(&state).await;
+    let third = super::super::tests::persons_conversation(&state).await;
     let (question, waiter) = waiting_question(&state, other).await;
     let tool = resource_tool("pending_question");
     let context = context(&state, session_id);
@@ -140,6 +140,11 @@ async fn an_agents_answer_remembered_everywhere_leaves_its_own_work_out() {
         !covers(session_id).await,
         "the agent's own question is still asked"
     );
+    let opened = super::super::tests::started_conversation(&state, session_id).await;
+    assert!(
+        !covers(opened).await,
+        "a question from a conversation the agent opened is still asked"
+    );
 
     let events = state
         .storage
@@ -157,29 +162,34 @@ async fn an_agents_answer_remembered_everywhere_leaves_its_own_work_out() {
     );
 }
 
+/// Its own conversation's, and one it opened: an agent that could answer
+/// there would put its questions through a conversation it made.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_cannot_answer_its_own_conversations_question() {
-    let (state, first) = sqlite_state_with_session().await;
+async fn an_agent_cannot_answer_a_question_its_own_work_raised() {
+    let (state, _) = sqlite_state_with_session().await;
     // The agent calls from a conversation with a thread its question waits in.
-    let session_id = super::super::tests::started_conversation(&state, first).await;
-    let (question, _waiter) = waiting_question(&state, session_id).await;
+    let session_id = super::super::tests::persons_conversation(&state).await;
+    let opened = super::super::tests::started_conversation(&state, session_id).await;
     let tool = resource_tool("pending_question");
     let context = context(&state, session_id);
 
-    let error = tool
-        .execute(
-            json!({"operation": "answer_pending_question", "path": {"id": question},
-                   "body": {"decision": "rejected"}}),
-            &context,
-        )
-        .await
-        .expect_err("its own question is the person's");
-    assert!(
-        error.to_string().contains("belongs to your own work"),
-        "{error}"
-    );
-    let approval = state.storage.get_approval(question).await.unwrap().unwrap();
-    assert_eq!(approval.state, swage_storage::ApprovalState::Pending);
+    for asking in [session_id, opened] {
+        let (question, _waiter) = waiting_question(&state, asking).await;
+        let error = tool
+            .execute(
+                json!({"operation": "answer_pending_question", "path": {"id": question},
+                       "body": {"decision": "rejected"}}),
+                &context,
+            )
+            .await
+            .expect_err("its own work's question is the person's");
+        assert!(
+            error.to_string().contains("belongs to your own work"),
+            "{error}"
+        );
+        let approval = state.storage.get_approval(question).await.unwrap().unwrap();
+        assert_eq!(approval.state, swage_storage::ApprovalState::Pending);
+    }
 }
 
 /// Whatever a conversation's preset, an agent holding every grant a person
@@ -191,7 +201,7 @@ async fn an_agent_cannot_allow_another_conversations_switch_to_unrestricted() {
     };
 
     let (state, session_id) = sqlite_state_with_session().await;
-    let other = super::super::tests::started_conversation(&state, session_id).await;
+    let other = super::super::tests::persons_conversation(&state).await;
     let asked = crate::permission_preset::switch(
         &state,
         other,

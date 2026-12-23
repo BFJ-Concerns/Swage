@@ -192,7 +192,12 @@ change is asked about first, even in a sandboxed turn.
 
 None reaches the agent's own work: the conversation it is running in,
 one that started it, one it started, one started by the same work, or a
-workflow run any of those started. Everything they do is recorded as the
+workflow run any of those started. A conversation the agent opened with
+`conversation` is its own work too, so it cannot answer that conversation's
+questions or its workflow runs, though it can send messages there. A run
+also counts as the agent's own when it began in a turn that the agent's
+message, reply control or schedule started in another conversation.
+Everything they do is recorded as the
 agent's, not yours, in the record of the conversation acted in or, for a
 workflow run, of the conversation that started it.
 
