@@ -5293,8 +5293,9 @@ opening a worker; per-turn defaults such as `maxAttempts` do not make
 
 `task` is a creation option: give it to `session()`, never to `send()`.
 The worker's first turn opens its session with that task definition
-applied. Every later `send()` forwards the creation options again,
-`task` included, together with the continuation token, and the gateway
+applied. Every later `send()` forwards the worker's `agent`, `task`,
+`tools`, `skills` and `effort` again with the continuation token, and
+leaves out its `model`, `fallbackModel`, `cwd` and `isolation`. The gateway
 refuses any continued turn that names a task (`AgentCallError: task …
 cannot be selected on a continued session`). A worker opened with `task`
 therefore takes one turn; open a worker that will take several turns
@@ -5604,7 +5605,10 @@ against `closing_limit`. That entry's balances are read from the
 
 Once `winding_down` is true, new agent calls are admitted against
 `closing_limit`. If `closing_limit - (spent + closing_reserved) <
-reservation`, the call is refused with `BudgetExceededError`.
+reservation`, the call is refused with `BudgetExceededError`. `reservation`
+here is the estimate over the whole `max_total_tokens`, so a
+`reserved_closing_tokens` below `max_total_tokens / calls` admits no closing
+call at all.
 
 A ledger with no `reserved_closing_tokens`, or with a reserve of zero, has
 no closing partition and never winds down. No `wind_down` entry is written
@@ -5996,8 +6000,9 @@ form:
 Each of `events` is `{ id, seq, kind, journal_entry_id, delivery }`, where
 `delivery` is `"delivered_to_failed_call"` (delivered between the previous
 agent call and the failed one) or `"pending"` (not yet delivered).
-`last_journal_seq` is the highest journal `seq` at failure, where replay
-would resume.
+`last_journal_seq` is the highest `seq` at failure among the entries a
+replay repeats; the `terminal_budget` entry, which can carry a higher one,
+is not counted.
 
 ### Classification values
 
@@ -6295,8 +6300,11 @@ session's effective workflows (`workflow::list_scripts_for_session`) are
 the topic's saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only
 activated. `workflow_list` projects that list, and `workflow_run` starts
-any entry by `name`. Starting a carried workflow does not activate its
-skill. The research skill (`shipped/skills/research/`) carries
+any entry by `name`. Starting a carried workflow with `workflow_run`
+activates its skill in the calling session. `activated_skill` in the result
+names the skill when this start activated it, and is null when it was
+already active or could not be activated; a failed activation is logged and
+the run goes on. The research skill (`shipped/skills/research/`) carries
 `research-sweep`.
 
 ### Running a research sweep

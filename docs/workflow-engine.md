@@ -420,6 +420,13 @@ wind-down, closing-partition calls use a larger estimate computed from the full
 `max_total_tokens` ceiling rather than the working partition's share — shrinking
 the estimate a second time would admit work the closing partition cannot fund.
 
+A closing call runs only if that larger estimate fits in what is left of the
+closing allowance. A reserve smaller than one estimate funds no closing
+call: the first is refused with `BudgetExceededError`. Set
+`reserved_closing_tokens` to at least `max_total_tokens` divided by
+`max_agent_calls`, or by `max_concurrent_agent_calls` (4 unless set) where
+you declare no total.
+
 Wind-down triggers when a new agent call or a journalled `budgetSnapshot()`
 finds the working partition's remaining capacity has dropped below that
 estimate, and the `closing_limit` latches to `spent +
@@ -673,8 +680,9 @@ The full handover (`classification: "interrupted"`) contains:
 - The failed call's journal entry ID, sequence, label, and error.
 - Events delivered to the failed call (between the previous agent call and this
   one) and events still pending.
-- The journal's last sequence number, giving the next handler a sense of how
-  far the run progressed.
+- The sequence number of the last journal entry a replay would repeat, giving
+  the next handler a sense of how far the run progressed. The entry that
+  records the run's final budget is not counted.
 
 A run that failed on a pre-spawn author error is classified `author_error`,
 carrying that error as its `failure`. Two degraded classifications cover
@@ -879,8 +887,8 @@ pipelines and waves, and the research skill carries its sweep. A
 session's workflows are those saved in its topic and those carried by every
 skill available to the session's topic and agent, whether or not the skill
 has been activated; `workflow_list` lists them, and any of them starts by
-name through `workflow_run`. Starting a carried workflow does not activate
-its skill. The research skill carries `research-sweep`.
+name through `workflow_run`. Starting a carried workflow that way activates
+its skill in the conversation that started it. The research skill carries `research-sweep`.
 
 ### Running a research sweep
 
