@@ -33,23 +33,45 @@ pub fn child_sandbox_config_from_env() -> Result<Option<crate::config::SandboxCo
         })
 }
 
-/// Apply the Landlock filesystem rules the sandbox config in
-/// `SWAGE_SANDBOX_CONFIG_JSON` describes to this process; nothing when the
-/// variable is unset. The rules persist across `exec`, so a process that
-/// applies them and then execs another program hands that program the
-/// same filesystem the sandboxed agent gets.
-#[cfg(target_os = "linux")]
-fn apply_child_landlock_from_env() -> Result<(), SandboxError> {
-    let Some(config) = child_sandbox_config_from_env()? else {
+/// Whether [`confine_process`] has run here.
+static CONFINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Put this process under the Landlock rules the sandbox config in
+/// `SWAGE_SANDBOX_CONFIG_JSON` describes, and under the socket filter where
+/// it refuses a port; nothing when the variable is unset, or the second time.
+/// Both persist across `exec`, so a process that applies them and then execs
+/// another program hands that program the reach the sandboxed agent gets.
+///
+/// The rules hold the calling thread and what it starts. The host binary
+/// calls this before it starts any other thread, so no thread of the agent
+/// is left outside them for a command to work through.
+pub fn confine_process() -> Result<(), SandboxError> {
+    use std::sync::atomic::Ordering;
+    if CONFINED.load(Ordering::SeqCst) {
         return Ok(());
-    };
-    let status = crate::landlock::LandlockRuleset::new(&config).apply()?;
-    tracing::debug!(?status, "child Landlock policy applied");
+    }
+    if let Some(config) = child_sandbox_config_from_env()? {
+        confine_to(&config)?;
+        CONFINED.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn confine_to(config: &crate::config::SandboxConfig) -> Result<(), SandboxError> {
+    let status = crate::landlock::LandlockRuleset::new(config).apply()?;
+    // The filter closes the ways round a port Landlock refuses. Where the
+    // kernel lacks either, `tcp_ports` is false: the port is reported as
+    // reachable, though Landlock may still refuse a plain connection to it.
+    if !config.refused_ports.is_empty() && crate::landlock::KernelRefusals::here().tcp_ports {
+        crate::socket_filter::apply()?;
+    }
+    tracing::debug!(?status, "child sandbox policy applied");
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply_child_landlock_from_env() -> Result<(), SandboxError> {
+fn confine_to(_: &crate::config::SandboxConfig) -> Result<(), SandboxError> {
     Ok(())
 }
 
@@ -292,7 +314,7 @@ async fn execute_until_cancelled(
 /// them before calling this function — typically the binary's sandbox-mode
 /// entry point.
 pub async fn run_agent_loop(tools: Vec<Box<dyn Tool>>) -> Result<(), SandboxError> {
-    apply_child_landlock_from_env()?;
+    confine_process()?;
 
     // The one route to the network: a bridge on this namespace's loopback to
     // the host's proxy socket, named in the environment every command this
@@ -332,7 +354,7 @@ pub async fn run_agent_loop(tools: Vec<Box<dyn Tool>>) -> Result<(), SandboxErro
 /// program itself; with one, it waits on the program and answers its exit
 /// code.
 pub async fn run_sandboxed_command(args: Vec<std::ffi::OsString>) -> Result<i32, SandboxError> {
-    apply_child_landlock_from_env()?;
+    confine_process()?;
     let bridge = crate::egress::start_egress_bridge();
     let (program, arguments) = args
         .split_first()

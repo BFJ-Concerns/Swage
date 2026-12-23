@@ -475,6 +475,9 @@ pub struct GatewayState {
     pub(crate) provider_calls: Option<Arc<crate::plugin::provider_wrapper::InstallCallWrapper>>,
     /// The placement file the gateway read at startup, held for sandbox mounts.
     pub(crate) provider_call_placement_file: Option<Arc<swage_sandbox::HeldFile>>,
+    /// The port this gateway serves, once startup has bound it. Sandboxed
+    /// commands are refused it (turn/sandbox_policy.rs).
+    pub gateway_port: Option<u16>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
     /// Which skills are switched on for the install.
@@ -741,6 +744,7 @@ impl AppState {
             plugins,
             provider_calls: None,
             provider_call_placement_file: None,
+            gateway_port: None,
             turn_graph,
             skill_switches,
             sandbox_grants: crate::turn::SandboxGrants::default(),

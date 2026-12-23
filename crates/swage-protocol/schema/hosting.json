@@ -2718,10 +2718,27 @@
           },
           "type": "array"
         },
+        "reachable_sockets": {
+          "description": "Local sockets sandboxed commands may connect to, each a socket or a\ndirectory of them. Any other socket made outside the sandbox is\nrefused, but for the system's lookups of host names, users and\ngroups: what listens on one runs outside the sandbox and can act as\nthe person.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "read_only_paths": {
           "description": "Paths kept read-only even where a write path above them would allow\nwriting: a read-only attachment inside a writable tree, say.",
           "items": {
             "type": "string"
+          },
+          "type": "array"
+        },
+        "refused_ports": {
+          "description": "TCP ports sandboxed commands may not connect to, on this machine or\nany other: the gateway's own, whose API takes a request from its own\nmachine as the person's. Enforced by the kernel where it can\n(Landlock ABI 4) and the host's network is shared; a sandbox with a\nnetwork of its own has none of the host's ports.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
           },
           "type": "array"
         },
@@ -2777,6 +2794,8 @@
         "masked_paths",
         "substituted_files",
         "host_network",
+        "refused_ports",
+        "reachable_sockets",
         "environment",
         "shutdown_grace_period",
         "tool_call_timeout"

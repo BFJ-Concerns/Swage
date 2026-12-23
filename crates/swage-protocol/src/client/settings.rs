@@ -860,6 +860,14 @@ pub struct SandboxConfig {
     /// caches, git configuration), the proxy on the host's network, and
     /// these.
     pub environment_passthrough: Vec<String>,
+    /// Local (Unix) sockets a sandboxed command may also connect to, each a
+    /// socket or a directory of them, by absolute path or from `~/`. A
+    /// command reaches its own servers, those in the folders its turn was
+    /// given, the operator's SSH agent and the system's name lookups without
+    /// being listed here, and no other. What listens on a socket runs
+    /// outside the sandbox: listing Docker's lets a command do anything
+    /// Docker can.
+    pub local_sockets: Vec<String>,
 }
 
 /// What a sandboxed command can reach on the network.
@@ -888,6 +896,7 @@ impl Default for SandboxConfig {
             network: SandboxNetwork::Open,
             egress_hosts: Vec::new(),
             environment_passthrough: Vec::new(),
+            local_sockets: Vec::new(),
         }
     }
 }

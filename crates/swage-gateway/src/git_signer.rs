@@ -536,6 +536,7 @@ impl SignerServer {
         config: &mut swage_sandbox::SandboxConfig,
     ) -> Result<(), swage_core::SandboxError> {
         config.read_only_paths.push(self.socket.path().to_owned());
+        config.reachable_sockets.push(self.socket.path().to_owned());
         config
             .environment
             .insert(SOCKET_ENV.into(), self.socket.path().display().to_string());

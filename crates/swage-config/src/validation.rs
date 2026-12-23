@@ -227,6 +227,7 @@ fn known_fields_for(section: &str) -> &'static [&'static str] {
             "network",
             "egress_hosts",
             "environment_passthrough",
+            "local_sockets",
         ],
         "logging" => &["level"],
         "generation" => &["presets"],
@@ -305,7 +306,7 @@ fn check_field_type(
             ("boolean", matches!(value, Value::Boolean(_)))
         }
         ("sandbox", "network") => ("string", matches!(value, Value::String(_))),
-        ("sandbox", "egress_hosts" | "environment_passthrough") => {
+        ("sandbox", "egress_hosts" | "environment_passthrough" | "local_sockets") => {
             ("array", matches!(value, Value::Array(_)))
         }
         ("logging", "level") => ("string", matches!(value, Value::String(_))),

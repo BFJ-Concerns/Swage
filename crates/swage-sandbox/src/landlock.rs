@@ -1,11 +1,13 @@
-//! Landlock LSM filesystem access control.
+//! Landlock LSM access control.
 //!
-//! Kernel-enforced write restrictions as a complement to bubblewrap's
-//! namespace isolation: the sandboxed process reads and executes everywhere
-//! it can see, and writes only the policy's declared write set, `/tmp`, and
-//! the standard device nodes. Landlock rules only ever allow, so what the
-//! policy masks is hidden by the mount layer, not here. Gracefully degrades
-//! on older kernels.
+//! Kernel-enforced restrictions as a complement to bubblewrap's namespace
+//! isolation: the sandboxed process reads and executes everywhere it can
+//! see, writes only the policy's declared write set, `/tmp`, and the
+//! standard device nodes, connects to no TCP port the policy refuses, and
+//! connects to no local socket made outside it but those the policy names.
+//! Landlock rules only ever allow, so what the policy masks is hidden by the
+//! mount layer, not here. Gracefully degrades on older kernels;
+//! [`KernelRefusals`] says what the running one can refuse.
 //!
 //! This module runs inside the child process, early in agent startup — not
 //! in the host. Applying restrictions here holds the write set even where
@@ -51,6 +53,21 @@ const ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 // ABI 5 (Linux 6.12+) — restricts device ioctls.
 const ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
 
+// ABI 9 — restricts connecting to a Unix socket by its path, where the
+// socket was made outside this ruleset's domain.
+const ACCESS_FS_RESOLVE_UNIX: u64 = 1 << 16;
+
+// ABI 4 (Linux 6.7+) — restricts TCP connections by port.
+const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+// ABI 6 (Linux 6.12+) — keeps the domain from abstract Unix sockets made
+// outside it, which have no path for a rule to name.
+const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+
+const NET_ABI: i64 = 4;
+const SCOPE_ABI: i64 = 6;
+const RESOLVE_UNIX_ABI: i64 = 9;
+
 /// All access flags defined in ABI 1 (Linux 5.13).
 const ABI_V1_FLAGS: u64 = ACCESS_FS_EXECUTE
     | ACCESS_FS_WRITE_FILE
@@ -78,14 +95,20 @@ const ABI_V3_FLAGS: u64 = ABI_V2_FLAGS | ACCESS_FS_TRUNCATE;
 /// identical to ABI 3's.
 const ABI_V5_FLAGS: u64 = ABI_V3_FLAGS | ACCESS_FS_IOCTL_DEV;
 
+/// All filesystem access flags defined in ABI 9.
+const ABI_V9_FLAGS: u64 = ABI_V5_FLAGS | ACCESS_FS_RESOLVE_UNIX;
+
 /// The highest ABI version this implementation is aware of.
-const MAX_KNOWN_ABI: i64 = 5;
+const MAX_KNOWN_ABI: i64 = RESOLVE_UNIX_ABI;
 
 /// Flag for landlock_create_ruleset() to query the ABI version.
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 
 /// Rule type identifier for path-beneath filesystem rules.
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+/// Rule type identifier for TCP port rules.
+const LANDLOCK_RULE_NET_PORT: u32 = 2;
 
 // Access rights granted to read-only paths.
 const READ_ALLOWED: u64 = ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_EXECUTE;
@@ -128,9 +151,18 @@ const READ_EVERYWHERE: &str = "/";
 // practical effect is only on trailing padding.
 // ---------------------------------------------------------------------------
 
+/// A kernel older than a field accepts the struct while the field is zero.
 #[repr(C)]
 struct LandlockRulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+#[repr(C)]
+struct LandlockNetPortAttr {
+    allowed_access: u64,
+    port: u64,
 }
 
 #[repr(C, packed)]
@@ -161,13 +193,45 @@ pub enum LandlockStatus {
 }
 
 // ---------------------------------------------------------------------------
+// What the running kernel can refuse
+// ---------------------------------------------------------------------------
+
+/// The connections to programs outside the sandbox that this machine's
+/// kernel can refuse a sandboxed command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelRefusals {
+    /// A TCP port, by every way a program can connect to it.
+    pub tcp_ports: bool,
+    /// A Unix socket that has no file.
+    pub abstract_sockets: bool,
+    /// A Unix socket at a path, whenever it was made. Where the kernel
+    /// cannot, bubblewrap covers those found as a sandbox starts.
+    pub socket_paths: bool,
+}
+
+impl KernelRefusals {
+    /// Ask the running kernel.
+    pub fn here() -> Self {
+        Self::for_abi(detect_abi(), crate::socket_filter::available())
+    }
+
+    fn for_abi(abi: i64, filters_calls: bool) -> Self {
+        Self {
+            tcp_ports: abi >= NET_ABI && filters_calls,
+            abstract_sockets: abi >= SCOPE_ABI,
+            socket_paths: abi >= RESOLVE_UNIX_ABI,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Ruleset
 // ---------------------------------------------------------------------------
 
-/// Kernel-enforced filesystem access control for a sandboxed agent.
+/// Kernel-enforced access control for a sandboxed agent.
 ///
 /// Calling [`apply`][`LandlockRuleset::apply`] restricts the calling thread
-/// (and any threads it creates) to only the paths listed in the ruleset. This
+/// (and any threads it creates) to only what the ruleset allows. This
 /// is a one-way operation — once applied, restrictions cannot be loosened.
 pub struct LandlockRuleset {
     /// Paths the agent is allowed to read (and execute from): the root.
@@ -179,11 +243,17 @@ pub struct LandlockRuleset {
     /// Explicit rules for bubblewrap's standard device nodes. No rule grants
     /// access to the `/dev` directory itself.
     device_rules: Vec<(PathBuf, u64)>,
+    /// The sockets, and the directories of sockets, the agent may connect
+    /// to beside its own.
+    socket_paths: Vec<PathBuf>,
+    /// The TCP ports the agent may not connect to.
+    refused_ports: Vec<u16>,
 }
 
 impl LandlockRuleset {
     /// Builds a ruleset from a [`SandboxConfig`]: read everywhere, write the
-    /// policy's write set and `/tmp`.
+    /// policy's write set and `/tmp`, connect to its reachable sockets and
+    /// not to its refused ports.
     pub fn new(config: &SandboxConfig) -> Self {
         let read_paths = vec![PathBuf::from(READ_EVERYWHERE)];
         let mut write_paths = config.write_paths.clone();
@@ -199,6 +269,8 @@ impl LandlockRuleset {
             read_paths,
             write_paths,
             device_rules,
+            socket_paths: crate::local_sockets::reachable(config),
+            refused_ports: config.refused_ports.clone(),
         }
     }
 
@@ -209,6 +281,8 @@ impl LandlockRuleset {
     ///
     /// Returns [`LandlockStatus::Unavailable`] when the kernel predates
     /// Linux 5.13, logging a warning so operators know restrictions are off.
+    /// A restriction the kernel offers and does not then take is an error, so
+    /// nothing runs without it.
     pub fn apply(&self) -> Result<LandlockStatus, SandboxError> {
         let abi = detect_abi();
 
@@ -233,9 +307,21 @@ impl LandlockRuleset {
             });
         }
 
+        let refuses_ports = !self.refused_ports.is_empty() && abi >= NET_ABI;
+
         // Create the ruleset fd.
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled_flags,
+            handled_access_net: if refuses_ports {
+                ACCESS_NET_CONNECT_TCP
+            } else {
+                0
+            },
+            scoped: if abi >= SCOPE_ABI {
+                SCOPE_ABSTRACT_UNIX_SOCKET
+            } else {
+                0
+            },
         };
         let ruleset_fd = unsafe {
             libc::syscall(
@@ -273,6 +359,19 @@ impl LandlockRuleset {
 
         for (path, allowed_access) in &self.device_rules {
             add_path_rule(ruleset_fd, path, allowed_access & handled_flags);
+        }
+
+        if handled_flags & ACCESS_FS_RESOLVE_UNIX != 0 {
+            // Most lookup services are absent from most machines.
+            for path in self.socket_paths.iter().filter(|path| path.exists()) {
+                add_path_rule(ruleset_fd, path, ACCESS_FS_RESOLVE_UNIX);
+            }
+        }
+
+        if refuses_ports && let Err(error) = allow_other_ports(ruleset_fd, &self.refused_ports) {
+            // Safety: close() is always safe when given a valid fd.
+            unsafe { libc::close(ruleset_fd) };
+            return Err(error);
         }
 
         // Apply the ruleset to this thread (and all future threads it spawns).
@@ -356,7 +455,13 @@ fn flags_for_abi(abi: i64) -> (u64, Vec<String>) {
         missing.push("ACCESS_FS_IOCTL_DEV (ABI 5, Linux 6.12)".into());
     }
 
-    let flags = if abi >= 5 {
+    if abi < RESOLVE_UNIX_ABI {
+        missing.push("ACCESS_FS_RESOLVE_UNIX (ABI 9)".into());
+    }
+
+    let flags = if abi >= RESOLVE_UNIX_ABI {
+        ABI_V9_FLAGS
+    } else if abi >= 5 {
         ABI_V5_FLAGS
     } else if abi >= 3 {
         ABI_V3_FLAGS
@@ -367,6 +472,37 @@ fn flags_for_abi(abi: i64) -> (u64, Vec<String>) {
     };
 
     (flags, missing)
+}
+
+/// Allows a TCP connection to every port but `refused`. Landlock has no rule
+/// that refuses, and none for a range of ports, so each other port has its
+/// own.
+fn allow_other_ports(ruleset_fd: i32, refused: &[u16]) -> Result<(), SandboxError> {
+    for port in (0..=u16::MAX).filter(|port| !refused.contains(port)) {
+        let attr = LandlockNetPortAttr {
+            allowed_access: ACCESS_NET_CONNECT_TCP,
+            port: u64::from(port),
+        };
+        // Safety: landlock_add_rule() is safe when the fd and attr are valid.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset_fd,
+                LANDLOCK_RULE_NET_PORT,
+                &raw const attr,
+                0u32,
+            )
+        };
+        if rc != 0 {
+            return Err(SandboxError::SpawnFailed {
+                message: format!(
+                    "the kernel took no rule for TCP port {port}: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Opens `path` with `O_PATH | O_CLOEXEC` and adds a Landlock path-beneath
@@ -556,15 +692,32 @@ mod tests {
         let (flags, missing) = flags_for_abi(5);
         assert_eq!(flags, ABI_V5_FLAGS);
         assert!(flags & ACCESS_FS_IOCTL_DEV != 0);
-        assert!(missing.is_empty());
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("RESOLVE_UNIX"));
     }
 
     #[test]
     fn future_abi_uses_max_known_flags() {
-        // ABI > 5 should still use ABI_V5_FLAGS — we don't know future flags.
-        let (flags, missing) = flags_for_abi(99);
-        assert_eq!(flags, ABI_V5_FLAGS);
-        assert!(missing.is_empty());
+        // We don't know the flags of an ABI past the last one named here.
+        for abi in [RESOLVE_UNIX_ABI, 99] {
+            let (flags, missing) = flags_for_abi(abi);
+            assert_eq!(flags, ABI_V9_FLAGS);
+            assert!(missing.is_empty());
+        }
+    }
+
+    #[test]
+    fn what_a_kernel_can_refuse_follows_its_abi_and_a_port_needs_the_call_filter_too() {
+        let refusals = |abi, filter| {
+            let here = KernelRefusals::for_abi(abi, filter);
+            (here.tcp_ports, here.abstract_sockets, here.socket_paths)
+        };
+        assert_eq!(refusals(-1, true), (false, false, false));
+        assert_eq!(refusals(3, true), (false, false, false));
+        assert_eq!(refusals(4, true), (true, false, false));
+        assert_eq!(refusals(4, false), (false, false, false));
+        assert_eq!(refusals(6, true), (true, true, false));
+        assert_eq!(refusals(9, true), (true, true, true));
     }
 
     // -----------------------------------------------------------------------
@@ -622,6 +775,7 @@ mod tests {
             ACCESS_FS_REFER,
             ACCESS_FS_TRUNCATE,
             ACCESS_FS_IOCTL_DEV,
+            ACCESS_FS_RESOLVE_UNIX,
         ];
 
         // Each must be a power of two.

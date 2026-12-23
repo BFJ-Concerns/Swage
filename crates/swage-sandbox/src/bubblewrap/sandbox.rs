@@ -172,15 +172,19 @@ impl BubblewrapSandbox {
     }
 }
 
-#[async_trait]
-impl Sandbox for BubblewrapSandbox {
-    /// Spawn the agent inside a bubblewrap sandbox.
-    ///
+/// Whether bubblewrap could not make a mount. A mount is over a file found
+/// just before, so one removed since, such as a local socket whose server
+/// has ended, stops the whole sandbox, and finding them again mends it.
+fn could_not_mount(error: &SandboxError) -> bool {
+    matches!(error, SandboxError::SpawnFailed { message } if message.contains("bwrap: Can't"))
+}
+
+impl BubblewrapSandbox {
     /// Builds the `bwrap` command in the constructed environment, and waits for
     /// the agent's `Ready` signal before returning.
     // Timeout only cancels `listener.accept()` while startup owns the socket and
     // child process; the timeout arm immediately tears down that child.
-    async fn spawn_agent(&mut self) -> Result<(), SandboxError> {
+    async fn start_agent(&mut self) -> Result<(), SandboxError> {
         // Create the IPC socket before spawning so the child can connect.
         let (socket_manager, listener) = SocketManager::create("swage-sandbox")?;
         let socket_path = socket_manager.path().to_path_buf();
@@ -305,6 +309,20 @@ impl Sandbox for BubblewrapSandbox {
         *self.transport.lock().await = Some(transport);
 
         Ok(())
+    }
+}
+
+#[async_trait]
+impl Sandbox for BubblewrapSandbox {
+    /// Spawn the agent inside a bubblewrap sandbox.
+    async fn spawn_agent(&mut self) -> Result<(), SandboxError> {
+        match self.start_agent().await {
+            Err(error) if could_not_mount(&error) => {
+                tracing::debug!(%error, "starting the sandbox again");
+                self.start_agent().await
+            }
+            started => started,
+        }
     }
 
     /// Dispatch a tool call to the sandboxed agent.
@@ -579,6 +597,19 @@ mod tests {
         )
         .await;
         assert_startup_quotes_cause(result, elapsed);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_lost_a_file_it_mounts_over_is_tried_once_more() {
+        let _env_guard = crate::SANDBOX_TEST_ENV_LOCK.lock().await;
+        let (result, _) = spawn_with_fake_bwrap(
+            "#!/bin/sh\necho start >> \"$0.starts\"\n\
+             echo \"bwrap: Can't create file /x.sock: Read-only file system\" >&2\n\
+             echo \"starts: $(grep -c start \"$0.starts\")\" >&2\nexit 1\n",
+        )
+        .await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("starts: 2"), "{error}");
     }
 
     #[tokio::test]

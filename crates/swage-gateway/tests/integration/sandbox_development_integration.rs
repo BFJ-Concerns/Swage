@@ -1012,6 +1012,7 @@ async fn python_uses_the_callers_workspace_masks_and_recording_proxy() {
     let egress = EgressSetup {
         policy: Arc::new(Refuse),
         recorder: recorded.clone(),
+        gateway_port: None,
     };
     let runtime = swage_python::PythonWorkerRuntime::new(Default::default()).unwrap();
     let mut worker = runtime
@@ -1142,6 +1143,7 @@ shutil.copytree(stdlib, root / 'lib' / stdlib.name,
             Some(EgressSetup {
                 policy: Arc::new(Refuse),
                 recorder: Arc::new(Connections::default()),
+                gateway_port: None,
             }),
         )
         .await;

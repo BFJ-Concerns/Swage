@@ -3308,9 +3308,9 @@ async fn spawn_probe_browser(
     let child = swage_gateway::browser::chromium_command(
         std::path::Path::new(&isolated_browser_binary(binary, root)),
         &profile,
-        port,
         false,
     )
+    .arg(format!("--remote-debugging-port={port}"))
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null())

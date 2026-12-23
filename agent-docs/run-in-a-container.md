@@ -20,9 +20,11 @@ description: Running a gateway in a container — data volume, bind address and 
   pairing for everything that can reach the port. See [Access gate beyond
   loopback](interfaces-and-tooling.md#access-gate-beyond-loopback).
 - The container does not replace the sandbox: commands run as the gateway's
-  user beside the mounted data root, which only the sandbox hides. A
-  sandboxed command with the network open still reaches the gateway's API over
-  loopback.
+  user beside the mounted data root, which only the sandbox hides. The
+  sandbox also refuses the gateway's API and local sockets, as far as the
+  host's kernel and the container's seccomp profile allow; the report at start
+  names what is not refused. See [Refusing what acts as the
+  person](agents-and-permissions.md#refusing-what-acts-as-the-person).
 
 Where the container cannot sandbox, set both:
 

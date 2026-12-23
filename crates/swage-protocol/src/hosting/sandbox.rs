@@ -68,6 +68,18 @@ pub struct SandboxPolicy {
     /// sandbox has its own network namespace, reaching the network only
     /// through an egress proxy when the host binds one in.
     pub host_network: bool,
+    /// TCP ports sandboxed commands may not connect to, on this machine or
+    /// any other: the gateway's own, whose API takes a request from its own
+    /// machine as the person's. Enforced by the kernel where it can
+    /// (Landlock ABI 4) and the host's network is shared; a sandbox with a
+    /// network of its own has none of the host's ports.
+    pub refused_ports: Vec<u16>,
+    /// Local sockets sandboxed commands may connect to, each a socket or a
+    /// directory of them. Any other socket made outside the sandbox is
+    /// refused, but for the system's lookups of host names, users and
+    /// groups: what listens on one runs outside the sandbox and can act as
+    /// the person.
+    pub reachable_sockets: Vec<PathBuf>,
     /// Host-selected environment inherited by sandboxed commands.
     pub environment: std::collections::BTreeMap<String, String>,
     /// Time to wait for graceful shutdown before SIGKILL.
@@ -119,6 +131,8 @@ pub struct SandboxPolicyBuilder {
     masked_paths: Vec<PathBuf>,
     tool_output_directory: Option<PathBuf>,
     host_network: bool,
+    refused_ports: Vec<u16>,
+    reachable_sockets: Vec<PathBuf>,
     // 5 second default — long enough for a clean shutdown, short enough not
     // to stall the host on a hung agent.
     shutdown_grace_period: Duration,
@@ -137,6 +151,8 @@ impl SandboxPolicyBuilder {
             masked_paths: Vec::new(),
             tool_output_directory: None,
             host_network: false,
+            refused_ports: Vec::new(),
+            reachable_sockets: Vec::new(),
             shutdown_grace_period: Duration::from_secs(5),
             tool_call_timeout: Duration::from_secs(30),
             tool_runtime: None,
@@ -189,6 +205,24 @@ impl SandboxPolicyBuilder {
         self
     }
 
+    /// Refuses sandboxed commands a TCP port. Duplicates are kept once.
+    pub fn refused_port(mut self, port: u16) -> Self {
+        if !self.refused_ports.contains(&port) {
+            self.refused_ports.push(port);
+        }
+        self
+    }
+
+    /// Lets sandboxed commands connect to a local socket, or to any in a
+    /// directory. Duplicates are kept once.
+    pub fn reachable_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        if !self.reachable_sockets.contains(&path) {
+            self.reachable_sockets.push(path);
+        }
+        self
+    }
+
     /// Overrides the graceful shutdown timeout (default: 5s).
     pub fn shutdown_grace_period(mut self, duration: Duration) -> Self {
         self.shutdown_grace_period = duration;
@@ -225,6 +259,8 @@ impl SandboxPolicyBuilder {
             substituted_files: Vec::new(),
             tool_output_directory: self.tool_output_directory,
             host_network: self.host_network,
+            refused_ports: self.refused_ports,
+            reachable_sockets: self.reachable_sockets,
             environment: std::collections::BTreeMap::new(),
             shutdown_grace_period: self.shutdown_grace_period,
             tool_call_timeout: self.tool_call_timeout,

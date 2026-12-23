@@ -1,7 +1,9 @@
 //! Child-process tool dispatch when bubblewrap is unavailable.
 //!
 //! The child receives a constructed environment. On Linux it applies Landlock
-//! where available. Without Landlock the fallback has no filesystem confinement.
+//! where available: its writes, the ports the policy refuses and the local
+//! sockets it may connect to, each as far as the kernel supports it. Without
+//! Landlock the fallback confines nothing.
 
 use std::sync::Arc;
 
@@ -108,17 +110,24 @@ impl Sandbox for FallbackSandbox {
         crate::construct_environment(&mut cmd, crate::CommandPlacement::Sandboxed);
         // Tell the agent where to connect.
         cmd.env("SWAGE_IPC_SOCKET", socket_path.as_os_str());
+        let egress_proxy = match &self.egress {
+            Some(setup) => Some(EgressProxy::start(setup.clone())?),
+            None => None,
+        };
+        let mut config = self.config.clone();
+        config.reachable_sockets.push(socket_path.clone());
+        if let Some(proxy) = &egress_proxy {
+            config
+                .reachable_sockets
+                .push(proxy.socket_path().to_path_buf());
+        }
         let config_json =
-            serde_json::to_string(&self.config).map_err(|error| SandboxError::SpawnFailed {
+            serde_json::to_string(&config).map_err(|error| SandboxError::SpawnFailed {
                 message: format!(
                     "failed to serialise sandbox config for child workspace setup: {error}"
                 ),
             })?;
         cmd.env(crate::SANDBOX_CONFIG_ENV, config_json);
-        let egress_proxy = match &self.egress {
-            Some(setup) => Some(EgressProxy::start(setup.clone())?),
-            None => None,
-        };
         if let Some(proxy) = &egress_proxy {
             cmd.env(crate::egress::EGRESS_SOCKET_ENV, proxy.socket_path());
         }

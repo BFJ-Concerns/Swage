@@ -98,6 +98,16 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
 }
 
 fn main() {
+    // A process of the sandbox's confines itself while this is its only
+    // thread, so everything it goes on to start is confined with it.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == swage_sandbox::SANDBOX_EXEC_FLAG || arg == "--sandbox-mode")
+        && let Err(error) = swage_sandbox::confine_process()
+    {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    }
     // SAFETY: this is process entry, before the Tokio runtime starts threads.
     let inherited = unsafe {
         swage_gateway::data_root_hold::DataRootHold::take_inherited(

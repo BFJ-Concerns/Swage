@@ -236,6 +236,7 @@ async fn bubblewrap_sandbox_reads_broadly_masks_private_paths_and_reaches_the_ne
     let mut sandbox = BubblewrapSandbox::new(config).with_egress(swage_sandbox::EgressSetup {
         policy: std::sync::Arc::new(OnlyPort(port)),
         recorder: recorded.clone(),
+        gateway_port: None,
     });
     sandbox.spawn_agent().await.unwrap();
 
@@ -997,4 +998,207 @@ async fn stopped_shell_keeps_binary_output_for_a_later_sandboxed_command() {
         .unwrap();
     assert_eq!(inspect.output["output"], "22\n");
     sandbox.shutdown().await.unwrap();
+}
+
+/// Tries each way a program can open a TCP connection to a port, and each
+/// local socket, and prints what came of it.
+const REACH: &str = r#"
+import ctypes, json, os, socket, struct, sys
+gateway, other = int(sys.argv[1]), int(sys.argv[2])
+libc = ctypes.CDLL(None, use_errno=True)
+found = {}
+def attempt(name, connect):
+    try:
+        connect()
+        found[name] = "reached"
+    except OSError:
+        found[name] = "refused"
+def tcp(family, address, port, protocol=0):
+    def connect():
+        with socket.socket(family, socket.SOCK_STREAM, protocol) as sock:
+            sock.settimeout(3)
+            sock.connect((address, port))
+    return connect
+def fast_open():
+    with socket.socket() as sock:
+        sock.settimeout(3)
+        sock.sendto(b"x", 0x20000000, ("127.0.0.1", gateway))
+def smc():
+    fd = libc.socket(43, socket.SOCK_STREAM, 0)
+    address = struct.pack("=HH4s8x", socket.AF_INET, socket.htons(gateway), socket.inet_aton("127.0.0.1"))
+    if fd < 0 or libc.connect(fd, address, 16) < 0:
+        raise OSError(ctypes.get_errno(), "smc")
+def uring():
+    if libc.syscall(425, 8, (ctypes.c_char * 120)()) < 0:
+        raise OSError(ctypes.get_errno(), "io_uring")
+def local(path):
+    def connect():
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.connect(path)
+    return connect
+def own_server():
+    with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+        server.bind("\0swage-test-own-" + str(os.getpid()))
+        server.listen()
+        client.connect(server.getsockname())
+attempt("gateway", tcp(socket.AF_INET, "127.0.0.1", gateway))
+attempt("gateway mapped", tcp(socket.AF_INET6, "::ffff:127.0.0.1", gateway))
+attempt("gateway mptcp", tcp(socket.AF_INET, "127.0.0.1", gateway, 262))
+attempt("gateway inet smc", tcp(socket.AF_INET, "127.0.0.1", gateway, 256))
+attempt("gateway smc", smc)
+attempt("gateway fast open", fast_open)
+attempt("io_uring", uring)
+attempt("other port", tcp(socket.AF_INET, "127.0.0.1", other))
+attempt("own server", own_server)
+attempt("abstract socket", local("\0swage-test-" + str(gateway)))
+attempt("unnamed socket", local(sys.argv[3]))
+attempt("named socket", local(sys.argv[4]))
+print(json.dumps(found))
+"#;
+
+/// What stands outside the sandbox for [`REACH`] to try.
+struct Outside {
+    gateway: std::net::TcpListener,
+    other: std::net::TcpListener,
+    _sockets: Vec<std::os::unix::net::UnixListener>,
+    directory: tempfile::TempDir,
+}
+
+impl Outside {
+    fn new() -> Self {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        let listen = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (gateway, other) = (listen(), listen());
+        // Not beneath /tmp, which the sandbox has one of its own of; short,
+        // as a socket's path must be.
+        let directory = tempfile::Builder::new()
+            .prefix("sw")
+            .tempdir_in(std::env::var("HOME").unwrap())
+            .unwrap();
+        let name = format!("swage-test-{}", gateway.local_addr().unwrap().port());
+        let sockets = vec![
+            UnixListener::bind(directory.path().join("unnamed")).unwrap(),
+            UnixListener::bind(directory.path().join("named")).unwrap(),
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(name).unwrap()).unwrap(),
+        ];
+        Self {
+            gateway,
+            other,
+            _sockets: sockets,
+            directory,
+        }
+    }
+
+    fn port(listener: &std::net::TcpListener) -> u16 {
+        listener.local_addr().unwrap().port()
+    }
+
+    fn config(&self, workspace: &tempfile::TempDir, host_network: bool) -> SandboxConfig {
+        SandboxConfig::builder()
+            .working_directory(workspace.path())
+            .write_path(workspace.path())
+            .host_network(host_network)
+            .refused_port(Self::port(&self.gateway))
+            .reachable_socket(self.directory.path().join("named"))
+            .build()
+            .unwrap()
+    }
+
+    async fn reached_from(&self, mut sandbox: impl Sandbox) -> serde_json::Value {
+        sandbox.spawn_agent().await.unwrap();
+        let command = format!(
+            "python3 - {} {} {} {} <<'PROGRAM'\n{REACH}\nPROGRAM",
+            Self::port(&self.gateway),
+            Self::port(&self.other),
+            self.directory.path().join("unnamed").display(),
+            self.directory.path().join("named").display(),
+        );
+        let result = sandbox
+            .execute_tool("shell", json!({ "command": command }))
+            .await
+            .unwrap();
+        sandbox.shutdown().await.unwrap();
+        let output = result.output["output"].as_str().unwrap_or_default();
+        serde_json::from_str(output.lines().next().unwrap_or_default())
+            .unwrap_or_else(|_| panic!("the program printed no result: {result:?}"))
+    }
+}
+
+fn kernel_refuses_everything(name: &str) -> bool {
+    let kernel = swage_sandbox::KernelRefusals::here();
+    let all = kernel.tcp_ports && kernel.abstract_sockets && kernel.socket_paths;
+    if !all {
+        eprintln!("skipping {name}: this kernel cannot give every refusal ({kernel:?})");
+    }
+    all
+}
+
+fn expected_on_the_hosts_network() -> serde_json::Value {
+    json!({
+        "gateway": "refused",
+        "gateway mapped": "refused",
+        "gateway mptcp": "refused",
+        "gateway inet smc": "refused",
+        "gateway smc": "refused",
+        "gateway fast open": "refused",
+        "io_uring": "refused",
+        "other port": "reached",
+        "own server": "reached",
+        "abstract socket": "refused",
+        "unnamed socket": "refused",
+        "named socket": "reached",
+    })
+}
+
+#[tokio::test]
+async fn a_sandboxed_command_reaches_neither_the_gateways_port_nor_an_unnamed_local_socket() {
+    let name = "a_sandboxed_command_reaches_neither_the_gateways_port_nor_an_unnamed_local_socket";
+    if !bubblewrap_check_available(name) || !kernel_refuses_everything(name) {
+        return;
+    }
+    let mut env_guard = ProcessEnvGuard::new();
+    env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
+    let outside = Outside::new();
+    let workspace = tempfile::tempdir().unwrap();
+
+    let open = outside.config(&workspace, true);
+    assert_eq!(
+        outside.reached_from(BubblewrapSandbox::new(open)).await,
+        expected_on_the_hosts_network()
+    );
+
+    // With a network of its own the host's ports are not there at all, and
+    // the local sockets stay refused.
+    let closed = outside.config(&workspace, false);
+    let reached = outside.reached_from(BubblewrapSandbox::new(closed)).await;
+    for closed in [
+        "gateway",
+        "gateway mptcp",
+        "other port",
+        "abstract socket",
+        "unnamed socket",
+    ] {
+        assert_eq!(reached[closed], "refused", "{closed}: {reached}");
+    }
+    assert_eq!(reached["named socket"], "reached", "{reached}");
+    assert_eq!(reached["own server"], "reached", "{reached}");
+}
+
+#[tokio::test]
+async fn the_fallback_refuses_the_gateways_port_and_unnamed_local_sockets_too() {
+    let name = "the_fallback_refuses_the_gateways_port_and_unnamed_local_sockets_too";
+    if !kernel_refuses_everything(name) {
+        return;
+    }
+    let mut env_guard = ProcessEnvGuard::new();
+    env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
+    let outside = Outside::new();
+    let workspace = tempfile::tempdir().unwrap();
+    // It always has the host's network, whatever the policy asks.
+    let config = outside.config(&workspace, false);
+    assert_eq!(
+        outside.reached_from(FallbackSandbox::new(config)).await,
+        expected_on_the_hosts_network()
+    );
 }

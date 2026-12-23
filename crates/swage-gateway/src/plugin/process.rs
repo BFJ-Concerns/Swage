@@ -93,7 +93,8 @@ impl ProcessLauncher for GatewayProcessLauncher {
                 Ok(command)
             }
             ProcessPlacement::Fallback(config) => {
-                let config = with_install(config);
+                let mut config = with_install(config);
+                config.reachable_sockets.push(socket.to_path_buf());
                 let mut command =
                     swage_sandbox::governed_command(&config, &spec.command, &spec.args)
                         .map_err(|error| PluginError::Process(error.to_string()))?;

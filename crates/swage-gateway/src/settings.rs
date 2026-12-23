@@ -19,7 +19,7 @@ mod google_discovery;
 mod listing_call;
 pub(crate) mod listing_refresh;
 mod model_listing;
-mod scope_files;
+pub(crate) mod scope_files;
 
 pub use swage_protocol::client::settings::{
     DiscoveredModel, ListedCapabilities, ModelCapabilitiesConfig, ModelDiscoveryResponse,
