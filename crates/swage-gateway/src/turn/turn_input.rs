@@ -322,7 +322,11 @@ pub(crate) async fn resolve_turn_admission_config(
         &format!("worker session {session_id}"),
     )
     .await?;
-    let config = apply_workflow_call_tools(config, bounds.tools.as_deref());
+    let config = apply_workflow_call_tools(
+        config,
+        bounds.tools.as_deref(),
+        state.active_tool_dispatcher().registry(),
+    );
 
     // Resolve the selected task afresh for each execution. If its definition
     // cannot be read, the worker cannot run under that task's authority.
@@ -341,7 +345,11 @@ pub(crate) async fn resolve_turn_admission_config(
             }
             let defines_output_retries = definition.output_max_retries.is_some();
             (
-                apply_task_definition(config, &definition)?,
+                apply_task_definition(
+                    config,
+                    &definition,
+                    state.active_tool_dispatcher().registry(),
+                )?,
                 defines_output_retries,
             )
         }

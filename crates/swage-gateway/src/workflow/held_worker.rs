@@ -170,8 +170,12 @@ pub(super) async fn held_worker_catalogues(
             if !task_model {
                 definition.model_id = None;
             }
-            config = crate::turn::apply_task_definition(config, &definition)
-                .map_err(|error| error.to_string())?;
+            config = crate::turn::apply_task_definition(
+                config,
+                &definition,
+                state.active_tool_dispatcher().registry(),
+            )
+            .map_err(|error| error.to_string())?;
         }
         Ok::<_, String>(config)
     };

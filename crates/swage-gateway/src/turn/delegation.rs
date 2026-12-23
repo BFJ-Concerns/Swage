@@ -1511,8 +1511,12 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                     prompt_decision = Some(decision);
                 }
-                super::apply_task_definition(target_resolved, &definition)
-                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
+                super::apply_task_definition(
+                    target_resolved,
+                    &definition,
+                    self.state.active_tool_dispatcher().registry(),
+                )
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
             }
             None => target_resolved,
         };
@@ -1688,8 +1692,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await
         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-        let effective_target_resolved =
-            apply_workflow_call_tools(effective_target_resolved, bounds.tools.as_deref());
+        let effective_target_resolved = apply_workflow_call_tools(
+            effective_target_resolved,
+            bounds.tools.as_deref(),
+            self.state.active_tool_dispatcher().registry(),
+        );
 
         if let Some(existing) = existing_named_child.as_ref() {
             session_metadata = existing.metadata.clone();

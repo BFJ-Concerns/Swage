@@ -438,6 +438,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                 },
+                &swage_tool::registry::ToolRegistry::new(),
             )
             .unwrap()
         } else {

@@ -266,8 +266,11 @@ async fn execute_external_delegate_message(
     )
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?;
-    let effective_target_resolved =
-        crate::turn::apply_workflow_call_tools(effective_target_resolved, bounds.tools.as_deref());
+    let effective_target_resolved = crate::turn::apply_workflow_call_tools(
+        effective_target_resolved,
+        bounds.tools.as_deref(),
+        state.active_tool_dispatcher().registry(),
+    );
     let delegation_handler = crate::turn::GatewayDelegationHandler::new(state.clone());
 
     let active_workspace_attachment_id = sender_session
