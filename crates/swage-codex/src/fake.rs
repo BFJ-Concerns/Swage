@@ -3,7 +3,54 @@
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+/// The thread and turn a scenario has opened, which the real server names on
+/// everything it sends about them.
+#[derive(Default)]
+struct Opened {
+    thread: Option<String>,
+    turn: Option<String>,
+}
+
+impl Opened {
+    /// Note the thread or turn `frame` opens, and name them on a frame about
+    /// a turn that leaves them out, so a scenario says only what it is about.
+    /// A frame that names its own thread or turn keeps it.
+    fn stamp(&mut self, frame: &mut Value) {
+        let id = |frame: &Value, path: &str| {
+            frame
+                .pointer(path)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        self.thread = id(frame, "/result/thread/id").or(self.thread.take());
+        self.turn = id(frame, "/result/turn/id").or(self.turn.take());
+        let Some(params) = frame.get_mut("params").and_then(Value::as_object_mut) else {
+            return;
+        };
+        if params.contains_key("thread") {
+            return;
+        }
+        if let Some(thread) = &self.thread {
+            params
+                .entry("threadId")
+                .or_insert_with(|| Value::from(thread.as_str()));
+        }
+        if let Some(turn) = &self.turn
+            && !params.contains_key("turn")
+        {
+            params
+                .entry("turnId")
+                .or_insert_with(|| Value::from(turn.as_str()));
+        }
+    }
+}
+
 /// Run ordered JSON-RPC receive/send steps and return every received frame.
+/// A scenario that keeps the server open goes on answering, with an empty
+/// result, whatever it is asked after the last step.
+///
+/// A thread opened under a named permission profile is reported to run under
+/// it, as the real server reports it, unless the scenario says otherwise.
 pub async fn run_scenario<R, W>(
     scenario: &Value,
     mut input: R,
@@ -18,6 +65,7 @@ where
         .and_then(Value::as_array)
         .ok_or_else(|| "scenario.steps must be an array".to_string())?;
     let mut line = String::new();
+    let mut opened = Opened::default();
     let mut received = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
         line.clear();
@@ -49,6 +97,7 @@ where
             ));
         }
         let request_id = frame.get("id").cloned();
+        let profile = frame.pointer("/params/permissions").cloned();
         received.push(frame);
         for scripted in step
             .get("send")
@@ -70,7 +119,15 @@ where
             let mut frame = scripted.clone();
             if frame.get("id").and_then(Value::as_str) == Some("$request_id") {
                 frame["id"] = request_id.clone().unwrap_or(Value::Null);
+                if let Some(profile) = &profile
+                    && let Some(result) = frame.get_mut("result").and_then(Value::as_object_mut)
+                {
+                    result
+                        .entry("activePermissionProfile")
+                        .or_insert_with(|| serde_json::json!({ "id": profile }));
+                }
             }
+            opened.stamp(&mut frame);
             output
                 .write_all(frame.to_string().as_bytes())
                 .await
@@ -91,7 +148,24 @@ where
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        std::future::pending::<()>().await;
+        loop {
+            line.clear();
+            let read = input.read_line(&mut line).await;
+            if read.map_err(|error| error.to_string())? == 0 {
+                break;
+            }
+            let frame: Value = serde_json::from_str(&line)
+                .map_err(|error| format!("malformed JSON after the last step: {error}"))?;
+            if let Some(id) = frame.get("id").filter(|_| frame.get("method").is_some()) {
+                let answer = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}});
+                output
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                output.flush().await.map_err(|error| error.to_string())?;
+            }
+            received.push(frame);
+        }
     }
     Ok(received)
 }

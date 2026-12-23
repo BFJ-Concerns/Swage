@@ -206,10 +206,9 @@ describe("two tabs of one browser", () => {
     visible.close();
   });
 
-  it("ends on the newest choices in whichever order two tabs' reads answer", async () => {
-    // Each tab has a read from before the change and one from after it.
-    for (const order of everyOrder([0, 1, 2, 3])) {
-      window.localStorage.clear();
+  // Each tab has a read from before the change and one from after it.
+  for (const order of everyOrder([0, 1, 2, 3])) {
+    it(`ends on the newest choices when two tabs' reads answer in the order ${order.join(", ")}`, async () => {
       const reads: Answer[] = [];
       const tabs = [openTab(reads), openTab(reads)];
       for (const tab of tabs) void tab.signal();
@@ -221,8 +220,8 @@ describe("two tabs of one browser", () => {
       expect(reads).toHaveLength(4);
       expectBothToShow(tabs, newest);
       for (const tab of tabs) tab.close();
-    }
-  });
+    });
+  }
 
   it("puts the later choices back when another tab stores earlier ones over them", async () => {
     const reads: Answer[] = [];

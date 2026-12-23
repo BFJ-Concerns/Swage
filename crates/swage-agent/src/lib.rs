@@ -32,15 +32,16 @@ pub mod fixtures;
 
 // Public re-exports — the primary surface for consumers.
 pub use agent::Agent;
+pub use agent::hosted_turn::{ActionReview, HostedToolResult, HostedTurn, ProposedAction};
 pub use approval::{ApprovalChannelRegistrar, ApprovalDecision};
 pub use builder::AgentBuilder;
 pub use config::{AgentConfig, CompactionThreshold};
 pub use context_transfer::TransferredContext;
 pub use delegation::{
-    ActiveDelegation, ActiveDelegations, DelegatedAssembly, DelegatedAssemblyError,
+    ActiveDelegation, ActiveDelegations, ChildStart, DelegatedAssembly, DelegatedAssemblyError,
     DelegatedChildContinuation, DelegationContextAssembler, DelegationExecutor, DelegationHandler,
     DelegationOutcome, DelegationSnapshotRecorder, DetachedDelegation, ObserveDelegatedEnd,
-    active_delegations,
+    ObserveWrittenResult, active_delegations,
 };
 pub use error::AgentError;
 pub use event::{AgentEvent, ProviderRoundOutcome};

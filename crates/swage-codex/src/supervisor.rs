@@ -87,17 +87,17 @@ impl AppServerSupervisor {
         })
     }
 
-    /// Construct a supervisor around an already-connected transport.
-    ///
-    /// This keeps protocol scenario tests on the same `ensure_running()` path
-    /// without launching a platform process merely to join two duplex streams.
-    #[doc(hidden)]
     /// The directory the Codex process is given as `CODEX_HOME` — where the
     /// CLI keeps its own auth store and session state.
     pub fn state_dir(&self) -> PathBuf {
         self.config.state_dir.clone()
     }
 
+    /// Construct a supervisor around an already-connected transport.
+    ///
+    /// This keeps protocol scenario tests on the same `ensure_running()` path
+    /// without launching a platform process merely to join two duplex streams.
+    #[doc(hidden)]
     pub fn with_client(config: AppServerConfig, client: AppServerClient) -> Arc<Self> {
         let supervisor = Self::new(config);
         if let Ok(mut state) = supervisor.state.try_lock() {
@@ -236,7 +236,7 @@ impl AppServerSupervisor {
                 return Err(error.into());
             }
         };
-        if let Err(error) = client.notify("initialized", json!({})).await {
+        if let Err(error) = client.notify("initialized", json!({})) {
             let _ = process.graceful_shutdown(Duration::from_secs(1)).await;
             register_start_failure(&mut state);
             let _ = self.events.send(RuntimeEvent::Stopped {

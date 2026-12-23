@@ -680,33 +680,6 @@ pub fn validate_resolved_catalog_references(
         ));
     }
 
-    // The built-in Codex app server is temporarily disabled: its adapter
-    // cannot yet put Codex's command and file-change approval requests to
-    // the operator, so under the default approval list a Codex session could
-    // neither run commands nor edit files.
-    let mut codex_provider_ids = config
-        .providers
-        .entries
-        .iter()
-        .filter(|(_, provider)| provider.protocol == crate::Protocol::Codex)
-        .map(|(provider_id, _)| provider_id)
-        .collect::<Vec<_>>();
-    codex_provider_ids.sort();
-    for provider_id in codex_provider_ids {
-        problems.push(make_problem(
-            file_path,
-            Some(format!("providers.entries.{provider_id}.protocol")),
-            ConfigProblemKind::SemanticError {
-                message: format!(
-                    "provider '{provider_id}' uses the built-in Codex app server, which is \
-                     temporarily disabled while Swage cannot ask the operator to approve its \
-                     commands and file changes; reach Codex models through an OpenAI-protocol \
-                     provider instead"
-                ),
-            },
-        ));
-    }
-
     // A plugin provider is an adapter speaking for an endpoint: it needs both.
     let mut plugin_providers = config
         .providers
@@ -755,6 +728,32 @@ pub fn validate_resolved_catalog_references(
                     ),
                 },
             ));
+        }
+    }
+
+    // The gateway runs one Codex, on one sign-in, for every Codex provider.
+    let mut codex_providers = config
+        .providers
+        .entries
+        .iter()
+        .filter(|(_, provider)| provider.protocol == crate::Protocol::Codex)
+        .collect::<Vec<_>>();
+    codex_providers.sort_by_key(|(provider_id, _)| *provider_id);
+    if let Some(((first_id, first), others)) = codex_providers.split_first() {
+        for (provider_id, provider) in others {
+            if (&provider.command, &provider.state_dir) != (&first.command, &first.state_dir) {
+                problems.push(make_problem(
+                    file_path,
+                    Some(format!("providers.entries.{provider_id}")),
+                    ConfigProblemKind::SemanticError {
+                        message: format!(
+                            "provider '{provider_id}' names another Codex program or sign-in \
+                             folder than provider '{first_id}'. Swage runs one Codex for them \
+                             both, so give them the same `command` and `state_dir`, or remove one"
+                        ),
+                    },
+                ));
+            }
         }
     }
 
@@ -2840,8 +2839,33 @@ offered = false
         assert!(found[1].1.contains("reads_imagez"), "{found:?}");
     }
 
+    /// One Codex serves them all, so two may differ in name and not in which
+    /// program or sign-in they are.
     #[test]
-    fn a_codex_provider_is_refused() {
+    fn codex_providers_that_name_different_sign_ins_are_refused() {
+        let codex = |state_dir: Option<&str>| crate::ProviderEndpointConfig {
+            protocol: crate::Protocol::Codex,
+            state_dir: state_dir.map(Into::into),
+            ..Default::default()
+        };
+        for (second, refused) in [(None, false), (Some("/other"), true)] {
+            let mut config = ResolvedConfig::default();
+            let entries = &mut config.providers.entries;
+            entries.insert("home".into(), codex(None));
+            entries.insert("work".into(), codex(second));
+            let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+            assert_eq!(!problems.is_empty(), refused, "{problems:?}");
+            if let [problem] = problems.as_slice() {
+                assert_eq!(
+                    problem.field_path.as_deref(),
+                    Some("providers.entries.work")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_codex_provider_needs_no_address_and_no_key() {
         let mut config = ResolvedConfig::default();
         config.providers.entries.insert(
             "codex".into(),
@@ -2850,16 +2874,17 @@ offered = false
                 ..Default::default()
             },
         );
-        config
-            .providers
-            .entries
-            .insert("p".into(), crate::ProviderEndpointConfig::default());
+        config.models.default = "codex:gpt".into();
+        config.models.entries.insert(
+            "codex:gpt".into(),
+            crate::ModelEndpointConfig {
+                provider_id: "codex".into(),
+                model_id: "gpt".into(),
+                ..Default::default()
+            },
+        );
         let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
-        let fields: Vec<_> = problems
-            .iter()
-            .filter_map(|problem| problem.field_path.as_deref())
-            .collect();
-        assert_eq!(fields, ["providers.entries.codex.protocol"], "{problems:?}");
+        assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[test]

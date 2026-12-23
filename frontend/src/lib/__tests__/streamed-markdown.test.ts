@@ -15,7 +15,8 @@ import { marked } from "marked";
 
 import { createStreamedMarkdown } from "../streamed-markdown";
 
-const whole = (source: string): string => DOMPurify.sanitize(marked.parse(source) as string);
+const parsed = (source: string): string => marked.parse(source) as string;
+const whole = (source: string): string => DOMPurify.sanitize(parsed(source));
 
 const texts: Record<string, string> = {
   paragraphs: "First paragraph with *emphasis* and `code`.\nIt has a second line.\n\nSecond paragraph.\n\nThird, with a [link](https://example.test/a).\n",
@@ -40,26 +41,45 @@ texts.together = Object.entries(texts)
   .map(([, text]) => text)
   .join("\n\n");
 
+/**
+ * How the text called `name` is rendered at each of its lengths. The kinds of
+ * block together are compared as Markdown renders them: sanitising so long a
+ * text afresh at every length takes jsdom seconds, and how a block's HTML is
+ * sanitised is shown by that kind's own text.
+ */
+const renderingOf = (name: string) => name === "together" ? parsed : whole;
+
 describe("a Markdown text rendered as it grows", () => {
   for (const [name, text] of Object.entries(texts)) {
+    const render = renderingOf(name);
+
     it(`gives the whole text's HTML at every length: ${name}`, () => {
-      const streamed = createStreamedMarkdown(whole);
+      const streamed = createStreamedMarkdown(render);
       for (let length = 0; length <= text.length; length += 1) {
         const prefix = text.slice(0, length);
-        expect(streamed.blocks(prefix).join(""), JSON.stringify(prefix)).toBe(whole(prefix));
+        expect(streamed.blocks(prefix).join(""), JSON.stringify(prefix)).toBe(render(prefix));
       }
     });
 
     it(`gives the whole text's HTML when it arrives in pieces: ${name}`, () => {
       for (const size of [2, 3, 7, 19]) {
-        const streamed = createStreamedMarkdown(whole);
+        const streamed = createStreamedMarkdown(render);
         for (let length = size; length < text.length + size; length += size) {
           const prefix = text.slice(0, length);
-          expect(streamed.blocks(prefix).join(""), JSON.stringify(prefix)).toBe(whole(prefix));
+          expect(streamed.blocks(prefix).join(""), JSON.stringify(prefix)).toBe(render(prefix));
         }
       }
     });
   }
+
+  it("gives the whole text's sanitised HTML once every kind of block has arrived", () => {
+    const streamed = createStreamedMarkdown(whole);
+    let html = "";
+    for (let length = 19; length < texts.together.length + 19; length += 19) {
+      html = streamed.blocks(texts.together.slice(0, length)).join("");
+    }
+    expect(html).toBe(whole(texts.together));
+  });
 
   it("renders a block before the last once and keeps its place", () => {
     const rendered: string[] = [];

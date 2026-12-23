@@ -2229,10 +2229,10 @@ for line in stream:
             .unwrap();
         let plugins = Arc::clone(&state.plugins);
         let reinstall = tokio::spawn(async move { plugins.install(&source, &[], None).await });
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(crate::test_support::HANG_BOUND, async {
             while !stopping.exists() {
                 assert!(
-                    !reinstall.is_finished(),
+                    !reinstall.is_finished() || stopping.exists(),
                     "the replacement must reach the earlier child"
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2242,10 +2242,16 @@ for line in stream:
         .expect("the earlier process receives Stop");
         assert_eq!(state.plugins.summary("counter").unwrap().revision, 2);
         reinstall.abort();
-        assert!(reinstall.await.unwrap_err().is_cancelled());
+        // The host kills a process that has not gone five seconds after its
+        // Stop, so a test held up that long finds the reinstall finished. The
+        // earlier process is reaped and recorded either way.
+        match reinstall.await {
+            Err(error) => assert!(error.is_cancelled(), "{error}"),
+            Ok(finished) => drop(finished.expect("the reinstall finishes")),
+        }
         std::fs::write(&release, "").unwrap();
 
-        let retired = tokio::time::timeout(Duration::from_secs(10), async {
+        let retired = tokio::time::timeout(crate::test_support::HANG_BOUND, async {
             loop {
                 if storage
                     .list_audit_events()
