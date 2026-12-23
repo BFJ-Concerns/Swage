@@ -285,10 +285,14 @@ pub async fn list_channel_links(state: &AppState) -> Result<ChannelLinkListRespo
     })
 }
 
+/// Issue a one-time code that links a messaging account, recorded against
+/// `caller`: the person at a client, or an agent they granted `channel`.
 pub async fn create_channel_link_code(
     state: &AppState,
     request: CreateChannelLinkCodeRequest,
+    caller: crate::config_change::ConfigChangeCaller<'_>,
 ) -> Result<ChannelLinkCodeResponse, GatewayError> {
+    let (source, session_id) = caller.audit_fields();
     let integration = request.integration.as_metadata_value();
     let expires_at = Utc::now() + Duration::hours(24);
     let link_code = Uuid::new_v4().to_string();
@@ -324,8 +328,8 @@ pub async fn create_channel_link_code(
             // The credential must not become the entity's public audit address.
             entity_id: &Uuid::new_v4().to_string(),
             action: "create_channel_link_code",
-            source: "operator_http",
-            session_id: None,
+            source,
+            session_id,
             summary: &format!("issued a {integration} channel link code"),
             prior_state: None,
             new_state: Some(snapshot),
@@ -858,6 +862,7 @@ mod tests {
                 agent_id: Some("assistant".into()),
                 home_target: None,
             },
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
         )
         .await
         .unwrap();
@@ -906,6 +911,7 @@ mod tests {
                     agent_id: None,
                     home_target: None,
                 },
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
             )
             .await
             .unwrap();

@@ -152,7 +152,9 @@ Optional fields not shown above include `model_id`, `skills`,
 ## Configuration in conversation
 
 The shipped `configuration` bundle groups the configuration tools. The
-tools can also be granted individually in **Settings → Tools**.
+tools can also be granted individually in **Settings → Tools**. Whatever an
+agent changes with one of them is checked, applied and recorded as the same
+change made on the Settings page is, against the conversation that made it.
 
 | Tool | What it reads or changes |
 |---|---|
@@ -160,6 +162,10 @@ tools can also be granted individually in **Settings → Tools**.
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, and choose the saved surfaces each new session in the topic opens with. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder widens what later sessions can reach, so a session that reviews actions asks you first, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. |
 | `security_settings` | The running session’s permission preset and the installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, and the settings for tools, memory, context and sessions, such as web search and when a session is archived, and how your browsers draw Swage under Appearance and Accessibility, such as the theme, text size, movement and contrast. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway. It reads an address, such as a provider's or the search backend's, by its origin alone, and a provider's key only as whether it has one. It cannot attach a key the installation already holds (an environment variable, a stored secret or a sign-in) to a provider, or change where or how a provider that holds one sends it, its address or whether the key may travel unencrypted: those stay on the Providers page. Nor can it choose a program the gateway runs on its own machine, such as the Python interpreter or the browser, or add hosts the browser may reach beyond its defaults. It can point a provider or web search only at a public address, or at a host and port you have already given a provider or web search. It can never reach any other address this machine holds, a global IPv6 address included, or a private, link-local or metadata address such as those a home or office network uses. Another machine on your network that holds a global address is reached as any public address is. Swage keeps to that on every later call, even if the address comes to lead somewhere else. No plugin that builds the requests to an address an agent set, or stands around them, is handed a secret you granted it, and Settings marks such an address until you choose **Trust this address**. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
+| `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
+| `channel` | The messaging services an agent can be reached through, the chats already linked, and the link codes not yet used. It can issue a link code, which sends the linked chat's replies back to that chat and nowhere else. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
+| `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
 
 `conversation`, outside the bundle, lists and reads conversations, starts
 an empty one in a topic or in the general scope, branches one from a
@@ -207,19 +213,15 @@ and reads workflow runs as Activity shows them, stops a run, and resumes
 an interrupted one. A Stop an agent asks for is recorded as that agent's,
 in its conversation.
 
-`turn_graph`, outside the bundle, reads and changes the turn graph, as
-**Settings → Turn graph** does: it reads the revision that serves and the
-earlier ones, compares two of them, proposes a new graph and puts an
-earlier revision back into service. A proposal that passes its checks
-serves at once, for every session; one that fails is recorded with the
-reason, and the revision before it goes on serving. No revision is edited
-or removed. See [The turn graph](interfaces-and-tooling.md#the-turn-graph).
+A graph proposed with `turn_graph` that passes its checks serves at once,
+for every session; one that fails is recorded with the reason, and the
+revision before it goes on serving. No revision is edited or removed. See [The turn graph](interfaces-and-tooling.md#the-turn-graph).
 
 Each of `topic`, `conversation`, `conversation_turn`, `pending_question`,
-`surface`, `workflow` and `turn_graph` makes its changes through
-the routes the screens call, so a change made by an agent is checked,
-applied and recorded as the same change made on the screen is, and the
-screen opened afterwards shows it.
+`surface`, `workflow`, `settings`, `skill`, `channel` and `turn_graph` makes
+its changes through the routes the screens call, so a change made by an
+agent is checked, applied and recorded as the same change made on the screen
+is, and the screen opened afterwards shows it.
 
 `plugin_settings`, outside the bundle, lists, reads and saves the settings
 sections installed plugins declare. For a section that varies by model, it
@@ -562,10 +564,11 @@ still refuses changes.
 ### Default grants
 
 A fresh configuration allows all tools (`allow: ["*"]`) but
-`security_settings`, `conversation_turn` and `pending_question`, which a
-wildcard never grants: grant each by name or through a bundle that lists it.
-It denies none and requires approval for none: inside the workspace, the
-sandbox and the preset decide what runs. A `require_approval` list adds a review to a granted tool
+`security_settings`, `settings`, `channel`, `turn_graph`,
+`conversation_turn` and `pending_question`, which a wildcard never grants:
+grant each by name or through a bundle that lists it. It denies none and
+requires approval for none: inside the workspace, the sandbox and the preset
+decide what runs. A `require_approval` list adds a review to a granted tool
 — an attended session pauses each call until you approve or reject it. A
 Python program's own calls through the `swage` module meet the same review:
 a call that needs one asks its own question, apart from the answer given

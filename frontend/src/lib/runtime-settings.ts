@@ -57,7 +57,8 @@ const generalSections = settingsControls
   }));
 
 // A field the declaration leaves unlabelled, and every field of a section on
-// no panel, has no Settings control: the file sets it and a save carries it.
+// no panel, has no Settings control: the file sets it and a save carries it
+// (an unlabelled field) or leaves it as the gateway holds it (a section).
 const isControl = (schema: object): schema is Field => "x-settings-levels" in schema;
 
 export const runtimeControls = generalSections
@@ -131,9 +132,14 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
 
 // Each refused draft keeps its last saved value in the request. Copy only
 // declared sections, since the response also carries read-only information.
+// A section on no panel is left out: the gateway keeps a section a save
+// does not name as it holds it, so a value the file set, or one a page of
+// its own saved since this page was read (Appearance, Accessibility), is
+// never sent back as this page last read it.
 export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSettings, refusals: RuntimeRefusals) {
   const update: Pick<SaveSettingsRequest, keyof RuntimeSettings & keyof SaveSettingsRequest> = {};
-  for (const { section, fields } of generalSections) {
+  for (const { section, panel, fields } of generalSections) {
+    if (panel === "none") continue;
     const saved: Record<string, unknown> = last[section];
     const draft: Record<string, unknown> = current[section];
     const accepted: Record<string, unknown> = {};
@@ -143,6 +149,11 @@ export function runtimeSettingsForSave(current: RuntimeSettings, last: RuntimeSe
     Object.assign(update, { [section]: accepted });
   }
   return update;
+}
+
+/** Every runtime section of a settings answer or draft, by name. */
+export function runtimeSections(settings: RuntimeSettings): Record<string, object> {
+  return Object.fromEntries(settingsControls.map(({ section }) => [section, settings[section]]));
 }
 
 /** The accepted range a field's hint opens with, where it declares a unit. */

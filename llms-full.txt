@@ -147,7 +147,69 @@ is refused with HTTP 422, including when its value is an empty list.
 Each configurable domain is one tool whose name is also its grant and the
 `entity_kind` of its `configuration_change` records
 (`swage-tool/src/configuration.rs`). The shipped `configuration` bundle is
-`agent_definition`, `model_provider`, `topic`, and `security_settings`.
+`agent_definition`, `model_provider`, `topic`, `security_settings`,
+`settings`, `skill`, `channel` and `turn_graph`.
+
+`settings`, `skill`, `channel` and `turn_graph` are made from the routes
+their Settings pages call (`swage-gateway/src/tool/resource/`): a call names
+an `operation` (a manifest `operation_id`) with its `path`, `query` and
+`body`, and the tool sends the request the page would send to the route's
+own handler inside the process (`server::agent_router`). `explain: true`
+returns an operation's parameters and body schema and runs nothing. The
+handler takes `RouteCaller`, so the `configuration_change` record carries the
+tool as `source` and the calling session. `settings` changes the Settings
+document through `change_settings` (`POST /api/settings/changes`), a JSON
+merge patch over the document a save takes, laid over it under the
+configuration write lock; a runtime section the patch names is first filled
+with its running general-save fields (`general_save_fields`), so naming one
+setting keeps the rest of its section. From an agent, the handler refuses a setting marked
+`x-settings-host-reach` (`runtime_settings::host_reach_fields`: the
+Python `runtime_path` and the browser `binary_path`, programs the gateway
+runs outside any sandbox, and the browser's `allow_hosts`, which pass its
+private-address checks), a provider entry naming `api_key_env`, `api_key_secret_ref`, `command` or
+`state_dir`, and a change to `base_url`, `protocol`, `adapter` or
+`plaintext_credentials` on a
+provider that holds any of those or a key; draft-provider model discovery is
+not one of its operations. A key reaches an endpoint the agent chooses only
+when the agent gave it as `api_key`. What `get_settings` and
+`change_settings` return to an agent passes through
+`settings::as_told_to_an_agent`: each provider's `base_url` and each
+setting marked `x-settings-address` (`runtime_settings::address_fields`,
+the search backend's `base_url`) cut to its origin, `api_key_env` and
+`api_key_secret_ref` left out, `has_credential` kept. An endpoint an
+agent's change names (a provider's `base_url`, a setting marked
+`x-settings-address`) must pass `url_fetch::ensure_url_target_is_safe` as
+it resolves when the change is made, unless its origin is one the
+person's settings already give a provider or the search backend
+(`settings::refuse_private_endpoints_an_agent_names`). That check only
+answers the agent at once; what holds every later call is the record of
+agent-set addresses (`swage_config::agent_set_endpoints`,
+`agent-set-endpoints.json` beside `config.toml`). Every save goes through
+`settings::change_catalogue_on_publish`, which records each address a
+change carrying a session (`ConfigChangeCaller::made_by_an_agent`) sets,
+forgets one the person sets or names (`apply_settings_change` passes the
+person's named addresses as `adopting`), installs the record with the
+configuration it describes, and writes it around `config.toml` so an
+interrupted save never leaves an agent's address unrecorded. Calls to an
+agent-set address go through `swage_provider::endpoint_reach`, which
+judges the connected peer of every connection, redirects included, and
+stops a provider call whose wrappers were handed a secret the person
+granted them (`Admitted::credentials`), so a keyless provider an agent
+adds is never sent one. An agent's address at the origin of a service the
+person set (`EndpointChosenBy::AgentAtPersonsOrigin`) skips the peer check,
+as the person's service there would, but not the secret check:
+`around_calls` for the provider wrappers built in `startup.rs` and for
+model listings, `build_client_for_endpoint` for `web_search`
+(`WebSearchTool::for_config`). `SettingsResponse::agent_set_addresses`
+names them for the Settings page, whose "Trust this address" sends the
+address back as the person's change. `channel` refuses a
+link code an agent asks for with a `home_target` (`handlers::channels`): it
+would send the linked chat's replies to a second destination the person
+redeeming the code never sees, and `list_channel_links` gives an agent a
+link's `home_target` with its `url` cut to its origin. `skill` switches a skill for the
+install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
+`EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`,
+`channel`, `conversation_turn` and `pending_question`.
 
 | Tool | Actions | Changes |
 |---|---|---|
@@ -160,7 +222,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | `pending_question` (stand-in: granted as `conversation_turn` is) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | `GET /api/approvals` and `POST /api/approvals/{id}` as Activity's *Waiting on you* calls them. `decide_approval` refuses the caller's own work; listing includes it. At any offered scope, a remembered answer keeps the caller's whole lineage in `RememberedAnswer::leaves_out` (`stand_in::work_left_out`), which `SessionAnswers::load` honours, so it never answers the agent's own later questions; Settings' remembered-answer list names the agent's session it leaves out. It records `agent_stood_in` with `approval`, the question's id and `leaves_out`. `offered` is narrowest first, and an allowing answer without `scope` is taken as `once`, which a site's or an unsandboxed-run question does not offer. |
 | `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
 | `workflow` (not in the bundle) | Route-made (`tool/resource/workflow.rs`): `list_workflow_scripts`, `get_workflow_script`, `list_workflow_runs`, `get_workflow_run`, `cancel_workflow_run`, `resume_workflow_run` | A topic's saved workflows, read only: `GET /api/workflow-scripts/{id}` returns `WorkflowScriptDetail`, the script with its `source`, so a change through `workflow_save` can start from what is saved. Runs as Activity shows them; a Stop through the tool records `WorkflowRunCancellation` with `source` `agent request`, `actor` `workflow` and the calling session. Posting a run event stays with `run_event_post`, which keeps an agent to runs in its own topic. |
-| `turn_graph` (not in the bundle) | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
+| `turn_graph` | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
 | `security_settings` | `read`, `save` with `scope` (`install`, `topic`, or `session`, with `topic_id` for topic scope only) | Session scope reads `permission_preset` or saves a named preset for the running session, returning `previous_preset`, `permission_preset` and `status` (`changed` or `unchanged`). Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), and `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. A topic's reading is asked for here, one scope at a time |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
 | `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id` (`topic_id` alone means `scope` `topic`), defaulting with neither to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
@@ -722,9 +784,10 @@ current `deny` list. Changes saved in Settings apply to new turns.
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches
-   `security_settings`, `conversation_turn` or `pending_question`
-   (`EXPLICIT_GRANT_TOOLS`), which each need a direct or bundle grant. No
-   match → `PermissionDenied(NotAllowed)`.
+   `security_settings`, `turn_graph`, `settings`, `channel`,
+   `conversation_turn` or `pending_question` (`EXPLICIT_GRANT_TOOLS`),
+   which each need a direct or bundle grant. No match →
+   `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` carrying the
    entry's own `timeout` and `timeout_policy`, if it sets them (the
@@ -4350,8 +4413,8 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 ### Configuration
 
 `model_provider`, `topic`, `conversation`, `conversation_turn`,
-`pending_question`, `surface`, `workflow`, `turn_graph`,
-`security_settings` and `plugin_settings`: see
+`pending_question`, `surface`, `workflow`, `security_settings`,
+`plugin_settings`, `settings`, `skill`, `channel` and `turn_graph`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins
@@ -6458,12 +6521,16 @@ pipelines and waves, and the research skill carries its sweep. A
 session's effective workflows (`workflow::list_scripts_for_session`) are
 the topic's saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only
-activated. `workflow_list` projects that list, and `workflow_run` starts
-any entry by `name`. Starting a carried workflow with `workflow_run`
-activates its skill in the calling session. `activated_skill` in the result
-names the skill when this start activated it, and is null when it was
-already active or could not be activated; a failed activation is logged and
-the run goes on. The research skill (`shipped/skills/research/`) carries
+activated. Discovery leaves out a skill switched off
+(`skill::switches::SkillSwitches::is_on`), so its workflows are not listed
+and do not start; the development-process skills ship off
+(`ShippedSkill::on_by_default`). `workflow_list` projects that list, and
+`workflow_run` starts any entry by `name`. Starting a carried workflow with
+`workflow_run` activates its skill in the calling session. `activated_skill`
+in the result names the skill when this start activated it, and is null when
+it was already active or could not be activated; a failed activation is
+logged and the run goes on. The research skill (`shipped/skills/research/`)
+carries
 `research-sweep`.
 
 ### Running a research sweep

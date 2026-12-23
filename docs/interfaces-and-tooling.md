@@ -537,6 +537,14 @@ Open the folded line above a reply to see which skills the turn started
 with. A skill the agent loaded during the reply appears among its tool calls.
 Open the call to read the instructions it returned.
 
+**Settings → Skills** lists every skill with what it is for, and switches
+each one on or off for every topic. A skill switched off is offered to no
+agent, has no slash command, and its workflows do not start. Swage ships
+`assembly`, `commission`, `maestro` and `shakedown`, which run the phases of
+one way of commissioning and building software, switched off; switch one on
+there, or ask an agent granted `skill` to. An install that had them before
+keeps them on.
+
 ## Image attachments
 
 A message can include images alongside its text. The REST turn-submission
@@ -2037,10 +2045,11 @@ definitions](agents-and-permissions.md#creating-and-editing-definitions) for
 the conversational route and its grant.
 
 **Configuration** — `model_provider`, `topic`, `security_settings`,
-`plugin_settings` and `turn_graph` read and change the install's settings
-from a conversation. `conversation`, `surface` and `workflow` work on
-conversations, surfaces and workflow runs, and `conversation_turn` and
-`pending_question` act in your place in another conversation; see
+`plugin_settings`, `settings`, `skill`, `channel` and `turn_graph` read and
+change the install's settings from a conversation. `conversation`, `surface`
+and `workflow` work on conversations, surfaces and workflow runs, and
+`conversation_turn` and `pending_question` act in your place in another
+conversation; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 **Plugins** — `plugin_package` lists the installed plugins with where each

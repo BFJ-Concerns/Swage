@@ -8,7 +8,7 @@ import type { SkillItem } from "../protocol/SkillItem";
 type MountedComponent = ReturnType<typeof mount>;
 
 function skill(name: string, overrides: Partial<SkillItem> = {}): SkillItem {
-  return { id: null, name, display_name: null, description: "", level: "global", tools: [], always_active: false, shipped: false, ...overrides };
+  return { id: null, name, display_name: null, description: "", level: "global", tools: [], always_active: false, shipped: false, switched_on: true, ...overrides };
 }
 
 describe("CommandsPanel", () => {
@@ -57,7 +57,9 @@ describe("CommandsPanel", () => {
     const detail = document.querySelector('article[aria-label="/notes details"]');
     expect(Array.from(detail?.querySelectorAll("dd") ?? [], (value) => value.textContent))
       .toEqual(expect.arrayContaining(["Maintain project notes.", "file_write", "Every topic", "When you send /notes or the agent activates it", "Added on this install"]));
-    expect(detail?.querySelector("button, input, select, textarea")).toBeNull();
+    // The one control is the skill's switch; nothing changes until it is used.
+    expect(Array.from(detail?.querySelectorAll("button, input, select, textarea") ?? []))
+      .toEqual([detail?.querySelector('[role="switch"]')]);
     expect(detail?.textContent).not.toContain("variant");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });

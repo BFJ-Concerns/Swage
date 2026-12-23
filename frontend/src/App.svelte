@@ -42,6 +42,7 @@
   import { createTopicStore } from "./lib/stores/topics";
   import { watchOpenConversation } from "./lib/open-conversation-updates";
   import { watchSessionList } from "./lib/gateway-signal-updates";
+  import { followGatewayDisplayPreferences } from "./lib/gateway-display-preferences";
   import { conversationPath, conversationThreadPath, createRouter } from "./lib/router";
   import type { Route } from "./lib/router";
   import { getDesktopRuntime } from "./lib/runtime";
@@ -600,9 +601,10 @@
   // ---------------------------------------------------------------------------
   // Display and accessibility preferences
   // ---------------------------------------------------------------------------
-  // What this browser was told about how to draw the page: theme, contrast,
-  // text size, movement. Settings writes them; this applies them, and applies
-  // them again when a preference that follows the system sees it change.
+  // How to draw the page: theme, contrast, text size, movement. The gateway
+  // holds the person's choices and this browser keeps its own where it holds
+  // none; this applies them, and applies them again when the gateway's change
+  // or a preference that follows the system sees it change.
 
   let displayPreferences = $state<DisplayPreferences>(readDisplayPreferences());
   // Counted so that what follows the system is worked out again when the system changes.
@@ -623,7 +625,10 @@
       applyDisplayPreferences(displayPreferences);
     };
     window.addEventListener(DISPLAY_PREFERENCES_CHANGED, onPreferencesChange);
+    // The gateway holds the person's choices, so every browser draws them.
+    const stopFollowing = followGatewayDisplayPreferences();
     return () => {
+      stopFollowing();
       stopTracking();
       stopPress();
       stopWatching();

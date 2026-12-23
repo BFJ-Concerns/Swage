@@ -1240,12 +1240,16 @@ pipelines and waves, and the research skill carries its sweep. A
 session's effective workflows (`workflow::list_scripts_for_session`) are
 the topic's saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only
-activated. `workflow_list` projects that list, and `workflow_run` starts
-any entry by `name`. Starting a carried workflow with `workflow_run`
-activates its skill in the calling session. `activated_skill` in the result
-names the skill when this start activated it, and is null when it was
-already active or could not be activated; a failed activation is logged and
-the run goes on. The research skill (`shipped/skills/research/`) carries
+activated. Discovery leaves out a skill switched off
+(`skill::switches::SkillSwitches::is_on`), so its workflows are not listed
+and do not start; the development-process skills ship off
+(`ShippedSkill::on_by_default`). `workflow_list` projects that list, and
+`workflow_run` starts any entry by `name`. Starting a carried workflow with
+`workflow_run` activates its skill in the calling session. `activated_skill`
+in the result names the skill when this start activated it, and is null when
+it was already active or could not be activated; a failed activation is
+logged and the run goes on. The research skill (`shipped/skills/research/`)
+carries
 `research-sweep`.
 
 ### Running a research sweep
