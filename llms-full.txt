@@ -2414,15 +2414,19 @@ key typed and not saved, returns the models and saves nothing.
 
 **What a save refuses.**
 
-- A Light work model that is not offered, or a newly named default or
-  diagnosis model that is not. Switching off the default in force is not
-  refused: Swage chooses another.
+- A Light work model that is not offered, the one in force included.
+- A newly named default or diagnosis model that is not offered.
+- Removing the owner's default in force from `models`, unless the same save
+  names another `default_model` or leaves the choice to Swage (`default_model`
+  `""`, or `default_model_automatic` true). Switching that default off is not
+  refused, nor is removing one Swage chose while `default_model_automatic`
+  stays true: Swage chooses again from what is offered.
 - Switching off, removing or making ambiguous a model that a diagnosis setting
   names. A diagnosis model that was already unavailable refuses no save that
   leaves it alone.
-- A default or diagnosis name that two providers could have written, such as
-  `local/sub/alpha` with providers `local` and `local/sub`, until a row says
-  which it is.
+- A default, Light work model or diagnosis model name that two providers could
+  have written, such as `local/sub/alpha` with providers `local` and
+  `local/sub`, until a row says which it is.
 - A new or changed `default_effort` on a model served no effort control.
 - A change of a provider's protocol, or the removal of a provider or model,
   that breaks a topic's or an agent's `config.toml`. The refusal names each

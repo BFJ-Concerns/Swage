@@ -994,18 +994,18 @@ is switched exactly as its own row would switch it, so a provider listing
 hundreds of models can be cut down to a few by switching all off, searching
 for the ones wanted and switching those on.
 
-A model the listing alone supplies is not written to `config.toml` until
-you set something on it, make it the default, or name it as a diagnosis
-model under `[context]`; switching it off, giving it an alias or choosing
-an effort writes its row. A model with a row is yours:
-it stays when the listing drops it, marked **Not in the provider's listing**
-(`missing_from_listing`), with what was last listed. A model with no row
-leaves the catalogue when its listing drops it and comes back when the
-listing names it again. A model explicitly named as the default in
-`config.toml` stays offered even without a row. An automatic default
-recorded only in `model-listings.json` can be replaced. **Remove** on a row
-deletes what you set on it. A model the listing still names is then offered
-from the listing again.
+A model the listing alone supplies is not written to `config.toml` until you
+set something on it, make it the default, or name it as a diagnosis model
+under `[context]`; switching it off, giving it an alias or choosing an effort
+writes its row. A model with a row is yours: it stays when the listing drops
+it, marked **Not in the provider's listing** (`missing_from_listing`), with
+what was last listed. A model with no row leaves the catalogue when its
+listing drops it and comes back when the listing names it again. A model
+explicitly named as the default in `config.toml` stays offered even without a
+row. An automatic default recorded only in `model-listings.json` can be
+replaced. **Remove** on a row deletes what you set on it. A model the listing
+still names is then offered from the listing again. Removing the default model
+there leaves the choice of default to Swage.
 
 A listing describes the endpoint it was read from. Pointing a provider at
 another address, adapter or credential sets its last listing aside until
@@ -1014,20 +1014,20 @@ switched-off model again or changes what is set on it.
 
 #### The default model
 
-The default model is yours once you pick one in Settings, the model Swage
-had chosen included; Settings says when the default in force is Swage's
-choice. A default you chose is written to `config.toml` and stays offered
-whatever its listing later says of it: dropped, described as a model that
-answers no chat, or not read at all because `model-listings.json` is lost
-or unreadable. It is then marked missing from the listing until a listing
-names it again or you choose another. A default whose key two providers could
-have written, such as `local/sub/alpha` with providers `local` and
-`local/sub`, would mean whichever model a listing happened to name, so a
-start refuses it, naming both, until a `[models.entries]` row says which
-provider and model it is; a diagnosis model under `[context]` named that
-way is refused the same way. Choosing a default in Settings writes that
-row. A default already present in an older `config.toml` is read as an
-explicit choice because the file does not record who picked it.
+The default model is yours once you pick one in Settings, the model Swage had
+chosen included; Settings says when the default in force is Swage's choice. A
+default you chose is written to `config.toml` and stays offered whatever its
+listing later says of it: dropped, described as a model that answers no chat,
+or not read at all because `model-listings.json` is lost or unreadable. It is
+then marked missing from the listing until a listing names it again or you
+choose another. A default whose key two providers could have written, such as
+`local/sub/alpha` with providers `local` and `local/sub`, would mean whichever
+model a listing happened to name, so a start refuses it, naming both, until a
+`[models.entries]` row says which provider and model it is; a Light work
+model, or a diagnosis model under `[context]`, named that way is refused the
+same way. Choosing a default in Settings writes that row. A default already
+present in an older `config.toml` is read as an explicit choice because the
+file does not record who picked it.
 
 Swage chooses the first offered key in sort order when no default has been
 chosen. It keeps its automatic choice while that model is offered. If the
