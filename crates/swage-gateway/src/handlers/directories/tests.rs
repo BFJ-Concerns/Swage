@@ -39,7 +39,7 @@ fn text(path: &Path) -> &str {
 #[tokio::test]
 async fn a_folder_lists_its_folders_and_none_of_its_files() {
     let root = tempfile::TempDir::new().unwrap();
-    for name in ["beta", "Alpha", ".hidden"] {
+    for name in ["beta", "Alpha", "Zulu", ".hidden"] {
         std::fs::create_dir(root.path().join(name)).unwrap();
     }
     std::fs::write(root.path().join("notes.txt"), "a file").unwrap();
@@ -59,6 +59,7 @@ async fn a_folder_lists_its_folders_and_none_of_its_files() {
     if cfg!(unix) {
         expected.push("linked");
     }
+    expected.push("Zulu");
     assert_eq!(listing["directories"], json!(expected));
 }
 
@@ -96,6 +97,9 @@ async fn the_nearest_folder_stands_in_for_one_that_cannot_be_opened() {
 async fn a_path_with_no_folder_above_it_opens_where_no_path_does() {
     let (status, home) = list(&[]).await;
     assert_eq!(status, StatusCode::OK, "{home}");
+    if let Some(expected) = std::env::home_dir() {
+        assert_eq!(home["path"], text(&expected));
+    }
     let (status, listing) = list(&[("path", "projects"), ("nearest", "true")]).await;
     assert_eq!(status, StatusCode::OK, "{listing}");
     assert_eq!(listing["path"], home["path"]);

@@ -60,7 +60,8 @@
   async function open(): Promise<void> {
     listing = null;
     chooser.showModal();
-    const wanted = value.trim() || startAt;
+    // A folder's name may begin or end in a space, so a path is asked for as it stands.
+    const wanted = value.trim() ? value : startAt;
     const opened = await browse(wanted, Boolean(wanted));
     if (wanted && opened && opened.path !== wanted) {
       error = `Could not open ${wanted}. Showing ${opened.path} instead.`;

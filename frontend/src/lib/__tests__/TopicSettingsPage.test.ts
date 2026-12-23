@@ -546,9 +546,9 @@ describe("TopicSettingsPage", () => {
       .mockResolvedValueOnce(moved);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    const input = document.querySelector<HTMLInputElement>('input[aria-label="Replacement path for Source"]')!;
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Replacement path for Source, last at /work/source"]')!;
     expect(buttonNamed("Browse folders…", listItemNamed("Source")).getAttribute("aria-label"))
-      .toBe("Browse folders… Replacement path for Source");
+      .toBe("Browse folders… Replacement path for Source, last at /work/source");
     input.value = "/work/absent";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await flushUi();
@@ -569,7 +569,7 @@ describe("TopicSettingsPage", () => {
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
     expect(listItemNamed("Source").textContent).toContain("/work/moved");
     expect(listItemNamed("Source").textContent).not.toContain("/work/source");
-    expect(document.querySelector('[aria-label="Replacement path for Source"]')).toBeNull();
+    expect(document.querySelector('[aria-label^="Replacement path for Source"]')).toBeNull();
     expect(relink.isConnected).toBe(false);
     expect(topicsApi.detachTopicWorkspace).not.toHaveBeenCalled();
   });

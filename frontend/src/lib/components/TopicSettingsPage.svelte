@@ -480,7 +480,7 @@
                         bind:value={() => relinkDrafts[workspace.id] ?? "", (path) => setRelinkDraft(workspace.id, path)}
                         startAt={workspace.path}
                         placeholder="/new/path/to/folder"
-                        label={`Replacement path for ${workspace.label}`}
+                        label={`Replacement path for ${workspace.label}, last at ${workspace.path}`}
                         disabled={relinkingWorkspaceId === workspace.id}
                       />
                       <button

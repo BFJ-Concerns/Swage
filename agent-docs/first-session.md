@@ -67,7 +67,7 @@ with a body send JSON.
 
 | Request | Body | Result |
 |---|---|---|
-| `GET /api/directories?path=/path/to&nearest=true` | None | `{path, parent, directories: [name, ...]}`: the folders in `path` on the gateway host, hidden ones included. `path` omitted lists the home directory. With `nearest=true` a `path` that cannot be opened lists the nearest folder above it that can, which the answer's `path` names; without it the answer is 422. |
+| `GET /api/directories?path=/path/to&nearest=true` | None | `{path, parent, directories: [name, ...]}`: the folders in `path` on the gateway host, hidden ones included. `path` omitted lists the home directory. With `nearest=true` a `path` that cannot be opened lists the nearest folder above it that can, or the home directory where none can, which the answer's `path` names; without it the answer is 422. |
 | `GET /api/topics/{topic_id}/workspaces` | None | `{workspaces: [...]}` |
 | `POST /api/topics/{topic_id}/workspaces` | `{"path":"/path/to/workspace"}` | 201 and the new attachment |
 | `PUT /api/topics/{topic_id}/workspaces/{workspace_id}/trust` | `{"is_trusted":true}` to trust, `{"is_trusted":false}` to revoke | Updated attachment |

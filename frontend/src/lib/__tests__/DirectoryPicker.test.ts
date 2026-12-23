@@ -25,7 +25,7 @@ async function press(name: string): Promise<void> {
   await flushUi();
 }
 
-const folderNames = () => Array.from(document.querySelectorAll(".folder")).map((one) => one.textContent);
+const folderNames = () => Array.from(document.querySelectorAll('[role="group"] button')).map((one) => one.textContent);
 const field = () => document.querySelector<HTMLInputElement>("#folder")!;
 
 describe("DirectoryPicker", () => {
@@ -98,6 +98,25 @@ describe("DirectoryPicker", () => {
     await press("open");
     expect(document.querySelector('[role="alert"]')).toBeNull();
     expect(document.body.textContent).toContain("No subfolders.");
+  });
+
+  it("moves the keyboard to the list when going up reaches the top", async () => {
+    listDirectories
+      .mockResolvedValueOnce({ path: "/work", parent: "/", directories: [] })
+      .mockResolvedValueOnce({ path: "/", parent: null, directories: ["work"] });
+    await show();
+    await press("Browse folders…");
+    await press("Up one folder");
+    expect(listDirectories).toHaveBeenLastCalledWith("/", undefined);
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Folders in /");
+  });
+
+  it("asks for a folder whose name ends in a space as it is named", async () => {
+    listDirectories.mockResolvedValue({ path: "/work/project ", parent: "/work", directories: [] });
+    await show({ value: "/work/project " });
+    await press("Browse folders…");
+    expect(listDirectories).toHaveBeenLastCalledWith("/work/project ", true);
+    expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 
   it("leaves hidden folders out until they are asked for, and says so", async () => {
