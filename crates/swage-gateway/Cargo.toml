@@ -70,6 +70,7 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 cron = "0.17"
 chromiumoxide = "0.9.1"
+tokio-tungstenite = "0.30"
 jsonschema = { workspace = true }
 
 [dev-dependencies]
@@ -81,6 +82,5 @@ swage-storage = { path = "../swage-storage", features = ["test-fixtures"] }
 swage-workflow = { path = "../swage-workflow", features = ["test-fixtures"] }
 swage-safety = { path = "../swage-safety" }
 swage-hook = { path = "../swage-hook" }
-tokio-tungstenite = "0.30"
 base64 = { workspace = true }
 rusqlite = { workspace = true, features = ["trace"] }

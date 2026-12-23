@@ -1106,7 +1106,8 @@ fn build_unsandboxed_command(
 /// The worker on the host under `policy`'s Landlock rules, through the
 /// governor the turn's own fallback commands run under: what the policy lets
 /// it write, it writes, and — where the kernel has Landlock — nothing else
-/// outside `/tmp`. Its bootstrap
+/// outside `/tmp`; the ports and local sockets the policy refuses are refused
+/// as far as the kernel can. Its bootstrap
 /// arrives on stdin as a host worker's does.
 fn build_governed_command(
     runtime: &ResolvedPythonRuntime,
@@ -1114,6 +1115,7 @@ fn build_governed_command(
     mut policy: SandboxConfig,
 ) -> Result<Command, PythonWorkerError> {
     policy.write_paths.push(worker_dir.work_dir().to_owned());
+    policy.reachable_sockets.push(worker_dir.socket_path());
     let args: Vec<String> = worker_python_startup_args(runtime)
         .iter()
         .map(|arg| (*arg).to_owned())

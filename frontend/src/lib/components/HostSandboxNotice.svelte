@@ -10,27 +10,78 @@
   unsandboxed, and an approval lets the conversation's later turns do so
   without asking — or runs them so without asking where the configuration
   permits that — and what running without isolation still confines.
+
+  Where the machine's kernel cannot keep some turn's commands from acting as
+  the person, it says what they can reach and what closes it, in the
+  gateway's own words: which gaps are open turns on the settings of every
+  topic and agent, so the gateway is asked again after each save of them
+  here. Put aside, that stays put aside in this browser until the gaps
+  differ.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
   import { hostSandbox } from "../protocol/client";
   import { saveInstallSecuritySettings } from "../api/settings";
-  import { savedInstallSecurity, securityRequestOrder, type SavedInstallSecurity } from "../stores/install-security";
+  import { savedInstallSecurity, securityRequestOrder, topicSecuritySaves, type SavedInstallSecurity } from "../stores/install-security";
+  import type { HostSandboxLimits } from "../protocol/HostSandboxLimits";
   import type { HostSandboxResponse } from "../protocol/HostSandboxResponse";
 
   let finding = $state<HostSandboxResponse | null>(null);
   let dismissed = $state(false);
+  const GAPS_SEEN_KEY = "swage.sandbox-gaps-seen";
+  let gapsSeen = $state(readGapsSeen());
   let busy = $state(false);
   let error = $state<string | null>(null);
 
   const shown = $derived(
     !dismissed && finding !== null && finding.problem != null && finding.sandbox_enabled,
   );
+  let limits = $state<HostSandboxLimits | null>(null);
+  // The notice of a sandbox that cannot run carries the limits itself.
+  const limitsShown = $derived(
+    limits !== null &&
+      !(finding?.problem != null && finding.sandbox_enabled) &&
+      gapsSeen !== limits.gaps.join(),
+  );
   const firstWayOut = $derived(
     finding?.problem === "cannot_start"
       ? "Let bubblewrap start a sandbox on this machine and restart the gateway"
       : "Install bubblewrap and restart the gateway",
   );
+
+  function readGapsSeen(): string | null {
+    try {
+      return localStorage.getItem(GAPS_SEEN_KEY);
+    } catch {
+      // Storage can be refused; the notice then returns with each load.
+      return null;
+    }
+  }
+
+  function putLimitsAside(): void {
+    if (!limits) return;
+    gapsSeen = limits.gaps.join();
+    try {
+      localStorage.setItem(GAPS_SEEN_KEY, gapsSeen);
+    } catch {
+      // As above: put aside for this page alone.
+    }
+  }
+
+  // The latest reading sent settles the limits; one it overtook does not.
+  let limitsAsked = 0;
+  function read(): Promise<HostSandboxResponse> {
+    const asked = ++limitsAsked;
+    const reading = hostSandbox();
+    void reading.then(
+      (found) => {
+        if (asked === limitsAsked) limits = found.limits ?? null;
+      },
+      // What was last known stands until a later reading answers.
+      () => {},
+    );
+    return reading;
+  }
 
   onMount(() => {
     // A save of the install's checks anywhere on the page — here or in
@@ -47,25 +98,36 @@
       if (!subscribed || !value || value.asked <= shownAsked) return;
       saved = value;
       shownAsked = value.asked;
-      if (finding) finding = { ...finding, sandbox_enabled: value.value.effective.sandbox_enabled };
+      if (finding) finding = withSaved(finding, value);
+      void read().catch(() => {});
+    });
+    const unsubscribeTopics = topicSecuritySaves.subscribe(() => {
+      if (subscribed) void read().catch(() => {});
     });
     subscribed = true;
     const asked = securityRequestOrder();
-    void hostSandbox().then(
+    void read().then(
       (found) => {
         if (asked > shownAsked) {
           shownAsked = asked;
           finding = found;
         } else {
-          finding = { ...found, sandbox_enabled: saved!.value.effective.sandbox_enabled };
+          finding = withSaved(found, saved!);
         }
       },
       // A gateway that cannot answer this says so elsewhere; the notice
       // only speaks to what it was told.
       () => (finding = null),
     );
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      unsubscribeTopics();
+    };
   });
+
+  function withSaved(found: HostSandboxResponse, saved: SavedInstallSecurity): HostSandboxResponse {
+    return { ...found, sandbox_enabled: saved.value.effective.sandbox_enabled };
+  }
 
   async function runWithoutSandbox(): Promise<void> {
     if (busy) return;
@@ -100,9 +162,11 @@
         unattended and delegated work fails.
       {/if}
       Without isolation, Landlock keeps what commands and Python write to the
-      turn's writable folders as far as this machine's kernel supports it; a
-      kernel without Landlock leaves their writes unconfined.
+      turn's writable folders, and keeps them from this gateway and your
+      session's local sockets, as far as this machine's kernel supports it; a
+      kernel without Landlock confines neither.
     </p>
+    {#if limits}<p>{limits.finding} {limits.way_out}</p>{/if}
     <div class="actions">
       <button type="button" class="btn small" disabled={busy} onclick={runWithoutSandbox}>
         Run without the sandbox
@@ -111,6 +175,17 @@
       <span class="aside">This is recorded as a relaxed security check. Security, in Settings, turns the sandbox back on.</span>
     </div>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+  </div>
+{:else if limitsShown && limits}
+  <div class="host-sandbox" role="status" aria-label="Sandbox limited by this machine's kernel">
+    <p class="finding">
+      <strong>This machine's kernel cannot fully keep sandboxed commands from acting as you.</strong>
+      {limits.finding}
+    </p>
+    <p>{limits.way_out}</p>
+    <div class="actions">
+      <button type="button" class="btn small quiet" onclick={putLimitsAside}>Put aside</button>
+    </div>
   </div>
 {/if}
 

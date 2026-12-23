@@ -49,6 +49,22 @@ tool_output_directory?: string | null,
  */
 host_network: boolean,
 /**
+ * TCP ports sandboxed commands may not connect to, on this machine or
+ * any other: the gateway's own, whose API takes a request from its own
+ * machine as the person's. Enforced by the kernel where it can
+ * (Landlock ABI 4) and the host's network is shared; a sandbox with a
+ * network of its own has none of the host's ports.
+ */
+refused_ports: Array<number>,
+/**
+ * Local sockets sandboxed commands may connect to, each a socket or a
+ * directory of them. Any other socket made outside the sandbox is
+ * refused, but for the system's lookups of host names, users and
+ * groups: what listens on one runs outside the sandbox and can act as
+ * the person.
+ */
+reachable_sockets: Array<string>,
+/**
  * Host-selected environment inherited by sandboxed commands.
  */
 environment: { [key in string]: string },

@@ -22,4 +22,14 @@ egress_hosts: Array<string>,
  * caches, git configuration), the proxy on the host's network, and
  * these.
  */
-environment_passthrough: Array<string>, };
+environment_passthrough: Array<string>,
+/**
+ * Local (Unix) sockets a sandboxed command may also connect to, each a
+ * socket or a directory of them, by absolute path or from `~/`. A
+ * command reaches its own servers, those in the folders its turn was
+ * given, the operator's SSH agent and the system's name lookups without
+ * being listed here, and no other. What listens on a socket runs
+ * outside the sandbox: listing Docker's lets a command do anything
+ * Docker can.
+ */
+local_sockets: Array<string>, };

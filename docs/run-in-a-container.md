@@ -53,9 +53,11 @@ data root from them, apart from what a turn is given there, such as its
 session's scratch folder and, to read only, the shipped skills' files and the
 folders of the skills active in the turn.
 
-The sandbox hides files. It does not keep a command from the gateway itself:
-with the sandbox's network open, as it is by default, a command can reach the
-gateway's API over loopback.
+It also keeps them from the gateway's own API, and from the local sockets of
+programs that would act for you, such as Docker's. That needs a recent kernel,
+and a container runs on its host's; [What a command cannot do as
+you](agents-and-permissions.md#what-a-command-cannot-do-as-you) says which, and
+the report at start names what this one cannot refuse.
 
 ## Where the sandbox cannot run
 

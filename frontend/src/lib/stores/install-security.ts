@@ -44,3 +44,9 @@ export function latestSecurityRequest(): number {
 }
 
 export const savedInstallSecurity = writable<SavedInstallSecurity | null>(null);
+
+/**
+ * How many times a topic's own checks have been saved from this page. A view
+ * of what holds across every scope reads again when it moves.
+ */
+export const topicSecuritySaves = writable(0);

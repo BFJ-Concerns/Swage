@@ -52,6 +52,7 @@ pub struct PartialSandboxConfig {
     pub network: Option<swage_protocol::client::settings::SandboxNetwork>,
     pub egress_hosts: Option<Vec<String>>,
     pub environment_passthrough: Option<Vec<String>>,
+    pub local_sockets: Option<Vec<String>>,
 }
 
 /// Partial mirror of `LoggingConfig`.
@@ -230,6 +231,7 @@ impl From<ResolvedConfig> for PartialConfig {
                 network: Some(sandbox.network),
                 egress_hosts: Some(sandbox.egress_hosts),
                 environment_passthrough: Some(sandbox.environment_passthrough),
+                local_sockets: Some(sandbox.local_sockets),
             }),
             logging: Some(PartialLoggingConfig {
                 level: Some(logging.level),
@@ -333,6 +335,7 @@ impl_merge_overlay!(PartialSandboxConfig {
     network,
     egress_hosts,
     environment_passthrough,
+    local_sockets,
 });
 impl_merge_overlay!(PartialLoggingConfig { level });
 impl_merge_overlay!(PartialOutputConfig {
@@ -557,6 +560,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
             environment_passthrough: sb
                 .environment_passthrough
                 .unwrap_or(dsb.environment_passthrough),
+            local_sockets: sb.local_sockets.unwrap_or(dsb.local_sockets),
         },
         logging: LoggingConfig {
             level: lg.level.unwrap_or(dlg.level),
