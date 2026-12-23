@@ -10,6 +10,7 @@
   import { describeProviderCapabilities } from "../../api/settings";
   import type { ProviderCapabilitiesRequest } from "../../protocol/ProviderCapabilitiesRequest";
   import type { ProviderCapabilitiesResponse } from "../../protocol/ProviderCapabilitiesResponse";
+  import { installedProgram } from "../../installed-programs";
   import { settingsLabels } from "../../protocol/settings-labels";
   import { providerBaseUrlError } from "./provider-endpoint";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
@@ -17,6 +18,7 @@
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
   import CodexProviderAuthentication from "./CodexProviderAuthentication.svelte";
+  import ProgramAuthentication from "./ProgramAuthentication.svelte";
   import ProviderModelManagement from "./ProviderModelManagement.svelte";
   import type { ProviderAdapterChoice } from "./ProviderCreation.svelte";
 
@@ -125,14 +127,15 @@
     : "The saved key this provider names cannot be found. Choose another under More connection options, or choose none there and paste a key here.");
   const offeredSecrets = $derived(secrets.filter((secret) => secret.scope_kind === "global" || (secret.scope_kind === "provider" && secret.scope_id === id)));
   const advancedSet = $derived((provider.plaintext_credentials ?? "warn") !== "warn" || (!!provider.api_key_secret_ref && selectedSecret?.backend_kind !== "managed"));
-  const signInWords = $derived(signInState?.status === "signed_in" ? "Signed in" : signInState?.status === "signing_in" ? "Sign-in pending" : signInState?.status === "expired" ? "Sign-in expired" : "Signed out");
+  const program = $derived(installedProgram(provider.protocol));
+  const signInWords = $derived(signInState?.status === "signed_in" ? "Signed in" : signInState?.status === "signing_in" ? "Sign-in pending" : signInState?.status === "expired" ? "Sign-in expired" : !signInState && program?.signInArguments ? "Sign-in not checked" : "Signed out");
   const offeredModels = $derived(models.filter(([, model]) => model.offered !== false).length);
   function selectSecret(event: Event): void {
     provider.api_key_secret_ref = (event.currentTarget as HTMLSelectElement).value || null;
     provider.api_key_env = null;
     provider.api_key = "";
   }
-  const codexUsable = $derived(provider.protocol !== "codex" || signInState?.status === "signed_in");
+  const missingSignIn = $derived(program && signInState?.status !== "signed_in" ? program.account : null);
 </script>
 
 {#snippet baseUrlRow()}
@@ -170,7 +173,7 @@
         <h2>{displayName}</h2>
         <span class="provider-meta-line"><span class="meta-protocol">{kindLabel}</span>{#if provider.base_url}<span class="meta-endpoint">{provider.base_url}</span>{/if}<span>{offeredModels} {offeredModels === 1 ? "model" : "models"} offered</span></span>
       </span>
-      <span class="credential-status" class:set={provider.has_credential || signInState?.status === "signed_in"}>{provider.protocol === "codex" ? signInWords : credentialSource}</span>
+      <span class="credential-status" class:set={provider.has_credential || signInState?.status === "signed_in"}>{program ? signInWords : credentialSource}</span>
     </button>
   </div>
   {#if !collapsed}
@@ -186,7 +189,7 @@
           </div>
         </div>
       {/if}
-      {#if provider.protocol !== "codex"}
+      {#if !program}
         {#if baseUrlLeads}{@render baseUrlRow()}{/if}
         <div class="setting">
           <div class="setting-text">
@@ -243,11 +246,13 @@
             </div>
           </div>
         </details>
+      {:else if program.signInArguments}
+        <ProgramAuthentication providerId={id} {program} command={provider.command} {saved} state={signInState} {oncheck} />
       {:else}
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">The provider's list of models is read as soon as these changes are saved.</p>{/if}
-      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {codexUsable} listingReadOnItsOwn={provider.protocol !== "codex"} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} />
+      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} />
 
       <div class="removal">
         {#if confirmingRemoval}
