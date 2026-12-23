@@ -10,12 +10,15 @@
 
 OLD, NEW and SWAGE are gateway executables. Everything a gateway writes stays
 in a temporary directory this script makes and removes; the end of the
-gateways' log is printed when something fails. The model is a stub this script serves on loopback.
+gateways' log is printed when something fails. An upgrade's gateways listen on
+every address, behind the token they ask other machines for. The model is a stub this script serves on loopback.
 
 Exit status: 0 when everything was found, or recorded; 1 otherwise.
 """
 
+import base64
 import contextlib
+import http.client
 import json
 import os
 import shutil
@@ -42,10 +45,14 @@ QUESTION = "Which files are here?"
 ANSWER = "The working directory was listed."
 MEMORY = "general/upgrades"
 REMEMBERED = "Their data root is carried from release to release."
-# The memory curator is offered the first and a conversation the second.
+PLUGIN_QUESTION = "What does the plugin say?"
+PLUGIN_TOOL = "release_check_echo"
+PLUGIN_SAYS = "the plugin still runs"
+# The memory curator is offered the first and a conversation the others.
 CALLS = {
     "memory_write": {"reference": MEMORY, "summary": "How they upgrade.",
                      "body": REMEMBERED},
+    PLUGIN_TOOL: {"text": PLUGIN_SAYS},
     "file_list": {"path": "."},
 }
 PLUGIN = "release-check"
@@ -56,11 +63,11 @@ description = "Answers with the text it is given."
 script = "plugin.js"
 
 [[provides.tools]]
-name = "release_check_echo"
+name = "{PLUGIN_TOOL}"
 description = "Answer with the text given."
 parameters = {{ type = "object", properties = {{ text = {{ type = "string" }} }}, required = ["text"] }}
 ''',
-    "plugin.js": '''swage.provide.tool("release_check_echo", async ({ text }) => text);
+    "plugin.js": f'''swage.provide.tool("{PLUGIN_TOOL}", async (given) => "Plugin: " + given.text);
 ''',
 }
 SECONDS_FOR_SHELL = 45
@@ -72,7 +79,7 @@ class Failed(Exception):
 
 class StubModel(BaseHTTPRequestHandler):
     """An OpenAI-compatible model that calls the first tool of `CALLS` it is
-    offered, then answers."""
+    offered, the plugin's only where asked for, then answers."""
 
     def log_message(self, *_):
         pass
@@ -95,7 +102,10 @@ class StubModel(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", 0))
         request = json.loads(self.rfile.read(length))
         offered = {tool["function"]["name"] for tool in request.get("tools", [])}
-        name = next((name for name in CALLS if name in offered), None)
+        asked = json.dumps([message for message in request["messages"]
+                            if message["role"] == "user"][-1])
+        name = next((name for name in CALLS if name in offered
+                     and (name != PLUGIN_TOOL or PLUGIN_QUESTION in asked)), None)
         # The turn's own call is answered once a result follows its request.
         if name is None or request["messages"][-1]["role"] == "tool":
             delta, reason = {"content": ANSWER}, "stop"
@@ -139,8 +149,8 @@ def stub_model(port=0):
 class Gateway:
     """A gateway running on `work`'s data root, spoken to over its API."""
 
-    def __init__(self, swage, work):
-        self.swage, self.work = swage, work
+    def __init__(self, swage, work, host="127.0.0.1"):
+        self.swage, self.work, self.host = Path(swage).resolve(), work, host
         self.log = work / "gateway.log"
 
     def __enter__(self):
@@ -157,7 +167,7 @@ class Gateway:
             log.flush()
             self.process = subprocess.Popen(
                 [self.swage, "gateway", "start", "--foreground",
-                 "--host", "127.0.0.1", "--port", str(self.port)],
+                 "--host", self.host, "--port", str(self.port)],
                 env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 cwd=self.work)
         try:
@@ -185,6 +195,17 @@ class Gateway:
         except urllib.error.URLError:
             return False
 
+    def status_beyond_loopback(self, path, headers):
+        """What a client on another machine is answered: a request from an
+        address of this machine that is not loopback, which the gateway,
+        bound to every address, asks for its token as it would any other."""
+        connection = http.client.HTTPConnection(outward_address(), self.port, timeout=30)
+        try:
+            connection.request("GET", path, headers=headers)
+            return connection.getresponse().status
+        finally:
+            connection.close()
+
     def call(self, method, path, body=None, read=True):
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.port}{path}", method=method,
@@ -203,6 +224,18 @@ def free_port():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         return listener.getsockname()[1]
+
+
+def outward_address():
+    """The address this machine would reach another from. Connecting a
+    datagram socket chooses it and sends nothing."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as chosen:
+        try:
+            chosen.connect(("192.0.2.1", 9))
+        except OSError as error:
+            raise Failed("a paired client is checked from an address that is not "
+                         f"loopback, and this machine has none: {error}") from None
+        return chosen.getsockname()[0]
 
 
 def wait_for(what, limit, ready):
@@ -258,9 +291,9 @@ def save_settings(gateway):
     gateway.call("PUT", "/api/settings", save)
 
 
-def take_turn(gateway, conversation):
+def take_turn(gateway, conversation, question=QUESTION):
     turn = gateway.call("POST", "/api/turns",
-                        {"conversation_id": conversation, "message": QUESTION})["turn_id"]
+                        {"conversation_id": conversation, "message": question})["turn_id"]
 
     def settled():
         polled = gateway.call("GET", f"/api/turns/{turn}")
@@ -326,10 +359,37 @@ def found(gateway, kept):
         return call("POST", f"/api/secrets/{kept['secret']}/validate")["valid"]
 
     def plugin():
-        return f'"{PLUGIN}"' in json.dumps(call("GET", "/api/plugins"))
+        take_turn(gateway, kept["conversation"], PLUGIN_QUESTION)
+        read = call("GET", f"/api/conversations/{kept['conversation']}")
+        return f"Plugin: {PLUGIN_SAYS}" in json.dumps(read["messages"][-2:])
 
-    def pairing():
-        return pair(gateway) == kept["token"]
+    def paired_client():
+        # With the token it was given before the upgrade, carried each way a
+        # client carries it; and the gate is there, so being served means
+        # something.
+        token = kept["token"]
+        socket_path = f"/api/conversations/{kept['conversation']}/ws"
+        upgrade = {"connection": "Upgrade", "upgrade": "websocket",
+                   "sec-websocket-version": "13",
+                   "sec-websocket-key": base64.b64encode(os.urandom(16)).decode()}
+        answers = {
+            "no token": (gateway.status_beyond_loopback("/api/topics", {}), 401),
+            "another token": (gateway.status_beyond_loopback(
+                "/api/topics", {"x-swage-token": "0" * len(token)}), 401),
+            "header": (gateway.status_beyond_loopback(
+                "/api/topics", {"x-swage-token": token}), 200),
+            "bearer": (gateway.status_beyond_loopback(
+                "/api/topics", {"authorization": f"Bearer {token}"}), 200),
+            "cookie": (gateway.status_beyond_loopback(
+                "/api/topics", {"cookie": f"swage_token={token}"}), 200),
+            "WebSocket": (gateway.status_beyond_loopback(
+                f"{socket_path}?token={token}", upgrade), 101),
+        }
+        wrong = [f"{how} was answered {got}, not {due}"
+                 for how, (got, due) in answers.items() if got != due]
+        if wrong:
+            raise Failed("; ".join(wrong))
+        return True
 
     def another_turn():
         take_turn(gateway, kept["conversation"])
@@ -341,8 +401,8 @@ def found(gateway, kept):
         "the settings saved": settings,
         "the memory entry": memory,
         "the stored secret's value": secret,
-        "the installed plugin": plugin,
-        "the paired client's token": pairing,
+        "the installed plugin, by running it": plugin,
+        "the paired client, served without pairing again": paired_client,
         "a new turn in the same conversation": another_turn,
     }.items():
         try:
@@ -354,12 +414,12 @@ def found(gateway, kept):
 def upgrade(work, old, new):
     with stub_model() as base_url:
         configure(work, base_url)
-        with Gateway(old, work) as gateway:
+        with Gateway(old, work, "0.0.0.0") as gateway:
             kept = use(gateway, work)
             absent = [name for name, there, _ in found(gateway, kept) if not there]
             if absent:
                 raise Failed(f"the earlier release itself lacks {', '.join(absent)}")
-        with Gateway(new, work) as gateway:
+        with Gateway(new, work, "0.0.0.0") as gateway:
             lost = False
             for name, there, why in found(gateway, kept):
                 print(f"  {'found' if there else 'LOST '}  {name}{why}")
