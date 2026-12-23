@@ -346,6 +346,28 @@ impl CrossSiteFixture {
                 }),
             )
             .route(
+                "/to-embed",
+                get(|| async {
+                    Html(r#"<title>Contents</title><main><a href="/embed">Open the article</a></main>"#)
+                }),
+            )
+            .route(
+                "/embed",
+                get(move || async move {
+                    Html(format!(
+                        r#"<title>Article</title><main><p>The article itself.</p><iframe title="Result" name="result" src="http://localhost:{port}/landing"></iframe><form method="post" target="result" action="http://localhost:{port}/landing"><button type="submit">Send to frame</button></form></main>"#
+                    ))
+                }),
+            )
+            .route(
+                "/post-and-leave",
+                get(move || async move {
+                    Html(format!(
+                        r#"<title>Post and leave</title><main><iframe title="Result" name="result"></iframe><form method="post" target="result" action="http://localhost:{port}/landing"></form><button type="button" onclick="document.forms[0].submit(); setTimeout(() => {{ location.href = '/form'; }}, 300);">Send and leave</button></main>"#
+                    ))
+                }),
+            )
+            .route(
                 "/pending-input",
                 get(|| async {
                     Html(r#"<title>Pending input</title><main><button onclick="const req = new XMLHttpRequest(); req.open('POST', '/hold-input', false); req.send('started');">Send</button></main>"#)
@@ -444,6 +466,96 @@ fn answer_sites(
         }
     });
     (asker, asked)
+}
+
+/// A click that opens a page holding a frame on a site not allowed is the
+/// page opened: the frame is left out and told as a note. A form posted into
+/// a frame is what the click itself started, so refusing it fails the click,
+/// and the error says where the page is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_frame_fails_the_click_that_posts_into_it_and_not_the_one_that_opens_its_page() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let turn = host.turn("embedded-frame");
+    let (asker, asked) = answer_sites(Err("refused here".into()));
+    let _hold = host.hold_sites("embedded-frame", asker, true, unrestricted());
+
+    let contents = turn
+        .navigate(&fixture.url("/to-embed"))
+        .await
+        .expect("open the page with the link");
+    let open = extract_ref_for_name(&contents.output, "Open the article").expect("link ref");
+    let (article, audit) = turn
+        .click(&open)
+        .await
+        .expect("a frame the opened page holds does not fail the click");
+    assert_eq!(article.url, fixture.url("/embed"));
+    assert!(audit.navigated);
+    assert!(
+        article.output.contains("The article itself."),
+        "{}",
+        article.output
+    );
+    assert!(
+        article.output.starts_with(
+            "A frame in the page tried to open localhost and was stopped: refused here"
+        ),
+        "{}",
+        article.output
+    );
+    assert_eq!(asked.lock().unwrap().len(), 1, "the frame was asked about");
+    assert_eq!(fixture.landed(), 0, "the frame's site was not reached");
+
+    // The same page's form, posted into the frame that was refused.
+    let send = extract_ref_for_name(&article.output, "Send to frame").expect("submit ref");
+    let error = turn
+        .click(&send)
+        .await
+        .expect_err("a form posted into the frame is stopped");
+    assert!(
+        error.to_string().contains("the page stayed where it was"),
+        "{error}"
+    );
+    assert_eq!(fixture.landed(), 0);
+
+    // And posted into the frame once its own document has loaded, as it does
+    // where the page was opened by its address.
+    let article = turn
+        .navigate(&fixture.url("/embed"))
+        .await
+        .expect("open the article by its address");
+    let loaded = fixture.landed();
+    assert_eq!(loaded, 1, "the frame loaded with the page");
+    let send = extract_ref_for_name(&article.output, "Send to frame").expect("submit ref");
+    turn.click(&send)
+        .await
+        .expect_err("a form posted into a loaded frame is stopped");
+    assert_eq!(fixture.landed(), loaded, "the form did not reach the site");
+
+    // A page that posts into its frame and then moves on has still had its
+    // submission refused, and is not where it was.
+    let page = turn
+        .navigate(&fixture.url("/post-and-leave"))
+        .await
+        .expect("open the page that posts and leaves");
+    let send = extract_ref_for_name(&page.output, "Send and leave").expect("button ref");
+    let error = turn
+        .click(&send)
+        .await
+        .expect_err("the refused submission fails the click though the page moved")
+        .to_string();
+    assert!(
+        error.contains(&format!("the page is now at {}", fixture.url("/form"))),
+        "{error}"
+    );
+    assert!(!error.contains("stayed where it was"), "{error}");
+    assert_eq!(fixture.landed(), loaded);
+    host.shutdown().await;
 }
 
 /// A page goes on to another site only once that site is decided: a

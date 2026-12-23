@@ -742,7 +742,16 @@ plugin and nested Python dispatchers:
   leaves its navigation unfinished, and the page's next call releases it
   first (`release_unfinished_navigation`), so it does not wait behind it.
   With no call running, an undecided host is refused and reported with the
-  next observation. A
+  next observation. A frame's document requests are held and decided the
+  same way while a `browser_act` call runs, and go on undecided otherwise.
+  `watch_sites` hears those of frames in the page's own process and
+  `watch_moved_frames`, on the browser's own DevTools session, those of a
+  frame Chromium has moved to another process, as it does one that loaded
+  from another site; a frame nested inside such a frame is not held. A
+  refused frame fails the call where it belongs to the document the call
+  acted on, as when a form is posted into it. Where it belongs to a page the
+  call opened (`in_newer_document`), the call succeeds and the refusal is a
+  note. A
   decided host is kept for the page only while later calls run under the
   same call policy (`hold_sites` compares `TurnCallPolicy`).
   `browser_navigate` decides each site afresh, except the host the page
