@@ -460,7 +460,8 @@ closing allowance. A reserve smaller than one estimate funds no closing
 call: the first is refused with `BudgetExceededError`. Set
 `reserved_closing_tokens` to at least one estimate: `max_total_tokens` divided
 by `max_agent_calls`, or by `max_concurrent_agent_calls` (4 unless set, and 0
-counts as 1) where you declare no total, rounded down but never below 1.
+counts as 1) where you declare no total, rounded down but never below 1. A
+`max_agent_calls` of 0 refuses every agent call, whatever the reserve.
 
 Wind-down triggers when a new agent call or a journalled `budgetSnapshot()`
 finds the working partition's remaining capacity has dropped below that

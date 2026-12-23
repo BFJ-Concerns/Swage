@@ -276,13 +276,17 @@ call out of every count. Any other call's account is also kept in
 
 | `verdict` | Meaning |
 |---|---|
-| `served` | The cache served the earlier request this one extends, short by no more than a tenth or 128 tokens, whichever is larger; or, with no earlier request to compare, it served anything |
-| `partly_served` | It served some of that request, but less |
+| `served` | The cache served `expected_tokens`, short by no more than a tenth or 128 tokens, whichever is larger; or, where that is null, anything |
+| `partly_served` | It served something, but less than that |
 | `missed` | It served nothing, within any lifetime the provider stated |
 | `lapsed` | It served nothing, past the stated lifetime |
 | `changed` | The request shares only its opening with an earlier one; `changed_at` is the first part that differs: `tools`, `system`, `settings` or `message <n>` from 0 |
 | `nothing_to_read` | It served nothing and no earlier request is known to have left anything to read |
 | `unreported` | The provider said nothing of its cache |
+
+`expected_tokens` is the most that any earlier request this one extends is
+known to have left in the cache or, where none is known to have left any, the
+largest input among them. It is null with no such request to compare.
 
 A call is judged against earlier requests of the same conversation, provider
 and model held in memory (`crates/swage-gateway/src/prompt_cache.rs`: the

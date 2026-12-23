@@ -366,8 +366,8 @@ before the provider reported any usage is left out.
 
 | Verdict | The call |
 |---|---|
-| `served` | Was served all but a little of the earlier request it extends or, with none to compare it with, was served anything |
-| `partly_served` | Was served some of that request, well short of all |
+| `served` | Was served all but a little of what the earlier request it extends should have left in the cache or, with nothing to compare it with, was served anything |
+| `partly_served` | Was served some of that, well short of all |
 | `missed` | Was served none of it, though its cache had not outlived any lifetime the provider stated |
 | `lapsed` | Was served none of it, after the lifetime the provider stated had run out |
 | `changed` | Differs from the earlier request partway through; `changes` counts where: `tools`, `system`, `settings` or `message <n>`, counting from 0 |
