@@ -123,11 +123,13 @@ them on resume. Each child run captures its own applicable roles. If the
 parent catches a role refusal, replay returns the recorded refusal even if
 the model becomes available later.
 
-A workflow a conversation starts, and a saved graph workflow, use the
-calling conversation's catalogue for role resolution, and calls without a
-model run on the model that conversation is on. A call whose agent or task
-names a model runs on that model instead, and an agent whose definition
-marks its work light runs on the Light work model where one is chosen. The run stays in
+A workflow a conversation starts, and a saved graph workflow, use the calling
+conversation's catalogue for role resolution, and calls without a model run on
+the model that conversation is on. A call whose agent or task names a model
+runs on that model instead, and an agent whose definition marks its work light
+runs on the [Light work model](interfaces-and-tooling.md#the-light-work-model)
+where one is chosen. In a run no conversation started, such a call runs on the
+Default where the conversation's model would have served it. The run stays in
 the saved workflow's execution scope. Read the captured keys under
 `run.models` in the run detail response, or under `metadata.models` in the
 `workflow_run` start event.
@@ -156,7 +158,7 @@ Every option may be left out:
 |---|---|---|---|
 | `agent` | agent id | none: a bare worker | Runs the call as this agent |
 | `task` | task definition id | none | Gives the worker this task definition; refused when the call continues an earlier session |
-| `model` | catalogue key or alias | the resolved default | The model to run on |
+| `model` | catalogue key or alias | see [Choosing worker models](#choosing-worker-models) | The model to run on |
 | `fallbackModel` | catalogue key or alias | none | The model used when `model` cannot begin the call; see [Model fallback](#model-fallback) |
 | `effort` | effort level | the effort recorded on the session it continues, else the model's default | Reasoning effort, from `off` to `max` |
 | `minEffort` | effort level | none | Refuses the call where the model would serve less; see [Effort floor](#effort-floor) |
@@ -176,7 +178,9 @@ Every option may be left out:
 | `variables` | object of strings | none | Template variables for this call |
 | `assembly` | string | the configured one | The context assembly to use, by name |
 
-Any other option throws `UnknownAgentOptionError` before a worker starts.
+Any other option throws `UnknownAgentOptionError` before a worker starts,
+unless its value is `undefined`: an option left `undefined` counts as not
+given.
 
 ### Held workers
 
@@ -199,7 +203,7 @@ await close(reviewer);
 
 A worker opened with a `task` keeps it for every send: each turn runs under
 the task's instructions, permissions and output schema as they then stand, on
-the model the worker opened on.
+the model the worker opened on, or on the `fallbackModel` that served it.
 
 `send()` accepts `schema`, `maxAttempts`, `timeoutMs`, and `label`. Turns are
 sequential: a second turn cannot start while the worker is busy. Effective
@@ -447,8 +451,8 @@ never winds down, never raises `BudgetWindDownError` and never reports
 `winding_down: true`. Once it is spent, each new agent call on it throws an
 error whose `name` is `BudgetExceededError`, so a script working without a
 reserve catches that error to wrap up. With a reserve, the first refusal is
-a `BudgetWindDownError`, and `BudgetExceededError` follows only once the
-closing allowance is spent too.
+a `BudgetWindDownError`, and `BudgetExceededError` follows once what is left
+of the closing allowance cannot fund another call.
 
 On the top-level ledger, each new working-partition agent call reserves one
 equal share of the working partition per declared `max_agent_calls`, or per
@@ -467,14 +471,14 @@ counts as 1) where you declare no total, rounded down but never below 1. A
 `max_agent_calls` of 0 refuses every agent call, whatever the reserve.
 
 Wind-down triggers when a new agent call or a journalled `budgetSnapshot()`
-finds the working partition's remaining capacity has dropped below that
-estimate, and the `closing_limit` latches to `spent +
-reserved_closing_tokens`. When an agent call triggers it, a `wind_down`
-journal entry is written with a budget reading and that call is refused
-with `BudgetWindDownError`. When `budgetSnapshot()` triggers it, the
+finds the working partition's remaining capacity has dropped below the working
+estimate, one equal share of the working partition, and the `closing_limit`
+latches to `spent + reserved_closing_tokens`. When an agent call triggers it,
+a `wind_down` journal entry is written with a budget reading and that call is
+refused with `BudgetWindDownError`. When `budgetSnapshot()` triggers it, the
 snapshot's own `budget` entry records the reading with `winding_down: true`
-and the snapshot succeeds; the next agent call is admitted against the
-closing allowance.
+and the snapshot succeeds; the next agent call is admitted against the closing
+allowance.
 
 After wind-down, new agent calls are admitted against `closing_limit` rather
 than `max_total_tokens`. When the closing partition is also exhausted, calls
@@ -579,7 +583,9 @@ script's criteria to decide whether a parked or waiting lead should wake:
 1. Pending (undelivered) events are loaded from storage.
 2. If none exist, the gate short-circuits with `wake: false`.
 3. A model call evaluates the events against the criteria, constrained to
-   a 500-token response.
+   a 500-token response. It runs on the `model` the gate names; else on the
+   Light work model where one is chosen; else on the model of the
+   conversation that started the run, or on the Default where none did.
 4. The model returns `{wake: bool, reasoning: string}`.
 5. On parse failure, the gate fails open (`wake: true`).
 
@@ -745,7 +751,8 @@ Three limits bound concurrent work:
   check, and starts that arrive together can all pass it; runs above four
   run to their ending.
 - **Concurrent agent calls**: a run has at most `max_concurrent_agent_calls`
-  (4 unless set) under way at once; further calls wait their turn.
+  (4 unless set, and 0 counts as 1) under way at once; further calls wait
+  their turn.
 - **Total agent calls**: `max_agent_calls`, where set, caps the calls a run
   makes over its life.
 

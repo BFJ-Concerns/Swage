@@ -5543,28 +5543,32 @@ conversation's turn take their models by two rules:
   run waits. A step run whose turn model is not the conversation's model
   takes the turn's model from the conversation's own catalogue.
 
-A run no conversation started keeps its topic's catalogue and the Default.
-A new call, or held worker opening, settles its model in
-`choose_worker_model` (`workflow/agent_call.rs`), which records who chose it
-(`WorkerModelChoice`) where the choice is made; the choice names the
-catalogue the model is read in and the source the worker's turn records
-(`request`, `light_work`, `conversation`, `configured_default`). The
-journal records the choice beside the request (`model_choice`, outside the
-request's hash), so a replayed call or held worker opening reads its names
-again in the catalogues it read them in (`held_worker_catalogues`) whatever
-its agent's settings say by then. Every worker's session records the model it
-opened on as its selection (`selected_model_id`), whoever chose it, so a held
-worker's later `send()` and a call continuing its `session` run on that model
-whatever its task, its agent's definition or the configured default would
-choose by then. A worker created on a catalogue other than its own records
-that scope in its session metadata (`model_catalogue_scope`), so its continued
-turns, delegations and workflows read its model, and that model's endpoint,
-from there. A worker also records the provider and model id its key named
-(`worker_model`; a held worker's opening journals it as `opened_on`, for the
-first turn); a continued turn, or work the worker delegates, is refused by the model's name, before
-any other refusal, once that key is switched off, gone, or names another
-model. A worker on its fallback records the fallback's scope and model
-while that turn runs.
+A run no conversation started keeps its topic's catalogue and the Default. A
+new call, or held worker opening, settles its model in `choose_worker_model`
+(`workflow/agent_call.rs`), which records who chose it (`WorkerModelChoice`)
+where the choice is made; the choice names the catalogue the model is read in
+and the source the worker's turn records (`request`, `light_work`,
+`conversation`, `configured_default`). The journal records the choice beside
+the request (`model_choice`, outside the request's hash), so a replayed call
+or held worker opening reads its names again in the catalogues it read them in
+(`held_worker_catalogues`) whatever its agent's settings say by then. Every
+worker's session records the model it opened on as its selection
+(`selected_model_id`), whoever chose it, so a held worker's later `send()` and
+a call continuing its `session` run on that model whatever its task, its
+agent's definition or the configured default would choose by then. A worker
+created on a catalogue other than its own records that scope in its session
+metadata (`model_catalogue_scope`), so its continued turns, delegations and
+workflows read its model, and that model's endpoint, from there. A worker also
+records the provider and model id its key named (`worker_model`; a held
+worker's opening journals it as `opened_on`, for the first turn). Once that
+key is switched off, gone, or names another model, a continued turn is refused
+by the model's name, and so is work the worker delegates that would run on
+that model. Delegated work whose task or agent names a model, or that is
+marked light where a Light work model is chosen, runs on that model and is not
+refused. A delegation is refused with "No model is offered for …" first where
+every model of the target agent's catalogue is switched off
+(`ensure_any_model_offered`, `turn/delegation.rs`). A worker on its fallback
+records the fallback's scope and model while that turn runs.
 
 `workerModel(role)` returns a captured key and is defined before the
 defaults header is evaluated, so the header may call it. A name that is not
@@ -5583,7 +5587,7 @@ override, but `undefined` at the call site falls back to the default.
 
 | Function | Returns | Notes |
 |---|---|---|
-| `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
+| `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key whose value is not `undefined` throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
 | `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory` and a `.result` promise. On success it sets `.done` and updates the continuation token and host-resolved working directory from the response. Accepts the same options as `agent()`. |
 | `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
 | `send(worker, prompt, options?)` | `Promise<Value>` | Runs the held worker's next sequential turn. Turn options: `schema`, `maxAttempts`, `timeoutMs`, `label`. |
@@ -5623,7 +5627,7 @@ with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
 | `task` | string | none | Task definition; refused on a continued `session` (select it when the worker is created). |
 | `tools` | array of tool names | the worker's grants | Call-scoped allow-list, intersected with the dispatching context's and agent's grants: it narrows, never widens. |
 | `skills` | array of skill names | none | Skills resolved before the child starts; they add context, not tool authority. |
-| `model` | catalogue id or alias | the resolved default | Model to run on. |
+| `model` | catalogue id or alias | the task's or agent's own model, else the Light work model where the agent is marked light and one is chosen, else the starting conversation's model, else (no conversation) the Default | Model to run on. |
 | `fallbackModel` | catalogue id or alias | none | Used only when `model` cannot begin the call. |
 | `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the continued session's recorded effort, else the model's default | Requested effort, mapped to what the model serves. |
 | `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |
@@ -5681,13 +5685,14 @@ reasoning off; requested of a model that cannot, it clamps to the model's
 lowest level.
 
 A script's author reads the catalogue with the `model_list` tool
-(`crates/swage-gateway/src/tool/model_list.rs`). It returns each model's
-`id`, `aliases`, provider `model` name and vendor `family`, with
-`effort_levels`, the levels the model serves as asked, lowest first and
-including `off` where the model can switch reasoning off. Its `default` is
-the id a call runs on when neither the call nor the script's `defaults`
-header gives a `model`, an `agent` or a `task`. The ids it lists are the ones
-`model` and `fallbackModel` accept.
+(`crates/swage-gateway/src/tool/model_list.rs`). It returns each model's `id`,
+`aliases`, provider `model` name and vendor `family`, with `effort_levels`,
+the levels the model serves as asked, lowest first and including `off` where
+the model can switch reasoning off. Its `default` is the scope's configured
+Default: the id a call that gives no `model`, `agent` or `task`, in itself or
+in the `defaults` header, runs on in a run no conversation started. In a run a
+conversation started, such a call runs on that conversation's model. The ids
+it lists are the ones `model` and `fallbackModel` accept.
 
 ### Structured output extraction
 
@@ -5733,7 +5738,8 @@ The worker's first turn opens its session with that task definition
 applied. Every later `send()` forwards the creation options again,
 `task` included, together with the continuation token, and runs under the
 task's instructions, permissions and output schema as they then stand, on the
-model the worker opened on. `agent()` and `agentStart()` continuing a
+model the worker's session records: the one it opened on, or the
+`fallbackModel` that served it. `agent()` and `agentStart()` continuing a
 `session` cannot name a task (`AgentCallError: task … cannot be selected on a
 continued session`); the worker keeps the one it was created with.
 
@@ -5905,7 +5911,7 @@ recovery strategy depends on `EffectKind`:
 | `per_route` | `BTreeMap<String, WorkflowRouteBudget>` | Per-provider-entry token ledgers. A model resolves to the provider entry named by its catalogue configuration; calls on one entry never consume another entry's allowance. |
 | `max_total_tokens` | `Option<u64>` | Token ceiling of the top-level ledger: the one ledger shared by every provider route without a `per_route` entry. |
 | `reserved_closing_tokens` | `Option<u64>` | Tokens held back from ordinary work for calls after wind-down. Part of, not in addition to, `max_total_tokens`. |
-| `max_concurrent_agent_calls` | `Option<u32>` | Concurrency semaphore size (default 4). |
+| `max_concurrent_agent_calls` | `Option<u32>` | Concurrency semaphore size (default 4; 0 counts as 1). |
 
 ### Per-route budgets
 
@@ -6458,7 +6464,7 @@ can still be looked up even though the gateway could not read it back.
 | Mechanism | Scope | Default |
 |---|---|---|
 | Active-run cap | `start_run` callers | 4 (soft — bypassed by child runs and resumptions) |
-| Agent-call semaphore | Per-run | `max_concurrent_agent_calls` (default 4) |
+| Agent-call semaphore | Per-run | `max_concurrent_agent_calls` (default 4; 0 counts as 1) |
 | `in_flight` counter | Per-run | Guards parking — no park while > 0 |
 | `agent_calls` counter | Per-run lifetime | Checked against `max_agent_calls` budget |
 
