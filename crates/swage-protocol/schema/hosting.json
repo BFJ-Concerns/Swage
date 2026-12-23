@@ -2281,6 +2281,34 @@
           "type": "object"
         },
         {
+          "description": "Handing a registered secret to a site: a tool call that names the\nsecret by reference and would put its value into a page there. A\nremembered answer covers this secret on this site alone, whatever the\ntool, and no answer about the tool covers it.",
+          "properties": {
+            "kind": {
+              "const": "secret",
+              "type": "string"
+            },
+            "name": {
+              "description": "The secret's name, as the person stored it.",
+              "type": "string"
+            },
+            "secret_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "site": {
+              "description": "The site's origin: its scheme, host and any port of its own,\nsuch as `https://example.org`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "secret_id",
+            "name",
+            "site"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Running the turn's commands without the sandbox.",
           "properties": {
             "kind": {

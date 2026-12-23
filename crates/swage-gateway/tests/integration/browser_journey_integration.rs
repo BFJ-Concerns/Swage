@@ -1171,7 +1171,7 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
 
         let field = extract_ref_for_name(&typed.output, "Account").expect("field ref");
         let (typed, _) = turn
-            .type_secret(&field, SECRET, true, false)
+            .type_secret(&field, SECRET, &fixture.url(""), true, false)
             .await
             .expect("type the secret");
         let (on_form, shot) = click(&turn, &typed.output, "More").await;
@@ -2314,7 +2314,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
             material_kind: "password".into(),
             owner_kind: "user".into(),
             backend_kind: "managed".into(),
-            scope_kind: "gateway".into(),
+            scope_kind: "global".into(),
             scope_id: None,
             metadata: None,
             value: Some("resolved-fixture-password".into()),
@@ -2328,7 +2328,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
             material_kind: "password".into(),
             owner_kind: "user".into(),
             backend_kind: "managed".into(),
-            scope_kind: "gateway".into(),
+            scope_kind: "global".into(),
             scope_id: None,
             metadata: None,
             value: Some("resolved-fixture-password-longer".into()),
@@ -2400,9 +2400,20 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     let approval = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
     assert_eq!(approval["tool_name"], "browser_act");
     assert_eq!(approval["tool_arguments"]["action"], "type");
+    let site = fixture.url("");
     assert_eq!(
         approval["subject"],
-        json!({"kind": "tool_call", "tool": "browser_act", "action": "type"})
+        json!({
+            "kind": "secret",
+            "secret_id": secret.id,
+            "name": "Fixture password",
+            "site": site
+        })
+    );
+    let prompt = approval["prompt"].as_str().expect("question");
+    assert!(
+        prompt.contains("“Fixture password”") && prompt.contains(&fixture.url("/long-login")),
+        "the question names the secret and the page: {prompt}"
     );
     let approval_id = approval["approval_id"].as_str().expect("approval id");
     ws_send(
@@ -2602,6 +2613,209 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
     assert!(!artifact.contains(&format!("Echoed longer {marker}-longer")));
 
     browser_host.shutdown().await;
+}
+
+/// A provider's key named in the browser's text is refused before anyone is
+/// asked, though Settings keeps it at the global scope, and so is a secret
+/// kept for another site; neither reaches the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_whose_scope_does_not_cover_the_page_is_never_typed() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let mut env_guard = ProcessEnvGuard::new();
+    env_guard.set_swage_home(temp.path());
+    env_guard.set_managed_secret_key(42);
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let secrets =
+        SecretManager::new(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>);
+    let mut references = Vec::new();
+    for (name, material_kind, scope_kind, scope_id) in [
+        ("provider:main:api-key", "provider_key", "global", None),
+        (
+            "Elsewhere",
+            "password",
+            "site",
+            Some("https://elsewhere.example"),
+        ),
+    ] {
+        let secret = secrets
+            .create_secret(CreateSecretRequest {
+                name: name.into(),
+                material_kind: material_kind.into(),
+                owner_kind: "operator".into(),
+                backend_kind: "managed".into(),
+                scope_kind: scope_kind.into(),
+                scope_id: scope_id.map(str::to_owned),
+                metadata: None,
+                value: Some(format!("value of {name}")),
+                external_reference: None,
+            })
+            .await
+            .expect("create secret");
+        references.push(secret.reference);
+    }
+
+    let mut senders = Vec::new();
+    let mut rounds = Vec::new();
+    for _ in 0..4 {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        senders.push(tx);
+        rounds.push(rx);
+    }
+    let mut rounds_to_send = senders.into_iter();
+    let call =
+        async |tx: tokio::sync::mpsc::Sender<StreamChunk>, id: &str, name: &str, arguments| {
+            tx.send(StreamChunk::ToolUse {
+                call_id: id.into(),
+                name: name.into(),
+                arguments,
+            })
+            .await
+            .expect("send the call");
+            tx.send(StreamChunk::Done {
+                finish_reason: None,
+            })
+            .await
+            .expect("finish the round");
+        };
+    let (router, addr, browser_host) = start_browser_tool_server(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", rounds),
+        browser_config(&binary, temp.path(), fixture.host()),
+        Arc::clone(&storage),
+    )
+    .await;
+    let (_, body) = http(&router, "POST", "/api/conversations").await;
+    let conversation = body["id"].as_str().expect("conversation id").to_owned();
+    let (mut ws_write, mut ws_read) = connect_ws(addr, &conversation).await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "subscribe", "channels": ["tools"]}),
+    )
+    .await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "send_message", "content": "Use the browser"}),
+    )
+    .await;
+
+    call(
+        rounds_to_send.next().unwrap(),
+        "open",
+        "browser_navigate",
+        json!({"url": fixture.url("/typed-field")}),
+    )
+    .await;
+    let opened = ws_recv_until(&mut ws_read, |event| event["type"] == "tool_end").await;
+    let field = extract_ref_for_name(
+        opened["result"]["output"].as_str().expect("page"),
+        "Account",
+    )
+    .expect("field ref");
+
+    for (reference, reason) in references.iter().zip([
+        "is a model provider's key",
+        "is kept for https://elsewhere.example",
+    ]) {
+        call(
+            rounds_to_send.next().unwrap(),
+            reference,
+            "browser_act",
+            json!({"action": "type", "ref": field, "text": reference}),
+        )
+        .await;
+        let refused = ws_recv_until(&mut ws_read, |event| {
+            event["type"] == "tool_end" || event["type"] == "approval_required"
+        })
+        .await;
+        assert_eq!(refused["type"], "tool_end", "nobody is asked: {refused}");
+        assert_eq!(refused["status"], "error", "{refused}");
+        assert!(
+            refused["result"].to_string().contains(reason),
+            "the refusal gives its reason: {refused}"
+        );
+    }
+    call(
+        rounds_to_send.next().unwrap(),
+        "read",
+        "browser_snapshot",
+        json!({}),
+    )
+    .await;
+    let after = ws_recv_until(&mut ws_read, |event| event["type"] == "tool_end").await;
+    let account = |event: &Value| {
+        let output = event["result"]["output"].as_str().expect("page");
+        let line = output
+            .lines()
+            .find(|line| line.contains("\"Account\""))
+            .unwrap_or_else(|| panic!("no field in {output}"));
+        line.split(" ref=").next().unwrap().to_owned()
+    };
+    assert_eq!(account(&after), account(&opened), "the field is as it was");
+    let events = storage.list_audit_events().await.expect("audit rows");
+    let secret_events = |kind: &str| {
+        events
+            .iter()
+            .filter(|event| event.entity_kind == "secret" && event.event_kind == kind)
+            .count()
+    };
+    assert_eq!(secret_events("accessed"), 0, "no value was read");
+    assert_eq!(secret_events("access_failed"), 2);
+    drop(rounds_to_send);
+    browser_host.shutdown().await;
+}
+
+/// A secret allowed for one site is not entered in a field of another, by
+/// either way the browser reaches a field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_is_entered_only_in_a_field_of_the_site_it_is_for() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let site = fixture.url("");
+    for path in ["/typed-field", "/hidden-field"] {
+        let turn = host.turn(&format!("one-site{}", path.replace('/', "-")));
+        let page = turn.navigate(&fixture.url(path)).await.expect("open");
+        let field = page
+            .refs
+            .values()
+            .find(|entry| entry.name.contains("Account") && entry.role != "LabelText")
+            .unwrap_or_else(|| panic!("no field in {}", page.output));
+        assert_eq!(
+            field.selector.is_some(),
+            path == "/hidden-field",
+            "each way of reaching a field is tried: {}",
+            page.output
+        );
+        let refused = turn
+            .type_secret(
+                &field.reference,
+                "the-secret-value",
+                "https://other.example",
+                true,
+                false,
+            )
+            .await
+            .expect_err("a field of another site takes no secret");
+        assert!(
+            refused.to_string().contains("not on the site"),
+            "{path}: {refused}"
+        );
+        let (typed, _) = turn
+            .type_secret(&field.reference, "the-secret-value", &site, true, false)
+            .await
+            .unwrap_or_else(|error| panic!("{path}: the site itself takes it: {error}"));
+        assert!(!typed.output.contains("the-secret-value"));
+    }
+    host.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3150,6 +3364,7 @@ impl FixtureServer {
             .route("/prefilled-result", get(prefilled_result))
             .route("/long-login", get(long_login_page))
             .route("/typed-field", get(typed_field_page))
+            .route("/hidden-field", get(hidden_field_page))
             .route("/guarded-field", get(guarded_field_page))
             .route("/typed-area", get(typed_area_page))
             .route("/framed-field", get(framed_field_page))
@@ -3288,6 +3503,18 @@ async fn typed_field_page() -> Html<&'static str> {
         <label>Account <input name="account"></label>
         <button type="button">More</button>
         <a href="/help">Help</a>"#,
+    )
+}
+
+// A field the accessibility tree leaves out, so the browser reaches it by
+// selector.
+async fn hidden_field_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Hidden field</title>
+        <main aria-hidden="true">
+            <input name="account" aria-label="Account">
+        </main>"#,
     )
 }
 

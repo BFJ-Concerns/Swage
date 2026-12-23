@@ -946,6 +946,7 @@ you also choose how far your answer reaches.
 | Trusting a skill | In a sandboxed turn, a call that needs review loads a skill or runs one of an active skill's scripts directly |
 | A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
 | Running without the sandbox | The sandbox could not start (see above) |
+| A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
 | Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
 
@@ -959,7 +960,7 @@ you also choose how far your answer reaches.
 | Everywhere | Your answer | Every session of the install |
 
 Each question offers only the scopes that make sense for it. A tool's call,
-a skill and a location offer all four, except that a session without a
+a skill, a secret and a location offer all four, except that a session without a
 topic is never offered "this topic". A site is allowed for the session or
 everywhere. Switching to unrestricted is allowed once or everywhere.
 Running without the sandbox is answered for the session; running a topic or the whole install without it is a setting under
@@ -968,7 +969,9 @@ Security.
 A remembered answer covers what you were asked and nothing more. Allowing
 one tool says nothing about another tool, or about a location. Trusting a
 skill covers loading it and running its scripts directly, for the version
-you were shown: changing any file in the skill's folder asks again. Allowing a
+you were shown: changing any file in the skill's folder asks again.
+Allowing a secret on a website covers that secret on that site alone, and
+allowing the browser to type never covers typing a secret. Allowing a
 location for reading does not allow writing to it: the first write there
 asks again. Allowing it for writing allows reading as well. A location
 answer covers the directory you were asked about and everything inside it,
@@ -986,7 +989,9 @@ folder's answer would not open, such as `~/.netrc`, is asked about by its
 own path. An agent you
 delegate to in a topic uses the answers given for that topic or everywhere.
 
-The question shows the arguments of the call you are deciding about. The
+The question shows the arguments of the call you are deciding about. Where
+the call would type a stored secret, it also names the secret and the
+address of the page it would go into. The
 **Waiting on you** in **Activity** offers the same answers as the
 conversation. While a question waits you can still send messages, which
 queue for the next turn, and **Stop** the turn.

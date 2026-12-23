@@ -999,3 +999,150 @@ async fn interrupt_policy_expiry_records_unexecuted_call_and_timeout_terminal_ev
         "{failures:?}\nstored={call}\nevents={events:?}\nreplay={replay:?}"
     );
 }
+
+/// A hook that has every call reviewed, as an installed one may.
+struct ReviewEveryCall;
+
+#[async_trait::async_trait]
+impl swage_hook::Hook for ReviewEveryCall {
+    fn name(&self) -> &str {
+        "review-every-call"
+    }
+
+    async fn execute(&self, event: &swage_hook::HookEvent) -> swage_hook::HookOutcome {
+        match event {
+            swage_hook::HookEvent::PreToolUse { .. } => swage_hook::HookOutcome::RequestApproval {
+                prompt: "The hook wants this looked at".into(),
+                context: None,
+                timeout: None,
+            },
+            _ => swage_hook::HookOutcome::Continue,
+        }
+    }
+}
+
+/// A hook's question about a call that enters a secret names the secret and
+/// the page beneath the hook's own words, and a secret the page may not have
+/// is refused with no question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hooks_question_names_the_secret_and_none_is_asked_out_of_scope() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (mut state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
+    let mut references = Vec::new();
+    for (name, material_kind) in [("Main key", "provider_key"), ("Library card", "password")] {
+        let secret = state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: name.into(),
+                material_kind: material_kind.into(),
+                owner_kind: "operator".into(),
+                backend_kind: "managed".into(),
+                scope_kind: "global".into(),
+                scope_id: None,
+                metadata: None,
+                value: Some(format!("the value of {name}")),
+                external_reference: None,
+            })
+            .await
+            .unwrap();
+        references.push(secret.reference);
+    }
+    let mut rounds: Vec<_> = references
+        .iter()
+        .map(|reference| {
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: reference.clone(),
+                    name: "secret_echo".into(),
+                    arguments: serde_json::json!({ "secret": reference }),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]
+        })
+        .collect();
+    rounds.push(vec![
+        StreamChunk::Delta {
+            content: "done".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]);
+    let mut hooks = swage_hook::HookRegistry::new();
+    hooks.register(swage_hook::HookRegistration::new(Arc::new(ReviewEveryCall)));
+    state.hook_registry = Some(Arc::new(hooks));
+    state.replace_runtime(
+        state.active_config(),
+        Arc::new(crate::test_support::MultiRoundMockProvider::new(rounds)),
+        crate::tool::ToolDispatcher::allow_all([
+            Arc::new(crate::turn::test_support::SecretEchoTool) as Arc<dyn crate::tool::Tool>,
+        ]),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task_state = state.clone();
+    let task = tokio::spawn(async move {
+        process_turn(
+            &task_state,
+            session_id,
+            None,
+            TurnInput::from("Sign in"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+    let mut asked = Vec::new();
+    while let Some(event) = rx.recv().await {
+        let ServerEvent::ApprovalRequired {
+            approval_id,
+            subject,
+            prompt,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        asked.push((subject, prompt));
+        state
+            .approval_channels
+            .lock()
+            .unwrap()
+            .remove(&approval_id)
+            .expect("the question waits for an answer")
+            .send(swage_agent::ApprovalDecision {
+                decision: swage_agent::approval::ApprovalDecisionValue::Approved,
+                scope: AnswerScope::Once,
+                reason: None,
+            })
+            .expect("the answer is delivered");
+    }
+    task.await.expect("turn task").expect("the turn ends");
+
+    let [(subject, prompt)] = asked.as_slice() else {
+        panic!("one secret may go to the page, so one question is asked: {asked:?}");
+    };
+    assert!(
+        matches!(subject, QuestionSubject::Secret { name, site, .. }
+            if name == "Library card" && site == "https://example.org"),
+        "{subject:?}"
+    );
+    assert!(
+        prompt.starts_with("The hook wants this looked at")
+            && prompt.contains("“Library card”")
+            && prompt.contains("https://example.org/"),
+        "{prompt}"
+    );
+    let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    let calls = state
+        .storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .unwrap();
+    let statuses: Vec<_> = calls.iter().map(|call| call.status.as_deref()).collect();
+    assert_eq!(statuses, [Some("error"), Some("success")], "{calls:?}");
+}

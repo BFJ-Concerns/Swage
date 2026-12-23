@@ -2315,7 +2315,19 @@ impl Agent {
                                     // question the tool's own approval
                                     // requirement asks, about the same
                                     // subject.
-                                    let subject = self.approval_subject(call);
+                                    let ctx = self.tool_context(
+                                        call,
+                                        &execution,
+                                        Some(record.id),
+                                        &admission,
+                                    );
+                                    let question = self.hook_question(call, &ctx, prompt).await;
+                                    let (subject, prompt) = match question {
+                                        Ok(question) => question,
+                                        Err(refusal) => {
+                                            return tool_dispatch_result(Err(refusal));
+                                        }
+                                    };
                                     if approval_scope.passes_review(&subject) {
                                         // The person already allowed this
                                         // tool, or the turn is unattended and
@@ -4589,18 +4601,36 @@ impl Agent {
     }
 
     /// What a person is asked to allow before `call` runs, for a gate that
-    /// asks before the dispatcher has the call (a pre-tool hook's request).
-    /// A call the dispatcher pauses carries its own subject
-    /// (`ToolError::RequiresApproval`). With no dispatcher no call runs,
-    /// and the question is about the tool as named.
-    fn approval_subject(&self, call: &ToolCall) -> QuestionSubject {
-        match &self.tool_dispatcher {
-            Some(dispatcher) => dispatcher.approval_subject(&call.name, &call.arguments),
-            None => QuestionSubject::ToolCall {
+    /// asks before the dispatcher has the call (a pre-tool hook's request),
+    /// and the gate's own `prompt` with what the tool would have the person
+    /// know beneath it. A call the dispatcher pauses carries its own subject
+    /// (`ToolError::RequiresApproval`). An error refuses the call with
+    /// nobody asked. With no dispatcher no call runs, and the question is
+    /// about the tool as named.
+    async fn hook_question(
+        &self,
+        call: &ToolCall,
+        ctx: &AgentToolContext,
+        mut prompt: String,
+    ) -> Result<(QuestionSubject, String), swage_core::ToolError> {
+        let Some(dispatcher) = &self.tool_dispatcher else {
+            let subject = QuestionSubject::ToolCall {
                 tool: call.name.clone(),
                 action: None,
-            },
+            };
+            return Ok((subject, prompt));
+        };
+        let subject = dispatcher
+            .review_subject(&call.name, &call.arguments, ctx)
+            .await?;
+        if let Some(note) = dispatcher
+            .approval_note(&call.name, &call.arguments, ctx)
+            .await
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&note);
         }
+        Ok((subject, prompt))
     }
 
     /// A tool's result with the images it returns taken out for the model
@@ -4683,6 +4713,32 @@ impl Agent {
         .await
     }
 
+    /// The context a raised call is reviewed and dispatched under. Every one
+    /// made for the call shares its `admission`.
+    fn tool_context(
+        &self,
+        call: &ToolCall,
+        execution: &TurnExecutionContext,
+        record_id: Option<Uuid>,
+        admission: &swage_tool::admission::Admission,
+    ) -> AgentToolContext {
+        let ctx = AgentToolContext::new(
+            &self.config.agent_id,
+            execution.session_id.to_string(),
+            self.config.working_directory.clone(),
+        )
+        .with_call_id(call.call_id.clone())
+        .with_turn_id(execution.turn_id)
+        .with_thread_id(execution.thread_id);
+        AgentToolContext {
+            tool_call_record_id: record_id,
+            admission: admission.clone(),
+            allowed_paths: self.config.allowed_paths.clone(),
+            tool_output_directory: self.config.tool_output_directory.clone(),
+            ..ctx
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_tool_call_in_turn(
         &self,
@@ -4713,21 +4769,7 @@ impl Agent {
                 .into());
         };
 
-        let ctx = AgentToolContext::new(
-            &self.config.agent_id,
-            execution.session_id.to_string(),
-            self.config.working_directory.clone(),
-        )
-        .with_call_id(call.call_id.clone())
-        .with_turn_id(execution.turn_id)
-        .with_thread_id(execution.thread_id);
-        let ctx = AgentToolContext {
-            tool_call_record_id: record_id,
-            admission: admission.clone(),
-            allowed_paths: self.config.allowed_paths.clone(),
-            tool_output_directory: self.config.tool_output_directory.clone(),
-            ..ctx
-        };
+        let ctx = self.tool_context(call, execution, record_id, admission);
         let dispatch_started_at = std::time::Instant::now();
         match self
             .race_tool_dispatch(
