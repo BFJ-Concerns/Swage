@@ -1,0 +1,87 @@
+---
+description: Run a gateway inside a container — the data volume, the published port, pairing clients, keeping the per-turn sandbox working, and what to deny where it cannot work
+---
+
+# Run in a container
+
+This guide sets up a gateway inside a container and checks that the commands
+its agents run stay sandboxed there. It assumes you have a `swage` binary; the
+[README](../README.md#quick-start) covers building one.
+
+1. **Put the data root on a volume.** Mount a volume and point `SWAGE_HOME` at
+   a directory on it. The store, `config.toml`, the log and the runtime
+   metadata under `run/` all live there.
+
+2. **Listen on every address inside the container.** In `config.toml` in the
+   data root:
+
+   ```toml
+   [server]
+   host = "0.0.0.0"
+   port = 3000
+   ```
+
+3. **Publish the port to the host's loopback only**, for example with
+   `-p 127.0.0.1:3000:3000`, so that no other machine can reach it.
+
+4. **Let the container create user namespaces.** The sandbox runs each command
+   under bubblewrap, in namespaces of its own, which a container runtime's
+   default security profile commonly withholds. Give the container that
+   permission. Install bubblewrap in it, and a set of CA certificates: without
+   one the gateway cannot connect to any provider over HTTPS.
+
+5. **Start the gateway and read its report.** At start it says whether this
+   machine can sandbox. If it cannot, go back to step 4, or see
+   [Where the sandbox cannot run](#where-the-sandbox-cannot-run).
+
+6. **Pair each client.** Run `swage gateway pair` inside the container for a
+   one-time code and enter it on the client. A browser on the host has to pair
+   too: its requests arrive from the container's network, so the gateway
+   treats them as another machine's. See [Pairing beyond
+   loopback](interfaces-and-tooling.md#pairing-beyond-loopback).
+
+`access = "off"` under `[server]` skips pairing. It admits every program on the
+host that can reach the published port, and anything on the container's
+network.
+
+## Why the sandbox still matters
+
+A container shields the host. It does not shield the gateway's own data root,
+where its secret key, store and configuration live: an agent's commands run as
+the gateway's user, beside the mounted volume. The per-turn sandbox hides the
+data root from them, apart from what a turn is given there, such as its
+session's scratch folder and, to read only, the shipped skills' files and the
+folders of the skills active in the turn.
+
+The sandbox hides files. It does not keep a command from the gateway itself:
+with the sandbox's network open, as it is by default, a command can reach the
+gateway's API over loopback.
+
+## Where the sandbox cannot run
+
+Switch the sandbox off and deny the tools that run code, so that no turn runs
+commands beside the data root:
+
+```toml
+[sandbox]
+enabled = false
+
+[tools]
+deny = ["shell", "python_execute"]
+```
+
+The install's `deny` list holds for every turn, whatever a topic or an agent
+sets, and each turn's record says the sandbox was off (`sandbox_disabled`).
+
+Do both. With the sandbox off and the tools still granted, commands can read
+and change everything in the data root, and by default nothing asks before
+they run, so a web page or a repository an agent reads could steer them.
+Neither of these takes the place of the denial:
+
+- **A read-only default preset** (`permission_preset = "read_only"`). The
+  person in the conversation, or an agent allowed to change the session's
+  preset, can switch it to **Workspace** without a question, and a topic's own
+  `permission_preset` replaces it.
+- **A review** (`require_approval = ["shell", "python_execute"]`). It pauses a
+  call only in a session someone attends. A schedule's or a channel's turn, or
+  one that skips questions, runs the call without asking.
