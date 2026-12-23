@@ -532,9 +532,16 @@ async fn a_refused_frame_fails_the_click_that_posts_into_it_and_not_the_one_that
     let loaded = fixture.landed();
     assert_eq!(loaded, 1, "the frame loaded with the page");
     let send = extract_ref_for_name(&article.output, "Send to frame").expect("submit ref");
-    turn.click(&send)
+    let error = turn
+        .click(&send)
         .await
         .expect_err("a form posted into a loaded frame is stopped");
+    assert!(
+        error
+            .to_string()
+            .contains("a frame in the page could not open localhost: refused here"),
+        "{error}"
+    );
     assert_eq!(fixture.landed(), loaded, "the form did not reach the site");
 
     // A page that posts into its frame and then moves on has still had its
@@ -555,6 +562,24 @@ async fn a_refused_frame_fails_the_click_that_posts_into_it_and_not_the_one_that
     );
     assert!(!error.contains("stayed where it was"), "{error}");
     assert_eq!(fixture.landed(), loaded);
+    host.shutdown().await;
+
+    // Where the frame's site is allowed, the form reaches it.
+    let temp = TempDir::new().expect("temporary browser root");
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let turn = host.turn("allowed-frame");
+    let article = turn
+        .navigate(&fixture.url("/embed"))
+        .await
+        .expect("open the article");
+    let loaded = fixture.landed();
+    let send = extract_ref_for_name(&article.output, "Send to frame").expect("submit ref");
+    turn.click(&send)
+        .await
+        .expect("a form posted into an allowed frame goes on");
+    assert_eq!(fixture.landed(), loaded + 1, "the form reached the site");
     host.shutdown().await;
 }
 

@@ -49,7 +49,7 @@ use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
 use swage_tool::session_policy::TurnCallPolicy;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -93,8 +93,8 @@ impl std::fmt::Debug for BrowserObservation {
     }
 }
 
-/// A top-level navigation held before its request is sent, while the
-/// running call decides its site. Answering lets that very request go on —
+/// A document request of the page, or of a frame in it, held before it is
+/// sent while the running call decides its site. Answering lets that very request go on —
 /// a form's POST with its body included — or fails it; a request dropped
 /// unanswered fails as cancelled.
 #[derive(Debug)]
@@ -295,14 +295,17 @@ impl SiteGate {
     /// first refusal has an extra slot so it cannot displace an earlier note.
     fn record_refusal(&mut self, stopped: StoppedNavigation) {
         if self.stopped.iter().any(|kept| {
-            kept.call == stopped.call && kept.host == stopped.host && kept.frame == stopped.frame
+            kept.call == stopped.call
+                && kept.host == stopped.host
+                && kept.frame == stopped.frame
+                && kept.opened_by_call == stopped.opened_by_call
         }) {
             return;
         }
         if self.stopped.len() >= UNTOLD_REFUSALS
-            && !stopped
-                .call
-                .is_some_and(|call| self.running == Some(call) && !self.has_refusal(call))
+            && !stopped.call.is_some_and(|call| {
+                self.running == Some(call) && stopped.fails(call) && !self.has_refusal(call)
+            })
         {
             return;
         }
@@ -310,9 +313,7 @@ impl SiteGate {
     }
 
     fn has_refusal(&self, call: u64) -> bool {
-        self.stopped
-            .iter()
-            .any(|stopped| stopped.call == Some(call))
+        self.stopped.iter().any(|stopped| stopped.fails(call))
     }
 
     /// The first refusal belonging to `call`. Other calls' refusals
@@ -322,9 +323,9 @@ impl SiteGate {
         let first = self
             .stopped
             .iter()
-            .position(|stopped| stopped.call == Some(call))?;
+            .position(|stopped| stopped.fails(call))?;
         let own = self.stopped.remove(first);
-        self.stopped.retain(|stopped| stopped.call != Some(call));
+        self.stopped.retain(|stopped| !stopped.fails(call));
         Some(own)
     }
 }
@@ -336,9 +337,10 @@ struct StoppedNavigation {
     refusal: SiteRefusal,
     /// Whether a frame inside the page asked for it, not the page itself.
     frame: bool,
-    /// The call that fails with it: the one running when the page asked.
-    /// `None` where none was, or where a frame of a page the call opened
-    /// asked, which is no failure of the call.
+    /// Whether the frame was part of a page `call` opened, which is no
+    /// failure of the call.
+    opened_by_call: bool,
+    /// The call running when the page asked for it; `None` where none was.
     call: Option<u64>,
 }
 
@@ -354,12 +356,17 @@ enum SiteRefusal {
 }
 
 impl StoppedNavigation {
-    /// The error of the call this refusal fails. `moved_to` is the page's
-    /// address where the call took it to another before the refusal.
-    fn into_error(self, tool: &str, moved_to: Option<&str>, secrets: &[String]) -> ToolError {
-        let place = match moved_to {
-            Some(url) => format!("the page is now at {url}"),
-            None => "the page stayed where it was".to_owned(),
+    fn fails(&self, call: u64) -> bool {
+        self.call == Some(call) && !self.opened_by_call
+    }
+
+    /// The error of the call this refusal fails, saying where it left the
+    /// page.
+    fn into_error(self, tool: &str, place: PagePlace, secrets: &[String]) -> ToolError {
+        let place = match place {
+            PagePlace::Stayed => "the page stayed where it was".to_owned(),
+            PagePlace::MovedTo(url) => format!("the page is now at {url}"),
+            PagePlace::Unknown => "the page's address could not be read".to_owned(),
         };
         let host = self.host;
         let message = match (self.refusal, self.frame) {
@@ -474,6 +481,13 @@ impl StoppedNavigation {
     }
 }
 
+/// Where a call has left the page.
+enum PagePlace {
+    Stayed,
+    MovedTo(String),
+    Unknown,
+}
+
 /// How much of a stopped navigation's destination its note can name once
 /// secrets are masked.
 enum Nameable {
@@ -488,16 +502,16 @@ enum Nameable {
 }
 
 /// A site question can outlive the future that awaits its answer.
-struct HeldSiteQuestion<'a>(&'a std::sync::Mutex<SiteGate>);
+struct HeldSiteQuestion(Arc<std::sync::Mutex<SiteGate>>);
 
-impl<'a> HeldSiteQuestion<'a> {
-    fn begin(gate: &'a std::sync::Mutex<SiteGate>) -> Self {
+impl HeldSiteQuestion {
+    fn begin(gate: &Arc<std::sync::Mutex<SiteGate>>) -> Self {
         gate.lock().unwrap_or_else(|e| e.into_inner()).held += 1;
-        Self(gate)
+        Self(Arc::clone(gate))
     }
 }
 
-impl Drop for HeldSiteQuestion<'_> {
+impl Drop for HeldSiteQuestion {
     fn drop(&mut self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).held -= 1;
     }
@@ -682,7 +696,8 @@ struct BrowserProcess {
     closed: CancellationToken,
     pid: u32,
     child: Mutex<ChildProcessManager>,
-    browser: Arc<Mutex<Browser>>,
+    /// Written only to close it, so no command waits on another's answer.
+    browser: Arc<RwLock<Browser>>,
     handler: std::sync::Mutex<Option<JoinHandle<()>>>,
     watched_pages: WatchedPages,
     /// Held only so that the watch ends with the process.
@@ -693,7 +708,7 @@ struct BrowserProcess {
 impl Held for BrowserProcess {
     async fn stop(&self, reason: PluginProcessStopReason) {
         self.closed.cancel();
-        if let Err(error) = self.browser.lock().await.close().await {
+        if let Err(error) = self.browser.write().await.close().await {
             debug!(%error, ?reason, "browser CDP close failed");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -979,7 +994,7 @@ impl BrowserTurn {
                     if let Some(stopped) = self.site_hop(page).decide(&url).await {
                         page.refs.clear();
                         return Err(stopped
-                            .into_error(tool, None, &self.page_secrets(page))
+                            .into_error(tool, PagePlace::Stayed, &self.page_secrets(page))
                             .before_execution());
                     }
                     let _call = match kind {
@@ -988,7 +1003,8 @@ impl BrowserTurn {
                                 .page
                                 .execute(GetFrameTreeParams::default())
                                 .await
-                                .map_err(browser_error(tool, "failed to read the page's frames"))?
+                                .map_err(browser_error(tool, "failed to read the page's frames"))
+                                .map_err(ToolError::before_execution)?
                                 .result
                                 .frame_tree
                                 .frame
@@ -1070,7 +1086,7 @@ impl BrowserTurn {
                     && let Some(stopped) = self.site_hop(page).decide(parsed.as_str()).await
                 {
                     page.refs.clear();
-                    return Err(stopped.into_error("browser_navigate", None, &self.page_secrets(page)).before_execution());
+                    return Err(stopped.into_error("browser_navigate", PagePlace::Stayed, &self.page_secrets(page)).before_execution());
                 }
                 let fragment_frame = previous_frame.as_ref().filter(|_| is_fragment_move);
                 let call = CallOnPage::begin(&page.sites, None);
@@ -1117,20 +1133,13 @@ impl BrowserTurn {
                         }
                         None => false,
                     };
-                let refused = page
-                    .sites
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take_refusal(Some(call.call));
-                if let Some(stopped) = refused {
+                if let Some((stopped, place)) = page
+                    .take_refusal(Some(call.call), url_before.as_deref())
+                    .await
+                {
                     page.refs.clear();
-                    let moved_to = page.moved_from(url_before.as_deref()).await;
                     return Err(stopped
-                        .into_error(
-                            "browser_navigate",
-                            moved_to.as_deref(),
-                            &self.page_secrets(page),
-                        )
+                        .into_error("browser_navigate", place, &self.page_secrets(page))
                         .after_execution());
                 }
                 if !recovered && let Some(went) = went {
@@ -1725,16 +1734,11 @@ impl BrowserTurn {
             let navigated = url_before.as_ref().map(|before| before != &url);
             receipt.observe_url(url, navigated, &self.page_secrets(page));
         }
-        let refused = {
-            let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-            let running = gate.running;
-            gate.take_refusal(running)
-        };
-        if let Some(stopped) = refused {
+        let running = page.sites.lock().unwrap_or_else(|e| e.into_inner()).running;
+        if let Some((stopped, place)) = page.take_refusal(running, url_before.as_deref()).await {
             page.refs.clear();
-            let moved_to = page.moved_from(url_before.as_deref()).await;
             return Err(stopped
-                .into_error("browser_act", moved_to.as_deref(), &self.page_secrets(page))
+                .into_error("browser_act", place, &self.page_secrets(page))
                 .after_execution());
         }
         let (observation, actual_url) =
@@ -1945,14 +1949,24 @@ type WatchedPages = Arc<std::sync::Mutex<Vec<Weak<WatchedPage>>>>;
 struct RunningCall {
     call: Option<u64>,
     acting: Option<LoaderId>,
+    /// An action waits for the whole of a request's decision, so that a
+    /// refusal is there for it to find.
+    _held: Option<HeldSiteQuestion>,
 }
 
 impl WatchedPage {
     fn running(&self) -> RunningCall {
-        let gate = self.hop.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let (call, acting) = {
+            let gate = self.hop.gate.lock().unwrap_or_else(|e| e.into_inner());
+            (gate.running, gate.acting.clone())
+        };
+        let held = acting
+            .is_some()
+            .then(|| HeldSiteQuestion::begin(&self.hop.gate));
         RunningCall {
-            call: gate.running,
-            acting: gate.acting.clone(),
+            call,
+            acting,
+            _held: held,
         }
     }
 
@@ -1964,30 +1978,27 @@ impl WatchedPage {
     /// refusal where it has one. The page's own is always decided; a
     /// frame's only while an action runs, and goes on undecided otherwise.
     async fn refuses(&self, event: &EventRequestPaused, running: RunningCall) -> bool {
-        let RunningCall { call, acting } = running;
+        let call = running.call;
         let top_level = self
             .main_frame
             .as_ref()
             .is_none_or(|frame| *frame == event.frame_id);
-        // An action waits for the whole of a frame's decision, so that a
-        // refusal is there for it to find.
-        let _held;
         let stopped = if top_level {
             self.hop
                 .decide(&event.request.url)
                 .await
                 .map(|stopped| StoppedNavigation { call, ..stopped })
-        } else if let Some(acted_on) = acting {
-            _held = HeldSiteQuestion::begin(&self.hop.gate);
+        } else if let Some(acted_on) = &running.acting {
             // Which document the frame is part of is read while its request
             // is held, since the page may move on before the site is decided.
             let (stopped, opened_by_call) = tokio::join!(
                 self.hop.decide(&event.request.url),
-                self.in_newer_document(&event.frame_id, &acted_on, call)
+                self.in_newer_document(&event.frame_id, acted_on, call)
             );
             stopped.map(|stopped| StoppedNavigation {
                 frame: true,
-                call: call.filter(|_| !opened_by_call),
+                opened_by_call,
+                call,
                 ..stopped
             })
         } else {
@@ -2082,7 +2093,12 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
             let event = tokio::select! {
                 Some(event) = detached.next() => {
                     if event.reason == FrameDetachedReason::Swap {
-                        let call = watched.running().call;
+                        let call = watched
+                            .hop
+                            .gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .running;
                         watched.moved_frames().insert(event.frame_id.clone(), call);
                     }
                     continue;
@@ -2111,15 +2127,16 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
 
 /// Hold the requests of frames Chromium has moved to a process of their own,
 /// which only the browser itself hears, as `watch_sites` holds those of the
-/// other frames in their page. The browser hears every other document
+/// other frames in their page. A frame nested inside a moved one is known to
+/// neither watch, and its requests go on undecided. The browser hears every other document
 /// request too, and those go straight on.
 async fn watch_moved_frames(
-    browser: Arc<Mutex<Browser>>,
+    browser: Arc<RwLock<Browser>>,
     pages: WatchedPages,
 ) -> Result<SiteWatch, ToolError> {
     let failed = || browser_error("browser", "failed to watch the browser's frames");
     let mut paused = {
-        let browser = browser.lock().await;
+        let browser = browser.read().await;
         let paused = browser
             .event_listener::<EventRequestPaused>()
             .await
@@ -2145,7 +2162,7 @@ async fn watch_moved_frames(
                     Some((running, page)) => page.refuses(&event, running).await,
                     None => false,
                 };
-                let browser = browser.lock().await;
+                let browser = browser.read().await;
                 let answered = if refused {
                     browser.execute(refuse_request(&event)).await.map(drop)
                 } else {
@@ -2435,6 +2452,7 @@ impl Hop {
                 host: host.clone(),
                 refusal,
                 frame: false,
+                opened_by_call: false,
                 call: None,
             })
         };
@@ -2521,7 +2539,7 @@ impl PageSession {
     ) -> Result<Self, ToolError> {
         let page = process
             .browser
-            .lock()
+            .read()
             .await
             .new_page("about:blank")
             .await
@@ -2550,14 +2568,25 @@ impl PageSession {
         })
     }
 
-    /// The page's address where it is no longer `before`; `None` where it
-    /// is, or where either is unknown.
-    async fn moved_from(&self, before: Option<&str>) -> Option<String> {
-        let before = before?;
-        current_url(&self.page)
-            .await
-            .ok()
-            .filter(|now| now != before)
+    /// The refusal that fails `call`, with where the page is now. The
+    /// address is read first, so a call dropped meanwhile leaves the refusal
+    /// to be told with the next observation.
+    async fn take_refusal(
+        &self,
+        call: Option<u64>,
+        before: Option<&str>,
+    ) -> Option<(StoppedNavigation, PagePlace)> {
+        let gate = || self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        if !gate().has_refusal(call?) {
+            return None;
+        }
+        let place = match (before, current_url(&self.page).await) {
+            (Some(before), Ok(now)) if now == before => PagePlace::Stayed,
+            (Some(_), Ok(now)) => PagePlace::MovedTo(now),
+            _ => PagePlace::Unknown,
+        };
+        let stopped = gate().take_refusal(call)?;
+        Some((stopped, place))
     }
 
     /// Whether a new main document, loaded in full, replaced the one with
@@ -2844,7 +2873,7 @@ async fn spawn_browser(
             }
         }
     });
-    let browser = Arc::new(Mutex::new(browser));
+    let browser = Arc::new(RwLock::new(browser));
     let watched_pages = WatchedPages::default();
     let frame_watch =
         match watch_moved_frames(Arc::clone(&browser), Arc::clone(&watched_pages)).await {
@@ -3750,6 +3779,7 @@ pub(crate) mod tests {
                 host: host.into(),
                 refusal: SiteRefusal::NoDecision,
                 frame: false,
+                opened_by_call: false,
                 call,
             };
             for _ in 0..50 {
@@ -3771,6 +3801,24 @@ pub(crate) mod tests {
             assert_eq!(gate.stopped[0].host, "retry.example");
         }
 
+        #[test]
+        fn frames_refused_in_pages_two_calls_opened_fail_neither_and_are_both_told() {
+            let mut gate = SiteGate::default();
+            for call in [1, 2] {
+                gate.running = Some(call);
+                gate.record_refusal(StoppedNavigation {
+                    url: "http://frame.example/".into(),
+                    host: "frame.example".into(),
+                    refusal: SiteRefusal::Cancelled,
+                    frame: true,
+                    opened_by_call: true,
+                    call: Some(call),
+                });
+                assert!(gate.take_refusal(Some(call)).is_none());
+            }
+            assert_eq!(gate.stopped.len(), 2);
+        }
+
         #[tokio::test]
         async fn a_refusal_is_told_to_its_own_call_and_noted_to_any_other() {
             let gate = Arc::new(std::sync::Mutex::new(SiteGate::default()));
@@ -3779,6 +3827,7 @@ pub(crate) mod tests {
                 host: host.into(),
                 refusal: SiteRefusal::Unanswered,
                 frame: false,
+                opened_by_call: false,
                 call,
             };
             let earlier = CallOnPage::begin(&gate, None);
@@ -3822,7 +3871,7 @@ pub(crate) mod tests {
                 .expect("the call's own refusal");
             assert_eq!(own.call, Some(current.call));
             let error = swage_agent::agent::format_tool_error_for_model(
-                &own.into_error("browser_navigate", None, &[])
+                &own.into_error("browser_navigate", super::super::PagePlace::Stayed, &[])
                     .after_execution(),
             );
             assert!(
@@ -3916,6 +3965,7 @@ pub(crate) mod tests {
                 host: "example.test".into(),
                 refusal,
                 frame: false,
+                opened_by_call: false,
                 call: None,
             }
             .note(secrets)
