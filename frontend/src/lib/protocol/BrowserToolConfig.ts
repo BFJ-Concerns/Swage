@@ -26,6 +26,7 @@ max_snapshot_bytes: number,
  */
 screenshots: BrowserScreenshotPolicy,
 /**
- * Hosts the browser may reach beyond the defaults.
+ * Hosts the browser may reach beyond the defaults, private and
+ * loopback addresses included.
  */
 allow_hosts: Array<string>, };

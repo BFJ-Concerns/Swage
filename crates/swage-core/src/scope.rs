@@ -40,7 +40,13 @@ impl ScopeLocation {
     /// The directory an agent's scope-local overlay lives in: its own
     /// `config.toml`, skills and elements beneath this scope.
     pub fn agent_dir(&self, root: &Path, agent_id: &str) -> PathBuf {
-        self.data_dir(root).join("agents").join(agent_id)
+        self.agents_dir(root).join(agent_id)
+    }
+
+    /// The directory holding every agent's overlay beneath this scope, one
+    /// subdirectory per agent id.
+    pub fn agents_dir(&self, root: &Path) -> PathBuf {
+        self.data_dir(root).join("agents")
     }
 
     /// The scope's managed scratch root, separate from durable scope data.

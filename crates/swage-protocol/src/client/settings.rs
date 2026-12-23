@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+use uuid::Uuid;
 
 /// Reasoning effort as the user means it: one provider-neutral intent,
 /// ordered lowest to highest, resolved per model against that model's
@@ -927,9 +928,25 @@ pub use super::runtime_settings::{
     ToolPermissionUpdate,
 };
 
+/// Which state of the settings an answer tells. Answers can arrive in
+/// another order than the gateway gave them, and one page's tabs share what
+/// they keep, so whatever keeps settings it read compares revisions before
+/// it lets an answer replace them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SettingsRevision {
+    /// The run of the gateway that answered. Numbers from different runs
+    /// have no order between them.
+    pub gateway_run: Uuid,
+    /// Counts the changes of the settings within that run: of two answers,
+    /// the one with the higher number tells the later settings.
+    #[ts(type = "number")]
+    pub number: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct SettingsResponse {
+    pub revision: SettingsRevision,
     pub providers: BTreeMap<String, ProviderSettings>,
     /// How many models each provider's saved listing names as last read,
     /// including those it says answer no chat, which the listing alone
@@ -953,6 +970,14 @@ pub struct SettingsResponse {
     pub runtime: RuntimeSettings,
     pub restart_required: bool,
     pub can_restart: bool,
+    /// The settings holding a service address an agent set, each named by
+    /// its dotted path (`providers.<id>.base_url`, `tools.search.base_url`).
+    /// The gateway calls such an address only where it leads to a public
+    /// address; a change from the person that names the address makes it
+    /// theirs, called wherever it leads.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub agent_set_addresses: Vec<String>,
 }
 
 /// Providers, models, generation presets and defaults the Settings page
@@ -1001,6 +1026,31 @@ pub struct SaveSettingsRequest {
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
+}
+
+/// A change to the install's Settings, naming only what it changes.
+///
+/// `change` is a JSON merge patch (RFC 7396) over the document as a save
+/// takes it. That reads as `get_settings` answers, but for what the reading
+/// reports and a save cannot set: `listed_model_counts`,
+/// `model_effort_choices`, `sandbox`, `restart_required`, `can_restart`, a
+/// provider's `has_credential`, and the security checks, which are changed
+/// through their own routes. A field given a value
+/// takes it; an object is merged into the object it names, so
+/// `{"sessions": {"archive_after_days": 30}}` changes that one setting and
+/// keeps the rest of its section, and `{"generation_presets": {"careful":
+/// {"temperature": 0.2}}}` adds or changes one preset; `null` removes an
+/// entry from a map, such as a preset or a provider, or clears a setting
+/// that can be unset. A list is replaced whole. Everything the change does
+/// not name stays as it stands, read when the change is applied, so a
+/// change made meanwhile by someone else is kept. The changed document is
+/// checked, saved and applied as a save of the whole is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsChangeRequest {
+    /// The settings to change, as a merge patch over the saved document.
+    #[ts(type = "Record<string, unknown>")]
+    pub change: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Optional search text for a saved or draft provider's model listing.

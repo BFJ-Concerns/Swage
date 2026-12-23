@@ -521,6 +521,10 @@ struct CallRecord {
     _ticket: TaskTrackerToken,
     admitted_secrets: Arc<Vec<String>>,
     delivered_secrets: Arc<Mutex<Vec<String>>>,
+    /// Whether the call goes to an address an agent set, where no wrapper
+    /// is handed a secret the person granted, for the request, its reply
+    /// or its end.
+    granted_secrets_withheld: bool,
     reply_actor: Mutex<Option<PlacedWrapper>>,
     /// For each wrapper handed evidence, the read each answer came from,
     /// which every record of its decision names.
@@ -708,6 +712,7 @@ impl CallWrapper for InstallCallWrapper {
                 _ticket: serving.invocations.account_ticket(),
                 admitted_secrets: serving.storage.registered_secret_values().current(),
                 delivered_secrets: Arc::default(),
+                granted_secrets_withheld: call.granted_secrets_withheld,
                 reply_actor: Mutex::new(None),
                 evidence_origins: Mutex::new(Vec::new()),
                 settled: AtomicBool::new(false),
@@ -929,6 +934,7 @@ fn wrapper_host(
         delivered_values: Some(Arc::clone(&record.delivered_secrets)),
         storage: Arc::clone(&record.storage),
         lifetime,
+        granted_secrets_withheld: record.granted_secrets_withheld,
     }))
 }
 

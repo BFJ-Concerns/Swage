@@ -8,7 +8,7 @@ import type { SkillItem } from "../protocol/SkillItem";
 type MountedComponent = ReturnType<typeof mount>;
 
 function skill(name: string, overrides: Partial<SkillItem> = {}): SkillItem {
-  return { id: null, name, display_name: null, description: "", level: "global", tools: [], always_active: false, shipped: false, ...overrides };
+  return { id: null, name, display_name: null, description: "", level: "global", tools: [], always_active: false, shipped: false, switched_on: true, ...overrides };
 }
 
 function detailFacts(detail: HTMLElement | null) {
@@ -45,10 +45,10 @@ describe("SkillsPanel", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [shipped, selected] }), { status: 200 }));
     component = mount(SkillsPanel, { target: document.body, props: { topicId: "topic id/1" } });
     const catalogue = document.querySelector('section[aria-label="Resolved skills"]');
-    await vi.waitFor(() => expect(catalogue?.querySelectorAll("button")).toHaveLength(2));
+    await vi.waitFor(() => expect(catalogue?.querySelectorAll('[role="list"] button')).toHaveLength(2));
 
     expect(fetchSpy).toHaveBeenCalledWith("/api/skills?topic_id=topic%20id%2F1", { method: "GET" });
-    const [research, notes] = catalogue?.querySelectorAll("button") ?? [];
+    const [research, notes] = catalogue?.querySelectorAll<HTMLButtonElement>('[role="list"] button') ?? [];
     expect(research).toHaveAccessibleName("Research This topic· Shipped with Swage Gather primary sources.");
     expect(notes).toHaveAccessibleName("Notes Every topic Maintain project notes.");
     expect(research).toHaveAttribute("aria-pressed", "true");
@@ -74,7 +74,9 @@ describe("SkillsPanel", () => {
       ["When it loads", "When you send /notes or the agent activates it"],
       ["Where it comes from", "Added on this install"],
     ]));
-    expect(detail?.querySelector("button, input, select, textarea")).toBeNull();
+    // The one control is the skill's switch; nothing changes until it is used.
+    expect(Array.from(detail?.querySelectorAll("button, input, select, textarea") ?? []))
+      .toEqual([detail?.querySelector('[role="switch"]')]);
     expect(detail?.textContent).not.toContain("variant");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
@@ -89,5 +91,31 @@ describe("SkillsPanel", () => {
     await vi.waitFor(() => expect(catalogue?.textContent?.trim()).toBe(message));
 
     expect(document.querySelector("article")).toBeNull();
+  });
+
+  it("switches a skill off for every topic and says so", async () => {
+    const research = skill("research", { display_name: "Research", shipped: true });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input).endsWith("/switch")
+        ? new Response(JSON.stringify({ name: "research", switched_on: false }), { status: 200 })
+        : new Response(JSON.stringify({ skills: [research] }), { status: 200 }));
+    component = mount(SkillsPanel, { target: document.body, props: { topicId: null } });
+    const detail = await vi.waitFor(() => {
+      const found = document.querySelector<HTMLElement>('article[aria-label="Research details"]');
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    const toggle = detail.querySelector<HTMLButtonElement>('[role="switch"]');
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+
+    toggle?.click();
+
+    await vi.waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "false"));
+    const [path, init] = fetchSpy.mock.calls[1];
+    expect(String(path)).toBe("/api/skills/research/switch");
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(String(init?.body))).toEqual({ switched_on: false });
+    expect(detailFacts(detail)).toEqual(expect.arrayContaining([["When it loads", "Never, while it is switched off"]]));
+    expect(document.querySelector('section[aria-label="Resolved skills"] button')?.textContent).toContain("Switched off");
   });
 });

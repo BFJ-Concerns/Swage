@@ -1,27 +1,18 @@
-//! The skills a topic and agent resolve to (`/api/skills`).
+//! The skills a topic and agent resolve to (`/api/skills`), and which of
+//! them are switched on (`/api/skills/{name}/switch`).
 
 use axum::extract::{Query, State};
-use serde::Deserialize;
-use uuid::Uuid;
 
 use swage_core::GatewayError;
-use swage_protocol::client::skill::{SkillItem, SkillListResponse};
-
-use crate::{
-    error::{ApiError, Json},
-    state::AppState,
+use swage_protocol::client::skill::{
+    SkillItem, SkillListQuery, SkillListResponse, SkillSwitchRequest, SkillSwitchResponse,
 };
 
-/// Query parameters for `GET /api/skills`.
-#[derive(Debug, Deserialize)]
-pub struct SkillsQueryParams {
-    /// The topic whose hierarchy to resolve skills against; absent resolves
-    /// the general scope.
-    pub topic_id: Option<Uuid>,
-    /// Agent ID to include agent-level skills. When provided, the agent's
-    /// directory is searched for a `skills/` folder.
-    pub agent_id: Option<String>,
-}
+use crate::{
+    config_change::RouteCaller,
+    error::{ApiError, Json, Path},
+    state::AppState,
+};
 
 /// `GET /api/skills` — list skills available for a topic/agent combination.
 ///
@@ -39,7 +30,7 @@ pub struct SkillsQueryParams {
 /// skills list rather than an error.
 pub async fn list_skills(
     State(state): State<AppState>,
-    Query(params): Query<SkillsQueryParams>,
+    Query(params): Query<SkillListQuery>,
 ) -> Result<Json<SkillListResponse>, ApiError> {
     use swage_config::HierarchyLevel;
 
@@ -62,15 +53,17 @@ pub async fn list_skills(
     // Skill discovery is best-effort beneath the root retained by this gateway.
     let root = state.config_root.clone();
 
-    let skills = crate::skill::discover_available_for_scope(
+    let skills = crate::skill::discover_every_skill_for_scope(
         &root,
         &topic.location(),
         params.agent_id.as_deref(),
     );
+    let switches = state.skill_switches.current();
 
     let skill_items: Vec<SkillItem> = skills
         .into_iter()
         .map(|s| {
+            let switched_on = switches.is_on(&s);
             let always_active = s.level == HierarchyLevel::Agent;
             let level = match s.level {
                 HierarchyLevel::Agent => "agent",
@@ -90,11 +83,35 @@ pub async fn list_skills(
                 tools: s.tools,
                 always_active,
                 shipped: s.shipped,
+                switched_on,
             }
         })
         .collect();
 
     Ok(Json(SkillListResponse {
         skills: skill_items,
+    }))
+}
+
+/// `PUT /api/skills/{name}/switch` — switch a skill on or off for the
+/// install. The name is one a topic, an agent or the general scope
+/// resolves a skill to; any other is not found.
+pub async fn switch_skill(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(name): Path<String>,
+    Json(request): Json<SkillSwitchRequest>,
+) -> Result<Json<SkillSwitchResponse>, ApiError> {
+    let skill = crate::skill::find_skill_by_name(&state, &name)
+        .await
+        .map_err(|error| ApiError::from(GatewayError::Storage(error)))?
+        .ok_or_else(|| ApiError::not_found_str("skill", &name))?;
+    state
+        .skill_switches
+        .set(&skill, request.switched_on, caller.config_change())
+        .await?;
+    Ok(Json(SkillSwitchResponse {
+        name: skill.name,
+        switched_on: request.switched_on,
     }))
 }
