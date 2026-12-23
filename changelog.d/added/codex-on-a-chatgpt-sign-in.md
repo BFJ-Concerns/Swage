@@ -6,4 +6,6 @@
   so does every command and file change that `require_approval` covers; the
   turn goes on by your answer. A command you allow may run outside Codex's
   sandbox. A scheduled turn, with nobody to ask, keeps Codex's commands inside
-  its sandbox.
+  its sandbox unless the session is unrestricted, skips its questions or has
+  its sandbox turned off. An unrestricted session, or one that skips its
+  questions, raises no cards.

@@ -79,7 +79,8 @@ impl CodexTurns {
 
     /// Stop what is still going: every turn that has not ended, then every
     /// command left running on their threads, which an interrupted turn
-    /// leaves behind it.
+    /// leaves behind it. Codex is asked for all of a kind at once, so one it
+    /// is slow to answer for holds up no other.
     pub(super) async fn stop(&mut self) {
         let Some(client) = &self.client else {
             return;
@@ -97,11 +98,12 @@ impl CodexTurns {
             .into_iter()
             .map(|thread_id| json!({ "threadId": thread_id }))
             .map(|params| ("thread/backgroundTerminals/clean", params));
-        let requests: Vec<_> = interrupts.into_iter().chain(commands).collect();
-        for (method, params) in requests {
+        let ask = async |(method, params)| {
             if let Err(error) = client.request(method, params).await {
                 tracing::debug!(%error, method, "Codex could not be asked to stop its work");
             }
-        }
+        };
+        futures::future::join_all(interrupts.into_iter().map(&ask)).await;
+        futures::future::join_all(commands.map(&ask)).await;
     }
 }

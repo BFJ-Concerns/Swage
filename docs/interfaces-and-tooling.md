@@ -1212,7 +1212,9 @@ conversation and the session's tools. The session's permissions cover both:
   attached for reading only, and does not see the private files Swage hides
   from commands. Its commands have no network and are not given Swage's own
   environment variables. When it asks to run a command outside that sandbox,
-  an approval card is raised and the turn goes on by your answer.
+  an approval card is raised and the turn goes on by your answer, unless the
+  session asks nothing: its preset is unrestricted or its questions are
+  skipped.
 - Codex's commands need the `shell` tool, its edits to existing files
   `file_edit`, and its creating, deleting or moving a file `file_write`. Each
   is granted for itself. Without `shell`, Codex has no commands. With `shell`
@@ -1224,8 +1226,9 @@ conversation and the session's tools. The session's permissions cover both:
 - With `shell`, `file_write` or `file_edit` on the session's
   `require_approval` list, every command and file change Codex wants to make
   is checked against the list first, and one that needs a review raises a
-  card. While any of the three is listed, each command is asked about,
-  because Codex may run a command it was allowed outside its sandbox.
+  card. While any of the three is listed, each command raises one too,
+  because Codex may run a command it was allowed outside its sandbox. A
+  session that asks nothing raises no card for any of these.
 - An answer you chose to have remembered covers later requests, and Codex's
   requests are put to you one at a time.
 - A plugin or hook that checks the session's tool calls also checks what
@@ -1252,8 +1255,11 @@ running for it are stopped too. If you take away access to a folder while
 Codex is working, its turn is stopped, and the next one works within the
 access that is left. Access you add reaches Codex's sandbox at its next turn;
 a file change it asks to make is checked against the grants as they stand at
-that moment. If Swage says the installed
-Codex did not take the session's permissions, update Codex.
+that moment. If Swage says the installed Codex did not take the session's
+permissions, update Codex.
+
+Swage runs one Codex, on one sign-in. A second Codex provider that names
+another program or sign-in folder in the configuration file is refused.
 
 A Codex model serves conversations only. Work that asks a model for one
 completion, and an agent a conversation delegates to, is refused on it, so

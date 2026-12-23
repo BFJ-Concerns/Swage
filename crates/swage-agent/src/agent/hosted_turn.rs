@@ -148,6 +148,10 @@ impl HostedTurn {
         self.cancel_token.cancelled().await;
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.cancel_token.is_cancelled()
+    }
+
     /// Stop the turn's calls and questions, because the turn is ending. A
     /// call being served hears it, and a question open is withdrawn.
     pub fn stop(&self) {
@@ -241,6 +245,10 @@ impl HostedTurn {
                     return Ok(ActionReview::Declined(named(&tool, reason)));
                 }
             }
+        }
+        // A Stop that came meanwhile outranks the leave.
+        if self.is_stopped() {
+            return Err(AgentError::Cancelled);
         }
         Ok(ActionReview::Allowed(reasons.join("; ")))
     }

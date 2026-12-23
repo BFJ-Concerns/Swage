@@ -1099,6 +1099,24 @@ mod tests {
                 "granted {granted}, {preset:?}, {attendance:?}, skip {skip}, confined {confined}"
             );
         }
+
+        // With nothing on the approval list, only leaving the sandbox asks.
+        let unlisted = make_dispatcher("echo", true, false).with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: Workspace,
+                sandbox_enabled: true,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: Attended,
+            sandboxed: true,
+        });
+        let standing = |confined| unlisted.standing_of_action("echo", &json!({}), confined);
+        assert!(standing(true).is_ok());
+        assert!(matches!(
+            standing(false),
+            Err(ToolError::RequiresApproval { .. })
+        ));
     }
 
     #[test]
