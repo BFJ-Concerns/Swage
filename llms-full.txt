@@ -1832,8 +1832,8 @@ root it reads:
 
 | Command | Does | Exit |
 |---|---|---|
-| `just secured-connection-peers [swage]` | Starts four `openssl s_server` peers on loopback (post-quantum only; post-quantum and classical; classical with P-384; classical with neither P-384 nor P-521), points a gateway on a fresh data root at each through a model listing, and prints what each peer recorded. The binary defaults to `debug/swage` under Cargo's target directory; build it first (`just build-dev`). A peer the machine's OpenSSL cannot provide is named and skipped. Its directory is under `$TMPDIR` or `SWAGE_PEERS_DIR`, and kept | 0 when every peer provided connected and the second and third show the expected exchange and certificate; 1 otherwise, or when no peer can be provided; 2 when the gateway cannot start |
-| `just data-root-algorithms <data root>` | Names the algorithm of each hash and key Swage keeps in the data root to protect something, and how it was read | 0 when every hash is SHA-384 or SHA-512 and every public-key algorithm Swage chose is post-quantum, P-384 or P-521; 1 otherwise; 2 when the data root cannot be read |
+| `just secured-connection-peers [swage]` | Starts four `openssl s_server` peers on loopback (post-quantum only; post-quantum and classical; classical with P-384; classical with neither P-384 nor P-521), points a gateway on a fresh data root at each through a model listing, and prints what each peer recorded. The binary defaults to `debug/swage` under Cargo's target directory; build it first (`just build-dev`). A peer the machine's OpenSSL cannot provide is named and skipped. Its directory is under `$TMPDIR` or `SWAGE_PEERS_DIR`, and kept | 0 when every peer the OpenSSL provides was started and served its whole listing, and each of the first three provided recorded one handshake with its expected exchange and certificate (post-quantum exchange and ML-DSA for the first two; P-384 or P-521 exchange and ECDSA for the third); 1 otherwise, when a certificate the OpenSSL offers could not be made, or when no peer can be provided; 2 when the binary, `openssl` or `curl` is missing or the gateway cannot start |
+| `just data-root-algorithms <data root>` | Names the algorithm of each hash and key Swage keeps in the data root to protect something, and how it was read | 0 when every algorithm it read is allowed: SHA-384 or SHA-512 for a hash, post-quantum, P-384 or P-521 for a public-key algorithm Swage chose. Digests, files and keys it could not read are listed and counted in the last line without failing it, so 0 with an unread count above zero does not cover the whole data root; the operator's own keys under `secrets` never fail it. 1 when one it read is not allowed; 2 when the data root cannot be read |
 
 ## Settings memory view
 
@@ -1944,13 +1944,55 @@ its retry, so each attempt is recorded under the model that served it:
 one event per `complete`, `complete_with_tools` or `stream` call, carrying the
 model, `max_tokens`, `finish_reason`, an `outcome` (`cut off at its length
 limit`, `interrupted` for a stream dropped before it ended, `failed`, …),
-tokens, cost and the returned content, reasoning and tool calls, masked of
-registered secret values. Its session and turn come from
+tokens, cost, the call's `prompt_cache` account (see
+[Prompt cache](#prompt-cache)) and the returned content, reasoning and tool
+calls, masked of registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
 `Agent::process_turn_streaming` sets around each turn. An off-turn plugin
 completion can carry a session ID with no turn ID. **What it returned**
 shows tool results and completion content or tool calls, when present.
 A completion error appears in a separate **Error** paragraph.
+
+### Prompt cache
+
+What each request asks of the provider's prompt cache, by protocol:
+
+| Protocol | Request |
+|---|---|
+| `anthropic` | `cache_control` `{type: "ephemeral", ttl: "1h"}` on the system prompt, the message before the latest reply and the last message |
+| `openrouter` | The same breakpoints for every model but `google/gemini…`: `ttl` `1h` for Claude models, plain `ephemeral` for others. `prompt_cache_key` for every model |
+| `openai-responses` | `prompt_cache_key` |
+| `openai` | `prompt_cache_key` where the endpoint's host is `api.openai.com`; nothing for any other |
+| `google` | Nothing |
+
+`prompt_cache_key` is the session id; a call outside a session sends none.
+
+A `completion` event's `prompt_cache` metadata holds `verdict`,
+`read_tokens`, `written_tokens`, `written_for_longer_tokens`, `changed_at`,
+`wait_ms`, `expected_tokens` and `stated_lifetime_seconds`; it is null for a
+call that failed having reported no usage. The same account is kept in
+`prompt_cache_observations`, which `GET /api/operator/prompt-cache?days=`
+(`days` a whole number, default 30) sums into `PromptCacheRecordResponse`
+`{since, models}`. Each of `models` is one provider and model: `calls`,
+`input_tokens`, `cache_read_tokens`, `cache_write_tokens`,
+`cache_write_long_tokens`, `verdicts` (`{verdict, calls}`), `changes`
+(`{changed_at, calls}`), `longest_wait_served_seconds`,
+`shortest_wait_missed_seconds` and `stated_lifetime_seconds`.
+
+| `verdict` | Meaning |
+|---|---|
+| `served` | The cache served the earlier request this one extends, short by no more than a tenth or 128 tokens, whichever is larger |
+| `partly_served` | It served some of that request, but less |
+| `missed` | It served nothing, within any lifetime the provider stated |
+| `lapsed` | It served nothing, past the stated lifetime |
+| `changed` | The request shares only its opening with an earlier one; `changed_at` is the first part that differs: `tools`, `system`, `settings` or `message <n>` from 0 |
+| `nothing_to_read` | It served nothing and no earlier request is known to have left anything to read |
+| `unreported` | The provider said nothing of its cache |
+
+A call is judged against earlier requests of the same conversation, provider
+and model held in memory (`crates/swage-gateway/src/prompt_cache.rs`: the
+latest 64 per conversation, 128 conversations), so a gateway restart leaves
+the next call `nothing_to_read` unless the cache served it.
 
 ## Turn context inspector
 
@@ -3485,7 +3527,7 @@ Answer it with `approval_decision` (`approval_id`, `decision` `approved` or
 | `approval_decision_error` `not_found` | No question has that `approval_id` |
 | `approval_decision_error` `already_decided` (`current_state`) | The question was already settled |
 | `error` `request_failed` | The answer could not be recorded, or the frame did not parse: a frame missing `approval_id` or `decision`, or with an `approval_id` that is not a UUID, names no question, and the question stays open |
-| `approval_expired` (`approval_id`, `timeout_policy` `reject` or `interrupt`) | Nobody answered before `timeout_at`; where that ends the turn, `error` `approval_timeout` follows |
+| `approval_expired` (`approval_id`, `timeout_policy` `reject` or `interrupt`) | Nobody answered before `timeout_at`; where that ends the turn under `interrupt`, `error` `approval_timeout` follows, or `turn_interrupted` with code `approval_timeout` where the question was one to run a call unsandboxed |
 
 Wait for `attached` before submitting over HTTP.
 
@@ -3616,6 +3658,8 @@ Run these from the repository root; each needs `just`.
 | `just verify` (`just ci`) | The whole gate |
 | `just fetch-v8` | Downloads the V8 static library pinned in `v8-archive.toml` and checks its checksum; the build and test recipes run it first |
 | `just build-dev-embedded` | Builds the gateway with the current frontend embedded |
+| `just install [prefix]` | Builds a release gateway with the frontend embedded, replaces `<prefix>/swage` (default `~/.local/bin`) and runs `gateway restart` where a gateway is running and healthy |
+| `just install-lan [prefix] [host] [port]` | The same, and saves the binding with `swage gateway set-defaults` in the data root's `service.json`; an omitted host or port keeps the saved value, else takes `0.0.0.0` and `3000` |
 
 `SWAGE_TEST_SCRATCH_DIR` sets the parent directory of browser and desktop
 test state and of the gateway integration tests that use the shared scratch
@@ -4119,11 +4163,16 @@ page, which can repeat a search or fetch. An HTML `url_fetch` result has no
 `follow_up` and refuses a positive `offset_bytes`; it reports the saved raw
 body in `raw_body_artifact_path`, and where the body ran past the part
 rendered (`truncated: true`, `total_bytes`), `raw_body_follow_up` is a
-`file_read` call for the whole saved body.
+`file_read` call that opens the saved body at its start; follow that call's
+own `follow_up` for the rest.
 
 Python keeps `output` on failure (`success: false`), with `traceback`
 for exceptions. Stop and time limits set `partial`, and a time limit
-also sets `timed_out`; either ends every process the program started.
+also sets `timed_out`; either ends every process the program started, and
+what a program leaves running ends when it finishes. `shell` ends only the
+command's process group: a process that left it, as `setsid` does, runs on.
+A program that finished but whose interpreter then exited abnormally is
+`success: false` and `partial`, with the reason in `diagnostic`.
 A stopped program that cannot answer within the Stop's moment returns
 no printout, though what it changed stays changed. A printout that
 could not all be collected sets `partial` and `output_incomplete`, the
@@ -4226,8 +4275,9 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 ### Configuration
 
-`model_provider`, `topic`, `conversation`, `workflow`, `security_settings`
-and `plugin_settings`: see
+`model_provider`, `topic`, `conversation`, `conversation_turn`,
+`pending_question`, `surface`, `workflow`, `turn_graph`,
+`security_settings` and `plugin_settings`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins
@@ -4687,7 +4737,8 @@ A request passes the wrappers in file order and its reply in reverse
 entry. Handlers get the `plugin-provider-call` schema's
 `ProviderCallRequest` and `ProviderCallReply` (head, body parts, then
 `end`, or `unfinished` for a call that ended any other way, under one
-`call_id`; `unfinished` goes only to readers still open, from
+`call_id`; the request's `purpose` is `listing`, `count_tokens`, `round` or
+`speech` (`ProviderCallPurpose`); `unfinished` goes only to readers still open, from
 `WrappedCallState`'s drop through `tell_unfinished`: a reader that vetoed
 at the head or a body part is still open and is handed it, one that
 vetoed at `end` is not, and nor is one whose program has ended, or any
@@ -4888,8 +4939,8 @@ names a wrapper from the start of its evidence gathering, and its
 `entered` id stays zero, so no termination is recorded, until its handler
 runs. The attempt reaches `dispatch` only once the connection is handed
 the request (`Watched::dispatching` reads `Connecting::was_handed`), so a
-call let go while it waits for the connection ends at `admission`. A
-held connection whose request did not leave on it is closed on every way
+call let go while it waits for the connection is recorded with `stopped_at`
+`request`. A held connection whose request did not leave on it is closed on every way
 out of `send_observed` (`Unsent`, `HeldConnection::close`), whatever the
 wrapper kept of the call. All are against the
 plugin, with `call_id`, `wrapper`, `revision`, `provider`, `url`,
@@ -4923,7 +4974,8 @@ is already deciding on, and recording, is given up to `CLOSING_LIMIT` (two
 seconds) more, so a stop decided in time is not lost to the time its record
 takes.
 `GET /api/plugins` carries `provider_calls` (file path, each placed
-wrapper with `problem`) for Settings → Providers, which shows the path
+wrapper with `problem` and `evidence`, the `name`, `path` and
+`max_age_seconds` of each source it reads) for Settings → Providers, which shows the path
 and the placement, read-only, also when it places nothing
 (`ProviderCallWrappers.svelte`).
 `require_runtime_read_only` refuses file-tool writes to the file's path

@@ -99,7 +99,9 @@ recipes run this step automatically. The manifest pins an archive only for
 
 The `PATH` change applies to this terminal only. In each new terminal,
 repeat the `export PATH` command from the repository root. Examples using
-`./target/debug/swage` also assume the repository root.
+`./target/debug/swage` also assume the repository root. To keep a release
+build with the web UI in it in `~/.local/bin`, run `just install`; see
+[Install a build](docs/interfaces-and-tooling.md#install-a-build).
 
 Testing the source build needs the [just command runner](https://just.systems/)
 and, for the default Rust runner, [cargo-nextest](https://nexte.st/docs/installation/).
