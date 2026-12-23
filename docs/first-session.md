@@ -6,10 +6,14 @@ description: End-to-end walkthrough of a first session — starting a session wi
 
 The [README](../README.md) covers building, starting, and configuring the
 gateway. Once it is running with at least one provider configured, the web
-UI is where the first session begins. A first session needs nothing else —
-a topic and a workspace attached to it are optional steps that give agents
-their own memory, file access and project guidance, but a conversation can
-start without either.
+UI is where the first session begins. A conversation needs nothing more than
+that. Two optional steps give its agent more to work with:
+
+- A **topic** groups conversations that belong together, with a memory,
+  knowledge base and settings of their own.
+- A **workspace** is a folder on the gateway's machine that you attach to a
+  topic so that its agents can work in it. Settings lists a topic's
+  workspaces under **Folders**.
 
 ## Start a conversation
 

@@ -1635,6 +1635,24 @@ creation](agents-and-permissions.md#topic-targeted-session-creation).
 
 ## Starting a session
 
+Create a session in the general scope, then send to it. For a topic, create
+it with `POST /api/topics/{topic_id}/sessions` instead:
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/conversations \
+  -H 'Content-Type: application/json' -d '{}'
+curl -X POST http://127.0.0.1:3000/api/turns \
+  -H 'Content-Type: application/json' \
+  -d '{"conversation_id": "<id from the first response>", "message": "Hello."}'
+```
+
+`POST /api/turns` needs `conversation_id` and `message`; `thread_id`, `model`,
+`attachments` and `output_schema` are optional. It answers `202` with a
+`turn_id`; poll `GET /api/turns/{turn_id}` until `state` is none of `queued`,
+`pending`, `processing`, `awaiting_approval` and `delegating`. The turn runs
+unattended. To read the reply as it streams, see [Stream a conversation's
+events](interfaces-and-tooling.md#stream-a-conversations-events).
+
 The web UI opens on **Sessions** with a new session ready to write: a
 **Topic** list above the page takes a topic (or **General (default)**), and
 the composer takes the agent. The conversation is created (`POST /api/topics/{topic_id}/sessions`,
