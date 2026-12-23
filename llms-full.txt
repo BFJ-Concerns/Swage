@@ -2973,6 +2973,11 @@ take the paths of a native turn:
   and declines it unasked where any part is refused; otherwise each part that
   asks raises its own question. The answer to Codex is always a plain `accept`
   or `decline`: remembered answers are Swage's.
+- Each such request passes the turn's call hook first (plugin `tool_call`
+  hooks and the steps before tool dispatch), then the gates, then the
+  `PreToolUse` hooks. Codex can only act as it proposed, so a request the call
+  hook would change is declined. None of these sees a command or patch that
+  Codex runs without a request.
 - Declined without a question: a command whose `cwd` is outside the workspace,
   a change with any path, move target or `grantRoot` outside it or where the
   session may not write (`confinement::may_write`, over the turn's reach

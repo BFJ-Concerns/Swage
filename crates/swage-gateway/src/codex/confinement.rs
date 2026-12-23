@@ -40,7 +40,7 @@ impl Stance {
         if !dispatcher.offered_tools().contains(tool) {
             return Self::Refused;
         }
-        match dispatcher.review_action(tool, &json!({}), true) {
+        match dispatcher.standing_of_action(tool, &json!({}), true) {
             Ok(()) => Self::Allowed,
             Err(ToolError::RequiresApproval { .. }) => Self::Asks,
             Err(_) => Self::Refused,

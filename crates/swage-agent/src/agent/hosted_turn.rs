@@ -11,8 +11,8 @@
 //!   call the agent's own loop makes.
 //! - **An action the program would carry out itself**, and asks leave for,
 //!   goes through [`HostedTurn::review`], judged as the call of the
-//!   session's own tool it amounts to. The same grants, session preset,
-//!   remembered answers and question decide it.
+//!   session's own tool it amounts to. The same hooks, grants, session
+//!   preset, remembered answers and question decide it.
 //! - **The reply** is shown to views through [`HostedTurn::show`], and kept as
 //!   [`HostedTurn::safe_reply`] gives it.
 //!
@@ -214,7 +214,16 @@ impl HostedTurn {
         };
         let mut weighed = Vec::with_capacity(parts.len());
         for part in parts {
-            match self.weigh(dispatcher, &part).await {
+            let question = tokio::select! {
+                biased;
+                () = self.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                question = self.weigh(dispatcher, &part) => question,
+            };
+            // A step the turn cannot go on without may have failed here.
+            if let Some(error) = self.agent.required_step_error() {
+                return Err(error);
+            }
+            match question {
                 Ok(question) => weighed.push((part, question)),
                 Err(reason) => return Ok(ActionReview::Declined(named(&part.tool, reason))),
             }
@@ -236,6 +245,17 @@ impl HostedTurn {
         Ok(ActionReview::Allowed(reasons.join("; ")))
     }
 
+    /// What a proposed action is judged in: the turn, and no call of its own.
+    fn tool_context(&self) -> AgentToolContext {
+        AgentToolContext::new(
+            &self.agent.config.agent_id,
+            self.execution.session_id.to_string(),
+            self.agent.config.working_directory.clone(),
+        )
+        .with_turn_id(self.execution.turn_id)
+        .with_thread_id(self.execution.thread_id)
+    }
+
     /// What is to be asked about `action`, where anything is, or why it is
     /// refused.
     async fn weigh(
@@ -246,7 +266,10 @@ impl HostedTurn {
         let ProposedAction {
             tool, arguments, ..
         } = action;
-        let gate = match dispatcher.review_action(tool, arguments, action.confined) {
+        let gate = match dispatcher
+            .review_action(tool, arguments, action.confined, &self.tool_context())
+            .await
+        {
             Ok(()) => None,
             Err(swage_core::ToolError::RequiresApproval { call }) => Some(*call),
             Err(refused) => return Err(refused.to_string()),
@@ -304,13 +327,7 @@ impl HostedTurn {
         if progress.approval_scope.passes_review(&subject) {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
-        let ctx = AgentToolContext::new(
-            &self.agent.config.agent_id,
-            self.execution.session_id.to_string(),
-            self.agent.config.working_directory.clone(),
-        )
-        .with_turn_id(self.execution.turn_id)
-        .with_thread_id(self.execution.thread_id);
+        let ctx = self.tool_context();
         let (mut prompt, tool_note) = match hook_prompt {
             Some(prompt) => (
                 prompt,

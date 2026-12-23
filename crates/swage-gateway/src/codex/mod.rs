@@ -2575,76 +2575,118 @@ mod tests {
         use swage_protocol::client::turn_graph::{
             StepFailureAction, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
         };
-        let mut graph = TurnGraph::shipped();
-        let body = graph
-            .steps
-            .iter()
-            .position(|step| step.slot == TurnSlot::ToolDispatch)
-            .unwrap();
-        graph.steps.insert(
-            body,
-            TurnStep {
-                id: "prepare_call".into(),
-                slot: TurnSlot::ToolDispatch,
-                position: StepPosition::Before,
-                filler: StepFiller::Plugin {
-                    name: "prepare".into(),
-                },
-                placed_by: None,
-            },
-        );
-        let policy = crate::turn_graph::steps::StepFailurePlan::validate(
-            Arc::new(crate::turn_graph::ActiveGraph { revision: 1, graph }),
-            [("prepare_call".into(), StepFailureAction::Stop)].into(),
-        )
-        .unwrap()
-        .unwrap()
-        .into_policy();
-        let dispatcher =
-            ToolDispatcher::allow_all([Arc::new(NamedTool::echoing("file_read")) as Arc<dyn Tool>])
-                .with_call_hook(Arc::new(StopOnTool(policy.clone())));
-        let scenario = json!({"steps":[
-            {
-                "receive":{"method":"thread/start"},
-                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
-            },
-            {
-                "receive":{"method":"turn/start"},
-                "send":[
-                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
-                    {"jsonrpc":"2.0","id":"tool-request","method":"item/tool/call","params":{"tool":"file_read","callId":"call-1","arguments":{}}}
-                ]
-            },
-            {
-                "receive":{"method":"turn/interrupt","params":{"threadId":"fake-thread","turnId":"fake-turn"}},
-                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
-            }
-        ]});
-        let (result, _, storage, events) = run_scripted_turn_inner(
-            scenario,
-            dispatcher,
-            None,
-            AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
-            CancellationToken::new(),
-            None,
-            Some(policy),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(AgentError::RequiredStepFailed(message)) if message == "The prerequisite for this call failed.")
-        );
-        let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
-        let threads = storage.list_by_session(sessions[0].id).await.unwrap();
-        let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
-        assert_eq!(turns[0].state, TurnState::Failed);
-        assert!(events.iter().any(
-            |event| matches!(event, AgentEvent::ToolEnd { call_id, .. } if call_id == "call-1")
-        ));
-        assert!(
-            !events
+        let call = json!({"jsonrpc":"2.0","id":"tool-request","method":"item/tool/call","params":{"tool":"file_read","callId":"call-1","arguments":{}}});
+        for request in [call, command_request("command", "make")] {
+            let mut graph = TurnGraph::shipped();
+            let body = graph
+                .steps
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnCompleted { .. }))
+                .position(|step| step.slot == TurnSlot::ToolDispatch)
+                .unwrap();
+            graph.steps.insert(
+                body,
+                TurnStep {
+                    id: "prepare_call".into(),
+                    slot: TurnSlot::ToolDispatch,
+                    position: StepPosition::Before,
+                    filler: StepFiller::Plugin {
+                        name: "prepare".into(),
+                    },
+                    placed_by: None,
+                },
+            );
+            let policy = crate::turn_graph::steps::StepFailurePlan::validate(
+                Arc::new(crate::turn_graph::ActiveGraph { revision: 1, graph }),
+                [("prepare_call".into(), StepFailureAction::Stop)].into(),
+            )
+            .unwrap()
+            .unwrap()
+            .into_policy();
+            let dispatcher = ToolDispatcher::allow_all([
+                Arc::new(NamedTool::echoing("file_read")) as Arc<dyn Tool>
+            ])
+            .with_call_hook(Arc::new(StopOnTool(policy.clone())));
+            let scenario = json!({"steps":[
+                {
+                    "receive":{"method":"thread/start"},
+                    "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+                },
+                {
+                    "receive":{"method":"turn/start"},
+                    "send":[
+                        {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                        request
+                    ]
+                },
+                {
+                    "receive":{"method":"turn/interrupt","params":{"threadId":"fake-thread","turnId":"fake-turn"}},
+                    "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+                }
+            ]});
+            let (result, _, storage, events) = run_scripted_turn_inner(
+                scenario,
+                dispatcher,
+                None,
+                AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
+                CancellationToken::new(),
+                None,
+                Some(policy),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(AgentError::RequiredStepFailed(message)) if message == "The prerequisite for this call failed.")
+            );
+            let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
+            let threads = storage.list_by_session(sessions[0].id).await.unwrap();
+            let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
+            assert_eq!(turns[0].state, TurnState::Failed);
+            assert_eq!(
+            events.iter().any(
+                |event| matches!(event, AgentEvent::ToolEnd { call_id, .. } if call_id == "call-1")
+            ),
+            request["method"] == "item/tool/call"
         );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::TurnCompleted { .. }))
+            );
+        }
+    }
+
+    /// A hook over the session's tool calls has its say on a command Codex
+    /// asks to run itself, before anyone is asked about it.
+    #[tokio::test]
+    async fn a_command_a_call_hook_refuses_is_declined_unasked() {
+        struct Refuses;
+        #[async_trait::async_trait]
+        impl swage_tool::dispatch::ToolCallHook for Refuses {
+            async fn before_dispatch(
+                &self,
+                tool: &str,
+                arguments: Value,
+                _: &dyn swage_tool::context::ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                assert_eq!((tool, &arguments["command"]), ("shell", &json!("make")));
+                swage_tool::dispatch::CallHookDecision::Veto(Some("not on a Friday".into()))
+            }
+        }
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()).with_call_hook(Arc::new(Refuses)),
+            ..Scripted::new(json!({"keepOpen":true,"steps":[
+                opening(),
+                turn_sending([command_request("command", "make")]),
+                answered("command", "decline", successful_turn_notifications()),
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(ran.questions().is_empty());
+        let recorded = ran.storage.list_audit_events().await.unwrap();
+        assert!(recorded.iter().any(|event| {
+            event.event_kind == "codex_approval" && event.summary.contains("not on a Friday")
+        }));
+        assert_eq!(ran.result.expect("the turn completes").response, "done");
     }
 
     #[tokio::test]

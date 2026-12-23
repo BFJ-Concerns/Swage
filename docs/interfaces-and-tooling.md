@@ -1228,6 +1228,10 @@ conversation and the session's tools. The session's permissions cover both:
   because Codex may run a command it was allowed outside its sandbox.
 - An answer you chose to have remembered covers later requests, and Codex's
   requests are put to you one at a time.
+- A plugin or hook that checks the session's tool calls also checks what
+  Codex asks to do, and one that would change a request declines it. It does
+  not see the commands and edits Codex makes inside its sandbox without
+  asking.
 - A file change that reaches outside the workspace, or into a folder attached
   for reading only, is declined without asking, and so is a request for
   network access or a wider sandbox.
