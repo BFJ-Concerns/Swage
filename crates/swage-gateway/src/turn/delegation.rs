@@ -505,6 +505,20 @@ impl GatewayDelegatedContextAssembler {
             serde_json::json!({ "sessionId": session.id, "turnId": turn_id }),
         )
         .await;
+        // The child's own dispatcher holds every tool it is sent: a plugin's
+        // tool that is a variant joins only once the session and turn exist.
+        let mut effective_tool_permissions = dispatcher.as_ref().map_or_else(
+            || self.effective_tool_permissions.clone(),
+            |dispatcher| {
+                effective_tool_permissions_record(
+                    dispatcher.permissions(),
+                    &dispatcher.enforced_approvals(),
+                    &dispatcher.offered(),
+                    &self.config.tools_without_effect,
+                    dispatcher.registry(),
+                )
+            },
+        );
         // A child on a model that takes no tools is offered none, and its
         // context names none.
         let tools_withheld = super::runtime_launch::tools_withheld(&self.config);
@@ -678,7 +692,6 @@ impl GatewayDelegatedContextAssembler {
             branches: Vec::new(),
         });
         super::redact_report_texts(&self.state, &mut assembly_report).await;
-        let mut effective_tool_permissions = self.effective_tool_permissions.clone();
         if tools_withheld.is_some() {
             effective_tool_permissions.sent = Some(Vec::new());
         }
@@ -1511,12 +1524,8 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                     prompt_decision = Some(decision);
                 }
-                super::apply_task_definition(
-                    target_resolved,
-                    &definition,
-                    self.state.active_tool_dispatcher().registry(),
-                )
-                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
+                super::apply_task_definition(target_resolved, &definition, &self.state.tool_names())
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
             }
             None => target_resolved,
         };
@@ -1695,7 +1704,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let effective_target_resolved = apply_workflow_call_tools(
             effective_target_resolved,
             bounds.tools.as_deref(),
-            self.state.active_tool_dispatcher().registry(),
+            &self.state.tool_names(),
         );
 
         if let Some(existing) = existing_named_child.as_ref() {

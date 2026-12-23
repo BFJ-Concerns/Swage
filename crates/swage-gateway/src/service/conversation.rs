@@ -599,7 +599,7 @@ impl ConversationService {
                     config,
                     &definition.definition,
                     active_config,
-                    &swage_tool::registry::ToolRegistry::new(),
+                    &Default::default(),
                 )
             }
             None => config,

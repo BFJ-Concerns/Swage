@@ -666,17 +666,7 @@ impl ResolvedScope {
 
 /// Tools currently registered with the gateway, for the approval picker.
 fn available_tools(state: &AppState) -> Vec<String> {
-    let dispatcher = state.active_tool_dispatcher();
-    let mut tools: Vec<String> = dispatcher
-        .registry()
-        .list()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    tools.extend(state.plugins.serving_tool_names());
-    tools.sort();
-    tools.dedup();
-    tools
+    state.tool_names().into_iter().collect()
 }
 
 /// The shipped defaults every relaxation is measured against.

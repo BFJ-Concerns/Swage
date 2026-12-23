@@ -230,6 +230,7 @@ async fn assembly_report_persisted_as_context_snapshot() {
                 &state.active_config(),
                 &crate::question::SessionAnswers::default(),
                 &swage_tool::registry::ToolRegistry::new(),
+                &state.tool_names(),
             ),
             &[],
             &swage_tool::registry::OfferedTools {

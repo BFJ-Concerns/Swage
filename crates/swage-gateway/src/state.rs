@@ -1046,6 +1046,18 @@ impl AppState {
             .clone()
     }
 
+    /// The names of the tools installed here, those plugins provide among
+    /// them, which no dispatcher holds until a turn's own is built.
+    pub(crate) fn tool_names(&self) -> std::collections::BTreeSet<String> {
+        self.active_tool_dispatcher()
+            .registry()
+            .list()
+            .into_iter()
+            .map(str::to_owned)
+            .chain(self.plugins.serving_tool_names())
+            .collect()
+    }
+
     pub fn replace_runtime(
         &self,
         config: ResolvedConfig,

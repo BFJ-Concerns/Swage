@@ -248,7 +248,7 @@ pub(crate) fn tools_without_effect(
         config,
         definition,
         &state.active_config(),
-        state.active_tool_dispatcher().registry(),
+        &state.tool_names(),
     )
     .tools_without_effect)
 }

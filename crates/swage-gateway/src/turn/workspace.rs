@@ -443,6 +443,7 @@ pub(super) fn build_permission_config(
     install_config: &swage_config::ResolvedConfig,
     answers: &crate::question::SessionAnswers,
     tools: &swage_tool::registry::ToolRegistry,
+    tool_names: &std::collections::BTreeSet<String>,
 ) -> PermissionConfig {
     let policy = session_policy(config, install_config);
 
@@ -468,7 +469,7 @@ pub(super) fn build_permission_config(
     };
     if policy.reviews_calls() {
         permissions.require_approval =
-            expand_require_approval_entries(config, |name| tools.get(name).is_some())
+            expand_require_approval_entries(config, |name| tool_names.contains(name))
                 .into_iter()
                 .filter(|entry| {
                     swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()

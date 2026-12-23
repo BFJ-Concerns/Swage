@@ -269,7 +269,7 @@ async fn execute_external_delegate_message(
     let effective_target_resolved = crate::turn::apply_workflow_call_tools(
         effective_target_resolved,
         bounds.tools.as_deref(),
-        state.active_tool_dispatcher().registry(),
+        &state.tool_names(),
     );
     let delegation_handler = crate::turn::GatewayDelegationHandler::new(state.clone());
 
