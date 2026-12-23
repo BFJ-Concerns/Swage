@@ -121,9 +121,9 @@
 
 <style>
   .directory-field, .actions { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
-  .directory-field { width: 100%; }
+  .directory-field { flex: 1 1 18rem; }
   .directory-field input { flex: 1; min-width: 12ch; }
-  dialog { max-width: min(36rem, 90vw); width: 100%; padding: var(--space-4); color: var(--ink); }
+  dialog { margin: auto; max-width: min(36rem, 90vw); width: 100%; padding: var(--space-4); color: var(--ink); }
   .location { margin-block: var(--space-2); font-family: var(--font-mono); font-size: var(--font-label-md); overflow-wrap: anywhere; }
   .notice { margin-top: var(--space-2); overflow-wrap: anywhere; }
   .folders { display: grid; align-content: start; gap: var(--space-1); height: 42vh; overflow-y: auto; margin-top: var(--space-2); padding: 2px; }
