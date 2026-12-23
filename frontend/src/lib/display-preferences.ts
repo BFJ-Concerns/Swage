@@ -65,7 +65,15 @@ export function readDisplayPreferences(page: Window | undefined = globalThis.win
 export function readStoredDisplayPreferences(
   page: Window | undefined = globalThis.window,
 ): StoredDisplayPreferences {
-  const stored = readStoredObject(page);
+  return parseStoredDisplayPreferences(page?.localStorage?.getItem(DISPLAY_PREFERENCES_KEY) ?? null, page);
+}
+
+/** What `raw`, a value of `DISPLAY_PREFERENCES_KEY`, stores. */
+export function parseStoredDisplayPreferences(
+  raw: string | null,
+  page: Window | undefined = globalThis.window,
+): StoredDisplayPreferences {
+  const stored = parseObject(raw);
   return { preferences: readChoices(stored, readLegacyTheme(page)), revision: readRevision(stored?.revision) };
 }
 
@@ -97,16 +105,7 @@ function readChoices(stored: Record<string, unknown> | null, legacyTheme: ThemeM
   };
 }
 
-/** Store `preferences` as a change made in this browser, and draw them here. */
-export function writeDisplayPreferences(
-  preferences: DisplayPreferences,
-  page: Window | undefined = globalThis.window,
-): void {
-  storeDisplayPreferences({ preferences, revision: readStoredDisplayPreferences(page).revision }, page);
-  announceDisplayPreferences(preferences, page);
-}
-
-/** Store `next` for every tab of this browser, drawing nothing here. */
+/** Store these choices for every tab of this browser, drawing nothing here. */
 export function storeDisplayPreferences(
   { preferences, revision }: StoredDisplayPreferences,
   page: Window | undefined = globalThis.window,
@@ -127,8 +126,7 @@ export function announceDisplayPreferences(
   );
 }
 
-function readStoredObject(page: Window | undefined): Record<string, unknown> | null {
-  const raw = page?.localStorage?.getItem(DISPLAY_PREFERENCES_KEY);
+function parseObject(raw: string | null): Record<string, unknown> | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw);

@@ -13,7 +13,6 @@ import {
   DISPLAY_PREFERENCES_KEY,
   readDisplayPreferences,
   storeDisplayPreferences,
-  writeDisplayPreferences,
   type DisplayPreferences,
 } from "../display-preferences";
 import {
@@ -45,7 +44,7 @@ describe("display preferences the gateway holds", () => {
 
   it("draws a change here at once and has the gateway hold only the choice changed", async () => {
     vi.mocked(client.changeSettings).mockResolvedValue(settingsHolding({ motion: "off" }, 1));
-    writeDisplayPreferences({ ...DEFAULT_DISPLAY_PREFERENCES, theme: "light" });
+    storeDisplayPreferences({ preferences: { ...DEFAULT_DISPLAY_PREFERENCES, theme: "light" }, revision: null });
 
     await saveDisplayPreferences({ motion: "off" });
 
@@ -88,7 +87,7 @@ describe("display preferences the gateway holds", () => {
 
   it("redraws a second tab of the browser once the first stores the gateway's choices", async () => {
     // Two tabs share one store; the first has already stored the agent's change.
-    writeDisplayPreferences({ ...DEFAULT_DISPLAY_PREFERENCES, text_size: "largest" });
+    storeDisplayPreferences({ preferences: { ...DEFAULT_DISPLAY_PREFERENCES, text_size: "largest" }, revision: null });
     vi.mocked(client.getSettings).mockResolvedValue(settingsHolding({ text_size: "largest" }));
     const drawn: DisplayPreferences[] = [];
     const record = (event: Event) => drawn.push((event as CustomEvent<DisplayPreferences>).detail);
@@ -114,7 +113,7 @@ describe("display preferences the gateway holds", () => {
   });
 
   it("follows what the gateway holds at start and after each settings signal", async () => {
-    writeDisplayPreferences({ ...DEFAULT_DISPLAY_PREFERENCES, theme: "light", text_size: "larger" });
+    storeDisplayPreferences({ preferences: { ...DEFAULT_DISPLAY_PREFERENCES, theme: "light", text_size: "larger" }, revision: null });
     vi.mocked(client.getSettings).mockResolvedValueOnce(settingsHolding({ theme: "dark" }));
     const drawn: DisplayPreferences[] = [];
     const record = (event: Event) => drawn.push((event as CustomEvent<DisplayPreferences>).detail);
@@ -272,6 +271,118 @@ describe("two tabs of one browser", () => {
     await settle();
 
     expectBothToShow(tabs, newest);
+    for (const tab of tabs) tab.close();
+  });
+
+  /** Have `other` store `settings` just after `tab` first draws `choices`, before `tab` does anything more. */
+  function storeOverlapping(tab: ReturnType<typeof openTab>, choices: Partial<DisplayPreferences>, other: Window, settings: SettingsResponse) {
+    tab.page.addEventListener(DISPLAY_PREFERENCES_CHANGED, (event) => {
+      const drawn = (event as CustomEvent<DisplayPreferences>).detail;
+      if (drawn.theme !== choices.theme) return;
+      storeDisplayPreferences({ preferences: withGatewayChoices(drawn, settings.display), revision: settings.revision }, other);
+    }, { once: true });
+  }
+
+  it.each(["read", "save"])("ends on the later choices when an earlier store overlaps a %s's", async (how) => {
+    const reads: Answer[] = [];
+    const tabs = [openTab(reads), openTab(reads)];
+    for (const answer of reads) answer(settingsHolding({ theme: "system" }, 0));
+    await settle();
+    storeOverlapping(tabs[1], newest, tabs[0].page, older);
+    if (how === "read") {
+      void tabs[1].signal();
+      reads[2](newer);
+    } else {
+      vi.mocked(client.changeSettings).mockResolvedValue(newer);
+      await saveDisplayPreferences({ theme: "dark" }, tabs[1].page);
+    }
+    await settle();
+
+    expectBothToShow(tabs, newest);
+    for (const tab of tabs) tab.close();
+  });
+
+  it("takes later choices it heard stored though its own store replaced them and that tab has closed", async () => {
+    const reads: Answer[] = [];
+    const tabs = [openTab(reads), openTab(reads)];
+    for (const answer of reads) answer(older);
+    await settle();
+    // The other tab's store is replaced before this one hears of it.
+    const later = { ...readDisplayPreferences(tabs[1].page), ...newest };
+    storeDisplayPreferences({ preferences: later, revision: newer.revision }, tabs[1].page);
+    storeDisplayPreferences({ preferences: { ...later, ...older.display } as DisplayPreferences, revision: older.revision }, tabs[0].page);
+    tabs[1].close();
+    await settle();
+
+    expectBothToShow([tabs[0]], newest);
+    tabs[0].close();
+  });
+
+  const restarted = settingsHolding(newest as SettingsResponse["display"], 0, "second-run");
+
+  it("asks the gateway again when stores from before and after its restart overlap", async () => {
+    const reads: Answer[] = [];
+    const tabs = [openTab(reads), openTab(reads)];
+    storeOverlapping(tabs[1], newest, tabs[0].page, older);
+    reads[1](restarted);
+    await settle();
+    for (let index = 2; index < reads.length; index += 1) {
+      reads[index](restarted);
+      await settle();
+    }
+
+    expectBothToShow(tabs, newest);
+    for (const tab of tabs) tab.close();
+  });
+
+  it("keeps a save the restarted gateway took when earlier reads answer before it", async () => {
+    const reads: Answer[] = [];
+    const tabs = [openTab(reads), openTab(reads)];
+    let answerSave!: Answer;
+    vi.mocked(client.changeSettings).mockReturnValue(new Promise((resolve) => { answerSave = resolve; }));
+    const saved = saveDisplayPreferences({ theme: "dark" }, tabs[0].page);
+    for (const answer of [...reads]) answer(older);
+    await settle();
+    answerSave(restarted);
+    await settle();
+    // No signal reaches a hidden tab: the save itself asks again.
+    expect(reads).toHaveLength(3);
+    reads[2](restarted);
+    await saved;
+    await settle();
+
+    expectBothToShow(tabs, newest);
+    for (const tab of tabs) tab.close();
+  });
+
+  it("draws a change the gateway took though its save failed and an earlier read undid it", async () => {
+    const reads: Answer[] = [];
+    const tabs = [openTab(reads), openTab(reads)];
+    let failSave!: (error: Error) => void;
+    vi.mocked(client.changeSettings).mockReturnValue(new Promise((_, reject) => { failSave = reject; }));
+    const saved = saveDisplayPreferences({ theme: "dark" }, tabs[0].page);
+    for (const answer of [...reads]) answer(older);
+    await settle();
+    failSave(new Error("saved, but not recorded"));
+    await expect(saved).rejects.toThrow("not recorded");
+    reads[2](newer);
+    await settle();
+
+    expectBothToShow(tabs, newest);
+    for (const tab of tabs) tab.close();
+  });
+
+  it("leaves a choice the gateway refused drawn in this browser", async () => {
+    const reads: Answer[] = [];
+    const tabs = [openTab(reads), openTab(reads)];
+    for (const answer of [...reads]) answer(older);
+    await settle();
+    vi.mocked(client.changeSettings).mockRejectedValue(new Error("refused"));
+    await expect(saveDisplayPreferences({ theme: "dark" }, tabs[0].page)).rejects.toThrow("refused");
+    reads[2](older);
+    await settle();
+
+    expectBothToShow(tabs, { theme: "dark" });
     for (const tab of tabs) tab.close();
   });
 });
