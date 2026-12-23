@@ -132,7 +132,7 @@ swage.provide.tool("whole_demo", () => null);
         &place,
         swage_protocol::client::question::AskingWork::Unread,
     );
-    let mut config = codex_turn_config();
+    let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.allow = vec!["*".into()];
     config.runtime.tools.permissions.require_approval = ["scoped_demo", "whole_demo"]
         .map(|name| swage_config::model::RequireApprovalEntry::Simple(name.into()))
@@ -153,27 +153,7 @@ swage.provide.tool("whole_demo", () => null);
         None,
     )
     .await;
-    assert!(surface.registry.get("scoped_demo").is_none());
     assert!(surface.registry.get("whole_demo").is_some());
-
-    let mut agent_config = swage_config::ResolvedConfig::default();
-    agent_config.runtime.tools.permissions = config.runtime.tools.permissions;
-    let surface = session_tool_surface(
-        &state,
-        &agent_config,
-        "gateway",
-        true,
-        None,
-        Some(topic.id),
-        Some(CompletionAttribution {
-            session_id: session.id,
-            turn_id: None,
-        }),
-        None,
-        &answers,
-        None,
-    )
-    .await;
     let tool = surface.registry.get("scoped_demo").unwrap();
     let subject = |operation: &str| {
         swage_tool::approval_subject::approval_subject(

@@ -1114,6 +1114,10 @@ take the paths of a native turn:
   unrestricted, questions are skipped, or the session's sandbox is off; a
   remembered answer does not cover it.
 
+`require_approval` is empty by default, so by default only a request to
+leave the sandbox asks. Codex's own hosted tools, such as its web search,
+make no request and meet no Swage permission.
+
 Codex's own commands and file changes are recorded as `codex_item` audit
 events and do not appear as tool calls in the conversation.
 

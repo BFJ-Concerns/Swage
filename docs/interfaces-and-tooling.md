@@ -1139,16 +1139,22 @@ A Codex provider (`protocol = "codex"`) runs the Codex program installed on
 the computer Swage runs on, on a ChatGPT sign-in, so it takes no address and
 no key. Add it in Settings → Providers, sign in there, then add a model.
 Codex runs the model and its own commands and file edits; Swage supplies the
-conversation and the session's tools. The session's permissions cover both:
+conversation and the session's tools. The session's permissions cover its
+tools and Codex's commands and file edits, but not Codex's own web search:
 
-- Where the session asks before `shell`, `file_write` or `file_edit`, as it
-  does by default, a command or file change Codex wants to make raises an
-  approval card, and the turn goes on by your answer. A command is asked
-  about as `shell`; a change that only edits existing files as `file_edit`;
-  one that creates, deletes or moves a file as `file_write`. An answer you
-  chose to have remembered covers later requests, and Codex's requests are
-  put to you one at a time.
-- Codex runs a command you allow itself, and may run it outside its sandbox.
+- Codex works inside its own sandbox, which confines its writes to the
+  workspace and gives its commands no network. When it asks to run a command
+  outside that sandbox, an approval card is raised and the turn goes on by
+  your answer.
+- With `shell`, `file_write` or `file_edit` on the session's
+  `require_approval` list, every command and file change Codex wants to make
+  is checked against the list first, and one that needs a review raises a
+  card. A command is asked about as `shell`; a change that only edits
+  existing files as `file_edit`; one that creates, deletes or moves a file as
+  `file_write`. While any of the three is listed, each command is asked about,
+  because Codex may run a command it was allowed outside its sandbox.
+- An answer you chose to have remembered covers later requests, and Codex's
+  requests are put to you one at a time.
 - A file change that reaches outside the workspace is declined without
   asking, and so is a request for network access or a wider sandbox.
 - Under the read-only preset, or with none of those three tools granted,
@@ -1157,6 +1163,10 @@ conversation and the session's tools. The session's permissions cover both:
   inside Codex's sandbox as its grants allow. A request to run a command
   outside that sandbox is declined unless the session's preset is
   unrestricted, its questions are skipped, or its sandbox is turned off.
+
+A Codex model serves conversations only. Work that asks a model for one
+completion, and an agent a conversation delegates to, is refused on it, so
+give those a model on another provider.
 
 Codex models can also be reached with an API key through another provider:
 use `openai-responses` for a GPT/Codex-family model served over Responses, or
