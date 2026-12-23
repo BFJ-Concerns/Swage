@@ -878,7 +878,9 @@ workflow in the topic.
 
 Each shipped skill carries its own workflows: the development-process
 skills — commission, maestro, assembly, and shakedown — carry their
-pipelines and waves, and the research skill carries its sweep. A
+pipelines and waves, and the research skill carries its sweep. The development-process skills ship switched off; a skill
+switched off carries no workflows until it is switched on in Settings →
+Skills. A
 session's workflows are those saved in its topic and those carried by every
 skill available to the session's topic and agent, whether or not the skill
 has been activated; `workflow_list` lists them, and any of them starts by

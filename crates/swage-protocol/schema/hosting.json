@@ -427,18 +427,20 @@
       "description": "The gateway-hosted browser.",
       "properties": {
         "allow_hosts": {
-          "description": "Hosts the browser may reach beyond the defaults.",
+          "description": "Hosts the browser may reach beyond the defaults, private and\nloopback addresses included.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-settings-host-reach": true
         },
         "binary_path": {
           "description": "The browser executable. Unset, the gateway looks for one.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-settings-host-reach": true
         },
         "max_snapshot_bytes": {
           "description": "Most bytes of a page snapshot returned to the model.",
@@ -2157,7 +2159,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-settings-host-reach": true
         },
         "runtime_policy": {
           "$ref": "#/$defs/PythonRuntimePolicy",
@@ -2289,6 +2292,34 @@
           "required": [
             "kind",
             "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Handing a registered secret to a site: a tool call that names the\nsecret by reference and would put its value into a page there. A\nremembered answer covers this secret on this site alone, whatever the\ntool, and no answer about the tool covers it.",
+          "properties": {
+            "kind": {
+              "const": "secret",
+              "type": "string"
+            },
+            "name": {
+              "description": "The secret's name, as the person stored it.",
+              "type": "string"
+            },
+            "secret_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "site": {
+              "description": "The site's origin: its scheme, host and any port of its own,\nsuch as `https://example.org`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "secret_id",
+            "name",
+            "site"
           ],
           "type": "object"
         },
@@ -3049,7 +3080,8 @@
       "properties": {
         "base_url": {
           "description": "The backend's endpoint, such as http://localhost:8080.",
-          "type": "string"
+          "type": "string",
+          "x-settings-address": true
         },
         "provider_type": {
           "default": "searxng",

@@ -7,6 +7,8 @@
 
 <script lang="ts">
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
+  import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
+  import { trustServiceAddress } from "../../api/settings";
   import { searchProviders } from "../../runtime-settings";
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { SettingsResponse } from "../../types";
@@ -18,6 +20,13 @@
   const id = $props.id();
   const bundlesError = $derived(bundlesDraft == null ? null : describeBundlesError(bundlesDraft));
   function changed(): void { settings = { ...settings }; }
+
+  async function trustSearchAddress(): Promise<void> {
+    const search = settings.tools.search;
+    if (!search) return;
+    const answer = await trustServiceAddress({ tools: { search: { provider_type: search.provider_type, base_url: search.base_url } } });
+    settings.agent_set_addresses = answer.agent_set_addresses ?? [];
+  }
   // A kind of question with a timer of its own keeps it when the timer for
   // every kind is cleared, so the person is told which kinds still time out.
   const kindsKeepingTimers = $derived([
@@ -93,6 +102,7 @@
         </select></label>
         <label class="under">{settingsLabels["tools.search.base_url"]}<input type="url" class="input mono" aria-label="Search base URL" bind:value={settings.tools.search.base_url} oninput={changed} autocomplete="off" placeholder="https://search.example.org" required/></label>
         <small class="setting-note">Search is saved once the address is filled in. Other settings save as usual.</small>
+        {#if (settings.agent_set_addresses ?? []).includes("tools.search.base_url")}<AgentSetAddressNote ontrust={trustSearchAddress} />{/if}
       {/if}
     </div>
   </div>

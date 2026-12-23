@@ -630,7 +630,12 @@ impl ReplyAction {
                     // is asked about the subject they gave it.
                     name = gated_name;
                     arguments = gated_arguments;
-                    let prompt = format!("Run tool: {name}");
+                    let mut prompt = format!("Run tool: {name}");
+                    if let Some(note) = dispatcher.approval_note(&name, &arguments, &context).await
+                    {
+                        prompt.push_str("\n\n");
+                        prompt.push_str(&note);
+                    }
                     (subject, prompt, timeout_secs, timeout_policy)
                 }
                 Err(swage_core::ToolError::RequiresLocationApproval { request })
@@ -887,6 +892,7 @@ impl AskQuestion for ReplyActionQuestions {
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Location { .. }
                 | QuestionSubject::Site { .. }
+                | QuestionSubject::Secret { .. }
         ) {
             return Err(QuestionError::UnsupportedSubject);
         }

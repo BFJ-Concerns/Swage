@@ -147,7 +147,69 @@ is refused with HTTP 422, including when its value is an empty list.
 Each configurable domain is one tool whose name is also its grant and the
 `entity_kind` of its `configuration_change` records
 (`swage-tool/src/configuration.rs`). The shipped `configuration` bundle is
-`agent_definition`, `model_provider`, `topic`, and `security_settings`.
+`agent_definition`, `model_provider`, `topic`, `security_settings`,
+`settings`, `skill`, `channel` and `turn_graph`.
+
+`settings`, `skill`, `channel` and `turn_graph` are made from the routes
+their Settings pages call (`swage-gateway/src/tool/resource/`): a call names
+an `operation` (a manifest `operation_id`) with its `path`, `query` and
+`body`, and the tool sends the request the page would send to the route's
+own handler inside the process (`server::agent_router`). `explain: true`
+returns an operation's parameters and body schema and runs nothing. The
+handler takes `RouteCaller`, so the `configuration_change` record carries the
+tool as `source` and the calling session. `settings` changes the Settings
+document through `change_settings` (`POST /api/settings/changes`), a JSON
+merge patch over the document a save takes, laid over it under the
+configuration write lock; a runtime section the patch names is first filled
+with its running general-save fields (`general_save_fields`), so naming one
+setting keeps the rest of its section. From an agent, the handler refuses a setting marked
+`x-settings-host-reach` (`runtime_settings::host_reach_fields`: the
+Python `runtime_path` and the browser `binary_path`, programs the gateway
+runs outside any sandbox, and the browser's `allow_hosts`, which pass its
+private-address checks), a provider entry naming `api_key_env`, `api_key_secret_ref`, `command` or
+`state_dir`, and a change to `base_url`, `protocol`, `adapter` or
+`plaintext_credentials` on a
+provider that holds any of those or a key; draft-provider model discovery is
+not one of its operations. A key reaches an endpoint the agent chooses only
+when the agent gave it as `api_key`. What `get_settings` and
+`change_settings` return to an agent passes through
+`settings::as_told_to_an_agent`: each provider's `base_url` and each
+setting marked `x-settings-address` (`runtime_settings::address_fields`,
+the search backend's `base_url`) cut to its origin, `api_key_env` and
+`api_key_secret_ref` left out, `has_credential` kept. An endpoint an
+agent's change names (a provider's `base_url`, a setting marked
+`x-settings-address`) must pass `url_fetch::ensure_url_target_is_safe` as
+it resolves when the change is made, unless its origin is one the
+person's settings already give a provider or the search backend
+(`settings::refuse_private_endpoints_an_agent_names`). That check only
+answers the agent at once; what holds every later call is the record of
+agent-set addresses (`swage_config::agent_set_endpoints`,
+`agent-set-endpoints.json` beside `config.toml`). Every save goes through
+`settings::change_catalogue_on_publish`, which records each address a
+change carrying a session (`ConfigChangeCaller::made_by_an_agent`) sets,
+forgets one the person sets or names (`apply_settings_change` passes the
+person's named addresses as `adopting`), installs the record with the
+configuration it describes, and writes it around `config.toml` so an
+interrupted save never leaves an agent's address unrecorded. Calls to an
+agent-set address go through `swage_provider::endpoint_reach`, which
+judges the connected peer of every connection, redirects included, and
+stops a provider call whose wrappers were handed a secret the person
+granted them (`Admitted::credentials`), so a keyless provider an agent
+adds is never sent one. An agent's address at the origin of a service the
+person set (`EndpointChosenBy::AgentAtPersonsOrigin`) skips the peer check,
+as the person's service there would, but not the secret check:
+`around_calls` for the provider wrappers built in `startup.rs` and for
+model listings, `build_client_for_endpoint` for `web_search`
+(`WebSearchTool::for_config`). `SettingsResponse::agent_set_addresses`
+names them for the Settings page, whose "Trust this address" sends the
+address back as the person's change. `channel` refuses a
+link code an agent asks for with a `home_target` (`handlers::channels`): it
+would send the linked chat's replies to a second destination the person
+redeeming the code never sees, and `list_channel_links` gives an agent a
+link's `home_target` with its `url` cut to its origin. `skill` switches a skill for the
+install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
+`EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`
+and `channel`.
 
 | Tool | Actions | Changes |
 |---|---|---|
@@ -641,8 +703,9 @@ current `deny` list. Changes saved in Settings apply to new turns.
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches
-   `security_settings` (`EXPLICIT_GRANT_TOOLS`), which needs a direct or
-   bundle grant. No match → `PermissionDenied(NotAllowed)`.
+   `security_settings`, `turn_graph`, `settings`, `channel`,
+   `conversation_turn` or `pending_question` (`EXPLICIT_GRANT_TOOLS`),
+   which need a direct or bundle grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` carrying the
    entry's own `timeout` and `timeout_policy`, if it sets them (the
@@ -1020,12 +1083,13 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `tool_call { tool, action }` | A call of a granted tool that needs review (`require_approval`, or a hook's request). `tool` is the registered name; `action` is present only for a tool asked about one action at a time | `once`, `session`, `topic`, `everywhere` |
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | `once`, `session`, `topic`, `everywhere` |
 | `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-384 of the whole bundle, so a changed file asks again. Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
+| `secret { secret_id, name, site }` | A call that needs review and would hand a stored secret to a website: `browser_act` typing a `secret://` reference. `site` is the origin of the document holding the field. A secret whose scope does not cover the site is refused with no question ([Where a tool may use a secret](interfaces-and-tooling.md#where-a-tool-may-use-a-secret)). Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |
 
 `tool_call` and `location` are raised by the agent's gates
-(`handle_approval_gate`), `skill` in place of `tool_call` where
+(`handle_approval_gate`), `secret` or `skill` in place of `tool_call` where
 `ToolExecutionStrategy::review_subject` names one, and `unsandboxed` by
 `turn/sandbox_approval.rs`, which reads its remembered answer before it asks. `site` is raised by
 `browser_navigate`, `unrestricted` by a preset switch, and a running tool
@@ -1041,7 +1105,9 @@ argument is then a subject of its own, under the same registered name.
 `ToolError::RequiresApproval`, and the agent loop, a Python program's
 nested runtime and a plugin's reply action ask about that subject; a
 pre-tool hook's request, which precedes dispatch, takes it from
-`ToolDispatcher::approval_subject`.
+`ToolDispatcher::review_subject`, narrowed to a `secret` or `skill` as
+`dispatch` narrows it, with the tool's `approval_note` beneath the hook's
+prompt.
 
 `topic` is offered only in a session that runs under a topic. The question
 is raised with its offered scopes (`QuestionSubject::offered_scopes`), the
@@ -1074,6 +1140,8 @@ A remembered answer covers a later question only by the subject's own rule
 - a skill answer covers a question about the same skill `name`,
   `directory` and `digest` alone, so a changed file in the bundle asks
   again;
+- a secret answer covers the same secret on the same origin, and no
+  `tool_call` answer covers a `secret` question;
 - the sandbox answer covers the sandbox question;
 - the unrestricted answer covers the question that confirms a switch to
   the Unrestricted preset.

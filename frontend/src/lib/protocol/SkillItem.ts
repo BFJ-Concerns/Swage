@@ -12,4 +12,10 @@ level: string, tools: Array<string>, always_active: boolean,
 /**
  * True when the definition is compiled into Swage rather than authored.
  */
-shipped: boolean, };
+shipped: boolean,
+/**
+ * Whether the skill is switched on for the install. A skill switched
+ * off is listed here and nowhere else: no turn is offered it, and it
+ * has no slash command.
+ */
+switched_on: boolean, };

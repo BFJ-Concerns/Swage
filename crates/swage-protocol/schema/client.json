@@ -584,6 +584,14 @@
       ],
       "type": "object"
     },
+    "BackgroundPattern": {
+      "description": "Whether the page's background pattern is drawn.",
+      "enum": [
+        "on",
+        "off"
+      ],
+      "type": "string"
+    },
     "BrowserScreenshotPolicy": {
       "description": "Which browser actions keep a screenshot.",
       "enum": [
@@ -598,18 +606,20 @@
       "description": "The gateway-hosted browser.",
       "properties": {
         "allow_hosts": {
-          "description": "Hosts the browser may reach beyond the defaults.",
+          "description": "Hosts the browser may reach beyond the defaults, private and\nloopback addresses included.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "x-settings-host-reach": true
         },
         "binary_path": {
           "description": "The browser executable. Unset, the gateway looks for one.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-settings-host-reach": true
         },
         "max_snapshot_bytes": {
           "description": "Most bytes of a page snapshot returned to the model.",
@@ -1375,6 +1385,15 @@
         }
       },
       "type": "object"
+    },
+    "ContrastChoice": {
+      "description": "The device's contrast setting, standard contrast, or more.",
+      "enum": [
+        "system",
+        "standard",
+        "more"
+      ],
+      "type": "string"
     },
     "ConversationBranchListResponse": {
       "properties": {
@@ -2564,6 +2583,125 @@
         "id"
       ],
       "type": "object"
+    },
+    "DisplayConfig": {
+      "additionalProperties": false,
+      "description": "How every browser the person uses draws Swage, as Settings →\nAppearance and Accessibility set it. A choice left unset leaves each\nbrowser to the one it keeps for itself. The browser pages are its\ncontrols.",
+      "properties": {
+        "background_field": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackgroundPattern"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the page's background pattern is drawn."
+        },
+        "contrast": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContrastChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The device's contrast setting, standard contrast, or more."
+        },
+        "conversation_rendering": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReplyRendering"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether replies are drawn from their Markdown or shown as plain text."
+        },
+        "density": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpacingChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How much space surrounds the page's contents."
+        },
+        "link_underlines": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LinkUnderlineChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether links are underlined always or only under the pointer."
+        },
+        "message_model_display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MessageModelLabels"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which messages name the model that wrote them."
+        },
+        "motion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MotionChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether things on the page move."
+        },
+        "text_size": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextSizeChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The size of the page's text."
+        },
+        "text_spacing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextSpacingChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The space between letters, words and lines."
+        },
+        "theme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThemeChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Light, dark, or the device's own setting."
+        }
+      },
+      "type": "object",
+      "x-settings-panel": "none",
+      "x-settings-save-route": "general"
     },
     "DocumentListResponse": {
       "properties": {
@@ -3884,6 +4022,14 @@
       ],
       "type": "object"
     },
+    "LinkUnderlineChoice": {
+      "description": "Whether links are underlined always or only under the pointer.",
+      "enum": [
+        "on-hover",
+        "always"
+      ],
+      "type": "string"
+    },
     "ListedCapabilities": {
       "description": "What a provider's model listing declares about one model. Each value is\nunset where the listing says nothing of it; a value the model's own\nsettings give overrides the listing's, and a value neither gives takes\nthe default for its provider's protocol.",
       "properties": {
@@ -4362,6 +4508,15 @@
           "type": "object"
         }
       ]
+    },
+    "MessageModelLabels": {
+      "description": "Which messages name the model that wrote them.",
+      "enum": [
+        "off",
+        "assistant",
+        "all"
+      ],
+      "type": "string"
     },
     "MessageOrigin": {
       "description": "Who put a message into the conversation. `role` is what the model is\nshown; the origin is the authorship fact a person reads — only a `User`\nmessage was typed by them, whatever role carries it to the provider.",
@@ -5046,6 +5201,15 @@
           "type": "object"
         }
       ]
+    },
+    "MotionChoice": {
+      "description": "Whether things on the page move: the device's reduced-motion setting, or always or never.",
+      "enum": [
+        "system",
+        "on",
+        "off"
+      ],
+      "type": "string"
     },
     "MoveSurfaceModuleRequest": {
       "description": "Place a module among its surface's modules: 0 is first, and a position\npast the end is the end.",
@@ -6899,7 +7063,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-settings-host-reach": true
         },
         "runtime_policy": {
           "$ref": "#/$defs/PythonRuntimePolicy",
@@ -7031,6 +7196,34 @@
           "required": [
             "kind",
             "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Handing a registered secret to a site: a tool call that names the\nsecret by reference and would put its value into a page there. A\nremembered answer covers this secret on this site alone, whatever the\ntool, and no answer about the tool covers it.",
+          "properties": {
+            "kind": {
+              "const": "secret",
+              "type": "string"
+            },
+            "name": {
+              "description": "The secret's name, as the person stored it.",
+              "type": "string"
+            },
+            "secret_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "site": {
+              "description": "The site's origin: its scheme, host and any port of its own,\nsuch as `https://example.org`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "secret_id",
+            "name",
+            "site"
           ],
           "type": "object"
         },
@@ -7678,6 +7871,14 @@
       ],
       "type": "object"
     },
+    "ReplyRendering": {
+      "description": "Whether replies are drawn from their Markdown or shown as plain text.",
+      "enum": [
+        "markdown",
+        "plain"
+      ],
+      "type": "string"
+    },
     "RequestParameter": {
       "additionalProperties": false,
       "description": "One field of a request body, named by its key and where it sits.",
@@ -8107,6 +8308,17 @@
         },
         "default_provider": {
           "type": "string"
+        },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisplayConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "generation_presets": {
           "additionalProperties": {
@@ -8671,7 +8883,8 @@
       "properties": {
         "base_url": {
           "description": "The backend's endpoint, such as http://localhost:8080.",
-          "type": "string"
+          "type": "string",
+          "x-settings-address": true
         },
         "provider_type": {
           "default": "searxng",
@@ -10744,8 +10957,31 @@
         }
       ]
     },
+    "SettingsChangeRequest": {
+      "additionalProperties": false,
+      "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `listed_model_counts`,\n`model_effort_choices`, `sandbox`, `restart_required`, `can_restart`, a\nprovider's `has_credential`, and the security checks, which are changed\nthrough their own routes. A field given a value\ntakes it; an object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. A list is replaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.",
+      "properties": {
+        "change": {
+          "additionalProperties": true,
+          "description": "The settings to change, as a merge patch over the saved document.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "change"
+      ],
+      "type": "object"
+    },
     "SettingsResponse": {
       "properties": {
+        "agent_set_addresses": {
+          "default": [],
+          "description": "The settings holding a service address an agent set, each named by\nits dotted path (`providers.<id>.base_url`, `tools.search.base_url`).\nThe gateway calls such an address only where it leads to a public\naddress; a change from the person that names the address makes it\ntheirs, called wherever it leads.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "attachments": {
           "$ref": "#/$defs/AttachmentsConfig"
         },
@@ -10767,6 +11003,9 @@
         },
         "default_provider": {
           "type": "string"
+        },
+        "display": {
+          "$ref": "#/$defs/DisplayConfig"
         },
         "generation_presets": {
           "additionalProperties": {
@@ -10825,6 +11064,9 @@
         "restart_required": {
           "type": "boolean"
         },
+        "revision": {
+          "$ref": "#/$defs/SettingsRevision"
+        },
         "sandbox": {
           "$ref": "#/$defs/SandboxConfig"
         },
@@ -10839,6 +11081,7 @@
         }
       },
       "required": [
+        "revision",
         "providers",
         "listed_model_counts",
         "default_provider",
@@ -10858,9 +11101,31 @@
         "hitl",
         "communication",
         "tools",
+        "display",
         "sessions",
         "restart_required",
         "can_restart"
+      ],
+      "type": "object"
+    },
+    "SettingsRevision": {
+      "description": "Which state of the settings an answer tells. Answers can arrive in\nanother order than the gateway gave them, and one page's tabs share what\nthey keep, so whatever keeps settings it read compares revisions before\nit lets an answer replace them.",
+      "properties": {
+        "gateway_run": {
+          "description": "The run of the gateway that answered. Numbers from different runs\nhave no order between them.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "number": {
+          "description": "Counts the changes of the settings within that run: of two answers,\nthe one with the higher number tells the later settings.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "gateway_run",
+        "number"
       ],
       "type": "object"
     },
@@ -10964,6 +11229,10 @@
           "description": "True when the definition is compiled into Swage rather than authored.",
           "type": "boolean"
         },
+        "switched_on": {
+          "description": "Whether the skill is switched on for the install. A skill switched\noff is listed here and nowhere else: no turn is offered it, and it\nhas no slash command.",
+          "type": "boolean"
+        },
         "tools": {
           "items": {
             "type": "string"
@@ -10977,8 +11246,30 @@
         "level",
         "tools",
         "always_active",
-        "shipped"
+        "shipped",
+        "switched_on"
       ],
+      "type": "object"
+    },
+    "SkillListQuery": {
+      "description": "Which scope's skills to list.",
+      "properties": {
+        "agent_id": {
+          "description": "An agent whose own skills to include, from its directory's `skills/`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "topic_id": {
+          "description": "The topic whose hierarchy to resolve skills against; absent resolves\nthe general scope.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "SkillListResponse": {
@@ -10992,6 +11283,36 @@
       },
       "required": [
         "skills"
+      ],
+      "type": "object"
+    },
+    "SkillSwitchRequest": {
+      "additionalProperties": false,
+      "description": "Switch a skill on or off for the install.",
+      "properties": {
+        "switched_on": {
+          "description": "True switches the skill on, false off.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "switched_on"
+      ],
+      "type": "object"
+    },
+    "SkillSwitchResponse": {
+      "description": "A skill's switch as it now stands.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "switched_on": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "switched_on"
       ],
       "type": "object"
     },
@@ -11009,6 +11330,14 @@
           "type": "string"
         }
       ]
+    },
+    "SpacingChoice": {
+      "description": "How much space surrounds the page's contents.",
+      "enum": [
+        "compact",
+        "comfortable"
+      ],
+      "type": "string"
     },
     "StartInlineWorkflowRunRequest": {
       "properties": {
@@ -11725,6 +12054,33 @@
         "voice"
       ],
       "type": "object"
+    },
+    "TextSizeChoice": {
+      "description": "The size of the page's text.",
+      "enum": [
+        "smaller",
+        "standard",
+        "larger",
+        "largest"
+      ],
+      "type": "string"
+    },
+    "TextSpacingChoice": {
+      "description": "The space between letters, words and lines.",
+      "enum": [
+        "standard",
+        "wider"
+      ],
+      "type": "string"
+    },
+    "ThemeChoice": {
+      "description": "Light, dark, or the device's own setting.",
+      "enum": [
+        "system",
+        "light",
+        "dark"
+      ],
+      "type": "string"
     },
     "TokenUsage": {
       "description": "Token usage statistics.\n\n`input_tokens` counts everything the model read, whether or not a prompt\ncache served it; the cache counts say how much of that the provider read\nfrom or wrote to its prompt cache, and are absent where it did not say.\nReported usage arrives in parts that are summed, so each count is the\npart's own.",
@@ -17084,6 +17440,18 @@
     "settings": {
       "$ref": "#/$defs/SettingsResponse"
     },
+    "settings_change": {
+      "$ref": "#/$defs/SettingsChangeRequest"
+    },
+    "skill_list_query": {
+      "$ref": "#/$defs/SkillListQuery"
+    },
+    "skill_switch": {
+      "$ref": "#/$defs/SkillSwitchResponse"
+    },
+    "skill_switch_request": {
+      "$ref": "#/$defs/SkillSwitchRequest"
+    },
     "skills": {
       "$ref": "#/$defs/SkillListResponse"
     },
@@ -17319,6 +17687,9 @@
     "settings",
     "effort_capability",
     "skills",
+    "skill_list_query",
+    "skill_switch_request",
+    "skill_switch",
     "plugin_list",
     "install_plugin_request",
     "plugin_enablement_request",
@@ -17334,6 +17705,7 @@
     "propose_turn_graph_request",
     "turn_graph_diff",
     "save_settings",
+    "settings_change",
     "security_settings",
     "remembered_answers",
     "pending_questions",

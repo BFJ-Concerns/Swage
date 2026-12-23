@@ -122,8 +122,10 @@ describe("MessageInput", () => {
   }
 
   it("offers the scope’s commands and completes a choice without sending", async () => {
-    vi.mocked(listSkills).mockResolvedValue(["notes", "check"].map((name) => ({
+    // A switched-off skill has no command, so "assembly" is never offered.
+    vi.mocked(listSkills).mockResolvedValue(["notes", "check", "assembly"].map((name) => ({
       name, description: "About " + name, level: "topic", tools: [], always_active: false, shipped: false,
+      switched_on: name !== "assembly",
     })));
     const store = mountComponent(undefined, { topicId: "work", skillAgentId: "writer" });
     const key = (key: string) => flushSync(() => {
@@ -164,7 +166,7 @@ describe("MessageInput", () => {
 
   it("completes the slash name at the caret and preserves the surrounding text", async () => {
     vi.mocked(listSkills).mockResolvedValue([{
-      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false, switched_on: true,
     }]);
     const store = mountComponent();
     for (const text of ["https://example.org/no", "Open /notes/file", "A/B", "Try `use /no`"]) {
@@ -186,7 +188,7 @@ describe("MessageInput", () => {
 
   it("replaces the rest of the chosen name after the caret and keeps any other word", async () => {
     vi.mocked(listSkills).mockResolvedValue([{
-      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false, switched_on: true,
     }]);
     mountComponent();
     const option = () => document.querySelector<HTMLButtonElement>('[role="option"]');
@@ -298,7 +300,7 @@ describe("MessageInput", () => {
 
   it("completes a name typed into a restored refused message and keeps the word after it", async () => {
     vi.mocked(listSkills).mockResolvedValue([{
-      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false, switched_on: true,
     }]);
     const refused = { client_id: "refused", content: "Use for now", reason: "Refused.", thread_id: null, attachments: [] };
     const store = {
@@ -322,7 +324,7 @@ describe("MessageInput", () => {
 
   it("offers names outside code and none inside it", async () => {
     vi.mocked(listSkills).mockResolvedValue([{
-      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false,
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false, switched_on: true,
     }]);
     mountComponent();
     for (const text of ["Try ``a ` b /no``", "````\n```\n/no", "~~~\n/no", "> ~~~\n> /no", "Example:\n\n    /no"]) {

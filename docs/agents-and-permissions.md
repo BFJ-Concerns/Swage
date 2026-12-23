@@ -152,7 +152,9 @@ Optional fields not shown above include `model_id`, `skills`,
 ## Configuration in conversation
 
 The shipped `configuration` bundle groups the configuration tools. The
-tools can also be granted individually in **Settings → Tools**.
+tools can also be granted individually in **Settings → Tools**. Whatever an
+agent changes with one of them is checked, applied and recorded as the same
+change made on the Settings page is, against the conversation that made it.
 
 | Tool | What it reads or changes |
 |---|---|
@@ -160,6 +162,10 @@ tools can also be granted individually in **Settings → Tools**.
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, and choose the saved surfaces each new session in the topic opens with. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder widens what later sessions can reach, so a session that reviews actions asks you first, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. |
 | `security_settings` | The running session’s permission preset and the installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, and the settings for tools, memory, context and sessions, such as web search and when a session is archived, and how your browsers draw Swage under Appearance and Accessibility, such as the theme, text size, movement and contrast. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway. It reads an address, such as a provider's or the search backend's, by its origin alone, and a provider's key only as whether it has one. It cannot attach a key the installation already holds (an environment variable, a stored secret or a sign-in) to a provider, or change where or how a provider that holds one sends it, its address or whether the key may travel unencrypted: those stay on the Providers page. Nor can it choose a program the gateway runs on its own machine, such as the Python interpreter or the browser, or add hosts the browser may reach beyond its defaults. It can point a provider or web search only at a public address, or at a host and port you have already given a provider or web search. It can never reach any other address this machine holds, a global IPv6 address included, or a private, link-local or metadata address such as those a home or office network uses. Another machine on your network that holds a global address is reached as any public address is. Swage keeps to that on every later call, even if the address comes to lead somewhere else. No plugin that builds the requests to an address an agent set, or stands around them, is handed a secret you granted it, and Settings marks such an address until you choose **Trust this address**. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
+| `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
+| `channel` | The messaging services an agent can be reached through, the chats already linked, and the link codes not yet used. It can issue a link code, which sends the linked chat's replies back to that chat and nowhere else. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
+| `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
 
 `conversation`, outside the bundle, lists and reads conversations, starts
 an empty one in a topic or in the general scope, branches one from a
@@ -551,8 +557,9 @@ still refuses changes.
 ### Default grants
 
 A fresh configuration allows all tools (`allow: ["*"]`) but
-`security_settings`, which a wildcard never grants and must be granted by
-name or bundle; it denies none and requires approval for none: inside the workspace, the sandbox and the preset
+`security_settings`, `settings`, `channel`, `turn_graph`,
+`conversation_turn` and `pending_question`, which a wildcard never grants
+and must each be granted by name or bundle; it denies none and requires approval for none: inside the workspace, the sandbox and the preset
 decide what runs. A `require_approval` list adds a review to a granted tool
 — an attended session pauses each call until you approve or reject it. A
 Python program's own calls through the `swage` module meet the same review:
@@ -939,6 +946,7 @@ you also choose how far your answer reaches.
 | Trusting a skill | In a sandboxed turn, a call that needs review loads a skill or runs one of an active skill's scripts directly |
 | A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
 | Running without the sandbox | The sandbox could not start (see above) |
+| A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
 | Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
 
@@ -952,7 +960,7 @@ you also choose how far your answer reaches.
 | Everywhere | Your answer | Every session of the install |
 
 Each question offers only the scopes that make sense for it. A tool's call,
-a skill and a location offer all four, except that a session without a
+a skill, a secret and a location offer all four, except that a session without a
 topic is never offered "this topic". A site is allowed for the session or
 everywhere. Switching to unrestricted is allowed once or everywhere.
 Running without the sandbox is answered for the session; running a topic or the whole install without it is a setting under
@@ -961,7 +969,9 @@ Security.
 A remembered answer covers what you were asked and nothing more. Allowing
 one tool says nothing about another tool, or about a location. Trusting a
 skill covers loading it and running its scripts directly, for the version
-you were shown: changing any file in the skill's folder asks again. Allowing a
+you were shown: changing any file in the skill's folder asks again.
+Allowing a secret on a website covers that secret on that site alone, and
+allowing the browser to type never covers typing a secret. Allowing a
 location for reading does not allow writing to it: the first write there
 asks again. Allowing it for writing allows reading as well. A location
 answer covers the directory you were asked about and everything inside it,
@@ -979,7 +989,9 @@ folder's answer would not open, such as `~/.netrc`, is asked about by its
 own path. An agent you
 delegate to in a topic uses the answers given for that topic or everywhere.
 
-The question shows the arguments of the call you are deciding about. The
+The question shows the arguments of the call you are deciding about. Where
+the call would type a stored secret, it also names the secret and the
+address of the page it would go into. The
 **Waiting on you** in **Activity** offers the same answers as the
 conversation. While a question waits you can still send messages, which
 queue for the next turn, and **Stop** the turn.

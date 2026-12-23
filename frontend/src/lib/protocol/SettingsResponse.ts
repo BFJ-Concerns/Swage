@@ -2,6 +2,7 @@
 import type { AttachmentsConfig } from "./AttachmentsConfig";
 import type { CommunicationConfig } from "./CommunicationConfig";
 import type { ContextConfig } from "./ContextConfig";
+import type { DisplayConfig } from "./DisplayConfig";
 import type { EffortChoices } from "./EffortChoices";
 import type { GenerationPresetConfig } from "./GenerationPresetConfig";
 import type { HitlConfig } from "./HitlConfig";
@@ -13,10 +14,11 @@ import type { PricingConfig } from "./PricingConfig";
 import type { ProviderSettings } from "./ProviderSettings";
 import type { SandboxConfig } from "./SandboxConfig";
 import type { SessionsConfig } from "./SessionsConfig";
+import type { SettingsRevision } from "./SettingsRevision";
 import type { ToolConfig } from "./ToolConfig";
 import type { VoiceConfig } from "./VoiceConfig";
 
-export type SettingsResponse = { providers: { [key in string]: ProviderSettings },
+export type SettingsResponse = { revision: SettingsRevision, providers: { [key in string]: ProviderSettings },
 /**
  * How many models each provider's saved listing names as last read,
  * including those it says answer no chat, which the listing alone
@@ -41,4 +43,12 @@ default_model_automatic: boolean,
  * marked light runs on. Empty where none is chosen, and light work
  * then runs on the model the same work would run on unmarked.
  */
-light_model?: string, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, sessions: SessionsConfig, };
+light_model?: string, generation_presets: { [key in string]: GenerationPresetConfig }, sandbox: SandboxConfig, restart_required: boolean, can_restart: boolean,
+/**
+ * The settings holding a service address an agent set, each named by
+ * its dotted path (`providers.<id>.base_url`, `tools.search.base_url`).
+ * The gateway calls such an address only where it leads to a public
+ * address; a change from the person that names the address makes it
+ * theirs, called wherever it leads.
+ */
+agent_set_addresses?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };

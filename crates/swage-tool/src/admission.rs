@@ -57,7 +57,7 @@
 //! arguments reads as a rewrite of its arguments does.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -88,7 +88,7 @@ struct RecordedCall {
 #[derive(Clone, Default)]
 pub struct Admission {
     admitted: Arc<Mutex<Option<ToolInvocation>>>,
-    review: Arc<OnceLock<QuestionSubject>>,
+    review: Arc<Mutex<Option<QuestionSubject>>>,
     /// Whether the admitted invocation was withdrawn from execution: the
     /// call came back to wait and is kept for its next dispatch, but nothing
     /// of it runs until it is handed over again.
@@ -109,14 +109,20 @@ impl std::fmt::Debug for Admission {
 }
 
 impl Admission {
-    /// Bind a resource-specific review to this call across its approval wait.
-    pub(crate) fn bind_review(&self, subject: QuestionSubject) -> bool {
-        self.review.set(subject).is_ok()
+    /// Bind a resource-specific review to this call across its approval
+    /// wait. A call reviewed more than once, by a hook and then by its
+    /// tool's own requirement, is bound to the latest: each review reads the
+    /// resource again.
+    pub(crate) fn bind_review(&self, subject: QuestionSubject) {
+        *self.review.lock().unwrap_or_else(PoisonError::into_inner) = Some(subject);
     }
 
     /// The execution strategy must check the resource still matches at use.
-    pub fn review(&self) -> Option<&QuestionSubject> {
-        self.review.get()
+    pub fn review(&self) -> Option<QuestionSubject> {
+        self.review
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The admission of a call raised as `raised_tool` with

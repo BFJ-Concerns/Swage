@@ -69,6 +69,16 @@ pub fn display_summary(hints: &ToolDisplayHints, arguments: &Value) -> Option<St
     }
 }
 
+/// Where a call would hand a secret ([`Tool::secret_destination`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretDestination {
+    /// The site's origin: scheme, host and any port of its own, as
+    /// `url::Origin::ascii_serialization` writes it.
+    pub site: String,
+    /// The address of the page the value goes into, as a person is shown it.
+    pub address: String,
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// Unique name used to look up this tool in the registry.
@@ -111,9 +121,32 @@ pub trait Tool: Send + Sync {
     ///
     /// The gateway resolves these references at the host boundary before
     /// execution. Tools that opt in here can receive injected raw secrets
-    /// without exposing them to the model or sandbox IPC by default.
+    /// without exposing them to the model or sandbox IPC by default. A tool
+    /// that names any key here says where the value goes in
+    /// [`Self::secret_destination`].
     fn device_secret_keys(&self) -> &[&str] {
         &[]
+    }
+
+    /// The site a call with `params` would hand a secret to, for a tool that
+    /// takes secrets by reference ([`Self::device_secret_keys`]). A secret is
+    /// resolved for that site alone: the gateway refuses one whose scope does
+    /// not cover it, names the site where a person is asked about the call,
+    /// and gives the tool the site with the value, so the tool hands the
+    /// value to nowhere else. It is asked for only when a parameter holds a
+    /// reference, before the call is reviewed and again before it runs, and
+    /// changes nothing. The default names no site, and then no reference in
+    /// the call is resolved.
+    async fn secret_destination(
+        &self,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+    ) -> Result<SecretDestination, ToolError> {
+        Err(ToolError::ExecutionFailed {
+            name: self.name().to_owned(),
+            message: "this tool does not say where a secret would go, so none was used".into(),
+        }
+        .before_execution())
     }
 
     /// Whether the tool must execute in the gateway process instead of the

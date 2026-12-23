@@ -10,7 +10,7 @@
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
-  import { runtimeFieldRefusals, runtimeSettingsForSave } from "../runtime-settings";
+  import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -325,6 +325,22 @@
     return rows;
   }
 
+  // Take the live value of each runtime setting the draft leaves as the
+  // baseline had it, and keep each one edited since.
+  function adoptRuntime(draft: SettingsResponse, baseline: Record<string, object>, live: SettingsResponse): void {
+    Object.assign(draft, adoptRows(runtimeSections(draft), baseline, runtimeSections(live)));
+  }
+
+  // Leave out each runtime section nothing here changed. The gateway keeps a
+  // section a save does not name, so one an agent or another page changed
+  // since this page last read it is not sent back as it was.
+  function withoutUnchangedSections(request: SettingsPayload, last: SettingsResponse): SettingsPayload {
+    const unchanged = Object.entries(runtimeSettingsForSave(last, last, {}))
+      .filter(([section, held]) => requestKey(held) === requestKey(request[section as keyof SettingsPayload]))
+      .map(([section]) => section);
+    return Object.fromEntries(Object.entries(request).filter(([name]) => !unchanged.includes(name))) as SettingsPayload;
+  }
+
   let readSettingsRevision = 0;
   let refreshRetry: ReturnType<typeof window.setTimeout> | undefined;
   let refreshAttempts = $state(0);
@@ -339,25 +355,19 @@
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       adoptCatalogue(settings, baseline, live);
       settings.providers = adoptRows(settings.providers, baseline.providers, live.providers);
+      adoptRuntime(settings, runtimeSections(baseline), live);
+      settings.sandbox = live.sandbox;
+      settings.restart_required = live.restart_required;
       settings.listed_model_counts = live.listed_model_counts;
-      saved = {
-        ...baseline,
-        providers: live.providers,
-        models: live.models,
-        model_effort_choices: live.model_effort_choices,
-        generation_presets: live.generation_presets,
-        default_model: live.default_model,
-        default_model_automatic: live.default_model_automatic,
-        light_model: live.light_model,
-        default_provider: live.default_provider,
-        listed_model_counts: live.listed_model_counts,
-      };
+      settings.agent_set_addresses = live.agent_set_addresses;
+      saved = live;
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
       previous.providers = providersForSave(live, live);
+      Object.assign(previous, runtimeSettingsForSave(live, live, {}));
       savedRequest = requestKey(previous);
     }).catch(err => {
-      console.error("Failed to refresh provider and model settings:", err);
+      console.error("Failed to refresh settings:", err);
       if (destroyed || revision !== settingsRevision) return;
       refreshRetry = window.setTimeout(() => {
         readSettingsRevision = revision - 1;
@@ -371,6 +381,10 @@
     normaliseDefaultModel();
     const request = saveRequest(settings, saved);
     const sentProviders = $state.snapshot(settings.providers);
+    const sentRuntime = runtimeSections($state.snapshot(settings) as SettingsResponse);
+    for (const [section, sent] of Object.entries(runtimeSettingsForSave(settings, saved, refusals))) {
+      sentRuntime[section] = { ...sentRuntime[section], ...sent };
+    }
     const sentDraft = requestKey(request);
     const archiveDelay = request.sessions?.archive_after_days;
     const archiveDelayChanged = archiveDelay !== saved.sessions.archive_after_days;
@@ -381,7 +395,7 @@
     saveSucceeded = false;
     try {
       const answer = await saveSettings({
-        ...request,
+        ...withoutUnchangedSections(request, saved),
         model_baseline: {
           default_provider: saved.default_provider,
           providers: providersForSave(saved, saved),
@@ -402,8 +416,11 @@
       stored.providers = providersForSave(answer, answer);
       adoptCatalogue(settings, request, answer);
       adoptCatalogue(stored, request, answer);
+      adoptRuntime(settings, sentRuntime, answer);
+      Object.assign(stored, runtimeSettingsForSave(answer, answer, {}));
       settings.restart_required = answer.restart_required;
       settings.listed_model_counts = answer.listed_model_counts;
+      settings.agent_set_addresses = answer.agent_set_addresses;
       settings.can_restart = answer.can_restart;
       saved = answer;
       savedRequest = requestKey(stored);
