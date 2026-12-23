@@ -81,7 +81,7 @@ def record(version):
             sys.exit(f"release {version} already has a different schema")
     else:
         recorded.write_text(schema.read_text())
-    # A release commits only files git knows of, and the registry names this one.
+    # So that a commit of every tracked change takes it: the registry names it.
     subprocess.run(["git", "add", "--intent-to-add", "--", recorded], cwd=SQLITE, check=True)
     entry = (
         f'Release {{\n    version: "{version}",\n'

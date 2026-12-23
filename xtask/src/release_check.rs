@@ -11,6 +11,7 @@
 
 use std::{
     env, fs,
+    io::Write as _,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -52,9 +53,7 @@ pub fn check_release(args: impl Iterator<Item = String>) -> Result<()> {
     let repository = repository_root()?;
     let commit = candidate_commit(&repository)?;
     let version = version_at(&repository, &commit)?;
-    // The release's own commit has another message, and so another name; its
-    // files are the ones checked exactly where its tree is this one.
-    let tree = git(&repository, &["rev-parse", &format!("{commit}^{{tree}}")])?;
+    let tree = tree_of(&repository, &commit)?;
     println!("==> Checking {version} as commit {commit}, tree {tree}");
     let hosted = hosted
         .then(|| HostedCheck::start(&repository, &commit, &version))
@@ -79,6 +78,7 @@ pub fn check_release(args: impl Iterator<Item = String>) -> Result<()> {
     if let Some(hosted) = hosted {
         hosted.finish()?;
     }
+    record_checked(&repository, &tree)?;
     println!("==> {version} builds, upgrades from {previous} and passes the gate, tree {tree}");
     Ok(())
 }
@@ -116,7 +116,7 @@ pub fn record_data_root(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut record = command("python3", ["scripts/release-data-root.py", "record"]);
     record.arg(gateway).arg(&directory).current_dir(&repository);
     run_command("Recording the files beside the store", record)?;
-    // A release commits only files git knows of.
+    // So that a commit of every tracked change takes them.
     let mut add = git_command(&repository, &["add", "--intent-to-add", "--"]);
     add.arg(&directory);
     output_of(add)?;
@@ -148,27 +148,24 @@ fn check_upgrade_to(repository: &Path, release: &str, gateway: &Path) -> Result<
     run_command(&format!("Upgrading a data root from {release}"), drive)
 }
 
-/// The commit holding what a release commit made now would hold: every change
-/// to a file git knows, one added with `git add -N` included, and no
-/// untracked file. A checkout with no such change is its own `HEAD`.
+/// The commit a `git commit` made now would record: what is staged, and
+/// nothing else. A checkout holding a change that is not staged is refused,
+/// since the release would lack it and someone reading the files would think
+/// it checked. A checkout with nothing staged is its own `HEAD`.
 fn candidate_commit(repository: &Path) -> Result<String> {
+    let unstaged = git(repository, &["diff", "--name-only"])?;
+    if !unstaged.is_empty() {
+        return Err(format!(
+            "these changes are not staged, so a release committed now would lack them; stage them or put them back:\n{unstaged}"
+        )
+        .into());
+    }
     let untracked = git(repository, &["ls-files", "--others", "--exclude-standard"])?;
     if !untracked.is_empty() {
         println!("==> Not in the release, being untracked:\n{untracked}");
     }
-    // A copy of the index, so that the checkout's own is left as it is.
-    let directory = tempfile::tempdir()?;
-    let index = directory.path().join("index");
-    let own = git(repository, &["rev-parse", "--git-path", "index"])?;
-    fs::copy(repository.join(own), &index)?;
-    let with_index = |args: &[&str]| {
-        let mut command = git_command(repository, args);
-        command.env("GIT_INDEX_FILE", &index);
-        output_of(command)
-    };
-    with_index(&["add", "--update", "--", ":/"])?;
-    let tree = with_index(&["write-tree"])?;
-    if tree == git(repository, &["rev-parse", "HEAD^{tree}"])? {
+    let tree = git(repository, &["write-tree"])?;
+    if tree == tree_of(repository, "HEAD")? {
         return git(repository, &["rev-parse", "HEAD"]);
     }
     let mut commit = git_command(
@@ -188,6 +185,62 @@ fn candidate_commit(repository: &Path) -> Result<String> {
             .env(format!("GIT_{role}_EMAIL"), "release-check@localhost");
     }
     output_of(commit)
+}
+
+fn tree_of(repository: &Path, revision: &str) -> Result<String> {
+    git(
+        repository,
+        &["rev-parse", "--verify", &format!("{revision}^{{tree}}")],
+    )
+}
+
+/// `assert-release-checked <revision>`: fail unless the files `revision`
+/// holds are, byte for byte, ones `check-release` passed in this clone. The
+/// release's own commit does not exist while they are checked, and git names
+/// a tree by its contents, so the tree is what the two have in common.
+pub fn assert_release_checked(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let revision = args
+        .next()
+        .filter(|revision| !revision.is_empty())
+        .ok_or("usage: just assert-release-checked <tag or commit>")?;
+    assert_checked(&repository_root()?, &revision)
+}
+
+fn assert_checked(repository: &Path, revision: &str) -> Result<()> {
+    let tree = tree_of(repository, revision)?;
+    let record = checked_trees(repository)?;
+    let checked = match fs::read_to_string(&record) {
+        Ok(checked) => checked,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("{}: {error}", record.display()).into()),
+    };
+    if checked.lines().any(|line| line == tree) {
+        println!("==> {revision} holds the files `just check-release` passed, tree {tree}");
+        return Ok(());
+    }
+    Err(format!(
+        "{revision} holds files no `just check-release` in this clone has passed, tree {tree}"
+    )
+    .into())
+}
+
+fn record_checked(repository: &Path, tree: &str) -> Result<()> {
+    let mut record = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(checked_trees(repository)?)?;
+    writeln!(record, "{tree}")?;
+    Ok(())
+}
+
+/// The trees `check-release` has passed, one to a line, in the directory
+/// every worktree of this clone shares.
+fn checked_trees(repository: &Path) -> Result<PathBuf> {
+    let shared = git(
+        repository,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Ok(Path::new(&shared).join("swage-checked-releases"))
 }
 
 fn previous_release(repository: &Path, commit: &str) -> Result<String> {
@@ -456,31 +509,65 @@ mod tests {
     }
 
     #[test]
-    fn a_candidate_holds_what_git_was_told_of_and_no_untracked_file() {
+    fn a_candidate_is_the_commit_git_would_make_of_what_is_staged() {
         let (_above, root) = repository();
         write(&root, "registry", "0.0.2");
         write(&root, "0.0.2.sql", "schema");
+        git(&root, &["add", "registry"]).unwrap();
 
-        let without = candidate_commit(&root).unwrap();
-        assert_eq!(files(&root, &without), "registry");
+        let candidate = candidate_commit(&root).unwrap();
+        assert_eq!(files(&root, &candidate), "registry");
+        git(&root, &["commit", "--quiet", "-m", "release"]).unwrap();
         assert_eq!(
-            git(&root, &["show", &format!("{without}:registry")]).unwrap(),
-            "0.0.2"
+            tree_of(&root, &candidate).unwrap(),
+            tree_of(&root, "HEAD").unwrap()
         );
+    }
 
+    #[test]
+    fn a_change_the_commit_would_lack_is_refused() {
+        let (_above, root) = repository();
+        write(&root, "registry", "staged");
+        git(&root, &["add", "registry"]).unwrap();
+        write(&root, "registry", "written since");
+        let refused = candidate_commit(&root).unwrap_err().to_string();
+        assert!(refused.contains("registry"), "{refused}");
+
+        // Git knows of the file and holds nothing of it.
+        git(&root, &["add", "registry"]).unwrap();
+        write(&root, "0.0.2.sql", "schema");
         git(&root, &["add", "--intent-to-add", "0.0.2.sql"]).unwrap();
-        let before = git(&root, &["status", "--porcelain"]).unwrap();
-        let with = candidate_commit(&root).unwrap();
-        assert_eq!(files(&root, &with), "0.0.2.sql\nregistry");
-        assert_eq!(
-            git(&root, &["show", &format!("{with}:0.0.2.sql")]).unwrap(),
-            "schema"
-        );
-        assert_eq!(
-            git(&root, &["status", "--porcelain"]).unwrap(),
-            before,
-            "the checkout's own index is left as it was"
-        );
+        let refused = candidate_commit(&root).unwrap_err().to_string();
+        assert!(refused.contains("0.0.2.sql"), "{refused}");
+
+        git(&root, &["add", "0.0.2.sql"]).unwrap();
+        let candidate = candidate_commit(&root).unwrap();
+        assert_eq!(files(&root, &candidate), "0.0.2.sql\nregistry");
+
+        git(&root, &["reset", "--quiet", "--hard"]).unwrap();
+        fs::remove_file(root.join("registry")).unwrap();
+        assert!(candidate_commit(&root).is_err());
+    }
+
+    #[test]
+    fn a_tag_is_answered_for_only_where_its_files_were_checked() {
+        let (_above, root) = repository();
+        git(&root, &["config", "tag.gpgsign", "false"]).unwrap();
+        write(&root, "registry", "0.0.2");
+        git(&root, &["add", "registry"]).unwrap();
+        let candidate = candidate_commit(&root).unwrap();
+        record_checked(&root, &tree_of(&root, &candidate).unwrap()).unwrap();
+        assert!(assert_checked(&root, "HEAD").is_err());
+
+        git(&root, &["commit", "--quiet", "-m", "release: 0.0.2"]).unwrap();
+        git(&root, &["tag", "-a", "v0.0.2", "-m", "release: 0.0.2"]).unwrap();
+        assert_checked(&root, "v0.0.2").unwrap();
+        let other = Checkout::of(&root, "v0.0.2").unwrap();
+        assert_checked(other.directory.path(), "HEAD").unwrap();
+
+        write(&root, "registry", "changed after the check");
+        commit_all(&root);
+        assert!(assert_checked(&root, "HEAD").is_err());
     }
 
     #[test]

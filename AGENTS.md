@@ -80,11 +80,13 @@ sequences by hand:
   builds the latest release from its own source, or the release you name,
   uses a data root made for the purpose under it, and shows what it put there
   being found by a build of the tree.
-- `just check-release` before a release is tagged. It makes the commit the
-  release would be from what git knows of in the checkout, and in a fresh
-  checkout of that commit alone runs these in order, stopping at the first
-  failure: the build, the upgrade from the release before, and
-  `just verify`. A release's files that git was never told of fail it. With
+- `just check-release` before a release is tagged. It makes the commit
+  that what is staged would be, refusing a checkout with a change not staged,
+  and in a fresh checkout of that commit alone runs these in order, stopping
+  at the first failure: the build, the upgrade from the release before, and
+  `just verify`. `just assert-release-checked <tag>` then fails unless the
+  tag's files are the very ones that passed, and the `pre-push` hook runs it
+  for each release tag. With
   `--hosted` it also pushes the commit to a branch under `release-candidate/`
   on origin, waits for CI to pass on it and deletes the branch.
 

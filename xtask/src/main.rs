@@ -110,6 +110,7 @@ fn run() -> Result<()> {
         Some("test-integration") => test_integration(args),
         Some("verify" | "ci") => verify(),
         Some("check-release") => release_check::check_release(args),
+        Some("assert-release-checked") => release_check::assert_release_checked(args),
         Some("check-upgrade") => release_check::check_upgrade(args),
         Some("record-release-data-root") => release_check::record_data_root(args),
         Some("sweep") => run_sweep(),
@@ -1677,7 +1678,7 @@ fn option_value(arg: &str) -> &str {
 
 fn print_help() {
     println!(
-        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-changelog-entries\n  gather-changelog (moves changelog.d/ entries into CHANGELOG.md)\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-e2e [playwright arguments...] (browser journeys)\n  test-repeat <filter> <count>\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  check-release [--hosted] (the commit a release made now would be)\n  check-upgrade [release tag]\n  record-release-data-root <version>\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
+        "Usage: cargo run -p xtask -- <command>\n\nCommands:\n  setup\n  build-dev [--embed-frontend]\n  dev [--gateway-port PORT] [--vite-host HOST] [--vite-port PORT]\n  fmt\n  fmt-check\n  check (workspace and frontend type check only)\n  check-gate (full static rung)\n  check-tracker-tags\n  check-changelog-entries\n  gather-changelog (moves changelog.d/ entries into CHANGELOG.md)\n  check-estate-leakage (requires SWAGE_ESTATE_DENYLIST)\n  check-design-tokens\n  clippy\n  test\n  test-e2e [playwright arguments...] (browser journeys)\n  test-repeat <filter> <count>\n  test-lib <package> [filter...]\n  test-integration <package> <test-target> [filter...]\n  verify (alias: ci)\n  check-release [--hosted] (the commit a release made now would be)\n  assert-release-checked <tag or commit>\n  check-upgrade [release tag]\n  record-release-data-root <version>\n  sweep\n  release [--force-frontend]\n  install [--prefix DIR] [--skip-frontend] [--lan] [--host HOST] [--port PORT]"
     );
 }
 

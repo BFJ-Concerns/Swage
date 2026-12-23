@@ -94,12 +94,17 @@ record-release-schema version:
 record-release-data-root version: fetch-v8
     cargo run -p xtask -- record-release-data-root {{ quote(version) }}
 
-# Build, upgrade and test the commit a release made from this checkout would
+# Build, upgrade and test the commit that what is staged in this checkout would
 # be, in a checkout of that commit alone, before it is tagged. `--hosted`
 # also has CI check it, on a branch pushed to origin for as long as that takes.
 [positional-arguments]
 check-release *args: fetch-v8
     cargo run -p xtask -- check-release "$@"
+
+# Fail unless the files a tag or commit holds are ones `check-release` passed
+# in this clone.
+assert-release-checked revision:
+    cargo run -q -p xtask -- assert-release-checked {{ quote(revision) }}
 
 # Show a data root the latest release made, or the release named, opening
 # under a build of this tree with everything in it. The release is built from
