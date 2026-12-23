@@ -24,8 +24,10 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         \"agent\". `create_secret` stores the `value` you give, with `backend_kind` \
         \"managed\". `material_kind` says what the credential is, such as `provider_key`, `token`, \
         `password` or `plugin_secret`, and the scope says what it is for: `scope_kind` \
-        `global` for anything in the installation, or `plugin` or `provider` with `scope_id` \
-        naming the one plugin or provider. `generate_secret` makes the value itself, for a \
+        `global` for anything in the installation, `plugin` or `provider` with `scope_id` \
+        naming the one plugin or provider, or `site` with `scope_id` giving the address of \
+        the one website it may be entered on, such as `https://example.org`. A secret scoped \
+        to a plugin or a provider is entered on no website. `generate_secret` makes the value itself, for a \
         `token`, `provider_key`, `channel_token`, `device_credential`, `plugin_secret`, \
         `password` or `totp_secret`. The value it makes is shown to no one, neither you nor \
         the person, so generate a secret for something that takes one by reference or by \
