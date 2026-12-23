@@ -21,9 +21,11 @@ pub mod fixtures;
 mod held_file;
 pub mod ipc;
 mod landlock;
+mod local_sockets;
 mod process;
 mod sandbox;
 mod socket;
+mod socket_filter;
 
 pub(crate) const SANDBOX_AGENT_BINARY_ENV: &str = "SWAGE_SANDBOX_AGENT_BINARY";
 
@@ -40,7 +42,7 @@ pub fn resolve_agent_binary() -> Result<PathBuf, SandboxError> {
     })
 }
 
-pub use agent_loop::{child_sandbox_config_from_env, run_agent_loop};
+pub use agent_loop::{child_sandbox_config_from_env, confine_process, run_agent_loop};
 
 /// The flag on which the host binary re-executes as the governor of a
 /// sandboxed program: it applies the Landlock rules
@@ -91,6 +93,7 @@ pub use environment::{
 };
 pub use fallback::FallbackSandbox;
 pub use held_file::HeldFile;
+pub use landlock::KernelRefusals;
 pub use process::{ChildProcessManager, cleanup_failed_startup_process};
 pub use sandbox::{Sandbox, ToolCallResult};
 pub use socket::SocketManager;

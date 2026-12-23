@@ -554,6 +554,9 @@ pub struct GatewayState {
     pub(crate) provider_calls: Option<Arc<crate::plugin::provider_wrapper::InstallCallWrapper>>,
     /// The placement file the gateway read at startup, held for sandbox mounts.
     pub(crate) provider_call_placement_file: Option<Arc<swage_sandbox::HeldFile>>,
+    /// The port this gateway serves, once startup has bound it. Sandboxed
+    /// commands are refused it (turn/sandbox_policy.rs).
+    pub gateway_port: Option<u16>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
     /// The count of changes to what sandbox policies are derived from.
@@ -812,6 +815,7 @@ impl AppState {
             plugins,
             provider_calls: None,
             provider_call_placement_file: None,
+            gateway_port: None,
             turn_graph,
             sandbox_grants: crate::turn::SandboxGrants::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),

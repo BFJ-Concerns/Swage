@@ -947,6 +947,7 @@ fn apply_overrides(
             && sandbox.network.is_none()
             && sandbox.egress_hosts.is_none()
             && sandbox.environment_passthrough.is_none()
+            && sandbox.local_sockets.is_none()
     }) {
         partial.sandbox = None;
     }

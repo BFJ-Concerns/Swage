@@ -792,15 +792,81 @@ other host is put to the request judge (`[judge] model`), and without its
 yes the connection is refused. With no judge configured, only the listed
 hosts are reachable.
 
+### What a command cannot do as you
+
+The gateway takes a request from its own machine as yours, and programs you
+run take instructions from anything running as you: your session bus starts
+programs, Docker starts them as root. A sandboxed command, Python run, skill
+script or plugin process is refused both, whatever `sandbox.network` says:
+
+- **The gateway's own API.** With the network `open`, the kernel refuses a
+  connection to the gateway's port. The refusal is of the port number, on
+  this machine and any other. Under `proxy`, the recording proxy
+  refuses every address of this machine at that port, listed in
+  `egress_hosts` or not. Under `none` there is nothing to reach.
+- **Local (Unix) sockets.** The session and system buses, Docker, Podman and
+  containerd, a database's socket, a terminal multiplexer, the display: all
+  are refused. A command reaches the servers it starts itself, sockets in the
+  folders its turn was given, your SSH agent, and the system's lookups of
+  host names, users and groups.
+
+Everything outside the sandbox works as before: the `swage` command, the web
+UI, pairing, your own scripts, reverse proxies and tunnels.
+
+To let commands use a service through its local socket, name the socket, or a
+folder of them, in the install's `config.toml` or a topic's:
+
+```toml
+[sandbox]
+local_sockets = ["/run/postgresql", "~/.colima/default/docker.sock"]
+```
+
+What listens on a socket runs outside the sandbox, with its own reach. Naming
+Docker's (`/run/docker.sock`) lets a command start a container that can read
+and change anything on the machine, the gateway's data included.
+
+These refusals need a recent kernel with Landlock enabled:
+
+| Refusal | Linux | On an older kernel |
+|---|---|---|
+| The gateway's port, with the network `open` | 6.7 | Not refused, and you are told |
+| Local sockets with no file, such as an X display's, with the network `open` | 6.12 | Not refused, and you are told |
+| Local sockets made after the sandbox started, or outside `/run` by a server that named them relative to its own folder | 7.1 | Not refused; the rest are hidden from the sandbox as it starts |
+
+Where one of the first two is missing, `swage gateway start` and `status`, the
+gateway's log and a notice in the web UI say what a command can do because of
+it and how to close it: a newer kernel, or `sandbox.network` set to `none` or
+`proxy`.
+
+The sandbox does not keep a command from everything:
+
+- It can read every file you can, other than the private places listed above.
+- With the network `open`, it can use any other service on this machine or
+  your network that answers on a TCP or UDP port without asking who is
+  calling. One that passes requests on, such as a reverse proxy in front of
+  the gateway, a tunnel's local end or an HTTP proxy, passes on a command's
+  too. Another Swage gateway on the same machine is such a service.
+- It can ask your SSH agent to sign in as you wherever your key is accepted,
+  this machine included if it runs an SSH server that accepts it.
+- A turn that runs without the sandbox is not held by it. With the sandbox
+  turned off, or under **Unrestricted**, a command can do whatever you can.
+
 ### Landlock
 
-The inner layer applies Landlock — a kernel-enforced, per-path filesystem
-access-control mechanism — with the same write set: everything is readable
+The inner layer applies Landlock — a kernel-enforced access-control
+mechanism — with the same write set: everything is readable
 and executable, and only the paths above are writable. It supports ABI 1
-(Linux 5.13+), ABI 2 (5.19+, adding the `REFER` permission), and ABI 3
-(6.2+, adding `TRUNCATE`) and ABI 5 (6.12+, adding `IOCTL_DEV`, which
-restricts device ioctls), and degrades gracefully on kernels that predate
+(Linux 5.13+), ABI 2 (5.19+, adding the `REFER` permission), ABI 3
+(6.2+, adding `TRUNCATE`), ABI 4 (6.7+, refusing TCP ports), ABI 5 (adding
+`IOCTL_DEV`, which restricts device ioctls), ABI 6 (6.12+, refusing local
+sockets with no file) and ABI 9 (7.1+, refusing local sockets by path), and
+applies what the kernel offers on one that predates some of
 it. Landlock restrictions are irrevocable within the process.
+
+On the host's network, the port refusal comes with a system-call filter that
+closes the ways round it: a command cannot open MPTCP or SMC sockets, send
+data with a TCP fast open, or use io_uring, and a 32-bit x86 program that
+makes its network calls through the old `socketcall` has no network.
 
 ### Configuration
 
@@ -814,6 +880,7 @@ config options govern sandbox behaviour:
 | `sandbox.allow_degraded_execution` | `false` | Whether to allow unsandboxed execution after sandbox setup fails |
 | `sandbox.network` | `open` | What a sandboxed command reaches on the network (see *Network*) |
 | `sandbox.egress_hosts` | `[]` | Under `network = "proxy"`, the hosts reached without the judge |
+| `sandbox.local_sockets` | `[]` | Local sockets, or folders of them, a command may also connect to (see *What a command cannot do as you*) |
 | `sandbox.environment_passthrough` | `[]` | Names of the gateway's environment variables a command is also given |
 
 A command an agent runs never inherits the gateway's own environment,
@@ -912,9 +979,9 @@ turn's commands do:
 
 - **Run without isolation after the sandbox could not start** (the question
   allowed, or `allow_degraded_execution`): the shell and Python run on the
-  host, held by Landlock to what the turn may write, as far as the running
-  kernel's Landlock supports; on a kernel without Landlock nothing confines
-  what they write.
+  host, held by Landlock to what the turn may write and kept from the
+  gateway's port and your local sockets, as far as the running kernel's
+  Landlock supports; on a kernel without Landlock nothing confines them.
 - **Sandbox turned off** (`enabled = false`, or *Sandbox: Off*): both run
   on the host with no such rules.
 

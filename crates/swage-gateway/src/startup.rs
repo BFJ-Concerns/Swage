@@ -352,6 +352,12 @@ async fn run_admitted(
         crate::access_gate::AccessGate::for_binding(&state.config_root, &config.server.host)
             .map_err(|error| format!("Failed to read or create the gateway token: {error}"))?,
     );
+    state.gateway_port = Some(
+        listener
+            .local_addr()
+            .map_err(|error| format!("Failed to read the port the gateway is bound to: {error}"))?
+            .port(),
+    );
     // Whether this machine can run the sandbox, found once, before any turn
     // reads it; the trail gains a record when the finding differs from the
     // last one recorded.
@@ -369,12 +375,20 @@ async fn run_admitted(
             );
         }
     }
+    let gaps = crate::host_sandbox::cannot_refuse();
+    if config.sandbox.enabled
+        && host_sandbox.unavailable_detail().is_none()
+        && config.sandbox.network == swage_config::SandboxNetwork::Open
+        && let Some(notice) = crate::host_sandbox::gaps_notice(&gaps)
+    {
+        warn!("{notice}");
+    }
     if crate::host_sandbox::ssh_agent_empty(&host_sandbox, config.sandbox.enabled).await
         == Some(true)
     {
         warn!("{}", crate::host_sandbox::EMPTY_AGENT_NOTICE);
     }
-    if let Err(error) = crate::host_sandbox::record_probe(&state, &host_sandbox).await {
+    if let Err(error) = crate::host_sandbox::record_probe(&state, &host_sandbox, &gaps).await {
         return Err(format!(
             "Failed to record whether this machine can run the sandbox: {error}"
         ));

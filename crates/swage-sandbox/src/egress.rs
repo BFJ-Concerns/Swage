@@ -16,6 +16,7 @@
 //! The proxy owns neither decision nor record: the gateway supplies both —
 //! today an allow-list and the request judge, recorded as audit events.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,6 +95,43 @@ pub trait EgressRecorder: Send + Sync {
 pub struct EgressSetup {
     pub policy: Arc<dyn EgressPolicy>,
     pub recorder: Arc<dyn EgressRecorder>,
+    /// The port the gateway itself serves on this machine. The proxy
+    /// connects from outside the sandbox, as the person's own programs do,
+    /// so a destination that proves to be the gateway is refused whatever
+    /// the policy says and whatever name it was asked for by.
+    pub gateway_port: Option<u16>,
+}
+
+/// The address a connection to this machine's own `gateway_port` would go
+/// to, where `addresses` hold one.
+fn gateway_address(addresses: &[SocketAddr], gateway_port: Option<u16>) -> Option<SocketAddr> {
+    addresses
+        .iter()
+        .find(|address| {
+            Some(address.port()) == gateway_port && is_this_machine(address.ip().to_canonical())
+        })
+        .copied()
+}
+
+/// Whether `address` is one of this machine's own: loopback, the
+/// unspecified address, which connects to loopback, or one an interface
+/// holds, which is the address the system would itself connect from.
+fn is_this_machine(address: IpAddr) -> bool {
+    if address.is_loopback() || address.is_unspecified() {
+        return true;
+    }
+    let any: IpAddr = match address {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    // Connecting a datagram socket picks the source address and sends
+    // nothing.
+    std::net::UdpSocket::bind((any, 0))
+        .and_then(|socket| {
+            socket.connect((address, 9))?;
+            socket.local_addr()
+        })
+        .is_ok_and(|source| source.ip() == address)
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +375,16 @@ async fn respond(stream: &mut UnixStream, status: &str, body: &str) -> std::io::
     stream.shutdown().await
 }
 
+async fn look_up(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port))).await {
+        Ok(addresses) => Ok(addresses?.collect()),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "looking up its address took too long",
+        )),
+    }
+}
+
 async fn serve(mut stream: UnixStream, setup: EgressSetup) -> std::io::Result<()> {
     let (head, body) = match read_head(&mut stream).await {
         Ok(parts) => parts,
@@ -351,13 +399,29 @@ async fn serve(mut stream: UnixStream, setup: EgressSetup) -> std::io::Result<()
         }
     };
 
-    let verdict = setup
+    let mut verdict = setup
         .policy
         .decide(&EgressRequest {
             host: request.host.clone(),
             port: request.port,
         })
         .await;
+    // Looked up once, after the host is allowed: what is checked here is
+    // what is connected to below, and a refused name is never looked up.
+    let addresses = if verdict.is_allowed() {
+        look_up(&request.host, request.port).await
+    } else {
+        Ok(Vec::new())
+    };
+    if let Ok(addresses) = &addresses
+        && let Some(address) = gateway_address(addresses, setup.gateway_port)
+    {
+        verdict = EgressVerdict::Refused {
+            reason: format!(
+                "it is this machine's Swage gateway ({address}), which a sandboxed command may not call"
+            ),
+        };
+    }
     if let Err(error) = setup
         .recorder
         .record(EgressConnection {
@@ -390,12 +454,11 @@ async fn serve(mut stream: UnixStream, setup: EgressSetup) -> std::io::Result<()
         .await;
     }
 
-    let upstream = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((request.host.as_str(), request.port)),
-    )
-    .await
-    {
+    let connected = async {
+        let addresses = addresses?;
+        TcpStream::connect(addresses.as_slice()).await
+    };
+    let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, connected).await {
         Ok(Ok(upstream)) => upstream,
         Ok(Err(error)) => {
             return respond(
@@ -573,6 +636,59 @@ mod tests {
         }
     }
 
+    /// The proxy connects as the person's own programs do, so the gateway
+    /// is refused under every name an allowed destination can have.
+    #[tokio::test]
+    async fn the_gateways_own_address_is_refused_though_the_policy_allows_it() {
+        let (address, _server) = echo_server().await;
+        let (mut setup, recorded) = setup(vec!["127.0.0.1", "localhost", "0.0.0.0"]);
+        setup.gateway_port = Some(address.port());
+        let ask = async |setup: &EgressSetup, host: &str, method: &str| {
+            let proxy = EgressProxy::start(setup.clone()).unwrap();
+            let mut stream = UnixStream::connect(proxy.socket_path()).await.unwrap();
+            let target = match method {
+                "CONNECT" => format!("{host}:{}", address.port()),
+                _ => format!("http://{host}:{}/api/access", address.port()),
+            };
+            stream
+                .write_all(format!("{method} {target} HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut answer = String::new();
+            let mut stream = BufReader::new(stream);
+            stream.read_line(&mut answer).await.unwrap();
+            answer
+        };
+        for host in ["127.0.0.1", "localhost", "0.0.0.0"] {
+            for method in ["CONNECT", "GET"] {
+                let answer = ask(&setup, host, method).await;
+                assert!(answer.contains("403"), "{method} {host}: {answer}");
+            }
+        }
+        assert!(recorded.0.lock().unwrap().iter().all(|connection| matches!(
+            &connection.verdict,
+            EgressVerdict::Refused { reason } if reason.contains("Swage gateway")
+        )));
+
+        // Another port of this machine's is the policy's to decide.
+        setup.gateway_port = Some(address.port() ^ 1);
+        assert!(ask(&setup, "127.0.0.1", "GET").await.contains("200"));
+    }
+
+    #[test]
+    fn this_machine_is_known_by_any_address_it_holds() {
+        for own in ["127.0.0.1", "127.3.2.1", "0.0.0.0", "::1", "::"] {
+            assert!(is_this_machine(own.parse().unwrap()), "{own}");
+        }
+        for other in ["192.0.2.1", "2001:db8::1"] {
+            assert!(!is_this_machine(other.parse().unwrap()), "{other}");
+        }
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:3000".parse().unwrap();
+        assert_eq!(gateway_address(&[mapped], Some(3000)), Some(mapped));
+        assert_eq!(gateway_address(&[mapped], Some(3001)), None);
+        assert_eq!(gateway_address(&[mapped], None), None);
+    }
+
     struct FailingRecorder;
 
     #[async_trait]
@@ -588,6 +704,7 @@ mod tests {
             EgressSetup {
                 policy: Arc::new(AllowHosts(hosts)),
                 recorder: recorder.clone(),
+                gateway_port: None,
             },
             recorder,
         )
@@ -770,6 +887,7 @@ mod tests {
         let proxy = EgressProxy::start(EgressSetup {
             policy: Arc::new(AllowHosts(vec!["127.0.0.1"])),
             recorder: Arc::new(FailingRecorder),
+            gateway_port: None,
         })
         .unwrap();
         let response = send(

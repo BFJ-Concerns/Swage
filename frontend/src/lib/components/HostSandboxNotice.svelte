@@ -10,6 +10,11 @@
   unsandboxed, and an approval lets the conversation's later turns do so
   without asking — or runs them so without asking where the configuration
   permits that — and what running without isolation still confines.
+
+  Where the sandbox runs but the machine's kernel cannot keep commands from
+  acting as the person while they share its network, it says what they can
+  reach and what closes it. Put aside, that stays put aside in this browser
+  until the kernel's gaps differ.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
@@ -20,17 +25,46 @@
 
   let finding = $state<HostSandboxResponse | null>(null);
   let dismissed = $state(false);
+  const GAPS_SEEN_KEY = "swage.sandbox-gaps-seen";
+  let gapsSeen = $state(readGapsSeen());
   let busy = $state(false);
   let error = $state<string | null>(null);
 
   const shown = $derived(
     !dismissed && finding !== null && finding.problem != null && finding.sandbox_enabled,
   );
+  const gaps = $derived(finding?.cannot_refuse ?? []);
+  const gapsShown = $derived(
+    finding !== null &&
+      finding.problem == null &&
+      finding.sandbox_enabled &&
+      finding.sandbox_network === "open" &&
+      gaps.length > 0 &&
+      gapsSeen !== gaps.join(),
+  );
   const firstWayOut = $derived(
     finding?.problem === "cannot_start"
       ? "Let bubblewrap start a sandbox on this machine and restart the gateway"
       : "Install bubblewrap and restart the gateway",
   );
+
+  function readGapsSeen(): string | null {
+    try {
+      return localStorage.getItem(GAPS_SEEN_KEY);
+    } catch {
+      // Storage can be refused; the notice then returns with each load.
+      return null;
+    }
+  }
+
+  function putGapsAside(): void {
+    gapsSeen = gaps.join();
+    try {
+      localStorage.setItem(GAPS_SEEN_KEY, gapsSeen);
+    } catch {
+      // As above: put aside for this page alone.
+    }
+  }
 
   onMount(() => {
     // A save of the install's checks anywhere on the page — here or in
@@ -47,7 +81,7 @@
       if (!subscribed || !value || value.asked <= shownAsked) return;
       saved = value;
       shownAsked = value.asked;
-      if (finding) finding = { ...finding, sandbox_enabled: value.value.effective.sandbox_enabled };
+      if (finding) finding = withSaved(finding, value);
     });
     subscribed = true;
     const asked = securityRequestOrder();
@@ -57,7 +91,7 @@
           shownAsked = asked;
           finding = found;
         } else {
-          finding = { ...found, sandbox_enabled: saved!.value.effective.sandbox_enabled };
+          finding = withSaved(found, saved!);
         }
       },
       // A gateway that cannot answer this says so elsewhere; the notice
@@ -66,6 +100,11 @@
     );
     return unsubscribe;
   });
+
+  function withSaved(found: HostSandboxResponse, saved: SavedInstallSecurity): HostSandboxResponse {
+    const { sandbox_enabled, sandbox_network } = saved.value.effective;
+    return { ...found, sandbox_enabled, sandbox_network };
+  }
 
   async function runWithoutSandbox(): Promise<void> {
     if (busy) return;
@@ -100,8 +139,9 @@
         unattended and delegated work fails.
       {/if}
       Without isolation, Landlock keeps what commands and Python write to the
-      turn's writable folders as far as this machine's kernel supports it; a
-      kernel without Landlock leaves their writes unconfined.
+      turn's writable folders, and keeps them from this gateway and your
+      session's local sockets, as far as this machine's kernel supports it; a
+      kernel without Landlock confines neither.
     </p>
     <div class="actions">
       <button type="button" class="btn small" disabled={busy} onclick={runWithoutSandbox}>
@@ -111,6 +151,29 @@
       <span class="aside">This is recorded as a relaxed security check. Security, in Settings, turns the sandbox back on.</span>
     </div>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+  </div>
+{:else if gapsShown}
+  <div class="host-sandbox" role="status" aria-label="Sandbox limited by this machine's kernel">
+    <p class="finding">
+      <strong>This machine's kernel cannot fully keep sandboxed commands from acting as you</strong>
+      while they share its network.
+      {#if gaps.includes("gateway_api")}
+        A command an agent runs can call this gateway as you do: read stored
+        secrets, answer approvals and change settings.
+      {/if}
+      {#if gaps.includes("abstract_sockets")}
+        A command an agent runs can reach programs of yours that listen on a
+        local socket with no file, such as an X display.
+      {/if}
+    </p>
+    <p>
+      To close this, run Linux {gaps.includes("abstract_sockets") ? "6.12" : "6.7"}
+      or later with Landlock enabled and restart the gateway, or set the
+      sandbox's network to none in Settings → Security.
+    </p>
+    <div class="actions">
+      <button type="button" class="btn small quiet" onclick={putGapsAside}>Put aside</button>
+    </div>
   </div>
 {/if}
 

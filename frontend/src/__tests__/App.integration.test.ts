@@ -276,7 +276,7 @@ function makeSettings(
       require_approval: [],
     },
     hitl: { timeout: 300, timeout_policy: "reject" },
-    sandbox: { enabled: true, allow_degraded_execution: false, network: "open", egress_hosts: [], environment_passthrough: [] },
+    sandbox: { enabled: true, allow_degraded_execution: false, network: "open", egress_hosts: [], environment_passthrough: [], local_sockets: [] },
     context: { assembly: "default", alternatives: [], timeout: 5, budget: null },
     pricing: { models: {} },
     observability: { force_on: false },

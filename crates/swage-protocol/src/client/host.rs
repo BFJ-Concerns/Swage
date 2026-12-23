@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::settings::SandboxNetwork;
+
 /// Why this machine cannot run the per-turn sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
@@ -12,6 +14,20 @@ pub enum HostSandboxProblem {
     /// Bubblewrap is installed but cannot start a sandbox here, as when the
     /// kernel refuses it the namespaces it needs.
     CannotStart,
+}
+
+/// Something outside the sandbox that a sandboxed command must be refused,
+/// since it can act as the person through it, and that this machine's kernel
+/// cannot refuse one sharing the host's network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HostSandboxGap {
+    /// The gateway's own API, which takes a request from its own machine as
+    /// the person's. Refusing it needs Linux 6.7 with Landlock enabled.
+    GatewayApi,
+    /// Local sockets that have no file, such as an X display's. Refusing
+    /// them needs Linux 6.12 with Landlock enabled.
+    AbstractSockets,
 }
 
 /// Whether turns on this install can run in the sandbox, as the gateway
@@ -40,6 +56,15 @@ pub struct HostSandboxResponse {
     /// start run without it, without asking anyone
     /// (`sandbox.allow_degraded_execution`).
     pub allow_degraded_execution: bool,
+    /// What the install's own settings let a sandboxed command reach on the
+    /// network. A topic or an agent may set it otherwise for itself.
+    pub sandbox_network: SandboxNetwork,
+    /// What this machine's kernel cannot refuse a sandboxed command while
+    /// it shares the host's network (`sandbox_network` is `open`). Any other
+    /// network setting closes these. Absent where the kernel refuses all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<HostSandboxGap>>", optional)]
+    pub cannot_refuse: Vec<HostSandboxGap>,
     /// Whether the SSH agent offered to sandboxed commands currently lists
     /// no identities. Absent when no agent answered or sandboxing is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]

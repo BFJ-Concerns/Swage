@@ -3545,6 +3545,21 @@
         }
       ]
     },
+    "HostSandboxGap": {
+      "description": "Something outside the sandbox that a sandboxed command must be refused,\nsince it can act as the person through it, and that this machine's kernel\ncannot refuse one sharing the host's network.",
+      "oneOf": [
+        {
+          "const": "gateway_api",
+          "description": "The gateway's own API, which takes a request from its own machine as\nthe person's. Refusing it needs Linux 6.7 with Landlock enabled.",
+          "type": "string"
+        },
+        {
+          "const": "abstract_sockets",
+          "description": "Local sockets that have no file, such as an X display's. Refusing\nthem needs Linux 6.12 with Landlock enabled.",
+          "type": "string"
+        }
+      ]
+    },
     "HostSandboxProblem": {
       "description": "Why this machine cannot run the per-turn sandbox.",
       "oneOf": [
@@ -3566,6 +3581,13 @@
         "allow_degraded_execution": {
           "description": "Whether the install's configuration lets a turn whose sandbox cannot\nstart run without it, without asking anyone\n(`sandbox.allow_degraded_execution`).",
           "type": "boolean"
+        },
+        "cannot_refuse": {
+          "description": "What this machine's kernel cannot refuse a sandboxed command while\nit shares the host's network (`sandbox_network` is `open`). Any other\nnetwork setting closes these. Absent where the kernel refuses all.",
+          "items": {
+            "$ref": "#/$defs/HostSandboxGap"
+          },
+          "type": "array"
         },
         "detail": {
           "description": "Bubblewrap's or the system's own account of the problem.",
@@ -3589,6 +3611,10 @@
           "description": "Whether the install's own settings run turns in the sandbox. A topic\nor an agent may still turn it off for itself.",
           "type": "boolean"
         },
+        "sandbox_network": {
+          "$ref": "#/$defs/SandboxNetwork",
+          "description": "What the install's own settings let a sandboxed command reach on the\nnetwork. A topic or an agent may set it otherwise for itself."
+        },
         "ssh_agent_empty": {
           "description": "Whether the SSH agent offered to sandboxed commands currently lists\nno identities. Absent when no agent answered or sandboxing is off.",
           "type": [
@@ -3599,7 +3625,8 @@
       },
       "required": [
         "sandbox_enabled",
-        "allow_degraded_execution"
+        "allow_degraded_execution",
+        "sandbox_network"
       ],
       "type": "object"
     },
@@ -7862,6 +7889,13 @@
           },
           "type": "array"
         },
+        "local_sockets": {
+          "description": "Local (Unix) sockets a sandboxed command may also connect to, each a\nsocket or a directory of them, by absolute path or from `~/`. A\ncommand reaches its own servers, those in the folders its turn was\ngiven, the operator's SSH agent and the system's name lookups without\nbeing listed here, and no other. What listens on a socket runs\noutside the sandbox: listing Docker's lets a command do anything\nDocker can.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "network": {
           "$ref": "#/$defs/SandboxNetwork",
           "description": "What a sandboxed command can reach on the network."
@@ -7872,7 +7906,8 @@
         "allow_degraded_execution",
         "network",
         "egress_hosts",
-        "environment_passthrough"
+        "environment_passthrough",
+        "local_sockets"
       ],
       "type": "object"
     },

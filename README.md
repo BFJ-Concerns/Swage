@@ -344,12 +344,14 @@ in the gateway's own data root, where its secret key, store and
 configuration live: inside the sandbox the data root is hidden, apart from
 what a turn is given there, such as its session's scratch folder, the
 shipped skills' files and the folders of the skills active in the turn,
-which it can read but not change. The sandbox hides
-files; it does not keep a command from the gateway itself, and with the
-sandbox's network open, as it is by default, a command can reach the
-gateway's API over loopback. A container does not take the sandbox's
-place. A container shields the host, but an agent's commands run as the
-gateway's user inside it, beside the mounted data root.
+which it can read but not change. It also keeps a command from the gateway's
+API and from the local sockets of programs that would act for you, such as
+Docker's; [What a command cannot do as
+you](docs/agents-and-permissions.md#what-a-command-cannot-do-as-you) says
+what that covers, what it needs of the kernel and what stays open. A
+container does not take the sandbox's place. A container shields the host,
+but an agent's commands run as the gateway's user inside it, beside the
+mounted data root.
 
 At start the gateway tries bubblewrap with every namespace unshared, which
 a container commonly does not permit, and where that fails it reports that

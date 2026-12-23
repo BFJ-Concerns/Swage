@@ -109,7 +109,7 @@ them. Every client in the `swage` binary is built through the crate:
 
 | Client | How |
 |---|---|
-| Provider calls, model listings, the fetch and search tools, Telegram, deliveries, the DevTools client | `swage_provider::http::build_client_for(address, configure)`, which hands `configure` an `http_client_builder` on `machine_store()` and, where the store cannot be read and `address` is plain HTTP, one on `no_certificate()` |
+| Provider calls, model listings, the fetch and search tools, Telegram, deliveries | `swage_provider::http::build_client_for(address, configure)`, which hands `configure` an `http_client_builder` on `machine_store()` and, where the store cannot be read and `address` is plain HTTP, one on `no_certificate()` |
 | Webhooks | `http_client_builder(&PeerTrust::machine_store())`, since one client serves every address |
 | `swage-client`'s `GatewayClient` and `GatewayWebSocket`; `swage-device`'s registration and link | `http_client_builder` and `websocket_connector` on `PeerTrust::for_address`, following no redirect |
 | A provider call under a wrapper | `client_config`, on the `PeerTrust` the wrapper names (`CallWrapper::peer_trust`), with resumption disabled and HTTP/1.1 alone set on it (`swage-provider`'s `call_wrapper/connection/tls.rs`) |

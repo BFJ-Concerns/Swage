@@ -934,7 +934,31 @@ pub(super) fn build_sandbox_config_with_placement(
     }
     let ssh_agent = crate::ssh_agent::operator_socket();
     if let Some(socket) = &ssh_agent {
-        builder = builder.read_only_path(socket);
+        builder = builder.read_only_path(socket).reachable_socket(socket);
+    }
+    // The local sockets a command may connect to besides: another agent the
+    // operator's ssh configuration names, a server in a folder the turn was
+    // given, and those the person lists. Any other is refused, one a program
+    // of the person's keeps in a shared cache included, since what
+    // listens on it runs outside the sandbox (`swage_sandbox`'s
+    // `local_sockets`).
+    for socket in &ssh_configuration.agents {
+        builder = builder.reachable_socket(socket);
+    }
+    for (path, _) in workspace_authority.sandbox_mounts(preset) {
+        builder = builder.reachable_socket(path);
+    }
+    for listed in &config.sandbox.local_sockets {
+        let listed = match listed.strip_prefix("~/") {
+            Some(rest) => roots.home.join(rest),
+            None => PathBuf::from(listed),
+        };
+        let path = sandbox_path(&listed);
+        // One in the person's runtime directory shows through its mask.
+        if path.exists() && masked.iter().any(|private| path.starts_with(private)) {
+            builder = builder.read_only_path(&path);
+        }
+        builder = builder.reachable_socket(path);
     }
     // The shipped skills' files, which their instructions tell the agent to
     // read and run, are compiled into the gateway and written beneath its
@@ -1000,6 +1024,8 @@ struct SshConfiguration {
     /// The included files the gateway's user does not own, each with a copy
     /// they own to show in its place.
     substitutes: Vec<swage_sandbox::SubstitutedFile>,
+    /// The sockets of the agents its `IdentityAgent` directives name.
+    agents: Vec<PathBuf>,
 }
 
 /// The files ssh's configuration includes, walked from the system's file
@@ -1036,6 +1062,7 @@ fn ssh_configuration(roots: &PolicyRoots) -> SshConfiguration {
     let mut configuration = SshConfiguration {
         included: Vec::new(),
         substitutes: Vec::new(),
+        agents: Vec::new(),
     };
     // The link's own name in a directory resolved as the sandbox sees it,
     // so a linked file shows where ssh looks for it.
@@ -1069,7 +1096,12 @@ fn ssh_configuration(roots: &PolicyRoots) -> SshConfiguration {
         // A private key is never configuration, whatever an include matches.
         let shown = included && !String::from_utf8_lossy(&content).contains("PRIVATE KEY-----");
         read.push((file.clone(), shown));
-        for pattern in ssh_includes(&String::from_utf8_lossy(&content)) {
+        configuration.agents.extend(
+            ssh_directive(&String::from_utf8_lossy(&content), "identityagent")
+                .iter()
+                .filter_map(|named| ssh_agent_socket(named, &roots.home)),
+        );
+        for pattern in ssh_directive(&String::from_utf8_lossy(&content), "include") {
             let Some(pattern) = expand_ssh_environment(&pattern) else {
                 continue;
             };
@@ -1111,16 +1143,31 @@ fn ssh_configuration(roots: &PolicyRoots) -> SshConfiguration {
     configuration
 }
 
-/// The patterns of every `Include` directive in an ssh configuration, each
+/// The socket an `IdentityAgent` directive names, where it names one by its
+/// path: `none`, `SSH_AUTH_SOCK` and a variable holding the path name none
+/// here.
+fn ssh_agent_socket(named: &str, home: &Path) -> Option<PathBuf> {
+    let named = expand_ssh_environment(named)?;
+    let path = match named
+        .strip_prefix("~/")
+        .or_else(|| named.strip_prefix("%d/"))
+    {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(named),
+    };
+    path.is_absolute().then_some(path)
+}
+
+/// The arguments of every `keyword` directive in an ssh configuration, each
 /// a word as ssh splits it: quotes group, a backslash escapes, and an
 /// unquoted `#` starting a word ends the line.
-fn ssh_includes(configuration: &str) -> Vec<String> {
+fn ssh_directive(configuration: &str, wanted: &str) -> Vec<String> {
     configuration
         .lines()
         .flat_map(|line| {
             let line = line.trim_start();
             let (keyword, rest) = line.split_at(line.find([' ', '\t', '=']).unwrap_or(line.len()));
-            if keyword.eq_ignore_ascii_case("include") {
+            if keyword.eq_ignore_ascii_case(wanted) {
                 ssh_words(rest.trim_start_matches([' ', '\t', '=']))
             } else {
                 Vec::new()
@@ -1156,7 +1203,7 @@ fn ssh_words(text: &str) -> Vec<String> {
     words
 }
 
-/// An `Include` pattern with its `${NAME}` references replaced from the
+/// A path in ssh's configuration with its `${NAME}` references replaced from the
 /// gateway's environment, as ssh replaces them from its own; `None` where a
 /// reference names an unset variable, which ssh refuses.
 fn expand_ssh_environment(pattern: &str) -> Option<String> {
@@ -1217,10 +1264,18 @@ pub(crate) fn ssh_files_without_keys(home: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Where the system keeps this user's session sockets, whatever
+/// `XDG_RUNTIME_DIR` the gateway was started with.
+fn session_runtime_directory() -> PathBuf {
+    // Safety: geteuid has no preconditions and cannot fail.
+    PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }))
+}
+
 /// The private paths a turn's sandbox masks, each only where it exists: the
 /// operator's secrets wherever their environment keeps them, the host's
 /// runtime directory — the operator's session sockets, which a sandboxed
-/// command's own runtime directory replaces — and the gateway's own data
+/// command's own runtime directory replaces, found both where the system
+/// keeps it and where the gateway's environment says — and the gateway's own data
 /// root — its store, secrets and token — masked unless a grant names it
 /// (C64). A grant
 /// beneath a mask (the managed scratch workspace lives under the data root)
@@ -1239,6 +1294,7 @@ pub(crate) fn masked_paths(roots: &PolicyRoots) -> Vec<PathBuf> {
                 .path("XDG_RUNTIME_DIR")
                 .map(Path::to_path_buf),
         )
+        .chain(std::iter::once(session_runtime_directory()))
         .filter(|path| path.exists())
         .map(|path| sandbox_path(&path))
     {
@@ -1618,6 +1674,7 @@ pub(crate) async fn build_gateway_dispatcher(
             session_id,
             turn_id,
             &agent_config.agent_id,
+            state.gateway_port,
         )
     });
     let credentials = crate::git_credential::CredentialServer::start(
@@ -2961,6 +3018,7 @@ mod tests {
         Some(swage_sandbox::EgressSetup {
             policy: Arc::new(Closed),
             recorder: Arc::new(Dropped),
+            gateway_port: None,
         })
     }
 
@@ -3677,16 +3735,88 @@ mod tests {
     #[test]
     fn ssh_includes_are_read_from_every_include_directive() {
         assert_eq!(
-            ssh_includes(
+            ssh_directive(
                 "# Include commented\nInclude /etc/ssh/ssh_config.d/*.conf\n\
-                 Host forge\n  include=\"config.d/a\" ~/b\nIncludeFoo x\n"
+                 Host forge\n  include=\"config.d/a\" ~/b\nIncludeFoo x\n",
+                "include",
             ),
             vec!["/etc/ssh/ssh_config.d/*.conf", "config.d/a", "~/b"]
         );
         assert_eq!(
-            ssh_includes("Include \"/opt/my configs/a.conf\" 'b c' d\\ e ${HOME}/f # g\n"),
+            ssh_directive(
+                "Include \"/opt/my configs/a.conf\" 'b c' d\\ e ${HOME}/f # g\n",
+                "include"
+            ),
             vec!["/opt/my configs/a.conf", "b c", "d e", "${HOME}/f"]
         );
+    }
+
+    /// The sockets a turn's commands are granted: a server's in the folder
+    /// the turn works in, an agent ssh's configuration names, and those the
+    /// person lists, which show through a mask over them. No other.
+    #[test]
+    fn a_command_may_connect_to_the_local_sockets_its_turn_was_given_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let listed = home.join(".kube/engine.sock");
+        for path in [&workspace, &home.join(".ssh"), &home.join(".kube")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(&listed, "").unwrap();
+        std::fs::write(
+            home.join(".ssh/config"),
+            "IdentityAgent ~/.1password/agent.sock\nHost x\n  IdentityAgent none\n\
+             Host y\n  IdentityAgent SSH_AUTH_SOCK\n  IdentityAgent \"%d/other agent\"\n",
+        )
+        .unwrap();
+        let roots = PolicyRoots {
+            home: home.clone(),
+            data_root: root.join("data"),
+            environment: LocationEnvironment::default(),
+        };
+        let agent_config = AgentConfig::new("gateway").with_tool_root(
+            &workspace,
+            vec![workspace.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let mut config = swage_config::ResolvedConfig::default();
+        config.sandbox.local_sockets = vec!["~/.kube/engine.sock".into(), "/srv/absent".into()];
+        let policy = build_sandbox_config(&agent_config, None, &roots, &config).unwrap();
+
+        let mut expected = vec![
+            home.join(".1password/agent.sock"),
+            home.join("other agent"),
+            workspace.clone(),
+            listed.clone(),
+            PathBuf::from("/srv/absent"),
+        ];
+        expected.extend(crate::ssh_agent::operator_socket());
+        expected.sort();
+        let mut granted = policy.reachable_sockets.clone();
+        granted.sort();
+        assert_eq!(granted, expected);
+        assert!(policy.read_only_paths.contains(&listed));
+        assert!(
+            !policy
+                .read_only_paths
+                .contains(&PathBuf::from("/srv/absent"))
+        );
+    }
+
+    /// The session bus is where the system keeps it, whatever runtime
+    /// directory the gateway itself was started with.
+    #[test]
+    fn the_sessions_runtime_directory_is_masked_wherever_the_gateways_own_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = PolicyRoots {
+            home: dir.path().join("home"),
+            data_root: dir.path().join("data"),
+            environment: LocationEnvironment::default(),
+        };
+        let runtime = session_runtime_directory();
+        assert_eq!(masked_paths(&roots).contains(&runtime), runtime.exists());
     }
 
     #[test]

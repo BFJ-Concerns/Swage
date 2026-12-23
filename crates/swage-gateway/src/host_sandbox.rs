@@ -9,7 +9,8 @@
 //! an unchanged restart adds nothing.
 
 use axum::extract::State;
-use swage_protocol::client::host::{HostSandboxProblem, HostSandboxResponse};
+use swage_protocol::client::host::{HostSandboxGap, HostSandboxProblem, HostSandboxResponse};
+use swage_protocol::client::settings::SandboxNetwork;
 
 use crate::{error::Json, state::AppState};
 
@@ -81,6 +82,43 @@ impl HostSandbox {
     }
 }
 
+/// What this machine's kernel cannot refuse a sandboxed command that shares
+/// the host's network, though the command could act as the person through it.
+pub fn cannot_refuse() -> Vec<HostSandboxGap> {
+    gaps(swage_sandbox::KernelRefusals::here())
+}
+
+fn gaps(kernel: swage_sandbox::KernelRefusals) -> Vec<HostSandboxGap> {
+    [
+        (kernel.tcp_ports, HostSandboxGap::GatewayApi),
+        (kernel.abstract_sockets, HostSandboxGap::AbstractSockets),
+    ]
+    .into_iter()
+    .filter_map(|(refused, gap)| (!refused).then_some(gap))
+    .collect()
+}
+
+/// What a sandboxed command can do as the person because of `gaps`, and what
+/// closes them; `None` where there are none.
+pub fn gaps_notice(gaps: &[HostSandboxGap]) -> Option<String> {
+    let newest_needed = gaps.last()?;
+    let mut notice = "This machine's kernel cannot fully keep sandboxed commands from acting as you while they share its network.".to_owned();
+    for gap in gaps {
+        notice.push_str(match gap {
+            HostSandboxGap::GatewayApi => " A command an agent runs can call this gateway as you do: read stored secrets, answer approvals and change settings.",
+            HostSandboxGap::AbstractSockets => " A command an agent runs can reach programs of yours that listen on a local socket with no file, such as an X display.",
+        });
+    }
+    let version = match newest_needed {
+        HostSandboxGap::GatewayApi => "6.7",
+        HostSandboxGap::AbstractSockets => "6.12",
+    };
+    notice.push_str(&format!(
+        "\nTo close this, run Linux {version} or later with Landlock enabled and restart the gateway, or set the sandbox's network to none in Settings → Security."
+    ));
+    Some(notice)
+}
+
 /// What happens to a turn whose sandbox is on, on a machine that cannot
 /// sandbox, until a way out is taken, under the install's own configuration —
 /// a topic or agent may set otherwise: where it permits it, the turn runs
@@ -91,9 +129,9 @@ impl HostSandbox {
 /// as the running kernel's Landlock supports them.
 pub fn until_then(allow_degraded_execution: bool) -> &'static str {
     if allow_degraded_execution {
-        "Until then, the install's configuration (sandbox.allow_degraded_execution) lets a turn whose sandbox is on run without isolation, without asking, unless its topic or agent sets otherwise. Without isolation, Landlock keeps what commands and Python write to the turn's writable folders as far as this machine's kernel supports it; a kernel without Landlock leaves their writes unconfined."
+        "Until then, the install's configuration (sandbox.allow_degraded_execution) lets a turn whose sandbox is on run without isolation, without asking, unless its topic or agent sets otherwise. Without isolation, Landlock keeps what commands and Python write to the turn's writable folders, and keeps them from this gateway and your session's local sockets, as far as this machine's kernel supports it; a kernel without Landlock confines neither."
     } else {
-        "Until then, unless a topic or agent sets otherwise, a turn whose sandbox is on asks before it runs without isolation, and allowing it lets that session's later attended turns do the same without asking; an unattended or delegated turn fails. Without isolation, Landlock keeps what commands and Python write to the turn's writable folders as far as this machine's kernel supports it; a kernel without Landlock leaves their writes unconfined."
+        "Until then, unless a topic or agent sets otherwise, a turn whose sandbox is on asks before it runs without isolation, and allowing it lets that session's later attended turns do the same without asking; an unattended or delegated turn fails. Without isolation, Landlock keeps what commands and Python write to the turn's writable folders, and keeps them from this gateway and your session's local sockets, as far as this machine's kernel supports it; a kernel without Landlock confines neither."
     }
 }
 
@@ -122,7 +160,13 @@ pub fn notice(response: &HostSandboxResponse) -> Option<String> {
         return None;
     }
     let Some(problem) = response.problem else {
-        return (response.ssh_agent_empty == Some(true)).then(|| EMPTY_AGENT_NOTICE.to_owned());
+        let gaps = (response.sandbox_network == SandboxNetwork::Open)
+            .then(|| gaps_notice(&response.cannot_refuse))
+            .flatten();
+        let empty_agent =
+            (response.ssh_agent_empty == Some(true)).then(|| EMPTY_AGENT_NOTICE.to_owned());
+        let notices: Vec<String> = gaps.into_iter().chain(empty_agent).collect();
+        return (!notices.is_empty()).then(|| notices.join("\n"));
     };
     let detail = response.detail.clone().unwrap_or_default();
     let ways_out = HostSandbox::Unavailable {
@@ -150,11 +194,18 @@ const EVENT_KIND: &str = "host_sandbox_probed";
 /// Record what this start found, unless the last record already says it.
 /// A first start on a machine that can sandbox records that too, so the
 /// trail says when the machine stopped being able to.
+///
+/// `gaps` is what the kernel cannot refuse a sandboxed command, recorded
+/// whatever the network setting, since a topic or an agent may open it.
 pub(crate) async fn record_probe(
     state: &AppState,
     found: &HostSandbox,
+    gaps: &[HostSandboxGap],
 ) -> Result<(), swage_core::GatewayError> {
-    let metadata = found.metadata();
+    let mut metadata = found.metadata();
+    if !gaps.is_empty() {
+        metadata["cannot_refuse"] = serde_json::json!(gaps);
+    }
     let last = state
         .storage
         .list_audit_events_filtered(swage_storage::AuditEventFilter {
@@ -178,7 +229,8 @@ pub(crate) async fn record_probe(
             entity_id: ENTITY_ID.into(),
             event_kind: EVENT_KIND.into(),
             summary: match found.unavailable_detail() {
-                None => "This machine can run the sandbox".into(),
+                None if gaps.is_empty() => "This machine can run the sandbox".into(),
+                None => "This machine can run the sandbox, but its kernel cannot fully keep sandboxed commands on the host's network from acting as the person".into(),
                 Some(detail) => format!("This machine cannot run the sandbox: {detail}"),
             },
             metadata,
@@ -201,6 +253,8 @@ pub async fn host_sandbox(State(state): State<AppState>) -> Json<HostSandboxResp
         detail,
         sandbox_enabled: config.sandbox.enabled,
         allow_degraded_execution: config.sandbox.allow_degraded_execution,
+        sandbox_network: config.sandbox.network,
+        cannot_refuse: cannot_refuse(),
         ssh_agent_empty: ssh_agent_empty(found, config.sandbox.enabled).await,
     })
 }
@@ -218,9 +272,18 @@ mod tests {
             problem: HostSandboxProblem::Missing,
             detail: "bwrap not found on PATH".into(),
         };
-        record_probe(&state, &missing).await.unwrap();
-        record_probe(&state, &missing).await.unwrap();
-        record_probe(&state, &HostSandbox::Available).await.unwrap();
+        let gaps = [HostSandboxGap::GatewayApi, HostSandboxGap::AbstractSockets];
+        record_probe(&state, &missing, &[]).await.unwrap();
+        record_probe(&state, &missing, &[]).await.unwrap();
+        record_probe(&state, &HostSandbox::Available, &[])
+            .await
+            .unwrap();
+        record_probe(&state, &HostSandbox::Available, &gaps)
+            .await
+            .unwrap();
+        record_probe(&state, &HostSandbox::Available, &gaps)
+            .await
+            .unwrap();
         let records: Vec<_> = state
             .storage
             .list_audit_events()
@@ -229,7 +292,7 @@ mod tests {
             .into_iter()
             .filter(|event| event.event_kind == EVENT_KIND)
             .collect();
-        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records.len(), 3, "{records:?}");
         assert!(
             records
                 .iter()
@@ -240,6 +303,51 @@ mod tests {
                 .iter()
                 .any(|event| event.metadata["available"] == true)
         );
+        assert!(records.iter().any(|event| event.metadata["cannot_refuse"]
+            == serde_json::json!(["gateway_api", "abstract_sockets"])));
+    }
+
+    #[test]
+    fn a_kernel_that_leaves_the_gateway_open_is_told_of_while_the_network_is_open() {
+        let kernel = |tcp_ports, abstract_sockets| swage_sandbox::KernelRefusals {
+            tcp_ports,
+            abstract_sockets,
+            socket_paths: false,
+        };
+        assert!(gaps(kernel(true, true)).is_empty());
+        let mut response = HostSandboxResponse {
+            problem: None,
+            detail: None,
+            sandbox_enabled: true,
+            allow_degraded_execution: false,
+            sandbox_network: SandboxNetwork::Open,
+            cannot_refuse: gaps(kernel(false, false)),
+            ssh_agent_empty: Some(true),
+        };
+        let told = notice(&response).unwrap();
+        for said in [
+            "call this gateway as you do",
+            "an X display",
+            "Linux 6.12 or later",
+            "Settings → Security",
+            "ssh-add",
+        ] {
+            assert!(told.contains(said), "{said}: {told}");
+        }
+        response.ssh_agent_empty = None;
+        response.cannot_refuse = gaps(kernel(true, false));
+        assert!(
+            !notice(&response)
+                .unwrap()
+                .contains("this gateway as you do")
+        );
+        for closed in [SandboxNetwork::None, SandboxNetwork::Proxy] {
+            response.sandbox_network = closed;
+            assert!(notice(&response).is_none());
+        }
+        response.sandbox_network = SandboxNetwork::Open;
+        response.sandbox_enabled = false;
+        assert!(notice(&response).is_none());
     }
 
     #[test]
@@ -249,6 +357,8 @@ mod tests {
             detail: problem.map(|_| "bwrap not found on PATH".to_owned()),
             sandbox_enabled,
             allow_degraded_execution,
+            sandbox_network: SandboxNetwork::Open,
+            cannot_refuse: Vec::new(),
             ssh_agent_empty: None,
         };
         let told = notice(&response(Some(HostSandboxProblem::Missing), true, false)).unwrap();
