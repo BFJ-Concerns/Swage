@@ -3533,19 +3533,33 @@ impl ReplyEvents<'_> {
 }
 
 /// Where the place `at` in `shown` falls once `mask` has made `masked` of it.
-/// A place inside something masked falls just before what stands for it.
-fn place_once_masked(shown: &str, masked: &str, at: usize, mask: impl Fn(&str) -> String) -> usize {
+/// A place inside something masked falls just before what stands for it. A
+/// JSON document is written afresh when a value in it is masked, with spacing
+/// and an order of keys that need not be its own, so a place inside one can
+/// fall before the document.
+fn place_once_masked(shown: &str, masked: &str, at: usize, mask: &dyn Fn(&str) -> String) -> usize {
     if shown == masked {
         return at;
     }
-    mask(&shown[..at])
+    let before = mask(&shown[..at]);
+    if masked.starts_with(&before) {
+        return before.len();
+    }
+    let after = mask(&shown[at..]);
+    if let Some(before) = masked.strip_suffix(&after)
+        && !after.is_empty()
+    {
+        return before.len();
+    }
+    let document = swage_core::secret_masking::unfinished_document(&shown[..at]);
+    if document < at {
+        return place_once_masked(shown, masked, document, mask);
+    }
+    before
         .char_indices()
         .zip(masked.chars())
         .find(|((_, before), after)| before != after)
-        .map_or_else(
-            || mask(&shown[..at]).len().min(masked.len()),
-            |((index, _), _)| index,
-        )
+        .map_or(before.len().min(masked.len()), |((index, _), _)| index)
 }
 
 #[cfg(test)]
@@ -3604,7 +3618,7 @@ mod reply_event_tests {
         let mask = |text: &str| text.replace("hidden-value", "[REDACTED_SECRET]");
         let shown = "Clé hidden-value, then more";
         let masked = mask(shown);
-        let place = |before: &str| place_once_masked(shown, &masked, before.len(), mask);
+        let place = |before: &str| place_once_masked(shown, &masked, before.len(), &mask);
         assert_eq!(place(""), 0);
         assert_eq!(place("Clé "), "Clé ".len());
         assert_eq!(place("Clé hidden-"), "Clé ".len());
@@ -3614,6 +3628,29 @@ mod reply_event_tests {
             "Clé [REDACTED_SECRET], then".len()
         );
         assert_eq!(place(shown), masked.len());
+    }
+
+    #[test]
+    fn a_place_in_a_document_masking_rewrites_falls_before_the_document() {
+        let mask = |text: &str| {
+            let mut text = text.to_owned();
+            swage_core::secret_masking::mask_record_text(&mut text, &["73918264".into()]);
+            text
+        };
+        let place = |shown: &str, before: &str| {
+            let masked = mask(shown);
+            let place = place_once_masked(shown, &masked, before.len(), &mask);
+            (masked[..place].to_owned(), masked[place..].to_owned())
+        };
+        let document = r#"{ "pin":73918264, "ok":true }"#;
+        let rewritten = mask(document);
+        assert!(!rewritten.contains(' '), "{rewritten}");
+        assert_eq!(
+            place(document, r#"{ "pin":73918264, "#),
+            (String::new(), rewritten.clone())
+        );
+        assert_eq!(place(document, document), (rewritten, String::new()));
+        assert_eq!(place(&format!("{document} Clé."), document).1, " Clé.");
     }
 }
 
@@ -5728,9 +5765,10 @@ impl Agent {
         let shown = std::mem::take(&mut reply_events.shown_since_record);
         let masked = self.scan_reply(&shown);
         for passage in &mut passages {
-            passage.after_bytes = place_once_masked(&shown, &masked, passage.after_bytes, |text| {
-                self.scan_reply(text)
-            });
+            passage.after_bytes =
+                place_once_masked(&shown, &masked, passage.after_bytes, &|text| {
+                    self.scan_reply(text)
+                });
         }
         self.storage
             .record_provider_round_reply(
