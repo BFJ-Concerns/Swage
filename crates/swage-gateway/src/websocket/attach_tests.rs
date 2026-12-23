@@ -547,10 +547,11 @@ async fn a_view_s_heartbeat_is_not_activity() {
     server.abort();
 }
 
-/// Rotating or revoking a secret while a turn is running cannot expose a
-/// credential that was masked when the original socket received the frame.
+/// A view that joins a running turn is sent the model's words as the first
+/// view was, whatever is registered. What a tool returned stays masked, and
+/// rotating or revoking the secret cannot expose it.
 #[tokio::test(flavor = "multi_thread")]
-async fn reconnecting_after_secret_rotation_never_reveals_a_masked_credential() {
+async fn a_replay_carries_the_models_words_as_written_and_tool_results_masked() {
     let (state, session_id, _root) = state_with_session().await;
     let old_secret = "old-live-credential-999";
     state
@@ -602,13 +603,16 @@ async fn reconnecting_after_secret_rotation_never_reveals_a_masked_credential() 
         .await;
 
     let frames = drain(&mut events);
-    let serialised = serde_json::to_string(&frames).unwrap();
-    assert!(
-        !serialised.contains(old_secret),
-        "replayed frames must not expose the rotated credential: {serialised}"
-    );
-    assert!(
-        serialised.contains("[REDACTED_SECRET]"),
-        "replayed frames keep the redaction marker: {serialised}"
-    );
+    assert!(frames.iter().any(|event| matches!(
+        event,
+        ServerEvent::Token { content } if *content == format!("Token {old_secret} here.")
+    )));
+    let result = frames
+        .iter()
+        .find_map(|event| match event {
+            ServerEvent::ToolEnd { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("the replay carries the call");
+    assert_eq!(result["output"], "Bearer [REDACTED_SECRET]");
 }

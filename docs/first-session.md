@@ -40,6 +40,10 @@ a **Reasoning** entry to read it again. Where there are no calls, open
 **Reasoning** directly. Saved conversations keep these entries too.
 Some providers send only a summary or no readable reasoning at all.
 
+The answer appears as the model writes it, including any
+registered secret it repeats. When the turn ends, the saved answer takes its
+place, with registered secrets masked and any change a hook made.
+
 When the provider names a tool before it finishes writing the arguments,
 open **Preparing** to see the arguments so far and follow them as they
 arrive. Close it to stop receiving fragments. **Running** names the

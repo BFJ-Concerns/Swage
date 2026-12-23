@@ -19,7 +19,7 @@ use crate::support::{
     LiveTestGateway, journey, live_http_json, scratch_tempdir, ws_collect_through, ws_collect_until,
 };
 
-struct RewriteReply;
+pub(crate) struct RewriteReply;
 
 #[async_trait::async_trait]
 impl Hook for RewriteReply {
@@ -40,47 +40,36 @@ impl Hook for RewriteReply {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn streams_the_reply_rewritten_by_the_finished_response_hook() {
-    assert_stream_matches_record(
+async fn a_reply_a_hook_rewrites_is_shown_as_written_and_then_as_recorded() {
+    assert_shown_then_recorded(
         &["Original ", "reply."],
         None,
         Some(RewriteReply),
         "Rewritten reply.",
-        None,
     )
     .await;
 }
 
+/// The reply opens like a document, which masking can only judge whole, and
+/// the value is cut across its pieces: neither keeps a piece from the person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn streams_the_same_registered_secret_redaction_as_the_record() {
-    assert_stream_matches_record(
+async fn a_reply_holding_a_registered_secret_is_shown_as_written_and_recorded_masked() {
+    assert_shown_then_recorded(
         &[r#"{"pin":7391"#, "8264}"],
         Some("73918264"),
         None,
         r#"{"pin":"[REDACTED_SECRET]"}"#,
-        None,
     )
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn registered_secret_does_not_delay_safe_text_until_provider_finishes() {
-    assert_stream_matches_record(
-        &["Here is the reply. Key: 7391", "8264."],
-        Some("73918264"),
-        None,
-        "Here is the reply. Key: [REDACTED_SECRET].",
-        Some("Here is the reply. Key: "),
-    )
-    .await;
-}
-
-async fn assert_stream_matches_record(
+/// Each piece of the reply reaches the view before the model writes the next.
+/// Once the turn has ended the view is sent the reply the record holds.
+async fn assert_shown_then_recorded(
     chunks: &[&str],
     registered_secret: Option<&str>,
     hook: Option<RewriteReply>,
-    expected: &str,
-    first_token: Option<&str>,
+    recorded: &str,
 ) {
     journey(async {
         let root = scratch_tempdir();
@@ -143,31 +132,26 @@ async fn assert_stream_matches_record(
         ))
         .await
         .unwrap();
-        let mut events = Vec::new();
-        for (index, &content) in chunks.iter().enumerate() {
+        for &content in chunks {
             tx.send(StreamChunk::Delta {
                 content: content.into(),
             })
             .await
             .unwrap();
-            if index == 0
-                && let Some(expected) = first_token
-            {
-                events = ws_collect_until(&mut stream, "token", Duration::from_secs(10)).await;
-                assert_eq!(events.last().unwrap()["content"], expected);
-            }
+            let events = ws_collect_until(&mut stream, "token", Duration::from_secs(10)).await;
+            assert_eq!(events.last().unwrap()["content"], content);
         }
         tx.send(StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),
         })
         .await
         .unwrap();
-        events.extend(ws_collect_through(&mut stream, "turn_complete").await);
-        let streamed: String = events
-            .iter()
-            .filter(|event| event["type"] == "token")
-            .map(|event| event["content"].as_str().unwrap())
-            .collect();
+        let mut events = ws_collect_through(&mut stream, "turn_complete").await;
+        events.extend(
+            ws_collect_until(&mut stream, "message_appended", Duration::from_secs(10)).await,
+        );
+        assert!(events.iter().all(|event| event["type"] != "token"));
+        assert_eq!(events.last().unwrap()["message"]["content"], recorded);
 
         let (_, conversation) =
             live_http_json(gateway.address, reqwest::Method::GET, &path, None).await;
@@ -177,8 +161,7 @@ async fn assert_stream_matches_record(
             .iter()
             .find(|message| message["role"] == "assistant")
             .unwrap();
-        assert_eq!(reply["content"], expected);
-        assert_eq!(streamed, expected);
+        assert_eq!(reply["content"], recorded);
     })
     .await;
 }

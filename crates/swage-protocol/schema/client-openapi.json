@@ -9329,7 +9329,7 @@
             "type": "object"
           },
           {
-            "description": "A piece of the running turn's reply text, in the order the model\nproduced it. A replay may carry several pieces as one.",
+            "description": "A piece of the running turn's reply text, as the model wrote it and in\nthe order it did. A registered secret in it is not masked. A replay may\ncarry several pieces as one.",
             "properties": {
               "content": {
                 "type": "string"
@@ -9346,7 +9346,7 @@
             "type": "object"
           },
           {
-            "description": "A fragment of the model's readable reasoning, separate from the reply.",
+            "description": "A fragment of the model's readable reasoning, separate from the reply\nand, like it, as the model wrote it.",
             "properties": {
               "content": {
                 "type": "string"
@@ -10000,7 +10000,7 @@
             "type": "object"
           },
           {
-            "description": "A schema validation attempt failed and the agent will retry.\n\nOnly delivered to connections subscribed to the `\"context\"` channel —\nthese are observability events that provide retry progress to developers\nand diagnostic tooling. Normal clients that have not subscribed do not\nreceive intermediate retry noise.",
+            "description": "The reply did not meet the turn's output schema and the model is\nanswering again. The `token` frames before this one are no part of the\nanswer now being written. Where every attempt is refused, the turn\nfails and records what each of them said.",
             "properties": {
               "attempt": {
                 "description": "1-indexed attempt number (first retry = 1).",
@@ -12897,7 +12897,7 @@
             "type": "object"
           },
           {
-            "description": "A piece of the reply's text, in the order the model produced it.",
+            "description": "A piece of the reply's text, in the order the model produced it, with\nregistered secrets masked. Where an output schema or a hook may settle\nthe reply on other words, the recorded reply comes whole before `ended`.",
             "properties": {
               "content": {
                 "type": "string"
