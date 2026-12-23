@@ -1021,6 +1021,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_source_through_the_dispatcher_clears_the_module() {
+        let (ctx, state, _) = session_ctx().await;
+        let (surface_id, ids) = surface_with(&ctx, &["Text"]).await;
+        let read = state
+            .storage
+            .get_surface_module(ids[0])
+            .await
+            .unwrap()
+            .unwrap();
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all([Arc::new(SurfaceWriteTool) as Arc<dyn Tool>]);
+        // Every other field is a placeholder, as from a caller that fills
+        // in each optional field.
+        let params = json!({
+            "title":"","surface_id":surface_id,"surface_name":null,"rename":"",
+            "resolve_annotation":null,"replace":{"old":"","new":""},
+            "module_id":ids[0],"kind":"","source":"","expected_revision":read.revision,
+            "remove":false,"move_to":null,"annotation":"","save_as":"",
+            "description":"","tags":[]
+        });
+        let cleared = dispatcher
+            .dispatch(WRITE_TOOL, params, &ctx, "gateway")
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(cleared["outcome"], "written");
+        assert_eq!(cleared["module"]["source"], "");
+        let stored = state
+            .storage
+            .get_surface_module(ids[0])
+            .await
+            .unwrap()
+            .expect("the module is kept");
+        assert_eq!(stored.source, "");
+        assert_eq!(stored.revision, read.revision + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_result_that_makes_or_changes_a_surface_names_its_page_and_a_save_names_none() {
         let (ctx, _state, session_id) = session_ctx().await;
         let created = SurfaceWriteTool

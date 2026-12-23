@@ -1054,7 +1054,11 @@ except urllib.error.URLError as error:
         .execute_python(&mut worker, &code, &workspace, &NoTools)
         .await
         .unwrap();
-    assert!(result.traceback.is_none(), "{:?}", result.traceback);
+    assert!(
+        result.result.traceback.is_none(),
+        "{:?}",
+        result.result.traceback
+    );
     assert!(
         result
             .stdout
@@ -1166,7 +1170,11 @@ except Exception as error:
         .execute_python(&mut worker, &code, &workspace, &NoTools)
         .await
         .unwrap();
-    assert!(result.traceback.is_none(), "{:?}", result.traceback);
+    assert!(
+        result.result.traceback.is_none(),
+        "{:?}",
+        result.result.traceback
+    );
     assert_eq!(result.stdout, "1\nFalse\nruntime read-only\n");
 }
 

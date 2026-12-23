@@ -3199,7 +3199,8 @@ All frames are tagged by `kind` (snake_case).
 When a turn is cancelled, the gateway sends `Cancel` for each in-flight
 device operation. For local shell commands (`shell` tool), cancellation
 kills the entire process group (`SIGKILL` to `-pid`), stopping the command
-and all its descendants.
+and every descendant still in that group. A process that left the group,
+as `setsid` does, is not stopped.
 
 ### Presence
 
@@ -4116,9 +4117,18 @@ rendered (`truncated: true`, `total_bytes`), `raw_body_follow_up` is a
 
 Python keeps `output` on failure (`success: false`), with `traceback`
 for exceptions. Stop and time limits set `partial`, and a time limit
-also sets `timed_out`. Waiting for a nested tool does not count towards
-that limit. A long printout saved at `stdout_artifact_path` has a
-`follow_up` to read the remaining text unless the file is binary.
+also sets `timed_out`; either ends every process the program started.
+A stopped program that cannot answer within the Stop's moment returns
+no printout, though what it changed stays changed. A printout that
+could not all be collected sets `partial` and `output_incomplete`, the
+reason. Waiting for a nested tool does not count towards that limit,
+and a nested call running when the program is stopped is stopped too,
+keeping its output on its own record. A long printout is saved at
+`stdout_artifact_path` as the bytes the program wrote, with a
+`follow_up` to read the rest unless it is not plain text: a NUL byte
+anywhere, or text `file_read` would refuse. A printout holding bytes
+that are not UTF-8, however short, shows them replaced in `output`, sets
+`stdout_not_utf8`, and is saved exactly at `stdout_artifact_path`.
 The Python `swage` functions take the direct tools’ optional arguments
 by name, including `justification` for file operations. A failed nested
 call raises `swage.ToolError`, whose `result` holds any returned data.
@@ -4359,10 +4369,17 @@ Each call runs a fresh non-interactive `sh -c` in the working directory.
 `diagnostic` and `working_directory`. A non-zero `exit_code` is a command
 failure. A signal or timeout leaves `exit_code` null and supplies `signal`
 or `timed_out` and `timeout_secs`. Stop and timeout end the process group
-and mark the captured output `partial`. Check for changes before repeating.
-A truncated text stream saved at `stdout_artifact_path` or
+and mark the captured output `partial`; a command that cannot answer
+within the Stop's moment returns no output. Output that could not all be
+collected, as when a process outside the group holds it open, sets
+`partial` and `output_incomplete`, the reason. Check for changes before
+repeating. A truncated text stream saved at `stdout_artifact_path` or
 `stderr_artifact_path` has a `stdout_follow_up` or `stderr_follow_up` call
-to `file_read`. Binary streams keep their paths without a text follow-up.
+to `file_read`. A stream that is not plain text — a NUL byte anywhere, or
+text `file_read` would refuse — keeps its path without a follow-up. A
+stream holding bytes that are not UTF-8, however short, shows them
+replaced in `output`, sets `stdout_not_utf8` or `stderr_not_utf8`, and is
+saved exactly at its artifact path.
 If saving fails, `stdout_artifact_error` or `stderr_artifact_error` says why.
 
 ### Workspace tool output
@@ -4374,8 +4391,9 @@ independently of attached workspace write permission:
 <session scratch directory>/.swage/tool-output/<turn_id>/<call_id>/<filename>
 ```
 
-`shell` retains stdout and stderr artefacts only when the stream was truncated;
-a non-truncated stream is reported inline and the artefact file is removed.
+`shell` and `python_execute` keep a stream's artefact when the stream was
+truncated, or when it holds bytes that are not UTF-8, however short; any other
+stream that fits in the result is reported inline with no artefact file.
 With screenshots enabled, `browser_act` can capture the page after a click,
 selection or scroll. It skips capture after typing. The executor identifies
 registered secrets it resolved (`GatewayToolContext::is_resolved_secret`).

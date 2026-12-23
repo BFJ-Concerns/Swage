@@ -515,7 +515,11 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
             .await
             .unwrap();
         lease.mark_spent().await;
-        assert_eq!(result.exception_type, None, "{:?}", result.traceback);
+        assert_eq!(
+            result.result.exception_type, None,
+            "{:?}",
+            result.result.traceback
+        );
         assert_eq!(result.stdout, "fixture\n");
         fixture.await.unwrap();
         let records = recorded.0.lock().unwrap();

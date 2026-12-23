@@ -14,23 +14,29 @@
 //!   ([`ToolContext::call_stop`](crate::context::ToolContext::call_stop)).
 //!   Clones of the context share it. A context that wraps another for a
 //!   nested call has none of the wrapped call's: the stop is answered by the
-//!   call the turn dispatched, and a nested call ends when that call does.
-//!   A context with no stop is one whose call ends by being dropped, as
-//!   every call did before a stop could be answered.
+//!   call the turn dispatched. Where that call can wait on a nested call, as
+//!   a Python program waits on `swage.shell`, the nested call has a stop of
+//!   its own, which the running call raises out of its own time to answer
+//!   ([`CallStop::raise_by`]), so the nested call keeps what it had done on
+//!   its own record. A context with no stop is one whose call ends by being
+//!   dropped.
 //! - **Whatever runs the call's work attends the stop**, with
 //!   [`CallStop::attend`], for as long as it is able to answer one: an
 //!   execution strategy that hands the call to a worker it can ask, or a
 //!   tool that can tell what it had done. Attending earns time to answer.
 //! - **Whoever holds the turn's stop raises it once**, with
 //!   [`CallStop::raise`]. It awaits dispatch for an attended or answered
-//!   call until the instant `raise` returned. The
-//!   wait is [`STOP_ANSWER_WAIT`] for every call: the one who waits sets it,
-//!   and [`AttendedStop::raised`] hands the same instant to the one who
-//!   answers, so neither keeps a clock of its own.
-//! - **A call that finished answers by returning what it would have
-//!   returned.** The answer leaves through the dispatcher as any other
-//!   does, past leak detection and the call hook, and is recorded by the one
-//!   path that records a call's result, masked as every result is. Nothing
+//!   call until the instant `raise` returned. The wait is
+//!   [`STOP_ANSWER_WAIT`] for every call the turn dispatched: the one who
+//!   waits sets it, and [`AttendedStop::raised`] hands the same instant to
+//!   the one who answers, so neither keeps a clock of its own.
+//! - **A call answers by returning what it would have returned**: its
+//!   result where it had finished, or, where it stopped its work part-way
+//!   and can say what that work did — a command's output up to the stop —
+//!   that result, saying it was stopped. The answer leaves through the
+//!   dispatcher as any other does, past leak detection and the call hook,
+//!   and is recorded by the one path that records a call's result, masked
+//!   as every result is. Nothing
 //!   is handed to the record around the dispatcher. A strategy that has
 //!   received its worker's answer calls `AttendedStop::answered` before
 //!   returning so the dispatcher keeps its time to finish handling it.
@@ -174,7 +180,12 @@ impl CallStop {
     /// can be dropped at once. Raising a stop again changes
     /// nothing: the first instant stands.
     pub fn raise(&self) -> Option<Instant> {
-        let due = Instant::now() + STOP_ANSWER_WAIT;
+        self.raise_by(Instant::now() + STOP_ANSWER_WAIT)
+    }
+
+    /// Stop the call, to be answered by `due`: a nested call stopped out of
+    /// the time its running call has to answer. Otherwise as [`Self::raise`].
+    pub fn raise_by(&self, due: Instant) -> Option<Instant> {
         self.shared.answer_by.send_if_modified(|answer_by| {
             let first = answer_by.is_none();
             answer_by.get_or_insert(due);
@@ -185,6 +196,11 @@ impl CallStop {
         awaiting_answer
             .then(|| *self.shared.answer_by.borrow())
             .flatten()
+    }
+
+    /// Whether `other` is this same call's stop.
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
     }
 
     /// How far the call had got, where whatever ran it said it was cut off

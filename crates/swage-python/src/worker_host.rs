@@ -8,10 +8,11 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tempfile::TempDir;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use swage_config::model::PythonExecuteToolConfig;
@@ -60,15 +61,66 @@ pub enum PythonWorkerError {
     ExecutionTimeout(u64),
     #[error("Python program stopped before it finished")]
     Stopped,
+    /// The program finished, and its worker did not then end on its own:
+    /// it was killed, so what the program had left to do on exit — its
+    /// exit handlers, and writes they would have flushed — may not have run.
+    #[error(
+        "the program finished, but its interpreter did not exit in time and was killed, so its exit handlers may not have run: {0}"
+    )]
+    ExitCutOff(String),
+    /// The program finished, and its interpreter then exited abnormally.
+    #[error(
+        "the program finished, but its interpreter then exited abnormally ({0}), so what it did on exit may not have completed"
+    )]
+    ExitFailed(String),
 }
 
+/// How a program run ended. What it printed went to the run's
+/// [`PrintoutSink`].
 #[derive(Debug, Default)]
 pub struct PythonExecutionResult {
-    pub stdout: String,
     pub exception_type: Option<String>,
     pub traceback: Option<String>,
-    /// Why the program or its output collection ended early.
+    /// Why the program ended before it finished, where it did.
     pub interruption: Option<PythonWorkerError>,
+    /// Why the printout could not all be collected, where it could not:
+    /// reading it failed, or something the program started outside its
+    /// process group still held it open when collection had to end.
+    pub output_incomplete: Option<String>,
+}
+
+/// A program run whose printout was collected whole, for a caller that
+/// bounds nothing.
+#[derive(Debug)]
+pub struct CollectedExecution {
+    pub result: PythonExecutionResult,
+    pub stdout: String,
+}
+
+/// Where a program's printout goes as it is read. The gateway's sink keeps a
+/// bounded part of it in memory and saves the rest, byte for byte.
+///
+/// `drain` reads `stream` to its end. It may be dropped part-way, at the
+/// deadline for collecting the printout, so whatever it has read must
+/// already be held in the sink, never only in the future.
+#[async_trait]
+pub trait PrintoutSink: Send {
+    async fn drain(&mut self, stream: &mut (dyn AsyncRead + Unpin + Send)) -> std::io::Result<()>;
+}
+
+/// The whole printout, held in memory.
+#[async_trait]
+impl PrintoutSink for Vec<u8> {
+    async fn drain(&mut self, stream: &mut (dyn AsyncRead + Unpin + Send)) -> std::io::Result<()> {
+        let mut buffer = [0u8; 8192];
+        loop {
+            let read = stream.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            self.extend_from_slice(&buffer[..read]);
+        }
+    }
 }
 
 #[async_trait]
@@ -78,6 +130,13 @@ pub trait NestedToolHost: Send + Sync {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, WorkerToolError>;
+
+    /// The program is being stopped while it waits on a call this host is
+    /// running: stop that call, which is to answer by `answer_by`. The
+    /// call's dispatch is awaited until then and dropped after. A host whose
+    /// calls cannot answer a stop leaves this as it is, and its call is
+    /// dropped at `answer_by`.
+    fn stop_dispatch(&self, _answer_by: Instant) {}
 }
 
 #[derive(Debug, Clone)]
@@ -186,14 +245,19 @@ impl PythonWorkerRuntime {
                     .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))?;
                 build_sandboxed_command(&self.runtime, &worker_dir, policy, proxy.as_ref())?
             }
+            // A worker outside bubblewrap leads a process group of its own,
+            // which everything the program starts joins, so ending the
+            // group ends all of it (`WorkerProcess`).
             Placement::Governed(policy) => {
                 let mut command = build_governed_command(&self.runtime, &worker_dir, policy)?;
-                command.kill_on_drop(true);
+                command.kill_on_drop(true).process_group(0);
+                adopt_orphans(&mut command);
                 command
             }
             Placement::Host => {
                 let mut command = build_unsandboxed_command(&self.runtime, &worker_dir);
-                command.kill_on_drop(true);
+                command.kill_on_drop(true).process_group(0);
+                adopt_orphans(&mut command);
                 command
             }
         };
@@ -202,15 +266,20 @@ impl PythonWorkerRuntime {
             command.envs(bridge.endpoint.environment());
         }
         command.stdin(Stdio::piped()).stdout(Stdio::null());
-        let mut child = ChildProcessManager::spawn(command).map_err(|error| {
-            PythonWorkerError::SpawnFailed(format!("child spawn failed: {error}"))
-        })?;
+        let mut child = WorkerProcess {
+            child: ChildProcessManager::spawn(command).map_err(|error| {
+                PythonWorkerError::SpawnFailed(format!("child spawn failed: {error}"))
+            })?,
+            sandboxed,
+            reaped: false,
+            own: Vec::new(),
+        };
 
         if !sandboxed {
-            let stdin = match child.take_stdin() {
+            let stdin = match child.child.take_stdin() {
                 Some(stdin) => stdin,
                 None => {
-                    let _ = stop_worker_process(&mut child, false).await;
+                    child.end().await;
                     return Err(PythonWorkerError::SpawnFailed(
                         "worker stdin was not piped".into(),
                     ));
@@ -252,40 +321,51 @@ impl PythonWorkerRuntime {
 
         match startup_result {
             Ok((transport, stdout)) => Ok(ReadyWorker {
+                child: child.with_own_processes_found(),
                 stdout: Some(stdout),
-                child,
                 transport,
-                sandboxed,
                 uses_worker_directory: sandboxed && !scoped,
                 _egress_proxy: proxy,
                 _egress_bridge: bridge,
                 _worker_dir: worker_dir,
             }),
             Err(error) => {
-                let _ = stop_worker_process(&mut child, sandboxed).await;
+                child.end().await;
                 Err(error)
             }
         }
     }
 
+    /// Run `code` to its end or its time limit, holding its whole printout.
     pub async fn execute_python(
         &self,
         worker: &mut ReadyWorker,
         code: &str,
         logical_working_directory: &Path,
         tool_host: &dyn NestedToolHost,
-    ) -> Result<PythonExecutionResult, PythonWorkerError> {
-        self.execute_python_with_timeout(
-            worker,
-            code,
-            logical_working_directory,
-            tool_host,
-            Duration::from_secs(self.config.timeout_secs),
-            std::future::pending(),
-        )
-        .await
+    ) -> Result<CollectedExecution, PythonWorkerError> {
+        let mut stdout = Vec::new();
+        let result = self
+            .execute_python_with_timeout(
+                worker,
+                code,
+                logical_working_directory,
+                tool_host,
+                Duration::from_secs(self.config.timeout_secs),
+                std::future::pending(),
+                &mut stdout,
+            )
+            .await?;
+        Ok(CollectedExecution {
+            result,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        })
     }
 
+    /// Run `code` until it ends, `timeout` runs out, or `stop` gives the
+    /// instant by which a stopped program's result is due. Its printout
+    /// goes to `printout` as it is written.
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_python_with_timeout(
         &self,
         worker: &mut ReadyWorker,
@@ -293,7 +373,8 @@ impl PythonWorkerRuntime {
         logical_working_directory: &Path,
         tool_host: &dyn NestedToolHost,
         timeout: Duration,
-        stop: impl Future<Output = ()>,
+        stop: impl Future<Output = Instant>,
+        printout: &mut dyn PrintoutSink,
     ) -> Result<PythonExecutionResult, PythonWorkerError> {
         let execution_working_directory =
             worker.execution_working_directory(logical_working_directory);
@@ -301,7 +382,7 @@ impl PythonWorkerRuntime {
             code: code.to_string(),
             working_directory: execution_working_directory.display().to_string(),
         };
-        self.run_payload_with_timeout(worker, payload, timeout, tool_host, stop)
+        self.run_payload_with_timeout(worker, payload, timeout, tool_host, stop, printout)
             .await
     }
 
@@ -311,13 +392,23 @@ impl PythonWorkerRuntime {
     // the call is never abandoned part-way by the program's budget. When the
     // budget runs out the in-flight protocol receive is abandoned, because
     // this path immediately kills the worker and removes it from reuse.
+    //
+    // Where the program's end and a stop or the time limit are ready
+    // together, the end is reported: the program finished. Between a stop
+    // and the time limit, the stop is.
+    //
+    // A stop is answered by the instant it gives, out of which a nested
+    // call still running is given the first half of what remains, and the
+    // printout's collection half of what is left after the worker is
+    // killed; the rest is the gateway's, to save the printout and reply.
     async fn run_payload_with_timeout(
         &self,
         worker: &mut ReadyWorker,
         payload: ExecutePayload,
         timeout: Duration,
         tool_host: &dyn NestedToolHost,
-        stop: impl Future<Output = ()>,
+        stop: impl Future<Output = Instant>,
+        printout: &mut dyn PrintoutSink,
     ) -> Result<PythonExecutionResult, PythonWorkerError> {
         let request_id = Uuid::new_v4().to_string();
         worker
@@ -332,55 +423,75 @@ impl PythonWorkerRuntime {
             .stdout
             .take()
             .ok_or_else(|| PythonWorkerError::Protocol("worker output already consumed".into()))?;
-        let mut stdout = Vec::new();
+        let stopped_by = std::sync::OnceLock::new();
         // The status socket may never answer. Drain the unbuffered stdout
         // stream while waiting, including while a nested call is in progress.
         let run = async {
-            let outcome = tokio::select! {
-                result = worker.transport.program_status(&request_id, tool_host, timeout) => result,
-                () = stop => Err(PythonWorkerError::Stopped),
-            };
-            if outcome.is_err() || worker.shutdown().await.is_err() {
-                worker.force_kill().await;
-            }
-            outcome
-        };
-        let (outcome, drained) = {
-            let read = output_stream.read_to_end(&mut stdout);
-            tokio::pin!(read, run);
-            tokio::select! {
-                drained = &mut read => (run.await, drained),
-                outcome = &mut run => {
-                    // A descendant might still hold the stream. Leave time
-                    // for the gateway to save output and answer Stop.
-                    let drained = tokio::time::timeout(Duration::from_millis(50), read)
-                        .await.unwrap_or_else(|_| Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut, "Python output stream stayed open"
-                        )));
-                    (outcome, drained)
+            tokio::pin!(stop);
+            let status = worker
+                .transport
+                .program_status(&request_id, tool_host, timeout, &mut stop, &stopped_by)
+                .await;
+            // The worker is spent either way: it ends, and everything the
+            // program started ends with it.
+            let mut result = PythonExecutionResult::default();
+            match status {
+                Ok((exception_type, traceback)) => {
+                    result.exception_type = exception_type;
+                    result.traceback = traceback;
+                    // What the program left running ends before its
+                    // interpreter runs its exit handlers and exits.
+                    worker.child.kill_program_processes();
+                    if let Err(error) = worker.finish().await {
+                        worker.child.kill().await;
+                        result.interruption = Some(error);
+                    }
+                }
+                Err(error) => {
+                    worker.child.kill().await;
+                    result.interruption = Some(error);
                 }
             }
-        };
-        let mut result = match outcome {
-            Ok((exception_type, traceback)) => PythonExecutionResult {
-                exception_type,
-                traceback,
-                ..Default::default()
-            },
-            Err(error) => PythonExecutionResult {
-                interruption: Some(error),
-                ..Default::default()
-            },
-        };
-        if let Err(error) = drained {
             result
-                .interruption
-                .get_or_insert_with(|| PythonWorkerError::Protocol(error.to_string()));
-        }
-        result.stdout = String::from_utf8(stdout)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        };
+        let (mut result, drained) = {
+            let read = printout.drain(&mut output_stream);
+            tokio::pin!(read, run);
+            tokio::select! {
+                biased;
+                result = &mut run => {
+                    // The program and its group are gone, so the stream ends
+                    // unless something that left the group holds it.
+                    let deadline = match stopped_by.get().copied() {
+                        Some(by) => halfway_to(by),
+                        None => Instant::now() + OUTPUT_DRAIN_AFTER_END,
+                    };
+                    let drained = tokio::time::timeout_at(deadline, read).await;
+                    (result, drained)
+                }
+                drained = &mut read => (run.await, Ok(drained)),
+            }
+        };
+        result.output_incomplete = match drained {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(format!("Reading the program's printout failed: {error}")),
+            Err(_) => Some(
+                "Something the program started outside its process group still held its printout open, so what was written after the program ended was not collected."
+                    .to_owned(),
+            ),
+        };
         Ok(result)
     }
+}
+
+/// How long a printout is still read once its program has ended and its
+/// process group is gone, where no stop sets the time.
+const OUTPUT_DRAIN_AFTER_END: Duration = Duration::from_secs(1);
+
+/// The instant halfway from now to `by`.
+fn halfway_to(by: Instant) -> Instant {
+    let now = Instant::now();
+    now + by.saturating_duration_since(now) / 2
 }
 
 struct WorkerEgressBridge {
@@ -463,9 +574,8 @@ enum Placement {
 
 pub struct ReadyWorker {
     stdout: Option<UnixStream>,
-    child: ChildProcessManager,
+    child: WorkerProcess,
     transport: WorkerTransport,
-    sandboxed: bool,
     uses_worker_directory: bool,
     _worker_dir: WorkerDirectory,
     _egress_proxy: Option<swage_sandbox::egress::EgressProxy>,
@@ -484,64 +594,295 @@ impl ReadyWorker {
         }
     }
 
-    pub async fn shutdown(&mut self) -> Result<(), PythonWorkerError> {
-        self.transport.send(&HostToWorkerMessage::Shutdown).await?;
+    /// Ask the worker to exit, and end whatever it leaves running. A worker
+    /// that does not exit in time is [`PythonWorkerError::ExitCutOff`], and
+    /// one that exits abnormally [`PythonWorkerError::ExitFailed`].
+    async fn finish(&mut self) -> Result<(), PythonWorkerError> {
+        let cut_off = |error: PythonWorkerError| PythonWorkerError::ExitCutOff(error.to_string());
+        self.transport
+            .send(&HostToWorkerMessage::Shutdown)
+            .await
+            .map_err(cut_off)?;
         match self
             .transport
             .receive_timeout(Duration::from_secs(2))
-            .await?
+            .await
+            .map_err(cut_off)?
         {
             WorkerToHostMessage::ShutdownAck => {
-                // Keep the sandbox's lifeline open while a worker that
-                // acknowledged shutdown exits on its own.
-                let _lifeline = self.child.take_stdin();
-                tokio::time::timeout(Duration::from_secs(2), self.child.wait_for_exit())
+                let status = self
+                    .child
+                    .exit_after_shutdown(Duration::from_secs(2))
                     .await
-                    .map_err(|_| {
-                        PythonWorkerError::Protocol("worker did not exit after shutdown".into())
-                    })?
-                    .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))?;
-                Ok(())
+                    .map_err(cut_off)?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(PythonWorkerError::ExitFailed(status.to_string()))
+                }
             }
-            other => Err(PythonWorkerError::Protocol(format!(
+            other => Err(cut_off(PythonWorkerError::Protocol(format!(
                 "expected shutdown_ack, got {other:?}"
-            ))),
+            )))),
         }
     }
 
+    /// End the worker, asking it first where it has not ended already.
     pub async fn terminate(&mut self) {
-        if self.shutdown().await.is_err() {
-            let _ = stop_worker_process(&mut self.child, self.sandboxed).await;
+        if self.child.reaped {
+            return;
+        }
+        if self.finish().await.is_err() {
+            self.child.end().await;
         }
     }
 
+    /// End the worker and everything it started at once.
     pub async fn force_kill(&mut self) {
-        if self.sandboxed {
-            let _ = stop_worker_process(&mut self.child, true).await;
-        } else {
-            let _ = self.child.force_kill();
-        }
+        self.child.kill().await;
     }
 
     #[cfg(test)]
     pub fn pid(&self) -> u32 {
-        self.child.pid()
+        self.child.child.pid()
     }
 }
 
-async fn stop_worker_process(
-    child: &mut ChildProcessManager,
+/// A worker's process, and everything the program it runs starts.
+///
+/// A worker outside bubblewrap leads a process group of its own. The group
+/// is signalled only while its leader is unreaped, so its id cannot yet have
+/// been given to another process. A sandboxed worker runs under the
+/// supervisor, whose watchdog kills the supervisor's whole group when the
+/// host closes its lifeline, the worker's stdin.
+struct WorkerProcess {
+    child: ChildProcessManager,
     sandboxed: bool,
-) -> Result<(), PythonWorkerError> {
-    let result = if sandboxed {
-        // Closing this pipe also works during bootstrap, before the socket
-        // exists or Bubblewrap can propagate a signal to all its children.
-        drop(child.take_stdin());
-        child.wait_for_exit().await.map(|_| ())
-    } else {
-        child.graceful_shutdown(Duration::from_secs(2)).await
-    };
-    result.map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))
+    reaped: bool,
+    /// The worker's own processes beneath the one the host started — the
+    /// interpreter, which the bootstrap forks off while staying behind to
+    /// hold everything beneath it (`_hold_descendants`), and any launcher
+    /// between them — found once the worker is ready, before a program runs.
+    own: Vec<u32>,
+}
+
+impl WorkerProcess {
+    fn signal_group(&self, signal: libc::c_int) {
+        if !self.sandboxed && !self.reaped {
+            // Safety: the leader is unreaped, so its pid is still the
+            // group's id and no other process's.
+            unsafe { libc::kill(-(self.child.pid() as libc::pid_t), signal) };
+        }
+    }
+
+    async fn reap(&mut self) -> Result<std::process::ExitStatus, PythonWorkerError> {
+        let reaped = self.child.wait_for_exit().await;
+        self.reaped = true;
+        reaped.map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))
+    }
+
+    /// Note the worker's own processes: once it is ready and before any
+    /// program runs, everything beneath the process the host started.
+    fn with_own_processes_found(mut self) -> Self {
+        if !self.sandboxed {
+            self.own = live_descendants(self.child.pid());
+        }
+        self
+    }
+
+    /// Kill every process the worker started, the interpreter included,
+    /// wherever its group or session: as their subreaper (`adopt_orphans`),
+    /// the worker holds them all as descendants while it lives, however
+    /// they were started.
+    fn kill_descendants(&self) {
+        self.kill_descendants_but(&[]);
+    }
+
+    /// Kill every process the program started, leaving the worker's own to
+    /// shut down.
+    fn kill_program_processes(&self) {
+        self.kill_descendants_but(&self.own);
+    }
+
+    fn kill_descendants_but(&self, spared: &[u32]) {
+        if self.sandboxed || self.reaped {
+            return;
+        }
+        // A descendant may fork while it is being killed; a few rounds
+        // catch what each one started.
+        for _ in 0..16 {
+            let mut descendants = live_descendants(self.child.pid());
+            descendants.retain(|pid| !spared.contains(pid));
+            if descendants.is_empty() {
+                return;
+            }
+            for pid in descendants {
+                // Safety: a live descendant of the unreaped worker has not
+                // been reaped, so its pid is still its own.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// End the worker and everything it started now.
+    async fn kill(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if self.sandboxed {
+            // Closing this pipe also works during bootstrap, before the
+            // socket exists or Bubblewrap can propagate a signal to all its
+            // children.
+            drop(self.child.take_stdin());
+        } else {
+            self.kill_descendants();
+            self.signal_group(libc::SIGKILL);
+            // The leader too, should the group not have been its own.
+            let _ = self.child.force_kill();
+        }
+        let _ = self.reap().await;
+    }
+
+    /// Ask the worker and everything it started to end, then end them.
+    async fn end(&mut self) {
+        if !self.sandboxed && !self.reaped {
+            self.signal_group(libc::SIGTERM);
+            let _ = self.exited(Duration::from_secs(2)).await;
+        }
+        self.kill().await;
+    }
+
+    /// After the worker acknowledged a shutdown: wait up to `limit` for it
+    /// to exit on its own, then end what it leaves running.
+    async fn exit_after_shutdown(
+        &mut self,
+        limit: Duration,
+    ) -> Result<std::process::ExitStatus, PythonWorkerError> {
+        if self.sandboxed {
+            // Keep the sandbox's lifeline open while the worker exits.
+            let _lifeline = self.child.take_stdin();
+            tokio::time::timeout(limit, self.reap())
+                .await
+                .map_err(|_| {
+                    PythonWorkerError::Protocol("worker did not exit after shutdown".into())
+                })?
+        } else {
+            if !self.exited(limit).await {
+                return Err(PythonWorkerError::Protocol(
+                    "worker did not exit after shutdown".into(),
+                ));
+            }
+            self.signal_group(libc::SIGKILL);
+            self.reap().await
+        }
+    }
+
+    /// Whether the leader exits within `limit`, leaving it unreaped so its
+    /// group can still be signalled.
+    async fn exited(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            // Safety: `info` is a plain C struct the call fills; WNOWAIT
+            // leaves the child to be reaped by its handle.
+            let exited = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let polled = libc::waitid(
+                    libc::P_PID,
+                    self.child.pid() as libc::id_t,
+                    &raw mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                );
+                polled != 0 || info.si_pid() != 0
+            };
+            if exited {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+impl WorkerProcess {
+    fn is_running(&mut self) -> bool {
+        self.child.is_running()
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        // The handle's own kill-on-drop ends the leader alone.
+        self.kill_descendants();
+        self.signal_group(libc::SIGKILL);
+    }
+}
+
+/// Make the worker its descendants' subreaper, so a process the program
+/// starts stays its descendant when the process that started it exits —
+/// whatever session or group it moves to — and can be found and ended. The
+/// bootstrap keeps the process the host started alive past the
+/// interpreter, to end what the interpreter leaves when it exits.
+fn adopt_orphans(command: &mut Command) {
+    // Safety: prctl is async-signal-safe and allocates nothing; the
+    // setting survives the exec that follows.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// The processes descended from `root` that have not exited, from `/proc`.
+fn live_descendants(root: u32) -> Vec<u32> {
+    let mut processes = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // Bytes, not text: the kernel cuts a process's name at 15 bytes,
+        // which can leave half a character.
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid ...`, where comm may hold spaces or ')'.
+        let Some(after) = stat
+            .iter()
+            .rposition(|&byte| byte == b')')
+            .and_then(|end| std::str::from_utf8(&stat[end + 1..]).ok())
+        else {
+            continue;
+        };
+        let mut fields = after.split_whitespace();
+        let (Some(state), Some(ppid)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if let Ok(ppid) = ppid.parse::<u32>() {
+            processes.push((pid, ppid, matches!(state, "Z" | "X")));
+        }
+    }
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for &(pid, ppid, exited) in &processes {
+            if ppid == parent && pid != root && !frontier.contains(&pid) {
+                frontier.push(pid);
+                if !exited {
+                    found.push(pid);
+                }
+            }
+        }
+    }
+    found
 }
 
 struct WorkerTransport {
@@ -558,17 +899,30 @@ impl WorkerTransport {
         }
     }
 
+    /// The program's own end, or why it did not reach it. A stop sets
+    /// `stopped_by` to the instant it is to be answered by.
     async fn program_status(
         &mut self,
         request_id: &str,
         tool_host: &dyn NestedToolHost,
         timeout: Duration,
+        stop: &mut std::pin::Pin<&mut impl Future<Output = Instant>>,
+        stopped_by: &std::sync::OnceLock<Instant>,
     ) -> Result<(Option<String>, Option<String>), PythonWorkerError> {
         let mut remaining = timeout;
         loop {
-            let waited_from = tokio::time::Instant::now();
-            let Ok(message) = tokio::time::timeout(remaining, self.receive()).await else {
-                return Err(PythonWorkerError::ExecutionTimeout(timeout.as_secs()));
+            let waited_from = Instant::now();
+            // The program's own message first, then a stop, then the limit.
+            let message = tokio::select! {
+                biased;
+                message = self.receive() => message,
+                by = stop.as_mut() => {
+                    let _ = stopped_by.set(by);
+                    return Err(PythonWorkerError::Stopped);
+                }
+                () = tokio::time::sleep(remaining) => {
+                    return Err(PythonWorkerError::ExecutionTimeout(timeout.as_secs()));
+                }
             };
             remaining = remaining.saturating_sub(waited_from.elapsed());
             match message? {
@@ -584,7 +938,37 @@ impl WorkerTransport {
                         ));
                     }
 
-                    let reply = match tool_host.dispatch_tool(&tool_name, arguments).await {
+                    // A request that arrived together with a stop is not
+                    // begun: the call would start with no stop raised.
+                    tokio::select! {
+                        biased;
+                        by = stop.as_mut() => {
+                            let _ = stopped_by.set(by);
+                            return Err(PythonWorkerError::Stopped);
+                        }
+                        () = std::future::ready(()) => {}
+                    }
+                    let dispatch = tool_host.dispatch_tool(&tool_name, arguments);
+                    tokio::pin!(dispatch);
+                    // The stop is looked at before the call is polled, so
+                    // the call is never polled on past a stop it has not
+                    // been given, even where what it waited on became ready
+                    // together with the stop.
+                    let dispatched = tokio::select! {
+                        biased;
+                        by = stop.as_mut() => {
+                            // The call keeps what it had done on its own
+                            // record: it is stopped, and given the first
+                            // half of the time left to answer.
+                            let _ = stopped_by.set(by);
+                            let call_by = halfway_to(by);
+                            tool_host.stop_dispatch(call_by);
+                            let _ = tokio::time::timeout_at(call_by, dispatch).await;
+                            return Err(PythonWorkerError::Stopped);
+                        }
+                        dispatched = &mut dispatch => dispatched,
+                    };
+                    let reply = match dispatched {
                         Ok(result) => HostToWorkerMessage::DispatchToolResult {
                             request_id: request_id.to_owned(),
                             call_id,
@@ -953,12 +1337,16 @@ assert swage.list_files(glob="*.rs",offset_bytes=10)[1] == {"path":".","glob":"*
 assert swage.search_files("X",files_only=True,case_sensitive=False)[1] == {"path":".","pattern":"X","files_only":True,"case_sensitive":False}
 assert swage.web_search("x",page=2,max_results=1)[1]["page"] == 2
 assert swage.fetch_url("https://example.org",offset_bytes=5)[1]["offset_bytes"] == 5
+print("checked")
 "#;
         let execution = runtime
             .execute_python(&mut worker, code, directory.path(), &Echo)
             .await
             .unwrap();
-        assert_eq!(execution.traceback, None);
+        assert_eq!(execution.result.traceback, None);
+        assert!(execution.result.interruption.is_none());
+        // Every assertion above ran.
+        assert_eq!(execution.stdout, "checked\n");
         if worker.child.is_running() {
             worker.force_kill().await;
         }
@@ -983,8 +1371,8 @@ assert swage.fetch_url("https://example.org",offset_bytes=5)[1]["offset_bytes"] 
             .await
             .expect("python execution should succeed");
 
-        assert_eq!(execution.exception_type, None);
-        assert_eq!(execution.traceback, None);
+        assert_eq!(execution.result.exception_type, None);
+        assert_eq!(execution.result.traceback, None);
         assert_eq!(execution.stdout, "1\n");
 
         if worker.child.is_running() {
@@ -1011,8 +1399,8 @@ assert swage.fetch_url("https://example.org",offset_bytes=5)[1]["offset_bytes"] 
             .await
             .expect("python execution should succeed");
 
-        assert_eq!(execution.exception_type, None);
-        assert_eq!(execution.traceback, None);
+        assert_eq!(execution.result.exception_type, None);
+        assert_eq!(execution.result.traceback, None);
         assert_eq!(execution.stdout, "4.0\n");
 
         if worker.child.is_running() {
@@ -1042,11 +1430,21 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             )
             .await
             .unwrap();
-        assert_eq!(execution.exception_type, None, "{:?}", execution.traceback);
+        assert_eq!(
+            execution.result.exception_type, None,
+            "{:?}",
+            execution.result.traceback
+        );
         assert_eq!(execution.stdout, "list 1.2 True\n[]\n");
     }
 
-    struct BlockingToolHost(tokio::sync::Notify);
+    /// A host whose call never returns, and which notes when it is asked
+    /// to stop it.
+    #[derive(Default)]
+    struct BlockingToolHost {
+        dispatched: tokio::sync::Notify,
+        stopped_by: std::sync::Mutex<Option<Instant>>,
+    }
 
     #[async_trait]
     impl NestedToolHost for BlockingToolHost {
@@ -1055,34 +1453,540 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             _name: &str,
             _arguments: Value,
         ) -> Result<Value, WorkerToolError> {
-            self.0.notify_one();
+            self.dispatched.notify_one();
             std::future::pending().await
+        }
+
+        fn stop_dispatch(&self, answer_by: Instant) {
+            *self.stopped_by.lock().unwrap() = Some(answer_by);
         }
     }
 
+    /// A program stopped while it waits on a call that never answers is
+    /// answered within the stop's window, with its printout, and the call
+    /// was told to stop by the first half of that window.
     #[tokio::test]
-    async fn stop_while_waiting_on_a_tool_returns_the_printout_without_a_timeout() {
+    async fn stop_while_waiting_on_a_tool_returns_the_printout_within_the_window() {
         let runtime = unsandboxed_test_runtime(10);
         let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
         let directory = TempDir::new().unwrap();
-        let host = BlockingToolHost(tokio::sync::Notify::new());
+        let host = BlockingToolHost::default();
+        let window = Duration::from_millis(200);
+        let answer_by = std::cell::Cell::new(None);
+        let mut stdout = Vec::new();
         let run = runtime.execute_python_with_timeout(
             &mut worker,
             "print('x'*100000, end='')\nswage.shell('waiting')",
             directory.path(),
             &host,
             Duration::from_secs(10),
-            host.0.notified(),
+            async {
+                host.dispatched.notified().await;
+                let by = Instant::now() + window;
+                answer_by.set(Some(by));
+                by
+            },
+            &mut stdout,
         );
         let result = tokio::time::timeout(Duration::from_secs(5), run)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result.stdout, "x".repeat(100_000));
+        let by = answer_by.get().unwrap();
+        assert!(Instant::now() <= by, "answered after the stop's window");
+        let call_by = host.stopped_by.lock().unwrap().unwrap();
+        assert!(call_by <= by - window / 2 + Duration::from_millis(5));
+        assert_eq!(stdout, "x".repeat(100_000).as_bytes());
         assert!(matches!(
             result.interruption,
             Some(PythonWorkerError::Stopped)
         ));
+        assert_eq!(result.output_incomplete, None);
+    }
+
+    /// A host whose call waits on a handover and then runs, unless it was
+    /// told to stop first, as a gateway call that attends its stop does.
+    #[derive(Default)]
+    struct HandoverToolHost {
+        asked: std::sync::atomic::AtomicBool,
+        handover: tokio::sync::Notify,
+        stopped: std::sync::atomic::AtomicBool,
+        ran: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl NestedToolHost for HandoverToolHost {
+        async fn dispatch_tool(
+            &self,
+            _name: &str,
+            _arguments: Value,
+        ) -> Result<Value, WorkerToolError> {
+            use std::sync::atomic::Ordering;
+            self.asked.store(true, Ordering::SeqCst);
+            self.handover.notified().await;
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(WorkerToolError {
+                    message: "not run: the program was stopped".into(),
+                    result: None,
+                });
+            }
+            self.ran.store(true, Ordering::SeqCst);
+            Ok(Value::Null)
+        }
+
+        fn stop_dispatch(&self, _answer_by: Instant) {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Poll `future` once, saying whether it is still pending.
+    async fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> bool {
+        let mut future = Some(future);
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(future.take().unwrap().poll(cx).is_pending())
+        })
+        .await
+    }
+
+    /// A call whose handover, or whose very request, is ready together
+    /// with the stop is given the stop before it is polled, or never
+    /// begun: nothing a stopped program's call had not begun is started.
+    #[tokio::test]
+    async fn a_call_ready_together_with_the_stop_does_not_run() {
+        use std::sync::atomic::Ordering;
+        let directory = TempDir::new().unwrap();
+        let marker = directory.path().join("asking");
+        let code = format!(
+            "open({:?}, 'w').close()\nswage.shell('w')\n",
+            marker.display().to_string()
+        );
+        for request_with_the_stop in [false, true] {
+            let _ = fs::remove_file(&marker);
+            let runtime = unsandboxed_test_runtime(10);
+            let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+            let host = HandoverToolHost::default();
+            let (raise, raised) = tokio::sync::oneshot::channel::<()>();
+            let mut stdout = Vec::new();
+            let mut run = std::pin::pin!(runtime.execute_python_with_timeout(
+                &mut worker,
+                &code,
+                directory.path(),
+                &host,
+                Duration::from_secs(10),
+                async {
+                    raised.await.unwrap();
+                    Instant::now() + Duration::from_millis(200)
+                },
+                &mut stdout,
+            ));
+            if request_with_the_stop {
+                // Sent the program, then left unpolled until its request
+                // is waiting together with the stop.
+                assert!(poll_once(run.as_mut()).await);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !marker.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the program runs");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                host.handover.notify_one();
+                raise.send(()).unwrap();
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while poll_once(run.as_mut()).await && !host.asked.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the call is asked for");
+                // The stop is raised and the handover released before the
+                // call is next polled.
+                raise.send(()).unwrap();
+                host.handover.notify_one();
+            }
+            let result = run.await.unwrap();
+            assert!(
+                matches!(result.interruption, Some(PythonWorkerError::Stopped)),
+                "{:?}",
+                result.interruption
+            );
+            assert!(
+                !host.ran.load(Ordering::SeqCst),
+                "the call ran after the stop (request with the stop: {request_with_the_stop})"
+            );
+            if request_with_the_stop {
+                assert!(!host.asked.load(Ordering::SeqCst), "the call was begun");
+            }
+        }
+    }
+
+    /// Wait for `pid` to be gone, as far as `/proc` shows.
+    async fn gone(pid: &str) -> bool {
+        let path = PathBuf::from(format!("/proc/{pid}"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while path.exists()
+                && !fs::read_to_string(path.join("stat"))
+                    .is_ok_and(|stat| stat.split(' ').nth(2) == Some("Z"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A process the program started, holding the printout open, ends with
+    /// the program at its time limit, and the printout is then whole.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_the_program_started_ends_at_its_time_limit() {
+        let runtime = unsandboxed_test_runtime(1);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let mut stdout = Vec::new();
+        let result = runtime
+            .execute_python_with_timeout(
+                &mut worker,
+                "import subprocess\nchild = subprocess.Popen(['sleep', '30'])\nprint(child.pid, flush=True)\nwhile True:\n    pass\n",
+                Path::new("/tmp"),
+                &NoopToolHost,
+                Duration::from_secs(1),
+                std::future::pending(),
+                &mut stdout,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result.interruption,
+            Some(PythonWorkerError::ExecutionTimeout(1))
+        ));
+        assert_eq!(result.output_incomplete, None);
+        let pid = String::from_utf8(stdout).unwrap();
+        assert!(gone(pid.trim()).await, "the program's child outlived it");
+    }
+
+    /// A process the program started and left running ends with the
+    /// program when the program finishes too.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_the_program_left_running_ends_when_it_finishes() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                "import subprocess\nprint(subprocess.Popen(['sleep', '30'], stdout=subprocess.DEVNULL).pid)\n",
+                Path::new("/tmp"),
+                &NoopToolHost,
+            )
+            .await
+            .unwrap();
+        assert!(execution.result.interruption.is_none());
+        assert!(
+            gone(execution.stdout.trim()).await,
+            "the program's child outlived it"
+        );
+    }
+
+    /// A process the program started in a session of its own, outside its
+    /// process group, ends with the program at a Stop and at its time limit,
+    /// and so cannot hold the printout open.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_in_a_new_session_ends_at_a_stop_and_at_the_time_limit() {
+        let code = "import subprocess, time\nchild = subprocess.Popen(['sleep', '30'], start_new_session=True)\nprint(child.pid, flush=True)\ntime.sleep(30)\n";
+        for stopped in [true, false] {
+            let runtime = unsandboxed_test_runtime(1);
+            let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+            let mut stdout = Vec::new();
+            let result = runtime
+                .execute_python_with_timeout(
+                    &mut worker,
+                    code,
+                    Path::new("/tmp"),
+                    &NoopToolHost,
+                    Duration::from_secs(if stopped { 30 } else { 1 }),
+                    async {
+                        if !stopped {
+                            std::future::pending::<()>().await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        Instant::now() + Duration::from_millis(200)
+                    },
+                    &mut stdout,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.output_incomplete, None, "stopped: {stopped}");
+            let pid = String::from_utf8(stdout).unwrap();
+            assert!(
+                gone(pid.trim()).await,
+                "the program's child outlived it (stopped: {stopped})"
+            );
+        }
+    }
+
+    /// Where a Stop and the time limit are both due when the run is next
+    /// looked at, the Stop is reported.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stop_due_with_the_time_limit_is_reported_as_a_stop() {
+        let runtime = unsandboxed_test_runtime(1);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let mut stdout = Vec::new();
+        let run = runtime.execute_python_with_timeout(
+            &mut worker,
+            "import time\ntime.sleep(30)\n",
+            Path::new("/tmp"),
+            &NoopToolHost,
+            Duration::from_secs(1),
+            async {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                Instant::now() + Duration::from_millis(200)
+            },
+            &mut stdout,
+        );
+        tokio::pin!(run);
+        // Polled once, which starts the run and its two timers.
+        assert!(
+            tokio::time::timeout(Duration::ZERO, run.as_mut())
+                .await
+                .is_err()
+        );
+        // Neither timer is looked at until both are due.
+        std::thread::sleep(Duration::from_millis(1500));
+        let result = run.await.unwrap();
+        assert!(
+            matches!(result.interruption, Some(PythonWorkerError::Stopped)),
+            "{:?}",
+            result.interruption
+        );
+    }
+
+    /// A process in a session of its own ends with the program when the
+    /// interpreter exits before it can be swept: abruptly in the program,
+    /// or after a handler run at exit started it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_started_as_the_interpreter_exits_ends_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let start = format!(
+            "import subprocess\ndef start():\n    child = subprocess.Popen(['sleep', '30'], start_new_session=True, stdout=subprocess.DEVNULL)\n    open({:?}, 'w').write(str(child.pid))\n",
+            pid_file.display().to_string()
+        );
+        for (exit, code) in [
+            (
+                "abrupt",
+                format!("{start}import os\nstart()\nos._exit(7)\n"),
+            ),
+            (
+                "at exit",
+                format!("{start}import atexit\natexit.register(start)\n"),
+            ),
+        ] {
+            let _ = fs::remove_file(&pid_file);
+            let runtime = unsandboxed_test_runtime(5);
+            let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+            let _ = runtime
+                .execute_python(&mut worker, &code, Path::new("/tmp"), &NoopToolHost)
+                .await;
+            let pid = fs::read_to_string(&pid_file).expect("the child was started");
+            assert!(
+                gone(pid.trim()).await,
+                "the child outlived the program ({exit})"
+            );
+        }
+    }
+
+    /// A process whose name the kernel cuts part-way through a character
+    /// is found and ended like any other.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_whose_name_is_cut_mid_character_ends_with_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("12345678901234é");
+        std::os::unix::fs::symlink(which_sleep().expect("sleep is installed"), &named).unwrap();
+        let code = format!(
+            "import subprocess, time\nprint(subprocess.Popen([{:?}, '30'], start_new_session=True, stdout=subprocess.DEVNULL).pid, flush=True)\ntime.sleep(30)\n",
+            named.display().to_string()
+        );
+        let runtime = unsandboxed_test_runtime(1);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let mut stdout = Vec::new();
+        let result = runtime
+            .execute_python_with_timeout(
+                &mut worker,
+                &code,
+                Path::new("/tmp"),
+                &NoopToolHost,
+                Duration::from_secs(1),
+                std::future::pending(),
+                &mut stdout,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result.interruption,
+            Some(PythonWorkerError::ExecutionTimeout(_))
+        ));
+        let pid = String::from_utf8(stdout).unwrap();
+        assert!(gone(pid.trim()).await, "the child outlived the program");
+    }
+
+    fn which_sleep() -> Option<PathBuf> {
+        ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.exists())
+    }
+
+    /// An interpreter that exits abnormally after the program finished is
+    /// not reported as having run to its end.
+    #[tokio::test]
+    async fn an_abnormal_exit_after_the_program_is_not_reported_finished() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                "import atexit, os\natexit.register(os._exit, 7)\nprint(123)\n",
+                Path::new("/tmp"),
+                &NoopToolHost,
+            )
+            .await
+            .unwrap();
+        assert_eq!(execution.stdout, "123\n");
+        assert!(
+            matches!(
+                execution.result.interruption,
+                Some(PythonWorkerError::ExitFailed(_))
+            ),
+            "{:?}",
+            execution.result.interruption
+        );
+    }
+
+    /// A program that raised keeps its traceback when its exit is then
+    /// cut off.
+    #[tokio::test]
+    async fn an_exception_is_kept_when_the_exit_is_cut_off() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                "import atexit, time\natexit.register(time.sleep, 30)\nraise ValueError(42)\n",
+                Path::new("/tmp"),
+                &NoopToolHost,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            execution.result.exception_type.as_deref(),
+            Some("ValueError")
+        );
+        assert!(
+            execution
+                .result
+                .traceback
+                .is_some_and(|traceback| traceback.contains("ValueError: 42"))
+        );
+        assert!(matches!(
+            execution.result.interruption,
+            Some(PythonWorkerError::ExitCutOff(_))
+        ));
+    }
+
+    /// A program whose exit handlers outlast the worker's shutdown is not
+    /// reported as having run to its end.
+    #[tokio::test]
+    async fn a_program_whose_exit_is_cut_off_is_not_reported_finished() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                "import atexit, time\natexit.register(time.sleep, 30)\nprint('done')\n",
+                Path::new("/tmp"),
+                &NoopToolHost,
+            )
+            .await
+            .unwrap();
+        assert_eq!(execution.stdout, "done\n");
+        assert!(
+            matches!(
+                execution.result.interruption,
+                Some(PythonWorkerError::ExitCutOff(_))
+            ),
+            "{:?}",
+            execution.result.interruption
+        );
+    }
+
+    /// The printout reaches the sink as the bytes the program wrote, text
+    /// or not.
+    #[tokio::test]
+    async fn a_printout_that_is_not_text_arrives_as_written() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let mut stdout = Vec::new();
+        let result = runtime
+            .execute_python_with_timeout(
+                &mut worker,
+                "import sys\nsys.stdout.buffer.write(b'caf\\xe9 \\xff\\xfe end')\n",
+                Path::new("/tmp"),
+                &NoopToolHost,
+                Duration::from_secs(5),
+                std::future::pending(),
+                &mut stdout,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.traceback, None);
+        assert_eq!(stdout, b"caf\xe9 \xff\xfe end");
+    }
+
+    /// A printout whose reading fails is said to be incomplete, though the
+    /// program itself ran to its end.
+    #[tokio::test]
+    async fn a_failed_printout_read_is_told_apart_from_a_finished_one() {
+        struct Failing;
+        #[async_trait]
+        impl PrintoutSink for Failing {
+            async fn drain(
+                &mut self,
+                stream: &mut (dyn AsyncRead + Unpin + Send),
+            ) -> std::io::Result<()> {
+                let mut first = [0u8; 1];
+                stream.read_exact(&mut first).await?;
+                Err(std::io::Error::other("disk full"))
+            }
+        }
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let result = runtime
+            .execute_python_with_timeout(
+                &mut worker,
+                "print('written')",
+                Path::new("/tmp"),
+                &NoopToolHost,
+                Duration::from_secs(5),
+                std::future::pending(),
+                &mut Failing,
+            )
+            .await
+            .unwrap();
+        assert!(result.interruption.is_none(), "{:?}", result.interruption);
+        assert!(
+            result
+                .output_incomplete
+                .as_deref()
+                .is_some_and(|reason| reason.contains("disk full")),
+            "{:?}",
+            result.output_incomplete
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1092,7 +1996,7 @@ print([name for name in dir(swage) if name.startswith("memory_")])
         let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
         let pid = worker.pid();
         let directory = TempDir::new().unwrap();
-        let host = Arc::new(BlockingToolHost(tokio::sync::Notify::new()));
+        let host = Arc::new(BlockingToolHost::default());
         let execution = tokio::spawn({
             let host = Arc::clone(&host);
             async move {
@@ -1107,7 +2011,7 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             }
         });
 
-        tokio::time::timeout(Duration::from_secs(5), host.0.notified())
+        tokio::time::timeout(Duration::from_secs(5), host.dispatched.notified())
             .await
             .expect("execution should reach the nested tool");
         execution.abort();
@@ -1141,8 +2045,8 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             .await
             .expect("python execution should succeed");
 
-        assert_eq!(execution.exception_type, None);
-        assert_eq!(execution.traceback, None);
+        assert_eq!(execution.result.exception_type, None);
+        assert_eq!(execution.result.traceback, None);
         assert_eq!(
             execution.stdout,
             format!("{}\n", working_directory.path().display())
@@ -1189,7 +2093,11 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             )
             .await
             .expect("the program finishes after its nested call");
-        assert_eq!(execution.exception_type, None, "{:?}", execution.traceback);
+        assert_eq!(
+            execution.result.exception_type, None,
+            "{:?}",
+            execution.result.traceback
+        );
         assert_eq!(execution.stdout, "answered\n");
     }
 
@@ -1201,6 +2109,7 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             .await
             .expect("worker should start");
 
+        let mut stdout = Vec::new();
         let execution = runtime
             .run_payload_with_timeout(
                 &mut worker,
@@ -1211,11 +2120,12 @@ print([name for name in dir(swage) if name.startswith("memory_")])
                 Duration::from_secs(1),
                 &NoopToolHost,
                 std::future::pending(),
+                &mut stdout,
             )
             .await;
 
         let execution = execution.unwrap();
-        assert_eq!(execution.stdout, "42");
+        assert_eq!(stdout, b"42");
         assert!(matches!(
             execution.interruption,
             Some(PythonWorkerError::ExecutionTimeout(1))
@@ -1228,6 +2138,47 @@ print([name for name in dir(swage) if name.startswith("memory_")])
         })
         .await
         .expect("timed-out worker should be terminated promptly");
+    }
+
+    /// A worker that says it is ready and never connects its printout is
+    /// given up at the start-up limit, and ended.
+    #[tokio::test]
+    async fn startup_timeout_covers_the_printout_connection() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let pid_file = temp_dir.path().join("worker-pid");
+        let python = unsandboxed_test_runtime(1).runtime.executable_path.clone();
+        let script_path = temp_dir.path().join("ready-worker.sh");
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\necho $$ > \"$SWAGE_TEST_PID_FILE\"\nexec {} -c 'import os, socket, time\ns = socket.socket(socket.AF_UNIX)\ns.connect(os.environ[\"SWAGE_PYTHON_WORKER_SOCKET\"])\ns.sendall(b\"{{\\\"type\\\": \\\"ready\\\"}}\\n\")\ntime.sleep(30)'\n",
+                python.display()
+            ),
+        )
+        .expect("script should be written");
+        fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("script should be executable");
+        let runtime = custom_test_runtime(
+            script_path,
+            1,
+            BTreeMap::from([(
+                "SWAGE_TEST_PID_FILE".to_string(),
+                pid_file.display().to_string(),
+            )]),
+        );
+
+        let started = Instant::now();
+        let result = runtime.spawn_ready_worker(false).await;
+
+        assert!(
+            matches!(result, Err(PythonWorkerError::StartupTimeout(1))),
+            "{:?}",
+            result.err()
+        );
+        // The ready message was read, so the second wait timed out.
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        let pid = fs::read_to_string(&pid_file).expect("the worker started");
+        assert!(gone(pid.trim()).await, "the worker outlived its start-up");
     }
 
     #[tokio::test]

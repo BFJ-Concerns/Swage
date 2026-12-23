@@ -3632,6 +3632,7 @@ name = "swage-python"
 version = "0.0.8"
 dependencies = [
  "async-trait",
+ "libc",
  "serde",
  "serde_json",
  "swage-config",

@@ -1536,8 +1536,9 @@ write can leave a gap.
 
 When a turn is cancelled, the gateway sends a Cancel frame for each
 in-flight device operation. For local shell commands, cancellation kills the
-entire process group — the command and all its descendants are stopped
-immediately.
+entire process group — the command and every descendant still in that group
+are stopped immediately. A process that left the group, as `setsid` does, is
+not stopped.
 
 ## Tool-call recording and replay
 
@@ -1921,7 +1922,10 @@ explain why the program needs access.
 Open a failed Python call to see what the program printed before it
 stopped. An exception also gives the traceback. Python and shell calls
 mark output collected before Stop or a time limit as `partial`. A time
-limit also sets `timed_out`. Changes the program made can still be on disk.
+limit also sets `timed_out`. Stop and a time limit end every process the
+program started. A program or command that cannot answer a Stop in the
+moment it is given returns no output. Either way, changes it made can
+still be on disk.
 
 The interpreter is the one `runtime_path` names under `[tools.python_execute]`
 when it is set. Otherwise the gateway looks for a bundled runtime — a `python`
@@ -2053,10 +2057,13 @@ UTF-8 character always fits on a text page. Use the returned `follow_up`
 to continue. File searches run again and web pages are requested again,
 so results may shift if the source changes. An HTML page has no next
 page: the result gives the path of the saved raw body, and where the page
-was longer than the part shown, a `raw_body_follow_up` call that reads it. Python saves a long printout and offers a file read for the
-rest when it is text. That read needs the usual `file_read` grant. For
-binary output, Python and shell report the path of the saved file so a
-command can inspect it.
+was longer than the part shown, a `raw_body_follow_up` call that reads it.
+Python saves a long printout, as the bytes the program wrote, and offers a
+file read for the rest when it is text. That read needs the usual
+`file_read` grant. For output that is not plain text, Python and shell
+report the path of the saved file so a command can inspect it. Output
+holding bytes that are not UTF-8 is shown with those bytes replaced and
+is saved exactly, however short it is.
 
 ### Workspace tool output
 
@@ -2068,9 +2075,11 @@ of the attached workspace's write permission:
 <session scratch directory>/.swage/tool-output/<turn_id>/<call_id>/<filename>
 ```
 
-`shell` retains stdout and stderr artefacts only when the output stream was
-truncated — a stream that fits in the tool result is reported inline and the
-artefact file is removed. The two streams share the output limit: a short
+`shell` and `python_execute` keep a stream's artefact when the stream was
+truncated, or when it holds bytes that are not UTF-8, however short, so its
+exact bytes survive the replacement characters in the result. Any other
+stream that fits in the tool result is reported inline and has no artefact
+file. The two shell streams share the output limit: a short
 stream is reported whole beside a long one, and two long streams take half
 the limit each. With screenshots enabled, `browser_act` can capture the page
 after a click, selection or scroll. It skips capture after typing.
