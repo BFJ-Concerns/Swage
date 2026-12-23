@@ -2399,7 +2399,7 @@ describe("SettingsPage", () => {
     };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(saved);
     vi.mocked(settingsApi.fetchProviderSignIn).mockImplementation(async (id) => {
-      if (id === "antigravity") return { status: "signed_in", account: null };
+      if (id === "claude-subscription") return { status: "signed_in", account: null };
       throw new Error("the program did not answer");
     });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
@@ -2407,8 +2407,29 @@ describe("SettingsPage", () => {
     await flushUi();
 
     const status = (id: string) => document.querySelector(`section[data-provider-id="${id}"] .credential-status`)?.textContent;
-    expect(status("antigravity")).toBe("Signed in");
-    expect(status("claude-subscription")).toBe("Sign-in not checked");
+    // The first provider is the one open.
+    expect(status("antigravity")).toBe("Sign-in not checked");
+    expect(status("claude-subscription")).toBe("Signed in");
+  });
+
+  it("keeps the answer of the latest sign-in check when an earlier one fails after it", async () => {
+    const saved = structuredClone(await settingsApi.fetchSettings());
+    saved.providers = { antigravity: { ...Object.values(saved.providers)[0]!, base_url: null, protocol: "antigravity" } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(saved);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await flushUi();
+
+    let fail = (_: Error) => {};
+    vi.mocked(settingsApi.fetchProviderSignIn).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    buttonNamed("Check now").click();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: null });
+    buttonNamed("Check now").click();
+    await flushUi();
+    fail(new Error("the program did not answer"));
+    await flushUi();
+    expect(document.querySelector('section[data-provider-id="antigravity"] .credential-status')?.textContent).toBe("Signed in");
   });
 
   it("adds OpenRouter with its canonical base URL", async () => {

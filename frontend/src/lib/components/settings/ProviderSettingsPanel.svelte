@@ -209,7 +209,10 @@
   function discoverySource(id: string): string {
     const provider = settings.providers[id];
     if (!provider || id in baseUrlDrafts || discoveryWaitingForSave(id) || awaitsKey(provider)) return "";
-    if (installedProgram(provider.protocol) && savedProviders[id] && !signedIn(id)) return "";
+    const program = installedProgram(provider.protocol);
+    // A program signed in to at a terminal is asked only about a provider
+    // that is saved.
+    if (program && (savedProviders[id] || program.signInArguments) && !signedIn(id)) return "";
     // Whether the provider is saved: only a saved provider's listing becomes
     // the models it offers, so saving it reads the listing again.
     return JSON.stringify([id, discoveryFields(provider), providerCredentialRevisions[id] ?? 0, id in savedProviders]);
@@ -295,11 +298,17 @@
     void loadSignInState(id);
   }
 
+  // The latest check of each provider's sign-in, whose answer alone counts.
+  const signInChecks = new Map<string, symbol>();
+
   async function loadSignInState(id: string): Promise<void> {
     const provider = settings.providers[id];
     if (!provider || !installedProgram(provider.protocol) || !savedProviders[id]) return;
+    const check = Symbol(id);
+    signInChecks.set(id, check);
     try {
       const state = await fetchProviderSignIn(id);
+      if (signInChecks.get(id) !== check) return;
       // The gateway reports the account alone: until there is one, a sign-in
       // begun here is still waiting on the person.
       signInByProvider[id] = state.status !== "signed_in" && signInPolls.has(id)
@@ -307,6 +316,7 @@
         : state;
       if (state.status === "signed_in" && selectedProvider === id) void loadModels();
     } catch (err) {
+      if (signInChecks.get(id) !== check) return;
       // What an installed program said before may no longer hold.
       if (installedProgram(provider.protocol)?.signInArguments) delete signInByProvider[id];
       error = err instanceof Error ? err.message : "The provider's sign-in state could not be read.";
