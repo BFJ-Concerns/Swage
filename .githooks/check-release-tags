@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Refuse to push a release tag unless `just check-release` passed its files.
+# Refuse to push a release tag unless `just check-release --hosted` passed its
+# commit.
 # `pre-push` runs this; it can also be registered on its own:
 #
 #   git config hook.release-tags.event pre-push

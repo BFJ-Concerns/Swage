@@ -94,15 +94,16 @@ record-release-schema version:
 record-release-data-root version: fetch-v8
     cargo run -p xtask -- record-release-data-root {{ quote(version) }}
 
-# Build, upgrade and test the commit that what is staged in this checkout would
-# be, in a checkout of that commit alone, before it is tagged. `--hosted`
-# also has CI check it, on a branch pushed to origin for as long as that takes.
+# Build, upgrade and test a release in a checkout of its commit alone: the
+# commit or tag named, or, with none, the commit that what is staged would be.
+# `--quick` leaves out the full gate. `--hosted` also has CI check the commit,
+# on a branch pushed to origin for as long as that takes, and only a pass with
+# it lets the commit's release tag be pushed.
 [positional-arguments]
 check-release *args: fetch-v8
     cargo run -p xtask -- check-release "$@"
 
-# Fail unless the files a tag or commit holds are ones `check-release` passed
-# in this clone.
+# Fail unless `check-release --hosted` passed this very commit in this clone.
 assert-release-checked revision:
     cargo run -q -p xtask -- assert-release-checked {{ quote(revision) }}
 

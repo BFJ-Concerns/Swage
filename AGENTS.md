@@ -80,15 +80,18 @@ sequences by hand:
   builds the latest release from its own source, or the release you name,
   uses a data root made for the purpose under it, and shows what it put there
   being found by a build of the tree.
-- `just check-release` before a release is tagged. It makes the commit
-  that what is staged would be, refusing a checkout with a change not staged,
-  and in a fresh checkout of that commit alone runs these in order, stopping
-  at the first failure: the build, the upgrade from the release before, and
-  `just verify`. `just assert-release-checked <tag>` then fails unless the
-  tag's files are the very ones that passed, and the `pre-push` hook runs it
-  for each release tag. With
-  `--hosted` it also pushes the commit to a branch under `release-candidate/`
-  on origin, waits for CI to pass on it and deletes the branch.
+- `just check-release --hosted <tag or commit>` once a release's commit is made
+  and before its tag is pushed. In a fresh checkout of that commit alone it
+  runs these in order, stopping at the first failure: the build, the upgrade
+  from the release before, and `just verify`. It also pushes the commit to a
+  branch under `release-candidate/` on origin, waits for CI to pass on it and
+  deletes the branch. `.githooks/check-release-tags` refuses the push of a
+  release tag whose own commit has not passed this in the clone, which
+  `just assert-release-checked <tag>` also tells.
+- `just check-release --quick` before that commit is made: the build and the
+  upgrade alone, on the commit that what is staged would be. It refuses a
+  checkout with a change not staged. A pass is no pass for the release's own
+  commit.
 
 A test that fails by chance — one that passes alone and fails in a full run,
 or fails and then passes on retry — is called mended only on the figures

@@ -40,22 +40,21 @@ const HOSTED_POLL: Duration = Duration::from_secs(20);
 /// Above the workflow's own 90-minute limit, leaving time for a runner.
 const HOSTED_LIMIT: Duration = Duration::from_secs(100 * 60);
 
-/// `check-release [--hosted]`: build, upgrade and test the commit a release
-/// made from this checkout would be, the soonest answered first.
+/// `check-release [--quick] [--hosted] [commit]`: build, upgrade and test the
+/// commit or tag named, or, with none, the commit that what is staged would
+/// be. `--quick` leaves out the full gate. Only the full check of a commit
+/// with its hosted one is a pass `assert-release-checked` takes.
 pub fn check_release(args: impl Iterator<Item = String>) -> Result<()> {
-    let mut hosted = false;
-    for arg in args {
-        match arg.as_str() {
-            "--hosted" => hosted = true,
-            _ => return Err(format!("unknown check-release option: {arg}").into()),
-        }
-    }
+    let options = CheckOptions::parse(args)?;
     let repository = repository_root()?;
-    let commit = candidate_commit(&repository)?;
+    let commit = match &options.revision {
+        Some(revision) => commit_of(&repository, revision)?,
+        None => candidate_commit(&repository)?,
+    };
     let version = version_at(&repository, &commit)?;
-    let tree = tree_of(&repository, &commit)?;
-    println!("==> Checking {version} as commit {commit}, tree {tree}");
-    let hosted = hosted
+    println!("==> Checking {version} as commit {commit}");
+    let hosted = options
+        .hosted
         .then(|| HostedCheck::start(&repository, &commit, &version))
         .transpose()?;
 
@@ -70,17 +69,49 @@ pub fn check_release(args: impl Iterator<Item = String>) -> Result<()> {
     let gateway = candidate.gateway()?;
     let previous = previous_release(&repository, &commit)?;
     check_upgrade_to(&repository, &previous, &gateway)?;
+    if options.quick {
+        println!("==> {version} builds and upgrades from {previous}; the gate was not run");
+        return Ok(());
+    }
     run_command(
         "Running the full gate on the release",
         candidate.command("just", ["verify"]),
     )?;
     candidate.assert_unchanged()?;
+    println!("==> {version} builds, upgrades from {previous} and passes the gate as {commit}");
     if let Some(hosted) = hosted {
         hosted.finish()?;
+        record_checked(&repository, &commit)?;
+        println!("==> {commit} is checked: its release tag can be pushed");
     }
-    record_checked(&repository, &tree)?;
-    println!("==> {version} builds, upgrades from {previous} and passes the gate, tree {tree}");
     Ok(())
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct CheckOptions {
+    quick: bool,
+    hosted: bool,
+    revision: Option<String>,
+}
+
+impl CheckOptions {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Self> {
+        let mut options = Self::default();
+        for arg in args {
+            match arg.as_str() {
+                "--quick" => options.quick = true,
+                "--hosted" => options.hosted = true,
+                _ if arg.starts_with('-') || arg.is_empty() || options.revision.is_some() => {
+                    return Err(format!("unexpected check-release argument: {arg:?}").into());
+                }
+                _ => options.revision = Some(arg),
+            }
+        }
+        if options.quick && options.hosted {
+            return Err("--quick leaves out the gate that --hosted runs".into());
+        }
+        Ok(options)
+    }
 }
 
 /// `check-upgrade [release]`: the upgrade alone, from the latest release or
@@ -165,7 +196,7 @@ fn candidate_commit(repository: &Path) -> Result<String> {
         println!("==> Not in the release, being untracked:\n{untracked}");
     }
     let tree = git(repository, &["write-tree"])?;
-    if tree == tree_of(repository, "HEAD")? {
+    if tree == git(repository, &["rev-parse", "HEAD^{tree}"])? {
         return git(repository, &["rev-parse", "HEAD"]);
     }
     let mut commit = git_command(
@@ -187,17 +218,17 @@ fn candidate_commit(repository: &Path) -> Result<String> {
     output_of(commit)
 }
 
-fn tree_of(repository: &Path, revision: &str) -> Result<String> {
+/// The commit `revision` names, through a tag that names one.
+fn commit_of(repository: &Path, revision: &str) -> Result<String> {
     git(
         repository,
-        &["rev-parse", "--verify", &format!("{revision}^{{tree}}")],
+        &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
     )
 }
 
-/// `assert-release-checked <revision>`: fail unless the files `revision`
-/// holds are, byte for byte, ones `check-release` passed in this clone. The
-/// release's own commit does not exist while they are checked, and git names
-/// a tree by its contents, so the tree is what the two have in common.
+/// `assert-release-checked <tag or commit>`: fail unless `check-release
+/// --hosted` passed that very commit in this clone. Another commit holding
+/// the same files is not it.
 pub fn assert_release_checked(mut args: impl Iterator<Item = String>) -> Result<()> {
     let revision = args
         .next()
@@ -207,35 +238,35 @@ pub fn assert_release_checked(mut args: impl Iterator<Item = String>) -> Result<
 }
 
 fn assert_checked(repository: &Path, revision: &str) -> Result<()> {
-    let tree = tree_of(repository, revision)?;
-    let record = checked_trees(repository)?;
+    let commit = commit_of(repository, revision)?;
+    let record = checked_commits(repository)?;
     let checked = match fs::read_to_string(&record) {
         Ok(checked) => checked,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(format!("{}: {error}", record.display()).into()),
     };
-    if checked.lines().any(|line| line == tree) {
-        println!("==> {revision} holds the files `just check-release` passed, tree {tree}");
+    if checked.lines().any(|line| line == commit) {
+        println!("==> {commit} passed `just check-release --hosted`");
         return Ok(());
     }
     Err(format!(
-        "{revision} holds files no `just check-release` in this clone has passed, tree {tree}"
+        "commit {commit} has not passed the release check in this clone: run `just check-release --hosted {commit}`, then push its tag"
     )
     .into())
 }
 
-fn record_checked(repository: &Path, tree: &str) -> Result<()> {
+fn record_checked(repository: &Path, commit: &str) -> Result<()> {
     let mut record = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(checked_trees(repository)?)?;
-    writeln!(record, "{tree}")?;
+        .open(checked_commits(repository)?)?;
+    writeln!(record, "{commit}")?;
     Ok(())
 }
 
-/// The trees `check-release` has passed, one to a line, in the directory
-/// every worktree of this clone shares.
-fn checked_trees(repository: &Path) -> Result<PathBuf> {
+/// The commits `check-release --hosted` has passed, one to a line, in the
+/// directory every worktree of this clone shares.
+fn checked_commits(repository: &Path) -> Result<PathBuf> {
     let shared = git(
         repository,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -374,13 +405,22 @@ struct HostedCheck {
     repository: PathBuf,
     commit: String,
     branch: String,
+    /// The runs an earlier check of this commit left, which answer for that
+    /// check and not for this one.
+    earlier: Vec<u64>,
 }
 
 impl HostedCheck {
     fn start(repository: &Path, commit: &str, version: &str) -> Result<Self> {
+        let earlier = run_ids(&hosted_runs(repository, commit)?)?;
+        Self::push(repository, commit, version, earlier)
+    }
+
+    fn push(repository: &Path, commit: &str, version: &str, earlier: Vec<u64>) -> Result<Self> {
         let check = Self {
             repository: repository.to_owned(),
             commit: commit.to_owned(),
+            earlier,
             branch: format!("refs/heads/{HOSTED_BRANCH_PREFIX}{version}"),
         };
         // Forced, since an interrupted check may have left its branch.
@@ -402,12 +442,10 @@ impl HostedCheck {
         println!("==> Waiting for the hosted check of {}", self.commit);
         let started = Instant::now();
         loop {
-            let mut list = command("gh", ["run", "list", "--workflow", HOSTED_WORKFLOW]);
-            list.args(["--event", "push", "--commit", &self.commit])
-                .args(["--json", "status,conclusion,url"])
-                .current_dir(&self.repository);
             // One failed read of the forge is not the check's answer.
-            match output_of(list).and_then(|runs| hosted_outcome(&runs)) {
+            match hosted_runs(&self.repository, &self.commit)
+                .and_then(|runs| hosted_outcome(&runs, &self.earlier))
+            {
                 Ok(Some((true, url))) => {
                     println!("==> The hosted check passed: {url}");
                     return Ok(());
@@ -437,11 +475,32 @@ impl Drop for HostedCheck {
     }
 }
 
-/// Whether the newest run in `gh run list`'s answer passed, and its address;
-/// `None` until it has finished.
-fn hosted_outcome(runs: &str) -> Result<Option<(bool, String)>> {
-    let runs: Value = serde_json::from_str(runs)?;
-    let run = &runs[0];
+/// What the forge says of the workflow's runs on `commit`, newest first.
+fn hosted_runs(repository: &Path, commit: &str) -> Result<Vec<Value>> {
+    let mut list = command("gh", ["run", "list", "--workflow", HOSTED_WORKFLOW]);
+    list.args(["--event", "push", "--commit", commit])
+        .args(["--json", "databaseId,status,conclusion,url"])
+        .current_dir(repository);
+    Ok(serde_json::from_str(&output_of(list)?)?)
+}
+
+fn run_ids(runs: &[Value]) -> Result<Vec<u64>> {
+    runs.iter()
+        .map(|run| {
+            run["databaseId"]
+                .as_u64()
+                .ok_or_else(|| "a hosted run has no id".into())
+        })
+        .collect()
+}
+
+/// Whether the newest run that is not one of `earlier` passed, and its
+/// address; `None` until there is one and it has finished.
+fn hosted_outcome(runs: &[Value], earlier: &[u64]) -> Result<Option<(bool, String)>> {
+    let ids = run_ids(runs)?;
+    let Some((run, _)) = runs.iter().zip(ids).find(|(_, id)| !earlier.contains(id)) else {
+        return Ok(None);
+    };
     if run["status"] != "completed" {
         return Ok(None);
     }
@@ -519,8 +578,8 @@ mod tests {
         assert_eq!(files(&root, &candidate), "registry");
         git(&root, &["commit", "--quiet", "-m", "release"]).unwrap();
         assert_eq!(
-            tree_of(&root, &candidate).unwrap(),
-            tree_of(&root, "HEAD").unwrap()
+            git(&root, &["rev-parse", &format!("{candidate}^{{tree}}")]).unwrap(),
+            git(&root, &["rev-parse", "HEAD^{tree}"]).unwrap()
         );
     }
 
@@ -550,24 +609,58 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_is_answered_for_only_where_its_files_were_checked() {
+    fn a_tag_is_answered_for_only_where_its_own_commit_was_checked() {
         let (_above, root) = repository();
         git(&root, &["config", "tag.gpgsign", "false"]).unwrap();
         write(&root, "registry", "0.0.2");
         git(&root, &["add", "registry"]).unwrap();
         let candidate = candidate_commit(&root).unwrap();
-        record_checked(&root, &tree_of(&root, &candidate).unwrap()).unwrap();
-        assert!(assert_checked(&root, "HEAD").is_err());
-
+        record_checked(&root, &candidate).unwrap();
         git(&root, &["commit", "--quiet", "-m", "release: 0.0.2"]).unwrap();
         git(&root, &["tag", "-a", "v0.0.2", "-m", "release: 0.0.2"]).unwrap();
+        let refused = assert_checked(&root, "v0.0.2").unwrap_err().to_string();
+        let release = commit_of(&root, "v0.0.2").unwrap();
+        assert!(
+            refused.contains(&release),
+            "the candidate's files are the release's, its commit is not: {refused}"
+        );
+
+        record_checked(&root, &release).unwrap();
         assert_checked(&root, "v0.0.2").unwrap();
         let other = Checkout::of(&root, "v0.0.2").unwrap();
         assert_checked(other.directory.path(), "HEAD").unwrap();
 
-        write(&root, "registry", "changed after the check");
-        commit_all(&root);
+        git(
+            &root,
+            &["commit", "--quiet", "--allow-empty", "-m", "on top"],
+        )
+        .unwrap();
         assert!(assert_checked(&root, "HEAD").is_err());
+        git(&root, &["reset", "--quiet", "--hard", "v0.0.2"]).unwrap();
+        git(&root, &["commit", "--quiet", "--amend", "-m", "reworded"]).unwrap();
+        assert!(assert_checked(&root, "HEAD").is_err());
+    }
+
+    #[test]
+    fn a_check_names_at_most_one_commit_and_is_quick_or_hosted() {
+        let parse = |args: &[&str]| CheckOptions::parse(args.iter().map(|arg| (*arg).to_owned()));
+        assert_eq!(parse(&[]).unwrap(), CheckOptions::default());
+        assert_eq!(
+            parse(&["--hosted", "v0.0.2"]).unwrap(),
+            CheckOptions {
+                hosted: true,
+                revision: Some("v0.0.2".into()),
+                ..CheckOptions::default()
+            }
+        );
+        for refused in [
+            &["--quick", "--hosted"][..],
+            &["v0.0.1", "v0.0.2"],
+            &["--host"],
+            &[""],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]
@@ -626,7 +719,7 @@ mod tests {
         .unwrap();
         let commit = git(&root, &["rev-parse", "HEAD"]).unwrap();
 
-        let check = HostedCheck::start(&root, &commit, "0.0.2").unwrap();
+        let check = HostedCheck::push(&root, &commit, "0.0.2", Vec::new()).unwrap();
         let branches = git(&root, &["ls-remote", "origin"]).unwrap();
         assert_eq!(
             branches,
@@ -637,17 +730,28 @@ mod tests {
     }
 
     #[test]
-    fn a_hosted_run_answers_only_once_finished_and_passes_only_on_success() {
-        let run = |status: &str, conclusion: &str| {
-            hosted_outcome(&format!(
-                r#"[{{"status":"{status}","conclusion":"{conclusion}","url":"u"}}]"#
-            ))
-            .unwrap()
+    fn a_hosted_run_answers_only_for_the_check_that_started_it() {
+        let run = |id: u64, status: &str, conclusion: &str| {
+            serde_json::json!({
+                "databaseId": id, "status": status, "conclusion": conclusion, "url": "u"
+            })
         };
-        assert_eq!(hosted_outcome("[]").unwrap(), None);
-        assert_eq!(run("in_progress", ""), None);
-        assert_eq!(run("completed", "success"), Some((true, "u".into())));
-        assert_eq!(run("completed", "cancelled"), Some((false, "u".into())));
+        let outcome = |runs: &[Value]| hosted_outcome(runs, &[1]).unwrap();
+        let failed_before = run(1, "completed", "failure");
+        assert_eq!(outcome(&[]), None);
+        assert_eq!(outcome(std::slice::from_ref(&failed_before)), None);
+        assert_eq!(
+            outcome(&[run(2, "in_progress", ""), failed_before.clone()]),
+            None
+        );
+        assert_eq!(
+            outcome(&[run(2, "completed", "success"), failed_before]),
+            Some((true, "u".into()))
+        );
+        assert_eq!(
+            outcome(&[run(2, "completed", "cancelled")]),
+            Some((false, "u".into()))
+        );
     }
 
     /// The branch a candidate is pushed to is one the workflow runs on.
