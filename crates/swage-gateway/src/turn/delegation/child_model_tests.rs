@@ -317,11 +317,12 @@ fn conversation_on(key: &str) -> crate::turn::delegated_model::ConversationModel
                 model_id: format!("{key}-wire"),
                 ..Default::default()
             },
-            provider: Some(swage_config::ProviderEndpointConfig {
+            provider: Some(Box::new(swage_config::ProviderEndpointConfig {
                 protocol: swage_config::Protocol::OpenAi,
                 base_url: Some("http://127.0.0.1:7/conversation/v1".into()),
                 ..Default::default()
-            }),
+            })),
+            preset: None,
         },
         provider_scope: swage_storage::ModelProviderScope {
             topic_id: uuid::Uuid::nil(),
@@ -399,8 +400,9 @@ fn light_work_runs_on_the_light_work_model_else_where_unmarked_work_would() {
 
 /// A conversation on a model its own agent configuration adds, served by a
 /// provider the child's configuration lacks or names another endpoint
-/// under, hands the child that model on that very endpoint, and the child
-/// hands it on to its own delegations.
+/// under, hands the child that model on that very endpoint, with the
+/// generation preset the model names there and not the child's own preset
+/// of that name, and the child hands it on to its own delegations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_on_its_conversations_own_model_is_served_by_the_conversations_endpoint() {
     let (url, bodies) =
@@ -417,12 +419,14 @@ async fn a_child_on_its_conversations_own_model_is_served_by_the_conversations_e
         "root",
         format!(
             "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
-             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n"
+             [generation.presets.tight]\nmax_tokens = 77\nstop_sequences = [\"HALT\"]\n\n\
+             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\ngeneration_preset = \"tight\"\n"
         ),
     );
     layer(
         "a",
-        "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:9/elsewhere/v1\"\n"
+        "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:9/elsewhere/v1\"\n\n\
+         [generation.presets.tight]\nmax_tokens = 5\n"
             .to_owned(),
     );
     let parent = parent_session(&fixture).await;
@@ -452,6 +456,7 @@ async fn a_child_on_its_conversations_own_model_is_served_by_the_conversations_e
             "the conversation's endpoint serves the child"
         );
         assert_eq!(bodies[0]["model"], "own-wire");
+        assert_own_generation_settings(&bodies[0]);
     }
     run_named_child_twice_on_own_model(&fixture, &bodies).await;
     // The person switches the handed model off where it came from: the
@@ -460,7 +465,8 @@ async fn a_child_on_its_conversations_own_model_is_served_by_the_conversations_e
         "root",
         format!(
             "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
-             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n\
+             [generation.presets.tight]\nmax_tokens = 77\nstop_sequences = [\"HALT\"]\n\n\
+             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\ngeneration_preset = \"tight\"\n\
              offered = false\n"
         ),
     );
@@ -491,7 +497,8 @@ async fn a_child_on_its_conversations_own_model_is_served_by_the_conversations_e
         "root",
         format!(
             "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
-             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n"
+             [generation.presets.tight]\nmax_tokens = 77\nstop_sequences = [\"HALT\"]\n\n\
+             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\ngeneration_preset = \"tight\"\n"
         ),
     );
     let handed_on = crate::turn::conversation_model(&fixture.state, &child)
@@ -525,7 +532,17 @@ async fn run_named_child_twice_on_own_model(
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies.len(), 1 + round, "round {round}");
         assert!(bodies.iter().all(|body| body["model"] == "own-wire"));
+        bodies.iter().for_each(assert_own_generation_settings);
     }
+}
+
+/// The request carries `root`'s `tight` preset, not `a`'s.
+fn assert_own_generation_settings(body: &serde_json::Value) {
+    let limit = body
+        .get("max_completion_tokens")
+        .or_else(|| body.get("max_tokens"));
+    assert_eq!(limit, Some(&serde_json::json!(77)), "{body}");
+    assert_eq!(body["stop"], serde_json::json!(["HALT"]), "{body}");
 }
 
 /// Delegate to the named child `held` of agent `a`.

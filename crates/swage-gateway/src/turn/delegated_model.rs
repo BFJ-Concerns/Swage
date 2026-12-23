@@ -8,7 +8,9 @@
 //! to no conversation, such as a message sent through the messages API with
 //! no sender turn, falls to the Default.
 
-use swage_config::{ModelEndpointConfig, ProviderEndpointConfig, ResolvedConfig};
+use swage_config::{
+    GenerationPresetConfig, ModelEndpointConfig, ProviderEndpointConfig, ResolvedConfig,
+};
 use swage_core::{Effort, GatewayError, ScopeLocation};
 use swage_storage::{DelegatedModelSource, DelegatedSelection, ModelProviderScope, model::Session};
 use uuid::Uuid;
@@ -30,10 +32,12 @@ pub(crate) struct ConversationModel {
 #[derive(Debug, Clone)]
 pub(crate) enum ModelStanding {
     /// Offered, served by `entry` on `provider`; `provider` is `None` where
-    /// the configuration no longer names the entry's provider.
+    /// the configuration no longer names the entry's provider, and `preset`
+    /// holds the generation settings the entry names, if any.
     Offered {
         entry: ModelEndpointConfig,
-        provider: Option<ProviderEndpointConfig>,
+        provider: Option<Box<ProviderEndpointConfig>>,
+        preset: Option<GenerationPresetConfig>,
     },
     /// Switched off.
     SwitchedOff(ModelEndpointConfig),
@@ -114,7 +118,17 @@ pub(crate) async fn origin_model(
 fn catalogue_standing(config: &ResolvedConfig, key: &str) -> ModelStanding {
     if let Some(entry) = config.models.entries.get(key) {
         return ModelStanding::Offered {
-            provider: config.providers.entries.get(&entry.provider_id).cloned(),
+            provider: config
+                .providers
+                .entries
+                .get(&entry.provider_id)
+                .cloned()
+                .map(Box::new),
+            preset: entry
+                .generation_preset
+                .as_ref()
+                .and_then(|id| config.generation.presets.get(id))
+                .cloned(),
             entry: entry.clone(),
         };
     }
@@ -277,9 +291,10 @@ pub(crate) async fn agent_model_choice(
 /// the child runs on, and say where it came from. A model the person named
 /// is left in place. Light work takes the Light work model where `config`
 /// offers one. Otherwise the conversation's model is put in place, with
-/// its entry and the provider endpoint that entry names, so the child runs
-/// on the very model and endpoint the conversation does, even where its own
-/// configuration lacks that provider or names another under the same id;
+/// its entry and the provider endpoint and generation preset that entry
+/// names, so the child runs on the very model, endpoint and generation
+/// settings the conversation does, even where its own configuration lacks
+/// that provider or preset or names another under the same id;
 /// the conversation's chosen effort is returned with it, for the child to
 /// start at. With no conversation, the configuration's default stands.
 pub(crate) fn settle_child_model(
@@ -312,17 +327,27 @@ pub(crate) fn settle_child_model(
 }
 
 /// Make `key` the default of `config`, as `standing` says its
-/// configuration holds it: an offered model with the entry and provider
-/// endpoint that serve it there, and a model no longer offered as such, so
+/// configuration holds it: an offered model with the entry, provider
+/// endpoint and generation preset that serve it there, and a model no longer offered as such, so
 /// the check every child's model passes refuses it, saying why.
 fn put_model_in_place(config: &mut ResolvedConfig, key: &str, standing: ModelStanding) {
     match standing {
-        ModelStanding::Offered { entry, provider } => {
+        ModelStanding::Offered {
+            entry,
+            provider,
+            preset,
+        } => {
             if let Some(provider) = provider {
                 config
                     .providers
                     .entries
-                    .insert(entry.provider_id.clone(), provider);
+                    .insert(entry.provider_id.clone(), *provider);
+            }
+            if let Some(id) = &entry.generation_preset {
+                config.generation.presets.remove(id);
+                if let Some(preset) = preset {
+                    config.generation.presets.insert(id.clone(), preset);
+                }
             }
             config.models.entries.insert(key.to_owned(), entry);
             config.models.withheld.remove(key);
