@@ -423,17 +423,12 @@ impl HostedCheck {
             earlier,
             branch: format!("refs/heads/{HOSTED_BRANCH_PREFIX}{version}"),
         };
-        // Forced, since an interrupted check may have left its branch.
-        git(
-            repository,
-            &[
-                "push",
-                "--quiet",
-                "--force",
-                "origin",
-                &format!("{commit}:{}", check.branch),
-            ],
-        )?;
+        // An interrupted check may have left its branch, and pushing the
+        // commit it already holds would start no run.
+        if !git(repository, &["ls-remote", "origin", &check.branch])?.is_empty() {
+            push_only(repository, &format!(":{}", check.branch))?;
+        }
+        push_only(repository, &format!("{commit}:{}", check.branch))?;
         println!("==> Pushed {} for the hosted check", check.branch);
         Ok(check)
     }
@@ -466,13 +461,19 @@ impl HostedCheck {
 
 impl Drop for HostedCheck {
     fn drop(&mut self) {
-        if let Err(error) = git(
-            &self.repository,
-            &["push", "--quiet", "origin", "--delete", &self.branch],
-        ) {
+        if let Err(error) = push_only(&self.repository, &format!(":{}", self.branch)) {
             eprintln!("could not delete {}: {error}", self.branch);
         }
     }
+}
+
+/// Push `refspec` to origin and nothing beside it. Where `push.followTags` is
+/// set, Git would send the release's tag along, before its check has run.
+fn push_only(repository: &Path, refspec: &str) -> Result<String> {
+    git(
+        repository,
+        &["push", "--quiet", "--no-follow-tags", "origin", refspec],
+    )
 }
 
 /// What the forge says of the workflow's runs on `commit`, newest first.
@@ -539,6 +540,8 @@ fn output_of(mut command: Command) -> Result<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     fn repository() -> (tempfile::TempDir, PathBuf) {
@@ -718,13 +721,31 @@ mod tests {
         )
         .unwrap();
         let commit = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        // The release's tag is there already, and Git is set to push such tags.
+        git(&root, &["config", "tag.gpgsign", "false"]).unwrap();
+        git(&root, &["tag", "-a", "v0.0.2", "-m", "release: 0.0.2"]).unwrap();
+        git(&root, &["config", "push.followTags", "true"]).unwrap();
 
+        let branch = "refs/heads/release-candidate/0.0.2";
         let check = HostedCheck::push(&root, &commit, "0.0.2", Vec::new()).unwrap();
-        let branches = git(&root, &["ls-remote", "origin"]).unwrap();
-        assert_eq!(
-            branches,
-            format!("{commit}\trefs/heads/release-candidate/0.0.2")
+        let pushed = format!("{commit}\t{branch}");
+        assert_eq!(git(&root, &["ls-remote", "origin"]).unwrap(), pushed);
+
+        // As an interrupted check leaves it. The remote records each update it
+        // is sent, which is what starts a run.
+        std::mem::forget(check);
+        let hook = origin.join("hooks/post-receive");
+        fs::create_dir_all(origin.join("hooks")).unwrap();
+        fs::write(&hook, "#!/bin/sh\ncat >> updates\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let check = HostedCheck::push(&root, &commit, "0.0.2", Vec::new()).unwrap();
+        let updates = fs::read_to_string(origin.join("updates")).unwrap();
+        assert!(
+            updates.contains(&format!(" {commit} {branch}\n")),
+            "{updates}"
         );
+        assert_eq!(git(&root, &["ls-remote", "origin"]).unwrap(), pushed);
+
         drop(check);
         assert_eq!(git(&root, &["ls-remote", "origin"]).unwrap(), "");
     }
