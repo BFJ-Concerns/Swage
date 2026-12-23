@@ -15,6 +15,7 @@
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
+  import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
   import CodexProviderAuthentication from "./CodexProviderAuthentication.svelte";
   import ProviderModelManagement from "./ProviderModelManagement.svelte";
   import type { ProviderAdapterChoice } from "./ProviderCreation.svelte";
@@ -29,13 +30,15 @@
     selected: boolean; discoveryWaiting: boolean; query: string; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
     /** Whether this is the only provider: it then starts open. */
     only?: boolean;
+    /** Whether an agent set the saved address, and the way to trust it. */
+    agentSetAddress?: boolean; ontrustaddress?: () => Promise<void>;
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
     onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string) => void;
     onquery: (id: string, query: string) => void; onrefresh: (id: string) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, only = false, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, only = false, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider is open while it is the one being worked on, until the person
   // opens or closes it themselves.
   let openChoice = $state<boolean | null>(null);
@@ -154,6 +157,7 @@
         autocomplete="off"
       />
       {#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="setting-error field-error" role="alert">{baseUrlError}</p>{/if}
+      {#if agentSetAddress && baseUrlDraft === undefined && ontrustaddress}<AgentSetAddressNote ontrust={ontrustaddress} />{/if}
     </div>
   </div>
 {/snippet}

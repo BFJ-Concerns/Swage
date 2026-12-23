@@ -40,6 +40,28 @@ pub const FILE_BACKEND: &str = "file";
 /// read. Absent, the whole file (trimmed) is the value.
 pub const FILE_JSON_POINTER_KEY: &str = "json_pointer";
 
+/// The scope of a secret kept for one website: `scope_id` is the site's
+/// origin, such as `https://example.org`.
+pub const SITE_SCOPE: &str = "site";
+/// The scope of a secret kept for whatever in the installation takes one of
+/// its kind.
+pub const GLOBAL_SCOPE: &str = "global";
+
+/// The kinds of credential one part of Swage takes and presents for itself,
+/// each with what takes it. A secret of one of these kinds is for that part
+/// however widely it is scoped, so no scope hands it to a website: a
+/// provider's key pasted in Settings is kept at the global scope so that any
+/// provider can be pointed at it.
+const KINDS_SWAGE_PRESENTS: &[(&str, &str)] = &[
+    ("provider_key", "a model provider's key"),
+    ("channel_token", "a channel's token"),
+    ("device_credential", "a device's credential"),
+    ("shared_token", "a device's token"),
+    ("plugin_secret", "a plugin's secret"),
+    ("oauth_access_token", "a sign-in's token"),
+    ("oauth_refresh_token", "a sign-in's token"),
+];
+
 pub use swage_protocol::hosting::{
     CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
     SecretResponse, SecretValidationResponse,
@@ -72,6 +94,10 @@ pub(crate) fn prepare_secret_creation(
     request: CreateSecretRequest,
 ) -> Result<NewSecretRecord, GatewayError> {
     validate_secret_request(&request)?;
+    let scope_id = match request.scope_kind.trim() {
+        SITE_SCOPE => Some(site_scope_origin(request.scope_id.as_deref())?),
+        _ => request.scope_id,
+    };
     Ok(NewSecretRecord {
         id: Uuid::new_v4(),
         name: request.name.trim().to_string(),
@@ -79,7 +105,7 @@ pub(crate) fn prepare_secret_creation(
         owner_kind: request.owner_kind.trim().to_string(),
         backend_kind: request.backend_kind.trim().to_string(),
         scope_kind: request.scope_kind.trim().to_string(),
-        scope_id: request.scope_id,
+        scope_id,
         external_reference: request.external_reference,
         metadata: request.metadata.unwrap_or_else(|| json!({})),
         value: request.value,
@@ -343,14 +369,61 @@ impl SecretManager {
         self.resolve_for_session(reference, None).await
     }
 
-    /// Resolve a reference on a session's behalf — a tool call carrying a
-    /// `secret://` parameter — so the access event names the session that
-    /// used the secret.
+    /// Resolve a reference on a session's behalf, for a plugin the person
+    /// granted the secret to, so the access event names the session that used
+    /// the secret. A reference a tool call carries is resolved for the site
+    /// it goes to ([`Self::resolve_for_site`]).
     pub async fn resolve_for_session(
         &self,
         reference: &str,
         session_id: Option<Uuid>,
     ) -> Result<ResolvedSecret, GatewayError> {
+        let record = self.active_secret(reference, session_id).await?;
+        self.access(record, session_id, json!({})).await
+    }
+
+    /// The secret a tool call names by reference, where it may be handed to
+    /// `site` (an origin): it is active, and its scope covers the site. A
+    /// refusal is recorded against the secret and says why.
+    pub async fn secret_for_site(
+        &self,
+        reference: &str,
+        session_id: Option<Uuid>,
+        site: &str,
+    ) -> Result<SecretRecord, GatewayError> {
+        let record = self.active_secret(reference, session_id).await?;
+        if let Err(reason) = covers_site(&record, site) {
+            self.audit_secret_event_for_session(
+                &record,
+                session_id,
+                "access_failed",
+                "secret access failed",
+                json!({"reason": "outside_scope", "site": site}),
+            )
+            .await?;
+            return Err(GatewayError::ValidationError(reason));
+        }
+        Ok(record)
+    }
+
+    /// Resolve the secret a tool call names by reference to hand its value
+    /// to `site`, under the checks of [`Self::secret_for_site`]. The access
+    /// event names the site.
+    pub async fn resolve_for_site(
+        &self,
+        reference: &str,
+        session_id: Option<Uuid>,
+        site: &str,
+    ) -> Result<ResolvedSecret, GatewayError> {
+        let record = self.secret_for_site(reference, session_id, site).await?;
+        self.access(record, session_id, json!({"site": site})).await
+    }
+
+    async fn active_secret(
+        &self,
+        reference: &str,
+        session_id: Option<Uuid>,
+    ) -> Result<SecretRecord, GatewayError> {
         let id = parse_secret_reference(reference)?;
         let record = self.required_secret(id).await?;
         if record.status != "active" {
@@ -367,15 +440,26 @@ impl SecretManager {
                 record.name
             )));
         }
+        Ok(record)
+    }
 
+    /// Read an active secret's value and record the access, with `used` in
+    /// the event's detail.
+    async fn access(
+        &self,
+        record: SecretRecord,
+        session_id: Option<Uuid>,
+        mut used: Value,
+    ) -> Result<ResolvedSecret, GatewayError> {
         let BackendValue { value, observed_at } = self.read_backend_value(&record).await?;
         validate_resolved_material(&record.material_kind, &value)?;
+        used["observed_at"] = json!(observed_at);
         self.audit_secret_event_for_session(
             &record,
             session_id,
             "accessed",
             "secret accessed",
-            json!({"observed_at": observed_at}),
+            used,
         )
         .await?;
         Ok(ResolvedSecret {
@@ -716,6 +800,54 @@ fn file_backend_pointer(metadata: &Value) -> Result<Option<String>, GatewayError
             "file secret {FILE_JSON_POINTER_KEY} must be a JSON pointer starting with '/', got {other}"
         ))),
     }
+}
+
+/// Whether a tool may hand `record`'s value to the website at `site`, or why
+/// not, in words for the agent that asked and the person who reads them.
+fn covers_site(record: &SecretRecord, site: &str) -> Result<(), String> {
+    let name = &record.name;
+    if let Some((_, what)) = KINDS_SWAGE_PRESENTS
+        .iter()
+        .find(|(kind, _)| *kind == record.material_kind)
+    {
+        return Err(format!(
+            "the secret '{name}' is {what}, which Swage uses itself and gives to no website, so it was not entered on {site}"
+        ));
+    }
+    match (record.scope_kind.as_str(), record.scope_id.as_deref()) {
+        (GLOBAL_SCOPE, _) => Ok(()),
+        (SITE_SCOPE, Some(kept_for)) if kept_for == site => Ok(()),
+        (SITE_SCOPE, Some(kept_for)) => Err(format!(
+            "the secret '{name}' is kept for {kept_for}, so it was not entered on {site}"
+        )),
+        (kind, id) => {
+            let scope = id.map_or_else(|| kind.to_owned(), |id| format!("{kind} '{id}'"));
+            Err(format!(
+                "the secret '{name}' is kept for the {scope}, not for websites, so it was not entered on {site}"
+            ))
+        }
+    }
+}
+
+/// The origin a site-scoped secret is kept for, from the `scope_id` it is
+/// created with: an address naming a site and nothing within it.
+fn site_scope_origin(scope_id: Option<&str>) -> Result<String, GatewayError> {
+    scope_id
+        .and_then(|site| url::Url::parse(site.trim()).ok())
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+        .map(|url| url.origin().ascii_serialization())
+        .ok_or_else(|| {
+            GatewayError::ValidationError(
+                "a secret with scope_kind 'site' needs a scope_id giving the site's address alone, such as https://example.org".into(),
+            )
+        })
 }
 
 fn secret_response(record: SecretRecord, revealed_value: Option<String>) -> SecretResponse {
@@ -1273,5 +1405,129 @@ pub(crate) mod tests {
                 .iter()
                 .all(|event| event.session_id.is_none() || event.session_id == Some(session.id))
         );
+    }
+
+    fn scoped(
+        material_kind: &str,
+        scope_kind: &str,
+        scope_id: Option<&str>,
+    ) -> CreateSecretRequest {
+        CreateSecretRequest {
+            name: format!("{material_kind} for {scope_kind}"),
+            material_kind: material_kind.into(),
+            owner_kind: "operator".into(),
+            backend_kind: "managed".into(),
+            scope_kind: scope_kind.into(),
+            scope_id: scope_id.map(str::to_owned),
+            metadata: None,
+            value: Some("the-value".into()),
+            external_reference: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_goes_only_to_a_site_its_scope_covers() {
+        let _guard = with_secret_env().await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone());
+        let site = "https://example.org";
+        for (request, refusal) in [
+            (scoped("password", "global", None), None),
+            (
+                scoped("password", "site", Some("https://Example.org:443/")),
+                None,
+            ),
+            (
+                scoped("password", "site", Some("http://example.org")),
+                Some("is kept for http://example.org"),
+            ),
+            (
+                scoped("password", "site", Some("https://accounts.example.org")),
+                Some("is kept for https://accounts.example.org"),
+            ),
+            (
+                scoped("password", "provider", Some("main")),
+                Some("is kept for the provider 'main'"),
+            ),
+            (
+                scoped("password", "gateway", None),
+                Some("is kept for the gateway"),
+            ),
+            (
+                scoped("provider_key", "global", None),
+                Some("a model provider's key"),
+            ),
+            (
+                scoped("channel_token", "global", None),
+                Some("a channel's token"),
+            ),
+            (
+                scoped("provider_key", "site", Some(site)),
+                Some("a model provider's key"),
+            ),
+        ] {
+            let name = request.name.clone();
+            let secret = manager.create_secret(request).await.unwrap();
+            let resolved = manager
+                .resolve_for_site(&secret.reference, None, site)
+                .await;
+            let event = storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|event| {
+                    event.entity_id == secret.id.to_string()
+                        && event.event_kind.starts_with("access")
+                })
+                .expect("the use is on record");
+            let detail = &event.metadata["detail"];
+            assert_eq!(detail["site"], site, "{name}: {event:?}");
+            match refusal {
+                None => {
+                    assert_eq!(resolved.unwrap().value, "the-value", "{name}");
+                    assert_eq!(event.event_kind, "accessed", "{name}");
+                }
+                Some(reason) => {
+                    let Err(error) = resolved else {
+                        panic!("{name} does not cover {site}");
+                    };
+                    let error = error.to_string();
+                    assert!(error.contains(reason), "{name}: {error}");
+                    assert!(error.contains(site), "{name}: {error}");
+                    assert_eq!(event.event_kind, "access_failed", "{name}");
+                    assert_eq!(detail["reason"], "outside_scope", "{name}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_site_scope_names_one_site() {
+        let _guard = with_secret_env().await;
+        let manager = SecretManager::new(Arc::new(SqliteStorage::in_memory().unwrap()));
+        let kept = manager
+            .create_secret(scoped("password", "site", Some(" https://Example.org/ ")))
+            .await
+            .unwrap();
+        assert_eq!(kept.scope_id.as_deref(), Some("https://example.org"));
+        for scope_id in [
+            None,
+            Some(""),
+            Some("example.org"),
+            Some("https://example.org/login"),
+            Some("https://someone@example.org"),
+            Some("https://example.org/?next=1"),
+            Some("file:///etc"),
+        ] {
+            let error = manager
+                .create_secret(scoped("password", "site", scope_id))
+                .await
+                .expect_err("not one site");
+            assert!(
+                error.to_string().contains("https://example.org"),
+                "{scope_id:?}: {error}"
+            );
+        }
     }
 }

@@ -1,5 +1,7 @@
 //! The turn graph's revisions in SQLite: one row per revision, at most one
-//! active, activation swapped in one transaction.
+//! active, activation swapped in one transaction. A change's audit event is
+//! written in the transaction that makes it, so a change that cannot be
+//! recorded is not made.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -7,7 +9,8 @@ use rusqlite::{Row, params};
 use swage_core::StorageError;
 
 use super::SqliteStorage;
-use crate::model::{NewTurnGraphRevision, TurnGraphRevisionRecord};
+use super::audit::insert_audit_event;
+use crate::model::{NewAuditEvent, NewTurnGraphRevision, TurnGraphRevisionRecord};
 use crate::store::TurnGraphStore;
 
 fn row_to_revision(row: &Row<'_>) -> rusqlite::Result<TurnGraphRevisionRecord> {
@@ -29,6 +32,7 @@ impl TurnGraphStore for SqliteStorage {
     async fn record_turn_graph_revision(
         &self,
         revision: NewTurnGraphRevision,
+        event: Option<NewAuditEvent>,
     ) -> Result<TurnGraphRevisionRecord, StorageError> {
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
@@ -55,6 +59,9 @@ impl TurnGraphStore for SqliteStorage {
                 params![revision.revision as i64],
                 row_to_revision,
             )?;
+            if let Some(event) = event {
+                insert_audit_event(&transaction, event)?;
+            }
             transaction.commit()?;
             Ok(record)
         })
@@ -76,7 +83,11 @@ impl TurnGraphStore for SqliteStorage {
         .await
     }
 
-    async fn activate_turn_graph_revision(&self, revision: u32) -> Result<(), StorageError> {
+    async fn activate_turn_graph_revision(
+        &self,
+        revision: u32,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
             transaction.execute(
@@ -90,6 +101,7 @@ impl TurnGraphStore for SqliteStorage {
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            insert_audit_event(&transaction, event)?;
             transaction.commit()?;
             Ok(())
         })
@@ -100,6 +112,7 @@ impl TurnGraphStore for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::AuditStore;
 
     fn revision(n: u32, activation: &str) -> NewTurnGraphRevision {
         NewTurnGraphRevision {
@@ -110,15 +123,63 @@ mod tests {
         }
     }
 
+    fn event(kind: &str) -> NewAuditEvent {
+        NewAuditEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: None,
+            entity_kind: "turn_graph".into(),
+            entity_id: "0".into(),
+            event_kind: format!("turn_graph_revision_{kind}"),
+            summary: format!("revision {kind}"),
+            metadata: serde_json::json!({}),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_whose_event_cannot_be_written_is_not_made() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        storage
+            .record_turn_graph_revision(revision(0, "active"), Some(event("activated")))
+            .await
+            .unwrap();
+        // An event whose id is already taken cannot be written.
+        let mut taken = event("activated");
+        taken.id = storage.list_audit_events().await.unwrap()[0].id.clone();
+
+        assert!(
+            storage
+                .record_turn_graph_revision(revision(1, "active"), Some(taken.clone()))
+                .await
+                .is_err()
+        );
+        let listed = storage.list_turn_graph_revisions().await.unwrap();
+        assert_eq!(listed.len(), 1, "the revision went with its event");
+        assert_eq!(listed[0].activation, "active");
+
+        storage
+            .record_turn_graph_revision(revision(1, "active"), None)
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .activate_turn_graph_revision(0, taken)
+                .await
+                .is_err()
+        );
+        let listed = storage.list_turn_graph_revisions().await.unwrap();
+        assert_eq!(listed[1].activation, "active", "revision 1 still serves");
+        assert_eq!(storage.list_audit_events().await.unwrap().len(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn recording_an_active_revision_supersedes_the_one_before() {
         let storage = SqliteStorage::in_memory().unwrap();
         storage
-            .record_turn_graph_revision(revision(0, "active"))
+            .record_turn_graph_revision(revision(0, "active"), None)
             .await
             .unwrap();
         let second = storage
-            .record_turn_graph_revision(revision(1, "active"))
+            .record_turn_graph_revision(revision(1, "active"), None)
             .await
             .unwrap();
         assert_eq!(second.activation, "active");
@@ -132,11 +193,11 @@ mod tests {
     async fn a_failed_revision_is_recorded_without_touching_the_active_one() {
         let storage = SqliteStorage::in_memory().unwrap();
         storage
-            .record_turn_graph_revision(revision(0, "active"))
+            .record_turn_graph_revision(revision(0, "active"), None)
             .await
             .unwrap();
         let failed = storage
-            .record_turn_graph_revision(revision(1, "failed"))
+            .record_turn_graph_revision(revision(1, "failed"), None)
             .await
             .unwrap();
         assert_eq!(failed.failure.as_deref(), Some("invalid"));
@@ -149,19 +210,25 @@ mod tests {
     async fn activating_an_earlier_revision_swaps_the_active_one_in_place() {
         let storage = SqliteStorage::in_memory().unwrap();
         storage
-            .record_turn_graph_revision(revision(0, "active"))
+            .record_turn_graph_revision(revision(0, "active"), None)
             .await
             .unwrap();
         storage
-            .record_turn_graph_revision(revision(1, "active"))
+            .record_turn_graph_revision(revision(1, "active"), None)
             .await
             .unwrap();
-        storage.activate_turn_graph_revision(0).await.unwrap();
+        storage
+            .activate_turn_graph_revision(0, event("activated"))
+            .await
+            .unwrap();
         let listed = storage.list_turn_graph_revisions().await.unwrap();
         assert_eq!(listed[0].activation, "active");
         assert_eq!(listed[1].activation, "superseded");
         assert!(
-            storage.activate_turn_graph_revision(9).await.is_err(),
+            storage
+                .activate_turn_graph_revision(9, event("activated"))
+                .await
+                .is_err(),
             "unknown revision"
         );
     }

@@ -2,6 +2,7 @@
 import type { AttachmentsConfig } from "./AttachmentsConfig";
 import type { CommunicationConfig } from "./CommunicationConfig";
 import type { ContextConfig } from "./ContextConfig";
+import type { DisplayConfig } from "./DisplayConfig";
 import type { GenerationPresetConfig } from "./GenerationPresetConfig";
 import type { HitlConfig } from "./HitlConfig";
 import type { JudgeConfig } from "./JudgeConfig";
@@ -29,9 +30,14 @@ export type SaveSettingsRequest = { default_provider: string, providers: { [key 
  * choice whatever this says; unset, a named `default_model` is the
  * owner's, the model already in force included.
  */
-default_model_automatic?: boolean, models: { [key in string]: ModelSettings },
+default_model_automatic?: boolean,
+/**
+ * The Light work model by catalogue key, or empty for none. Absent,
+ * the save leaves the Light work model as it stands.
+ */
+light_model?: string | null, models: { [key in string]: ModelSettings },
 /**
  * With a baseline, apply only the catalogue fields the caller edited.
  * Without one, replace the catalogue with the supplied settings.
  */
-model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in string]: GenerationPresetConfig }, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, sessions?: SessionsConfig | null, };
+model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in string]: GenerationPresetConfig }, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, display?: DisplayConfig | null, sessions?: SessionsConfig | null, };

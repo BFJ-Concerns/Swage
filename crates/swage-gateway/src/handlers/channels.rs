@@ -64,10 +64,31 @@ pub async fn list_channel_statuses(
 }
 
 /// `GET /api/onboarding/channels` — list durable external-channel links.
+///
+/// An agent reads a link's `home_target` with any address in it cut to its
+/// origin, as it reads a provider's: a webhook can carry its credential in
+/// the URL's user, path or query.
 pub async fn list_channel_links(
     State(state): State<AppState>,
+    caller: crate::config_change::RouteCaller,
 ) -> Result<Json<ChannelLinkListResponse>, ApiError> {
-    Ok(Json(crate::onboarding::list_channel_links(&state).await?))
+    let mut listed = crate::onboarding::list_channel_links(&state).await?;
+    if caller.agent().is_some() {
+        for target in listed
+            .links
+            .iter_mut()
+            .filter_map(|link| link.home_target.as_mut())
+        {
+            if let Some(url) = target.get_mut("url") {
+                let told = url
+                    .as_str()
+                    .and_then(crate::settings::told_base_url)
+                    .unwrap_or_default();
+                *url = serde_json::Value::String(told);
+            }
+        }
+    }
+    Ok(Json(listed))
 }
 
 /// `POST /api/onboarding/channels` — link an external channel origin to a session.
@@ -82,13 +103,29 @@ pub async fn create_channel_link(
 }
 
 /// `POST /api/onboarding/channels/link-codes` — issue a one-time channel link code.
+///
+/// An agent's code links the chat alone: a `home_target` would send every
+/// later reply in that chat somewhere else too, and the person redeeming
+/// the code never sees it, so only the person may name one.
 pub async fn create_channel_link_code(
     State(state): State<AppState>,
+    caller: crate::config_change::RouteCaller,
     Json(req): Json<channel_wire::CreateChannelLinkCodeRequest>,
 ) -> Result<(StatusCode, Json<channel_wire::ChannelLinkCodeResponse>), ApiError> {
+    if caller.agent().is_some() && req.home_target.is_some() {
+        return Err(ApiError::validation(
+            "An agent cannot name a `home_target` for a link code: it would send the linked \
+             chat's replies somewhere else as well, unseen by the person who links it. Issue the \
+             code without one; where else replies go is the person's to choose."
+                .into(),
+        ));
+    }
     Ok((
         StatusCode::CREATED,
-        Json(crate::onboarding::create_channel_link_code(&state, req).await?),
+        Json(
+            crate::onboarding::create_channel_link_code(&state, req, caller.config_change())
+                .await?,
+        ),
     ))
 }
 

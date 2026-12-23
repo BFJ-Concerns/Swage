@@ -397,6 +397,10 @@ async fn run_admitted(
     if let Err(error) = state.turn_graph.load().await {
         return Err(format!("Failed to load the turn graph: {error}"));
     }
+    // Which skills a person has switched on or off.
+    if let Err(error) = state.skill_switches.load().await {
+        return Err(format!("Failed to load the skill switches: {error}"));
+    }
 
     // Step 8: Requeue channel messages claimed by a crashed gateway before
     // interrupting the orphaned turns they were attached to. A running process
@@ -789,7 +793,7 @@ async fn recover_worktrees_after_crash(state: &crate::state::AppState) -> Result
     state.worktree_host.recover(&claims).await
 }
 
-/// Builds the voice provider from the default provider's endpoint and
+/// Builds the voice provider from its configured provider's endpoint and
 /// credentials plus the `[voice]` model routes. Every unavailable case carries
 /// a reason naming what to configure.
 pub(crate) async fn create_voice_provider(
@@ -798,19 +802,28 @@ pub(crate) async fn create_voice_provider(
     storage: &dyn swage_storage::store::Storage,
     call_wrapper: Option<Arc<dyn swage_provider::CallWrapper>>,
 ) -> Arc<dyn swage_provider::VoiceProvider> {
-    let Some((provider_endpoint, model_endpoint)) = default_provider_model(config) else {
-        return Arc::new(swage_provider::UnsupportedVoiceProvider::new(
-            "voice needs an OpenAI-protocol default provider; no default provider/model pair is configured",
-        ));
+    let (provider_id, provider_endpoint) = match voice_provider(config) {
+        Ok(found) => found,
+        Err(reason) => return Arc::new(swage_provider::UnsupportedVoiceProvider::new(reason)),
     };
-    let provider_config = match keys
-        .voice_key(&model_endpoint.provider_id, provider_endpoint)
-        .await
-    {
-        Ok(api_key) => model_provider_config(provider_endpoint, model_endpoint, api_key),
+    // The audio requests name their own models; the provider is built
+    // around the transcription model, or the speech model, for its id.
+    let model_endpoint = swage_config::ModelEndpointConfig {
+        provider_id: provider_id.to_owned(),
+        model_id: config
+            .runtime
+            .voice
+            .transcription_model
+            .clone()
+            .or_else(|| config.runtime.voice.speech_model.clone())
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    let provider_config = match keys.voice_key(provider_id, provider_endpoint).await {
+        Ok(api_key) => model_provider_config(provider_endpoint, &model_endpoint, api_key),
         Err(error) => {
             return Arc::new(swage_provider::UnsupportedVoiceProvider::new(format!(
-                "voice is unavailable because the default provider's key cannot be read: {error}"
+                "voice is unavailable because the voice provider's key cannot be read: {error}"
             )));
         }
     };
@@ -830,7 +843,13 @@ pub(crate) async fn create_voice_provider(
         | swage_config::Protocol::OpenRouter => Arc::new(swage_provider::OpenAiVoiceProvider::new(
             provider_config
                 .with_provider_id(&model_endpoint.provider_id)
-                .with_call_wrapper(call_wrapper),
+                .with_call_wrapper(swage_provider::endpoint_reach::around_calls(
+                    config.provider_endpoint_chosen_by(
+                        &model_endpoint.provider_id,
+                        provider_endpoint,
+                    ),
+                    call_wrapper,
+                )),
             swage_provider::VoiceModelRoutes {
                 transcription_model: config.runtime.voice.transcription_model.clone(),
                 speech_model: config.runtime.voice.speech_model.clone(),
@@ -841,7 +860,7 @@ pub(crate) async fn create_voice_provider(
         | swage_config::Protocol::Codex
         | swage_config::Protocol::Plugin => {
             Arc::new(swage_provider::UnsupportedVoiceProvider::new(format!(
-                "voice needs an OpenAI-protocol default provider; provider protocol {:?} serves no audio API",
+                "voice needs a provider that speaks OpenAI's audio API; provider protocol {:?} serves none",
                 provider_endpoint.protocol
             )))
         }
@@ -991,10 +1010,9 @@ async fn resolve_telegram_token(
 }
 
 /// What [`create_voice_provider`] builds the voice route from: the voice
-/// settings, and the endpoint of the default model's provider, whose
-/// address and credential the audio requests use. The chat model itself is
-/// not part of it, so two configurations alike in these serve the same
-/// route whichever model is the default.
+/// settings, and the endpoint of the voice provider, whose address and
+/// credential the audio requests use. Which model is the Default is no part
+/// of it: voice is work that belongs to no conversation's model.
 pub(crate) fn voice_route(
     config: &swage_config::ResolvedConfig,
 ) -> (
@@ -1003,9 +1021,67 @@ pub(crate) fn voice_route(
 ) {
     (
         &config.runtime.voice,
-        default_provider_model(config)
-            .map(|(provider, model)| (provider, model.provider_id.as_str())),
+        voice_provider(config)
+            .ok()
+            .map(|(provider_id, provider)| (provider, provider_id)),
     )
+}
+
+/// Whether `protocol` speaks OpenAI's audio API.
+fn serves_audio(protocol: &swage_config::Protocol) -> bool {
+    matches!(
+        protocol,
+        swage_config::Protocol::OpenAi
+            | swage_config::Protocol::OpenAiResponses
+            | swage_config::Protocol::OpenRouter
+    )
+}
+
+/// The provider that serves voice, by id with its endpoint: the one the
+/// voice settings name, else the one configured provider that serves
+/// audio. With none, or with several and none named, there is none, and
+/// the reason says what to do.
+pub(crate) fn voice_provider(
+    config: &swage_config::ResolvedConfig,
+) -> Result<(&str, &swage_config::ProviderEndpointConfig), String> {
+    if let Some(named) = config.runtime.voice.provider.as_deref() {
+        return config
+            .providers
+            .entries
+            .get_key_value(named)
+            .map(|(id, provider)| (id.as_str(), provider))
+            .ok_or_else(|| {
+                format!(
+                    "voice is unavailable: the voice provider '{named}' is not configured; \
+                     choose another voice provider in Settings"
+                )
+            });
+    }
+    let mut audio: Vec<_> = config
+        .providers
+        .entries
+        .iter()
+        .filter(|(_, provider)| serves_audio(&provider.protocol))
+        .collect();
+    audio.sort_by_key(|(id, _)| id.as_str());
+    match audio.as_slice() {
+        [(id, provider)] => Ok((id.as_str(), provider)),
+        [] => Err(
+            "voice needs a provider that speaks OpenAI's audio API, such as OpenAI or \
+             OpenRouter; none is configured"
+                .into(),
+        ),
+        several => Err(format!(
+            "voice is unavailable: {} providers serve audio ({}); choose one as the voice \
+             provider in Settings",
+            several.len(),
+            several
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// Say in the log which default model the start settled, and on whose word.
@@ -1387,10 +1463,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         workspace_tools(config, crate::tool::shell::ShellEnvironment::Constructed);
     base_tools.extend(gateway_readers(max_output));
     base_tools.extend::<Vec<Arc<dyn Tool>>>(vec![
-        Arc::new(WebSearchTool {
-            max_output_bytes: max_output,
-            provider_config: config.runtime.tools.search.clone(),
-        }),
+        Arc::new(WebSearchTool::for_config(config)),
         Arc::new(swage_tool::delegate::DelegateTool),
         Arc::new(SurfaceReadTool),
         Arc::new(SurfaceWriteTool),
@@ -1752,7 +1825,12 @@ pub(crate) async fn pinned_completion_provider(
     .await;
     let provider = recorded_completion_adapter(
         route,
-        judgement.map(|()| provider_config.with_call_wrapper(state.provider_call_wrapper())),
+        judgement.map(|()| {
+            provider_config.with_call_wrapper(swage_provider::endpoint_reach::around_calls(
+                config.provider_endpoint_chosen_by(route.provider_id, route.endpoint),
+                state.provider_call_wrapper(),
+            ))
+        }),
         &state.secret_manager,
         &state.storage,
         Some((state, false)),
@@ -2073,7 +2151,17 @@ async fn create_provider_with_retry(
                 };
                 recorded_completion_adapter(
                     route,
-                    judgement.map(|()| provider_config.with_call_wrapper(call_wrapper.clone())),
+                    judgement.map(|()| {
+                        provider_config.with_call_wrapper(
+                            swage_provider::endpoint_reach::around_calls(
+                                config.provider_endpoint_chosen_by(
+                                    &model_endpoint.provider_id,
+                                    provider_endpoint,
+                                ),
+                                call_wrapper.clone(),
+                            ),
+                        )
+                    }),
                     keys.secret_manager(),
                     storage,
                     plugin_host,
@@ -2134,6 +2222,7 @@ async fn recorded_completion_adapter(
     let provider = match provider_config {
         Ok(provider_config) => concrete_provider(
             model_key,
+            config.provider_endpoint_chosen_by(provider_id, endpoint),
             endpoint,
             provider_config
                 .with_provider_id(provider_id)
@@ -2185,9 +2274,11 @@ fn ordered_runtime_model_ids(config: &swage_config::ResolvedConfig) -> Vec<Strin
 /// The adapter for `endpoint`'s protocol, serving the catalogue model
 /// `model_key`. A `plugin` entry resolves its adapter from the gateway's
 /// installed functions when a round starts, and translates under the
-/// settings saved for that key.
+/// settings saved for that key, handed no granted secret where an agent
+/// chose the endpoint's address (`address_chosen_by`).
 fn concrete_provider(
     model_key: &str,
+    address_chosen_by: swage_config::EndpointChosenBy,
     endpoint: &swage_config::ProviderEndpointConfig,
     provider_config: swage_provider::ProviderConfig,
     plugin_host: Option<(&crate::state::AppState, bool)>,
@@ -2259,6 +2350,7 @@ fn concrete_provider(
                     state,
                     adapter,
                     model_key,
+                    address_chosen_by,
                     config,
                     resolve_topic,
                 )),
@@ -3035,11 +3127,10 @@ mod tests {
         assert_eq!(line_of("dev"), None);
     }
 
-    /// The voice route is the voice settings and the default's provider
-    /// endpoint: another default model on the same provider serves the same
-    /// route, a default on another provider does not.
+    /// The voice route is the voice settings and the voice provider's
+    /// endpoint: which model is the Default does not move it.
     #[test]
-    fn the_voice_route_follows_the_default_provider_not_its_model() {
+    fn the_voice_route_follows_the_voice_provider_not_the_default() {
         let mut config = swage_config::ResolvedConfig::default();
         for (id, url) in [("speech", "http://a/v1"), ("other", "http://b/v1")] {
             config.providers.entries.insert(
@@ -3053,7 +3144,6 @@ mod tests {
         }
         for (key, provider, model) in [
             ("speech/first", "speech", "first"),
-            ("speech/added", "speech", "added"),
             ("other/model", "other", "model"),
         ] {
             config.models.entries.insert(
@@ -3065,20 +3155,34 @@ mod tests {
                 },
             );
         }
-        let with_default = |key: &str| {
+        let with_default = |config: &swage_config::ResolvedConfig, key: &str| {
             let mut config = config.clone();
             config.models.default = key.into();
             config
         };
-        let first = with_default("speech/first");
-        assert_eq!(
-            voice_route(&first),
-            voice_route(&with_default("speech/added"))
+
+        // Two providers serve audio and none is named: voice has none.
+        let unnamed = with_default(&config, "speech/first");
+        let reason = voice_provider(&unnamed).expect_err("two audio providers");
+        assert!(
+            reason.contains("choose one as the voice provider"),
+            "{reason}"
         );
-        assert_ne!(
-            voice_route(&first),
-            voice_route(&with_default("other/model"))
-        );
+        assert_eq!(voice_route(&unnamed).1, None);
+
+        // Named, it stays on its provider whichever model is the Default.
+        config.runtime.voice.provider = Some("speech".into());
+        let first = with_default(&config, "speech/first");
+        let elsewhere = with_default(&config, "other/model");
+        assert_eq!(voice_route(&first), voice_route(&elsewhere));
+        assert_eq!(voice_route(&elsewhere).1.map(|(_, id)| id), Some("speech"));
+
+        // The one provider that serves audio serves voice unnamed.
+        config.runtime.voice.provider = None;
+        config.providers.entries.get_mut("other").unwrap().protocol =
+            swage_config::Protocol::Anthropic;
+        let only = with_default(&config, "other/model");
+        assert_eq!(voice_route(&only).1.map(|(_, id)| id), Some("speech"));
     }
 
     #[test]
@@ -4191,6 +4295,124 @@ mod tests {
         assert_eq!(reply.content, "subscription reply");
         assert_eq!(subscription_calls.load(Ordering::SeqCst), 1);
         assert_eq!(key_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A provider whose address an agent set is sent nothing where that
+    /// address leads to a private peer, for a model turn, a pinned or a
+    /// judge's completion, or speech,
+    /// while the person's provider on this machine answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agents_provider_address_reaches_no_private_peer() {
+        let storage =
+            Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+        let secret_manager = crate::secret::SecretManager::new(
+            Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+        );
+        let agent_calls = Arc::new(AtomicUsize::new(0));
+        let own_calls = Arc::new(AtomicUsize::new(0));
+        let agent_url =
+            spawn_openai_compatible_server(Arc::clone(&agent_calls), StatusCode::OK, "agent reply")
+                .await;
+        let own_url =
+            spawn_openai_compatible_server(Arc::clone(&own_calls), StatusCode::OK, "own reply")
+                .await;
+        let mut config = swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "agent".to_string(),
+                entries: [
+                    (
+                        "agent".to_string(),
+                        endpoint(Protocol::OpenAi, agent_url.clone()),
+                    ),
+                    ("own".to_string(), endpoint(Protocol::OpenAi, own_url)),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: "via-agent".to_string(),
+                entries: [
+                    ("via-agent".to_string(), model("agent", "served-model")),
+                    ("via-own".to_string(), model("own", "served-model")),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.runtime.voice.provider = Some("agent".into());
+        config.runtime.voice.speech_model = Some("served-model".into());
+        config
+            .agent_set_endpoints
+            .agent_set(swage_config::provider_address_setting("agent"), agent_url);
+        let keys = crate::provider_keys::ProviderKeys::new(&secret_manager);
+        let runtime = create_provider_with_retry(
+            &config,
+            &keys,
+            &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            None,
+            None,
+            no_retry(),
+        )
+        .await;
+        let state = crate::state::AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            runtime,
+            config.clone(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+
+        let refused = catalogue_entry_provider(&state, &config, "via-agent")
+            .await
+            .complete(selected_model_request("served-model"))
+            .await
+            .expect_err("an agent's address leads to this machine");
+        assert!(refused.to_string().contains("set by an agent"), "{refused}");
+        // A completion pinned to the agent's entry, as a plugin asks for one
+        // by name, and one for an entry other than the default, as the
+        // request judge's is, are refused the same.
+        let route = swage_config::resolve_provider_route(
+            &config.models,
+            &config.providers,
+            Some("via-agent"),
+        )
+        .unwrap();
+        let pinned = pinned_completion_provider(&state, &config, route)
+            .await
+            .expect("the pinned provider is built")
+            .complete(selected_model_request("served-model"))
+            .await
+            .expect_err("a pinned completion at an agent's address on this machine");
+        assert!(pinned.to_string().contains("set by an agent"), "{pinned}");
+        let mut judged = config.clone();
+        judged.models.default = "via-own".into();
+        let judge = catalogue_entry_provider(&state, &judged, "via-agent")
+            .await
+            .complete(selected_model_request("served-model"))
+            .await
+            .expect_err("a judge's completion at an agent's address on this machine");
+        assert!(judge.to_string().contains("set by an agent"), "{judge}");
+        let speech = create_voice_provider(&config, &keys, storage.as_ref(), None)
+            .await
+            .synthesise(swage_provider::SpeechRequest {
+                text: "hello".into(),
+                voice: None,
+                format: None,
+            })
+            .await
+            .expect_err("speech at an agent's address leads to this machine");
+        assert!(speech.to_string().contains("set by an agent"), "{speech}");
+        assert_eq!(agent_calls.load(Ordering::SeqCst), 0);
+
+        let reply = catalogue_entry_provider(&state, &config, "via-own")
+            .await
+            .complete(selected_model_request("served-model"))
+            .await
+            .expect("the person's own provider answers");
+        assert_eq!(reply.content, "own reply");
     }
 
     /// A completion asking for a Codex entry, such as a gate's or a

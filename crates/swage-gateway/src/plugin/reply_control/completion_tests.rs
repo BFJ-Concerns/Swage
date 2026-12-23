@@ -21,7 +21,7 @@ async fn fixture(mut config: ResolvedConfig) -> Fixture {
         .map(str::to_owned)
         .to_vec();
     config.runtime.tools.permissions.require_approval.clear();
-    fixture_with_package(
+    Box::pin(fixture_with_package(
         FIXTURE_AGENT_ID,
         config,
         Package {
@@ -62,7 +62,7 @@ async fn fixture(mut config: ResolvedConfig) -> Fixture {
             tools: Vec::new(),
         },
         |_| async {},
-    )
+    ))
     .await
 }
 

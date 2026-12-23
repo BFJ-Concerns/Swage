@@ -41,6 +41,8 @@ const fn resource(kind: &'static str) -> ConfigurationResource {
 
 /// The durable agents a person chooses when starting a session.
 pub const AGENT_DEFINITION: ConfigurationResource = resource("agent_definition");
+/// The chat links that let a messaging account reach an agent.
+pub const CHANNEL: ConfigurationResource = resource("channel");
 /// Conversations: starting, branching, stopping and deleting them, and the
 /// material attached to one.
 pub const CONVERSATION: ConfigurationResource = resource("conversation");
@@ -64,6 +66,11 @@ pub const SECURITY_SETTINGS: ConfigurationResource = resource("security_settings
 pub const SESSION_EFFORT: ConfigurationResource = resource("session_effort");
 /// The values a session keeps for its own context.
 pub const SESSION_VALUES: ConfigurationResource = resource("session_values");
+/// The install's Settings document: providers, models and their defaults,
+/// generation presets, voice, and the runtime sections Settings saves.
+pub const SETTINGS: ConfigurationResource = resource("settings");
+/// The skills an agent can load, and which of them are switched on.
+pub const SKILL: ConfigurationResource = resource("skill");
 /// The contracts a delegated child runs under.
 pub const TASK_DEFINITION: ConfigurationResource = resource("task_definition");
 /// Topics and each topic's own settings.
@@ -78,6 +85,7 @@ pub const WORKFLOW_QUESTION: ConfigurationResource = resource("workflow_question
 /// Every registered configuration resource.
 pub const RESOURCES: &[ConfigurationResource] = &[
     AGENT_DEFINITION,
+    CHANNEL,
     CONVERSATION,
     CONVERSATION_TURN,
     MODEL_PROVIDER,
@@ -87,6 +95,8 @@ pub const RESOURCES: &[ConfigurationResource] = &[
     SECURITY_SETTINGS,
     SESSION_EFFORT,
     SESSION_VALUES,
+    SETTINGS,
+    SKILL,
     SURFACE,
     TASK_DEFINITION,
     TOPIC,

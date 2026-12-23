@@ -277,6 +277,139 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "background_field": {
+        "description": "Whether the page's background pattern is drawn.",
+        "enum": [
+          "on",
+          "off",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "contrast": {
+        "description": "The device's contrast setting, standard contrast, or more.",
+        "enum": [
+          "system",
+          "standard",
+          "more",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "conversation_rendering": {
+        "description": "Whether replies are drawn from their Markdown or shown as plain text.",
+        "enum": [
+          "markdown",
+          "plain",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "density": {
+        "description": "How much space surrounds the page's contents.",
+        "enum": [
+          "compact",
+          "comfortable",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "link_underlines": {
+        "description": "Whether links are underlined always or only under the pointer.",
+        "enum": [
+          "on-hover",
+          "always",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "message_model_display": {
+        "description": "Which messages name the model that wrote them.",
+        "enum": [
+          "off",
+          "assistant",
+          "all",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "motion": {
+        "description": "Whether things on the page move.",
+        "enum": [
+          "system",
+          "on",
+          "off",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text_size": {
+        "description": "The size of the page's text.",
+        "enum": [
+          "smaller",
+          "standard",
+          "larger",
+          "largest",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "text_spacing": {
+        "description": "The space between letters, words and lines.",
+        "enum": [
+          "standard",
+          "wider",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "theme": {
+        "description": "Light, dark, or the device's own setting.",
+        "enum": [
+          "system",
+          "light",
+          "dark",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "panel": "none",
+    "saveRoute": "general",
+    "section": "display"
+  },
+  {
+    "fields": {
       "location": {
         "additionalProperties": false,
         "description": "The timer for a question about a location outside the granted ones.",
@@ -708,18 +841,20 @@ export const settingsControls = [
         "description": "The gateway-hosted browser.",
         "properties": {
           "allow_hosts": {
-            "description": "Hosts the browser may reach beyond the defaults.",
+            "description": "Hosts the browser may reach beyond the defaults, private and\nloopback addresses included.",
             "items": {
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "x-settings-host-reach": true
           },
           "binary_path": {
             "description": "The browser executable. Unset, the gateway looks for one.",
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "x-settings-host-reach": true
           },
           "max_snapshot_bytes": {
             "description": "Most bytes of a page snapshot returned to the model.",
@@ -812,7 +947,8 @@ export const settingsControls = [
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "x-settings-host-reach": true
           },
           "runtime_policy": {
             "description": "Where the interpreter is found.",
@@ -910,7 +1046,8 @@ export const settingsControls = [
         "properties": {
           "base_url": {
             "description": "The backend's endpoint, such as http://localhost:8080.",
-            "type": "string"
+            "type": "string",
+            "x-settings-address": true
           },
           "provider_type": {
             "default": "searxng",
@@ -949,6 +1086,19 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "provider": {
+        "default": null,
+        "description": "The provider, by id, whose audio API serves speech-to-text and\ntext-to-speech. Unset, the one provider that serves audio does,\nand with several none does until one is chosen.",
+        "title": "Voice provider",
+        "type": [
+          "string",
+          "null"
+        ],
+        "x-input-label": "Voice provider",
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
       "speech_model": {
         "default": null,
         "description": "Model id sent with text-to-speech requests, such as tts-1.",

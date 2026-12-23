@@ -22,6 +22,7 @@ and optional output schema. Each definition carries a stable `id` that sessions 
 | `skills` | Skill ids this definition activates |
 | `output_schema` | Optional JSON Schema enforced on every final response |
 | `output_max_retries` | Override for schema-validation retry limit |
+| `light_work` | Marks the agent's delegated work light (default `false`): with no `model_id`, a child turn on the agent, or a workflow worker on it that names no model, runs on the Light work model where one is chosen (`settle_child_model`, `turn/delegated_model.rs`; `choose_worker_model`, `workflow/agent_call.rs`). A session a person opens on the agent is unaffected. |
 
 New chats start with **Assistant**. Under **Settings → Agents**, choose the starting agent for the installation. A topic’s **Agents** tab can override that choice or inherit it again. The new-chat picker lets you choose any selectable agent for one conversation. If the configured agent becomes unavailable, Swage starts new chats with Assistant and shows the unavailable choice in Settings.
 
@@ -79,6 +80,7 @@ delegation grants still apply; this tool cannot grant itself access.
 | `list` | Returns the session's effective definitions, including built-ins and whether each is selectable |
 | `scope` | `global` by default; `topic` targets the calling session's topic (or the general scope when no topic is selected), never another topic. Topic definitions shadow global definitions with the same id. Update and delete address the specified scope. |
 | `model_id`, `tool_permissions`, `skills`, `output_schema`, `output_max_retries` | Optional on create. On update, omission preserves the field; `null` clears it (`skills` becomes empty). |
+| `light_work` | `true` or `false`; `false` when omitted on create. On update, omission keeps the mark, `false` removes it, and `null` is refused. |
 
 `display_name`, `description`, and `instructions` cannot be cleared with
 `null` on update. Agent ids use lowercase ASCII letters, digits and hyphens;
@@ -134,8 +136,8 @@ in the configuration cascade, which supplies the bundle definitions used
 to check tool permissions.
 
 Fields not shown
-above (`model_id`, `skills`, `output_schema`, `output_max_retries`) are
-optional.
+above (`model_id`, `skills`, `output_schema`, `output_max_retries`,
+`light_work`) are optional.
 
 A definition request whose `tool_permissions` contains `require_approval`
 is refused with HTTP 422, including when its value is an empty list.
@@ -145,12 +147,74 @@ is refused with HTTP 422, including when its value is an empty list.
 Each configurable domain is one tool whose name is also its grant and the
 `entity_kind` of its `configuration_change` records
 (`swage-tool/src/configuration.rs`). The shipped `configuration` bundle is
-`agent_definition`, `model_provider`, `topic`, and `security_settings`.
+`agent_definition`, `model_provider`, `topic`, `security_settings`,
+`settings`, `skill`, `channel` and `turn_graph`.
+
+`settings`, `skill`, `channel` and `turn_graph` are made from the routes
+their Settings pages call (`swage-gateway/src/tool/resource/`): a call names
+an `operation` (a manifest `operation_id`) with its `path`, `query` and
+`body`, and the tool sends the request the page would send to the route's
+own handler inside the process (`server::agent_router`). `explain: true`
+returns an operation's parameters and body schema and runs nothing. The
+handler takes `RouteCaller`, so the `configuration_change` record carries the
+tool as `source` and the calling session. `settings` changes the Settings
+document through `change_settings` (`POST /api/settings/changes`), a JSON
+merge patch over the document a save takes, laid over it under the
+configuration write lock; a runtime section the patch names is first filled
+with its running general-save fields (`general_save_fields`), so naming one
+setting keeps the rest of its section. From an agent, the handler refuses a setting marked
+`x-settings-host-reach` (`runtime_settings::host_reach_fields`: the
+Python `runtime_path` and the browser `binary_path`, programs the gateway
+runs outside any sandbox, and the browser's `allow_hosts`, which pass its
+private-address checks), a provider entry naming `api_key_env`, `api_key_secret_ref`, `command` or
+`state_dir`, and a change to `base_url`, `protocol`, `adapter` or
+`plaintext_credentials` on a
+provider that holds any of those or a key; draft-provider model discovery is
+not one of its operations. A key reaches an endpoint the agent chooses only
+when the agent gave it as `api_key`. What `get_settings` and
+`change_settings` return to an agent passes through
+`settings::as_told_to_an_agent`: each provider's `base_url` and each
+setting marked `x-settings-address` (`runtime_settings::address_fields`,
+the search backend's `base_url`) cut to its origin, `api_key_env` and
+`api_key_secret_ref` left out, `has_credential` kept. An endpoint an
+agent's change names (a provider's `base_url`, a setting marked
+`x-settings-address`) must pass `url_fetch::ensure_url_target_is_safe` as
+it resolves when the change is made, unless its origin is one the
+person's settings already give a provider or the search backend
+(`settings::refuse_private_endpoints_an_agent_names`). That check only
+answers the agent at once; what holds every later call is the record of
+agent-set addresses (`swage_config::agent_set_endpoints`,
+`agent-set-endpoints.json` beside `config.toml`). Every save goes through
+`settings::change_catalogue_on_publish`, which records each address a
+change carrying a session (`ConfigChangeCaller::made_by_an_agent`) sets,
+forgets one the person sets or names (`apply_settings_change` passes the
+person's named addresses as `adopting`), installs the record with the
+configuration it describes, and writes it around `config.toml` so an
+interrupted save never leaves an agent's address unrecorded. Calls to an
+agent-set address go through `swage_provider::endpoint_reach`, which
+judges the connected peer of every connection, redirects included, and
+stops a provider call whose wrappers were handed a secret the person
+granted them (`Admitted::credentials`), so a keyless provider an agent
+adds is never sent one. An agent's address at the origin of a service the
+person set (`EndpointChosenBy::AgentAtPersonsOrigin`) skips the peer check,
+as the person's service there would, but not the secret check:
+`around_calls` for the provider wrappers built in `startup.rs` and for
+model listings, `build_client_for_endpoint` for `web_search`
+(`WebSearchTool::for_config`). `SettingsResponse::agent_set_addresses`
+names them for the Settings page, whose "Trust this address" sends the
+address back as the person's change. `channel` refuses a
+link code an agent asks for with a `home_target` (`handlers::channels`): it
+would send the linked chat's replies to a second destination the person
+redeeming the code never sees, and `list_channel_links` gives an agent a
+link's `home_target` with its `url` cut to its origin. `skill` switches a skill for the
+install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`).
+`EXPLICIT_GRANT_TOOLS` holds `security_settings`, `turn_graph`, `settings`
+and `channel`.
 
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `effort_change_costs_cache` (`true`, `false`, or `null` to clear the model's own answer so its listing's answer, else `Protocol::effort_change_costs_cache(model_id)`, applies; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`, plus `provider` for an output limit the endpoint stated, or null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `effort_change_costs_cache` (`true`, `false`, or `null` to clear the model's own answer so its listing's answer, else `Protocol::effort_change_costs_cache(model_id)`, applies; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either), `make_default: true`, and `make_light_work` (`true` makes the model the Light work model, refused for a switched-off model; `false` clears the Light work model only when given for the model that is it, and otherwise changes nothing) | The install's providers and models. `list` and `update` give `default_model` and `light_model` (null where no Light work model is chosen), and each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`, plus `provider` for an output limit the endpoint stated, or null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `session_effort` (in `session-authoring`, not in the `configuration` bundle) | `read`; `set` with `effort`, a level or `null` for the model's default (`Given`: an absent `effort` is refused) | The calling session's chosen effort only, through `conversation_effort::apply` with a `ConfigChangeCaller::from_tool` caller, so a change is kept, recorded (`set_session_effort`, source `session_effort`) and announced as one from the Effort menu is. Both actions return `effort`, `model` (the catalogue key the next turn runs on: the session's `selected_model_id`, else its agent's model, else the scope's default), `model_default_effort` (the default as that model is served it, as `model_provider` gives it), `effort_levels` with `effort_switches_reasoning: true` for a switch, and `change_costs_cache` (`EffortChoices.change_costs_cache`); where no row and provider describe the model, the default and levels are null and `change_costs_cache` is `true`. `set` adds `previous_effort` and `status` (`changed` or `unchanged`). A level the model does not list is kept and clamped at turn time. |
 | `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface` | Topics as the sidebar and a topic's settings page change them, through those routes' handlers. `update_topic` is recorded as a `configuration_change` against the calling session. `GET /api/topics` answers an agent without `security` or `security_error` on any topic, since a topic's checks are `security_settings`'s grant (`handlers/topics.rs::list_topics`); a person's listing always attempts the reading. Attaching, trusting and relinking a folder are `CallEffect::Admit` (`ResourceRoutes::admits`): they widen what later turns reach outside their sandbox, so a session that reviews calls reviews each whether or not the turn is sandboxed. `DELETE /api/topics/{id}` answers 409 to an agent whose own session is in that topic. |
 | `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, the path a message's model choice takes over the WebSocket. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). Sending and reply controls are `conversation_turn`'s. A session's effort is not among its operations: `session_effort` holds it. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
@@ -642,8 +706,9 @@ current `deny` list. Changes saved in Settings apply to new turns.
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches
-   `security_settings` or a stand-in tool (`EXPLICIT_GRANT_TOOLS`), each of
-   which needs a direct or bundle grant. No match → `PermissionDenied(NotAllowed)`.
+   `security_settings`, `turn_graph`, `settings`, `channel` or a stand-in
+   tool (`EXPLICIT_GRANT_TOOLS`), each of which needs a direct or bundle
+   grant. No match → `PermissionDenied(NotAllowed)`.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` carrying the
    entry's own `timeout` and `timeout_policy`, if it sets them (the
@@ -1021,12 +1086,13 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `tool_call { tool, action }` | A call of a granted tool that needs review (`require_approval`, or a hook's request). `tool` is the registered name; `action` is present only for a tool asked about one action at a time | `once`, `session`, `topic`, `everywhere` |
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | `once`, `session`, `topic`, `everywhere` |
 | `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-384 of the whole bundle, so a changed file asks again. Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
+| `secret { secret_id, name, site }` | A call that needs review and would hand a stored secret to a website: `browser_act` typing a `secret://` reference. `site` is the origin of the document holding the field. A secret whose scope does not cover the site is refused with no question ([Where a tool may use a secret](interfaces-and-tooling.md#where-a-tool-may-use-a-secret)). Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |
 
 `tool_call` and `location` are raised by the agent's gates
-(`handle_approval_gate`), `skill` in place of `tool_call` where
+(`handle_approval_gate`), `secret` or `skill` in place of `tool_call` where
 `ToolExecutionStrategy::review_subject` names one, and `unsandboxed` by
 `turn/sandbox_approval.rs`, which reads its remembered answer before it asks. `site` is raised by
 `browser_navigate`, `unrestricted` by a preset switch, and a running tool
@@ -1042,7 +1108,9 @@ argument is then a subject of its own, under the same registered name.
 `ToolError::RequiresApproval`, and the agent loop, a Python program's
 nested runtime and a plugin's reply action ask about that subject; a
 pre-tool hook's request, which precedes dispatch, takes it from
-`ToolDispatcher::approval_subject`.
+`ToolDispatcher::review_subject`, narrowed to a `secret` or `skill` as
+`dispatch` narrows it, with the tool's `approval_note` beneath the hook's
+prompt.
 
 `topic` is offered only in a session that runs under a topic. The question
 is raised with its offered scopes (`QuestionSubject::offered_scopes`), the
@@ -1075,6 +1143,8 @@ A remembered answer covers a later question only by the subject's own rule
 - a skill answer covers a question about the same skill `name`,
   `directory` and `digest` alone, so a changed file in the bundle asks
   again;
+- a secret answer covers the same secret on the same origin, and no
+  `tool_call` answer covers a `secret` question;
 - the sandbox answer covers the sandbox question;
 - the unrestricted answer covers the question that confirms a switch to
   the Unrestricted preset.
@@ -1212,13 +1282,16 @@ The `[voice]` section configures speech transcription and synthesis.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `transcription_model` | string or absent | absent | Model id sent to the default provider's `/audio/transcriptions` endpoint |
-| `speech_model` | string or absent | absent | Model id sent to the default provider's `/audio/speech` endpoint |
+| `provider` | string or absent | absent | Provider id whose audio endpoints serve voice. Absent: the one configured provider whose protocol has OpenAI's audio API (`openai`, `openai-responses` or `openrouter`) |
+| `transcription_model` | string or absent | absent | Model id sent to the voice provider's `/audio/transcriptions` endpoint |
+| `speech_model` | string or absent | absent | Model id sent to the voice provider's `/audio/speech` endpoint |
 
-Voice uses the default provider's OpenAI-protocol audio endpoints. It never
-uses the chat model. When a capability is unavailable — because the default
-provider is absent, its credentials are unavailable, its protocol has no
-audio API, or a model id is unset — `GET /api/voice/capabilities` returns an
+Voice uses the voice provider's OpenAI-protocol audio endpoints
+(`voice_provider` in `startup.rs`). The default model and provider never
+move it, and it never uses the chat model. When a capability is
+unavailable — because no provider is named and several could serve it, the
+named provider is absent, its credentials are unavailable, its protocol has
+no audio API, or a model id is unset — `GET /api/voice/capabilities` returns an
 `unavailable_reason` naming what to address
 (see [Interfaces and tooling — Voice capabilities](interfaces-and-tooling.md#voice-capabilities)).
 
@@ -1226,11 +1299,12 @@ Config example:
 
 ```toml
 [voice]
+provider = "openai"
 transcription_model = "whisper-1"
 speech_model = "tts-1"
 ```
 
-Both ids can be edited in the web UI under **Settings → Voice**; a save
+The provider and both ids can be edited in the web UI under **Settings → Voice**; a save
 applies without a gateway restart.
 
 ## Experimentation controls

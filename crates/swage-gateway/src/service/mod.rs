@@ -726,6 +726,7 @@ mod tests {
 
     fn definition(id: &str, topic_id: Option<Uuid>) -> NewAgentDefinition {
         NewAgentDefinition {
+            light_work: false,
             id: id.to_string(),
             topic_id,
             display_name: id.to_string(),

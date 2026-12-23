@@ -17,6 +17,39 @@ pub struct DelegatedSelection {
     pub preset: Option<GenerationPresetConfig>,
     pub effort: Option<ResolvedEffort>,
     pub prompt: Option<VariantDecision>,
+    /// Where the child's model came from. Absent on a selection made before
+    /// the record said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<DelegatedModelSource>,
+    /// The configuration whose provider serves `model`: the conversation's
+    /// for a child on its conversation's model, else the child's own.
+    /// Absent where the record said nothing, which reads as the child's own.
+    /// The provider's endpoint itself is not kept here, since its address
+    /// can carry credentials; it is read from this configuration when used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_scope: Option<ModelProviderScope>,
+}
+
+/// A topic and agent whose resolved configuration names a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProviderScope {
+    pub topic_id: uuid::Uuid,
+    pub agent_id: String,
+}
+
+/// Where a delegated child's model came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegatedModelSource {
+    /// A model a person named for the work: the task definition's, or the
+    /// child agent's own.
+    Named,
+    /// The Light work model, for work marked light.
+    LightWork,
+    /// The model of the conversation that set the work going.
+    Conversation,
+    /// The Default, for work that belongs to no conversation.
+    Default,
 }
 
 impl DelegatedSelection {
@@ -123,6 +156,8 @@ mod tests {
     #[test]
     fn a_snapshot_keeps_what_the_model_s_listing_declared() {
         let selection = DelegatedSelection {
+            provider_scope: None,
+            model_source: None,
             model_key: "local/vision".into(),
             model_id: "vision".into(),
             model: Some(Box::new(ModelEndpointConfig {

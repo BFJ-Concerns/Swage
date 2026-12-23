@@ -36,6 +36,10 @@ impl Tool for DelegateTool {
          to pass it, which may be nothing and which no argument here changes, so \
          `task` carries everything the child needs, the background as well as \
          the job. \
+         The child runs on the model this conversation is on, unless its \
+         task definition or the agent it runs as names a model of its own. \
+         `light_work` hands a simple task to the Light work model instead, \
+         where the person has chosen one. \
          `completion_mode` decides whether this turn waits for the child's \
          answer or carries on beside it. A job of many agent calls that has to \
          survive an interruption belongs to `workflow_run`. Name a \
@@ -65,7 +69,12 @@ impl Tool for DelegateTool {
                 },
                 "child": {
                     "type": "string",
-                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, skills, and working directory are fixed by the first call that names it."
+                    "description": "A name for this child. Give the same name in a later delegate call to continue with that child rather than starting a fresh one: it keeps everything it was told and did before. Its agent, model, skills, and working directory are fixed by the first call that names it."
+                },
+                "light_work": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "True where the task is simple enough that a smaller model would do it as well, such as looking something up, gathering or sorting material, or an edit that needs no judgement. The child then runs on the Light work model, which the person chooses for work of this kind, in place of the model this conversation is on. Leave it out for a task that turns on judgement or whose mistakes would be hard to notice. It changes nothing where the child's task definition or the agent it runs as names a model, and nothing where the person has chosen no Light work model: the child then runs as it would without the mark, and the call is not refused for it. An agent whose definition marks its work light runs so on every call, without this. A call that continues a named child does not read it."
                 },
                 "completion_mode": {
                     "type": "string",
@@ -178,6 +187,16 @@ impl Tool for DelegateTool {
                 }
             })?;
         let completion_mode = parse_completion_mode(params.get("completion_mode"))?;
+        let light_work = match params.get("light_work") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(light)) => *light,
+            Some(other) => {
+                return Err(ToolError::InvalidParameters {
+                    name: DELEGATE_TOOL_NAME.to_string(),
+                    message: format!("light_work must be true or false, got {other}"),
+                });
+            }
+        };
 
         // Signal the agent turn loop to handle delegation.
         Err(ToolError::RequiresDelegation {
@@ -192,6 +211,7 @@ impl Tool for DelegateTool {
                 child,
                 composition: Box::new(composition),
                 completion_mode,
+                light_work,
             }),
         })
     }
@@ -237,9 +257,37 @@ mod tests {
                 assert_eq!(request.target_agent_id, "reviewer");
                 assert_eq!(request.task, "Review this code for correctness");
                 assert_eq!(request.completion_mode, DelegateCompletionMode::Wait);
+                assert!(!request.light_work, "work is not light unless marked");
             }
             other => panic!("expected RequiresDelegation, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn delegate_tool_carries_the_light_work_mark_and_refuses_a_non_boolean() {
+        let tool = DelegateTool;
+        let ctx = MockToolContext::new("test-agent", "session-1");
+        let marked = tool
+            .execute(
+                json!({"target_agent": "reviewer", "task": "Count the files", "light_work": true}),
+                &ctx,
+            )
+            .await;
+        match marked.unwrap_err() {
+            ToolError::RequiresDelegation { request } => assert!(request.light_work),
+            other => panic!("expected RequiresDelegation, got: {other:?}"),
+        }
+
+        let refused = tool
+            .execute(
+                json!({"target_agent": "reviewer", "task": "Count the files", "light_work": "yes"}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(
+            refused.unwrap_err(),
+            ToolError::InvalidParameters { message, .. } if message.contains("light_work")
+        ));
     }
 
     #[tokio::test]

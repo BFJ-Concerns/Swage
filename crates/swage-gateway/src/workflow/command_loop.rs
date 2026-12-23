@@ -604,6 +604,10 @@ async fn run_host_commands_inner(
                     .and_then(|entry| entry.request.get("catalogue_model"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let recorded_choice = existing_call
+                    .and_then(|entry| entry.request.get("model_choice"))
+                    .cloned()
+                    .and_then(|choice| serde_json::from_value(choice).ok());
                 let settled_call = existing_call.is_some_and(|entry| {
                     entry.kind == "agent_call"
                         && matches!(entry.status.as_str(), "completed" | "failed")
@@ -619,40 +623,55 @@ async fn run_host_commands_inner(
                 // has since moved it to.
                 let recorded_wind_down =
                     existing_call.is_some_and(|entry| entry.kind == "wind_down");
+                let run_models = match state.storage.get_workflow_run(run_id).await {
+                    Ok(run) => run.map(|run| run.models).unwrap_or_default(),
+                    Err(error) => {
+                        let _ = reply.send(Err(WorkflowHostError::Message(error.to_string())));
+                        continue;
+                    }
+                };
+                // A new worker's model is chosen here, or was when its held
+                // worker opened; a recorded call keeps the key it recorded.
+                let worker_model = match (request.session.as_ref(), request.worker) {
+                    (Some(_), _) => None,
+                    (None, Some(worker_id)) => held_workers
+                        .get(&worker_id)
+                        .map(|worker| worker.model.clone()),
+                    (None, None) => Some(
+                        super::agent_call::choose_worker_model(
+                            &state,
+                            topic_id,
+                            &run_models,
+                            request.agent.as_deref(),
+                            request.task.as_deref(),
+                            request.model.as_deref(),
+                        )
+                        .await,
+                    ),
+                }
+                .map(|mut chosen| {
+                    // A recorded call keeps the catalogue it was admitted
+                    // in, whatever its agent's settings say now.
+                    if let Some(recorded) = recorded_model.clone() {
+                        chosen.key = Some(recorded);
+                    }
+                    if let Some(recorded) = recorded_choice {
+                        chosen.choice = recorded;
+                    }
+                    chosen
+                });
                 let (budget_route, captured_model, call_admission) = if settled_call
                     || recorded_wind_down
                     || (recorded_route.is_some() && !recheck_admission)
                 {
                     (recorded_route.clone(), recorded_model, None)
                 } else {
-                    let run_models = match state.storage.get_workflow_run(run_id).await {
-                        Ok(run) => run.map(|run| run.models).unwrap_or_default(),
-                        Err(error) => {
-                            let _ = reply.send(Err(WorkflowHostError::Message(error.to_string())));
-                            continue;
-                        }
-                    };
-                    let pinned = recorded_model.or_else(|| {
-                        if request.session.is_some() {
-                            return None;
-                        }
-                        match request.model.as_ref() {
-                            Some(key)
-                                if run_models.roles.values().any(|bound| bound == key)
-                                    || run_models.inherited.as_ref() == Some(key) =>
-                            {
-                                Some(key.clone())
-                            }
-                            Some(_) => None,
-                            None => run_models.inherited,
-                        }
-                    });
                     match resolve_agent_admission(
                         &state,
                         topic_id,
-                        run_models.catalogue_scope.as_ref(),
+                        &run_models,
                         &request,
-                        pinned.as_deref(),
+                        worker_model.as_ref(),
                     )
                     .await
                     {
@@ -768,6 +787,9 @@ async fn run_host_commands_inner(
                 }
                 if let Some(model) = &captured_model {
                     journal_request["catalogue_model"] = Value::String(model.clone());
+                }
+                if let Some(chosen) = worker_model.as_ref() {
+                    journal_request["model_choice"] = serde_json::json!(chosen.choice);
                 }
                 if let Some(entry) = existing_call
                     && entry.kind == "wind_down"
@@ -1207,7 +1229,7 @@ async fn run_host_commands_inner(
                                     cancellation,
                                     worker_budget,
                                     call_admission,
-                                    captured_model.as_deref(),
+                                    worker_model,
                                 ))
                                 .await,
                             )
@@ -1242,7 +1264,7 @@ async fn run_host_commands_inner(
                                         cancellation,
                                         worker_budget,
                                         call_admission,
-                                        captured_model.as_deref(),
+                                        worker_model,
                                     ))
                                     .await,
                                 )
@@ -2084,6 +2106,26 @@ async fn run_host_commands_inner(
             HostCommand::OpenHeldWorker { open, reply } => {
                 let requested_agent = open.agent.clone();
                 let current_seq = seq.load(Ordering::SeqCst);
+                let run_models = match state.storage.get_workflow_run(run_id).await {
+                    Ok(run) => run.map(|run| run.models).unwrap_or_default(),
+                    Err(error) => {
+                        let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
+                        continue;
+                    }
+                };
+                // The worker's model is chosen from what the script asked
+                // for; a replayed opening keeps the choice it recorded, so
+                // its names are read in the catalogues they were read in
+                // even where its agent's settings have changed since.
+                let mut chosen = super::agent_call::choose_worker_model(
+                    &state,
+                    topic_id,
+                    &run_models,
+                    open.agent.as_deref(),
+                    open.task.as_deref(),
+                    open.model.as_deref(),
+                )
+                .await;
                 // A refused open leaves no row. The next recorded open may
                 // belong to a later request naming a different agent.
                 let open = match journal_entry_at(&replay, current_seq) {
@@ -2104,37 +2146,79 @@ async fn run_host_commands_inner(
                                 serde_json::from_value::<HeldWorkerOpen>(value)
                                     .map_err(|error| error.to_string())
                             });
-                        match recorded {
-                            Ok(recorded)
-                                if held_worker_replay_matches(
-                                    &state.active_config(),
-                                    &open,
-                                    &recorded,
-                                ) =>
-                            {
-                                let mut creation = recorded;
-                                if let Some(id) = entry.request["resolved_agent"].as_str() {
-                                    creation.agent = Some(id.to_owned());
-                                }
-                                creation
-                            }
-                            Ok(_) => {
-                                let _ = reply.send(Err("NondeterministicReplayError".into()));
-                                continue;
-                            }
+                        let recorded = match recorded {
+                            Ok(recorded) => recorded,
                             Err(error) => {
                                 let _ = reply.send(Err(error));
                                 continue;
                             }
+                        };
+                        if let Some(choice) = entry
+                            .request
+                            .get("model_choice")
+                            .cloned()
+                            .and_then(|choice| serde_json::from_value(choice).ok())
+                        {
+                            chosen.choice = choice;
                         }
-                    }
-                    _ => match resolve_held_worker_open(&state, topic_id, open).await {
-                        Ok(open) => open,
-                        Err(error) => {
-                            let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
+                        // The opening settled the worker's model, so what
+                        // its task names now is left unread.
+                        chosen.key.clone_from(&recorded.model);
+                        chosen.opened_on = entry
+                            .request
+                            .get("opened_on")
+                            .cloned()
+                            .and_then(|identity| serde_json::from_value(identity).ok());
+                        // The script's names are read again in the
+                        // catalogues the opening read them in.
+                        let resolved_agent = entry.request["resolved_agent"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| recorded.agent.clone())
+                            .unwrap_or_else(|| {
+                                super::agent_call::BARE_WORKFLOW_AGENT_ID.to_owned()
+                            });
+                        let catalogues = match super::held_worker::held_worker_catalogues(
+                            &state,
+                            topic_id,
+                            &run_models,
+                            &chosen,
+                            &resolved_agent,
+                            recorded.task.as_deref(),
+                            recorded.fallback_model.is_some(),
+                        )
+                        .await
+                        {
+                            Ok(catalogues) => catalogues,
+                            Err(error) => {
+                                let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
+                                continue;
+                            }
+                        };
+                        if !held_worker_replay_matches(&catalogues, &open, &recorded) {
+                            let _ = reply.send(Err("NondeterministicReplayError".into()));
                             continue;
                         }
-                    },
+                        let mut creation = recorded;
+                        if let Some(id) = entry.request["resolved_agent"].as_str() {
+                            creation.agent = Some(id.to_owned());
+                        }
+                        creation
+                    }
+                    _ => {
+                        match resolve_held_worker_open(&state, topic_id, &run_models, &chosen, open)
+                            .await
+                        {
+                            Ok((open, opened_on)) => {
+                                chosen.opened_on = opened_on;
+                                open
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(format!("HeldWorkerError: {error}")));
+                                continue;
+                            }
+                        }
+                    }
                 };
                 let mut request = serde_json::json!({
                     "action": "open",
@@ -2146,6 +2230,11 @@ async fn run_host_commands_inner(
                     request["resolved_agent"] = serde_json::json!(open.agent);
                 }
                 let hash = journal_args_hash(&request);
+                // Who chose the model, and which model its key named, are a
+                // record of the opening, not part of what the script asked
+                // for.
+                request["model_choice"] = serde_json::json!(chosen.choice);
+                request["opened_on"] = serde_json::json!(chosen.opened_on);
                 seq.fetch_add(1, Ordering::SeqCst);
                 let result = match journal_entry_at(&replay, current_seq) {
                     Some(entry) if entry.kind != "worker" || entry.args_hash != hash => {
@@ -2191,6 +2280,11 @@ async fn run_host_commands_inner(
                     held_workers.insert(
                         worker_id,
                         HeldWorker {
+                            model: super::agent_call::WorkerModel {
+                                choice: chosen.choice,
+                                key: open.model.clone(),
+                                opened_on: chosen.opened_on,
+                            },
                             selected_model: Arc::new(std::sync::Mutex::new(open.model.clone())),
                             open,
                             session: Arc::new(std::sync::Mutex::new(None)),

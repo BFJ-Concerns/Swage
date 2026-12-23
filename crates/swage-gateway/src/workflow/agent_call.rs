@@ -403,6 +403,13 @@ pub(super) async fn run_ephemeral_agent_call(
     .await
 }
 
+/// Why a continued worker is refused a task it was not created with.
+fn task_on_continuation(task: &str) -> String {
+    format!(
+        "AgentCallError: task {task:?} cannot be selected on a continued session; select it when creating the worker"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ephemeral_agent_call_with_admission(
     state: &AppState,
@@ -416,15 +423,15 @@ async fn run_ephemeral_agent_call_with_admission(
     cancellation: CancellationToken,
     attempt_budget: Option<&mut WorkerBudget<'_>>,
     admission: Option<AgentCallAdmission>,
-    captured_model: Option<&str>,
+    worker_model: Option<WorkerModel>,
 ) -> Result<AgentCallResult, WorkflowHostError> {
+    // A held worker's every send repeats the task it was opened with, which
+    // is checked against its session below; any other continuation names none.
     if request.session.is_some()
+        && request.worker.is_none()
         && let Some(task) = request.task.as_deref()
     {
-        return Err(format!(
-            "AgentCallError: task {task:?} cannot be selected on a continued session; select it when creating the worker"
-        )
-        .into());
+        return Err(task_on_continuation(task).into());
     }
     let run_models_and_tools = state
         .storage
@@ -434,25 +441,43 @@ async fn run_ephemeral_agent_call_with_admission(
     let (inherited_workflow_call_tools, run_models) = run_models_and_tools
         .map(|run| (run.workflow_call_tools, run.models))
         .unwrap_or_default();
-    let inherited_model = run_models.inherited;
     let AgentCallAdmission {
         agent_id,
         config: call_config,
         primary_model,
         refusal,
-        continuation_selected_model,
+        source,
+        catalogue_scope: model_catalogue_scope,
+        fallback: fallback_catalogue,
         ..
     } = match admission {
         Some(admitted) => admitted,
-        None => resolve_agent_admission(
-            state,
-            topic_id,
-            run_models.catalogue_scope.as_ref(),
-            &request,
-            captured_model,
-        )
-        .await
-        .map_err(|error| error.to_string())?,
+        None => {
+            let worker_model = match (worker_model, request.session.is_some()) {
+                (Some(chosen), _) => Some(chosen),
+                (None, true) => None,
+                (None, false) => Some(
+                    choose_worker_model(
+                        state,
+                        topic_id,
+                        &run_models,
+                        request.agent.as_deref(),
+                        request.task.as_deref(),
+                        request.model.as_deref(),
+                    )
+                    .await,
+                ),
+            };
+            resolve_agent_admission(
+                state,
+                topic_id,
+                &run_models,
+                &request,
+                worker_model.as_ref(),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        }
     };
     let effective_call_tools = match (
         inherited_workflow_call_tools.as_ref(),
@@ -494,11 +519,8 @@ async fn run_ephemeral_agent_call_with_admission(
                     .await
                     .map_err(|error| error.to_string())?
                     .and_then(|session| session.dispatch_bounds.task_definition_id);
-                if request.worker.is_none() || persisted_task.as_deref() != Some(task) {
-                    return Err(format!(
-                        "AgentCallError: task {task:?} cannot be selected on a continued session; select it when creating the worker"
-                    )
-                    .into());
+                if persisted_task.as_deref() != Some(task) {
+                    return Err(task_on_continuation(task).into());
                 }
             }
             if request.model.is_some() && request.worker.is_none() {
@@ -592,6 +614,7 @@ async fn run_ephemeral_agent_call_with_admission(
                     &topic.location(),
                     &session.agent_id,
                     Some(crate::turn::resolve_swage_root(state)),
+                    &state.skill_switches.current(),
                     &persisted_skills,
                 )
                 .map_err(|error| format!("AgentCallError: {error}"))?;
@@ -656,6 +679,12 @@ async fn run_ephemeral_agent_call_with_admission(
             if request.worker.is_some() || request.effort.is_some() {
                 metadata["effort"] = serde_json::json!(request.effort);
             }
+            // The worker's own delegations and workflows run on its model
+            // as this catalogue serves it.
+            if let Some(scope) = model_catalogue_scope.as_ref() {
+                metadata[crate::turn::MODEL_CATALOGUE_SCOPE_METADATA_KEY] =
+                    serde_json::json!(scope);
+            }
             if let Some(skills) = request.skills.as_ref() {
                 let topic = state
                     .topic_store
@@ -667,6 +696,7 @@ async fn run_ephemeral_agent_call_with_admission(
                     &topic.location(),
                     &agent_id,
                     Some(crate::turn::resolve_swage_root(state)),
+                    &state.skill_switches.current(),
                     skills,
                 )
                 .map_err(|error| format!("AgentCallError: {error}"))?;
@@ -691,14 +721,17 @@ async fn run_ephemeral_agent_call_with_admission(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            if let Some(model) = primary_model.as_deref().filter(|model| {
-                request.model.is_some() || inherited_model.as_deref() == Some(*model)
-            }) {
-                state
-                    .storage
-                    .set_session_selected_model(session.id, Some(model.to_string()))
-                    .await
-                    .map_err(|error| error.to_string())?;
+            // The worker keeps the model it opens on, whoever chose it, so
+            // its later turns, delegations and workflows run on it.
+            if let Some(model) = primary_model.as_deref() {
+                record_worker_model(
+                    state,
+                    session.id,
+                    Some(model.to_owned()),
+                    model_catalogue_scope.as_ref(),
+                    model_identity(&call_config, model),
+                )
+                .await?;
             }
             let thread = ThreadStore::create(
                 state.storage.as_ref(),
@@ -756,15 +789,6 @@ async fn run_ephemeral_agent_call_with_admission(
         skills: persisted_skills.or_else(|| request.skills.clone()),
     };
     let cause = attempt_cause_for(state.storage.as_ref(), run_id, journal_entry_id).await?;
-    let source = if request.model.is_some() && request.session.is_none() {
-        "request"
-    } else if request.session.is_none() && inherited_model.is_some() {
-        "workflow_inherited"
-    } else if continuation_selected_model {
-        "conversation"
-    } else {
-        "configured_default"
-    };
     let admitted_model = crate::turn::WorkflowTurnModel {
         catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
         key: primary_model,
@@ -858,16 +882,22 @@ async fn run_ephemeral_agent_call_with_admission(
             else {
                 return Err(error.into());
             };
-            let fallback_key = resolve_call_model(&call_config, &fallback_model, request.worker.is_some())
-                .map_err(|fallback_error| {
-                    format!(
-                        "AgentCallError: selected model failed before output ({error}); declared fallback {fallback_model:?} is unavailable: {fallback_error}"
-                    )
-                })?;
+            let unavailable = |fallback_error: String| {
+                format!(
+                    "AgentCallError: selected model failed before output ({error}); declared fallback {fallback_model:?} is unavailable: {fallback_error}"
+                )
+            };
+            let fallback_catalogue = fallback_catalogue
+                .unwrap_or_else(|| Err("its catalogue was not read".to_owned()))
+                .map_err(unavailable)?;
+            let fallback_config = &fallback_catalogue.config;
+            let fallback_key =
+                resolve_call_model(fallback_config, &fallback_model, request.worker.is_some())
+                    .map_err(|fallback_error| unavailable(fallback_error.to_string()))?;
             let fallback_admission = if let Some(budget) = attempt_budget {
                 let route = swage_config::resolve_provider_route(
-                    &call_config.models,
-                    &call_config.providers,
+                    &fallback_config.models,
+                    &fallback_config.providers,
                     Some(&fallback_key),
                 );
                 let pending =
@@ -906,6 +936,35 @@ async fn run_ephemeral_agent_call_with_admission(
             } else {
                 RecordedCallSpend::default()
             };
+            // The worker is on its fallback model from here, so work its turn
+            // sets going (a delegation, a workflow) runs on that model too.
+            // It is also read in the fallback's catalogue from here.
+            let selected_before = if request.session.is_none() {
+                let before = state
+                    .storage
+                    .get_session(session_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map(|session| {
+                        (
+                            session.selected_model_id.clone(),
+                            crate::turn::recorded_catalogue_scope(&session),
+                            crate::turn::recorded_worker_model(&session),
+                        )
+                    })
+                    .unwrap_or_default();
+                record_worker_model(
+                    state,
+                    session_id,
+                    Some(fallback_key.clone()),
+                    fallback_catalogue.scope.as_ref(),
+                    model_identity(&fallback_catalogue.config, &fallback_key),
+                )
+                .await?;
+                Some(before)
+            } else {
+                None
+            };
             let fallback = execute_workflow_agent_turn(
                 state,
                 run_id,
@@ -921,7 +980,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 journal_entry_id,
                 Some(fallback_key.clone()),
                 crate::turn::WorkflowTurnModel {
-                    catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
+                    catalogue: crate::turn::WorkflowModelCatalogue::capture(fallback_config),
                     key: Some(fallback_key.clone()),
                     refusal: None,
                     source: "request",
@@ -932,19 +991,22 @@ async fn run_ephemeral_agent_call_with_admission(
                 },
                 fallback_admission.as_ref(),
             )
-            .await?;
+            .await;
+            let answered = fallback
+                .as_ref()
+                .is_ok_and(|attempt| attempt.outcome.is_ok());
+            if !answered && let Some((model, scope, identity)) = selected_before {
+                // Neither model answered, a fallback stopped or timed out
+                // included: the worker keeps the selection it was created
+                // with.
+                record_worker_model(state, session_id, model, scope.as_ref(), identity).await?;
+            }
+            let fallback = fallback?;
             fallback.outcome.as_ref().map_err(|fallback_error| {
                 format!(
                     "AgentCallError: selected model failed before output ({error}); fallback model {fallback_model:?} failed: {fallback_error}"
                 )
             })?;
-            if request.session.is_none() {
-                state
-                    .storage
-                    .set_session_selected_model(session_id, Some(fallback_key))
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
             (fallback, primary_spend)
         }
     };
@@ -1079,7 +1141,22 @@ pub(super) struct AgentCallAdmission {
     pub(super) primary_model: Option<String>,
     refusal: Option<GatewayError>,
     pub(super) route: Option<String>,
-    continuation_selected_model: bool,
+    /// Where the worker's model came from, as its turn records it.
+    source: &'static str,
+    /// The scope whose catalogue the worker's model was read in, where it
+    /// is not the worker's own.
+    catalogue_scope: Option<swage_storage::ModelProviderScope>,
+    /// The catalogue a declared fallback is read in, where the call declares
+    /// one, or why it could not be read.
+    fallback: Option<Result<FallbackCatalogue, String>>,
+}
+
+/// The catalogue a declared fallback model is read in: the run's own, as
+/// for any model the script names.
+pub(super) struct FallbackCatalogue {
+    config: Box<swage_config::ResolvedConfig>,
+    /// The scope whose catalogue it is, where it is not the worker's own.
+    scope: Option<swage_storage::ModelProviderScope>,
 }
 
 /// Held workers resolve their primary and fallback names when opened.
@@ -1100,15 +1177,103 @@ fn resolve_call_model(
     )))
 }
 
+/// Record `model` as the worker session's own selection, read in `scope`'s
+/// catalogue, or in the worker's own where `scope` is `None`, and
+/// `identity` as the model its key named there.
+async fn record_worker_model(
+    state: &AppState,
+    session_id: Uuid,
+    model: Option<String>,
+    scope: Option<&swage_storage::ModelProviderScope>,
+    identity: Option<swage_storage::WorkflowModelIdentity>,
+) -> Result<(), String> {
+    state
+        .storage
+        .set_session_selected_model(session_id, model)
+        .await
+        .map_err(|error| error.to_string())?;
+    for (key, value) in [
+        (
+            crate::turn::MODEL_CATALOGUE_SCOPE_METADATA_KEY,
+            scope.map_or(Value::Null, |scope| serde_json::json!(scope)),
+        ),
+        (
+            crate::turn::WORKER_MODEL_METADATA_KEY,
+            identity.map_or(Value::Null, |identity| serde_json::json!(identity)),
+        ),
+    ] {
+        state
+            .storage
+            .set_session_metadata_key(session_id, key, value)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Admit one dispatch attempt. A new worker's model is `worker_model`, as
+/// it was chosen, read in the catalogue its choice names; a continued
+/// worker keeps the model and catalogue it was created with.
 pub(super) async fn resolve_agent_admission(
     state: &AppState,
     topic_id: Uuid,
-    catalogue_scope: Option<&swage_storage::WorkflowCatalogueScope>,
+    run_models: &swage_storage::WorkflowRunModels,
     request: &AgentCallRequest,
-    pinned_model: Option<&str>,
+    worker_model: Option<&WorkerModel>,
 ) -> Result<AgentCallAdmission, AgentCallRouteError> {
-    let (agent_id, mut config, selected_model) =
-        resolve_agent_call_config(state, topic_id, catalogue_scope, request).await?;
+    let chosen_by = worker_model.map_or(WorkerModelChoice::RunDefault, |model| model.choice);
+    let pinned_model = worker_model.and_then(|model| model.key.as_deref());
+    // Work on the conversation's model is refused by that model's name
+    // before anything else can refuse it in other words.
+    if request.session.is_none() && chosen_by == WorkerModelChoice::Conversation {
+        let origin = super::staffing::inherited_catalogue_config(state, topic_id, run_models)
+            .await
+            .map_err(|error| error.message().to_owned())?;
+        super::staffing::ensure_inherited_model_offered(&origin, run_models)
+            .map_err(|error| AgentCallRouteError::Refused(format!("AgentCallError: {error}")))?;
+    }
+    // A continued worker's own selection decides whether its task's model is
+    // read, so that is settled where its session is.
+    let task_model =
+        request.session.is_some() || worker_model.is_some_and(WorkerModel::left_to_configuration);
+    let CallConfig {
+        agent_id,
+        mut config,
+        selected_model,
+        applied_scope,
+        created_on,
+        unmatched_refusal,
+    } = resolve_agent_call_config(
+        state,
+        topic_id,
+        chosen_by.catalogue(run_models),
+        request,
+        task_model,
+    )
+    .await?;
+    // A declared fallback is a model the script names, so it is read in the
+    // run's own catalogue, whichever catalogue the primary came from.
+    let fallback = match declared_fallback_model(request) {
+        None => None,
+        Some(_) => {
+            let named = WorkerModelChoice::Named.catalogue(run_models);
+            Some(if named == chosen_by.catalogue(run_models) {
+                Ok(FallbackCatalogue {
+                    config: Box::new(config.clone()),
+                    scope: applied_scope.clone(),
+                })
+            } else {
+                resolve_agent_call_config(state, topic_id, named, request, false)
+                    .await
+                    .map(|call| FallbackCatalogue {
+                        config: Box::new(call.config),
+                        scope: call.applied_scope,
+                    })
+                    .map_err(|error| error.to_string())
+            })
+        }
+    };
+    let created_on = created_on.or_else(|| worker_model.and_then(|model| model.opened_on.clone()));
     let selected_model = selected_model
         .as_deref()
         .filter(|key| !key.trim().is_empty());
@@ -1120,13 +1285,37 @@ pub(super) async fn resolve_agent_admission(
         )));
     }
     let stored_key = selected_model.or(pinned_model);
-    let primary = if let Some(key) = stored_key {
+    // The worker's own model is refused by its name before anything else
+    // can refuse the call in other words, even where it was the last model
+    // offered: once switched off or gone, and once its key names a model
+    // other than the one the worker was created on.
+    if let Some(key) = stored_key {
         crate::turn::ensure_model_offered(
             &config.models,
             key,
-            "The workflow worker's pinned model",
+            "The workflow worker's model",
             "Start a new worker with an offered model.",
         )?;
+        if created_on.is_some() && model_identity(&config, key) != created_on {
+            return Err(AgentCallRouteError::Refused(format!(
+                "AgentCallError: The workflow worker's model '{key}' is now the name of a different model. Start a new worker with an offered model."
+            )));
+        }
+    }
+    // Nobody can choose another model while every model is switched off,
+    // so that is said before any remedy that asks for one.
+    crate::turn::ensure_any_model_offered(
+        &config.models,
+        "the workflow call",
+        "Switch one on and try again.",
+    )
+    .map_err(AgentCallRouteError::from)?;
+    if let Some(refusal) = unmatched_refusal {
+        return Err(AgentCallRouteError::Refused(format!(
+            "AgentCallError: {refusal}"
+        )));
+    }
+    let primary = if let Some(key) = stored_key {
         Ok(Some(key.to_owned()))
     } else if let Some(model) = request.model.as_deref() {
         resolve_call_model(&config, model, request.worker.is_some()).map(Some)
@@ -1160,29 +1349,221 @@ pub(super) async fn resolve_agent_admission(
             (key.clone(), key, None)
         }
         Err(error) => {
-            let Some(fallback) = declared_fallback_model(request)
+            let Some((fallback, catalogue)) = declared_fallback_model(request)
                 .filter(|_| pinned_model.is_none() && fallback_failure(&error).is_some())
-                .and_then(|model| {
-                    resolve_call_model(&config, model, request.worker.is_some()).ok()
+                .zip(
+                    fallback
+                        .as_ref()
+                        .and_then(|catalogue| catalogue.as_ref().ok()),
+                )
+                .and_then(|(model, catalogue)| {
+                    resolve_call_model(&catalogue.config, model, request.worker.is_some())
+                        .ok()
+                        .map(|key| (key, catalogue))
                 })
             else {
                 return Err(AgentCallRouteError::from(error));
             };
-            (Some(fallback), None, Some(error))
+            let route = swage_config::resolve_provider_route(
+                &catalogue.config.models,
+                &catalogue.config.providers,
+                Some(&fallback),
+            )
+            .map(|route| route.provider_id.to_owned());
+            (Some(fallback), None, Some((error, route)))
         }
     };
-    let route =
-        swage_config::resolve_provider_route(&config.models, &config.providers, choice.as_deref())
-            .map(|route| route.provider_id.to_owned());
-    let continuation_selected_model = request.session.is_some() && selected_model.is_some();
+    let (refusal, route) = match refusal {
+        Some((error, route)) => (Some(error), route),
+        None => (
+            None,
+            swage_config::resolve_provider_route(
+                &config.models,
+                &config.providers,
+                choice.as_deref(),
+            )
+            .map(|route| route.provider_id.to_owned()),
+        ),
+    };
+    let source = if request.session.is_none() {
+        chosen_by.source()
+    } else if selected_model.is_some() {
+        "conversation"
+    } else {
+        "configured_default"
+    };
     Ok(AgentCallAdmission {
         agent_id,
         config: Box::new(config),
         primary_model,
         refusal,
         route,
-        continuation_selected_model,
+        source,
+        catalogue_scope: applied_scope,
+        fallback,
     })
+}
+
+/// Who chose a new workflow worker's model. It is settled where the model
+/// is chosen, and decides the catalogue the model is read in and how the
+/// choice is recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WorkerModelChoice {
+    /// The script named it: on the call, through a model role or with
+    /// `workerModel(role)`. It is read in the run's own catalogue, and wins
+    /// over anything the worker's agent says.
+    Named,
+    /// The worker's task or agent names it, in a definition or in the
+    /// agent's own configuration, which it is read in.
+    Agent,
+    /// The agent's definition marks its work light: the Light work model of
+    /// the agent's own configuration.
+    LightWork,
+    /// Nobody named it: the model of the conversation that started the run,
+    /// read in the catalogue it came from.
+    Conversation,
+    /// Nobody named it and no conversation started the run: the run
+    /// catalogue's default.
+    RunDefault,
+}
+
+impl WorkerModelChoice {
+    /// The catalogue the model is read in: a scope whose catalogue replaces
+    /// the agent's own, or `None` for the agent's own.
+    pub(super) fn catalogue(
+        self,
+        run_models: &swage_storage::WorkflowRunModels,
+    ) -> Option<&swage_storage::WorkflowCatalogueScope> {
+        match self {
+            Self::Named | Self::RunDefault => run_models.catalogue_scope.as_ref(),
+            Self::Conversation => run_models
+                .inherited_scope
+                .as_ref()
+                .or(run_models.catalogue_scope.as_ref()),
+            Self::Agent | Self::LightWork => None,
+        }
+    }
+
+    /// How the worker's turn records where its model came from.
+    fn source(self) -> &'static str {
+        match self {
+            Self::Named => "request",
+            Self::LightWork => "light_work",
+            Self::Conversation => "conversation",
+            Self::Agent | Self::RunDefault => "configured_default",
+        }
+    }
+}
+
+/// A new workflow worker's model as it was chosen: who chose it, and the
+/// catalogue key it is pinned to, where the choice pins one. A choice left
+/// to the worker's configuration (its agent's or task's model, or a run
+/// catalogue's default) pins none.
+#[derive(Clone, Debug)]
+pub(super) struct WorkerModel {
+    pub(super) choice: WorkerModelChoice,
+    pub(super) key: Option<String>,
+    /// The model `key` named when a held worker opened on it, which its
+    /// first turn has no session to read from.
+    pub(super) opened_on: Option<swage_storage::WorkflowModelIdentity>,
+}
+
+impl WorkerModel {
+    /// Whether the worker's task or agent still decides its model. Once a
+    /// key is settled, or where neither named a model when it was chosen,
+    /// what the task names now is not the worker's and is left unread.
+    pub(super) fn left_to_configuration(&self) -> bool {
+        self.choice == WorkerModelChoice::Agent && self.key.is_none()
+    }
+}
+
+/// Choose the model of a new worker for agent `agent` and task `task`,
+/// where the script names `named` or no model, as a delegated agent's is
+/// chosen. A model the script names wins. Otherwise a model named for the
+/// work, by its task or its agent's definition or agent configuration, is
+/// left to the worker's own configuration; work the agent's definition
+/// marks light takes the Light work model its own configuration offers;
+/// anything else takes the model the run inherited from the conversation
+/// that started it, else the run catalogue's default. A task or agent that
+/// cannot be read here is refused when the call is admitted, in the call's
+/// own words, so it is chosen for as one that names nothing.
+pub(super) async fn choose_worker_model(
+    state: &AppState,
+    topic_id: Uuid,
+    run_models: &swage_storage::WorkflowRunModels,
+    agent: Option<&str>,
+    task: Option<&str>,
+    named: Option<&str>,
+) -> WorkerModel {
+    if let Some(named) = named {
+        // A role's model was resolved when the run started.
+        return WorkerModel {
+            choice: WorkerModelChoice::Named,
+            key: run_models
+                .roles
+                .values()
+                .any(|bound| bound == named)
+                .then(|| named.to_owned()),
+            opened_on: None,
+        };
+    }
+    let unnamed = || match &run_models.inherited {
+        Some(key) => WorkerModel {
+            choice: WorkerModelChoice::Conversation,
+            key: Some(key.clone()),
+            opened_on: None,
+        },
+        None => WorkerModel {
+            choice: WorkerModelChoice::RunDefault,
+            key: None,
+            opened_on: None,
+        },
+    };
+    let left_to_agent = WorkerModel {
+        choice: WorkerModelChoice::Agent,
+        key: None,
+        opened_on: None,
+    };
+    if let Some(task) = task {
+        let Ok(definition) =
+            crate::service::resolve_task_definition(state.storage.as_ref(), task).await
+        else {
+            return unnamed();
+        };
+        if definition
+            .model_id
+            .is_some_and(|model| !model.trim().is_empty())
+        {
+            return left_to_agent;
+        }
+    }
+    let Ok(agent_id) = admitted_call_agent(state, topic_id, agent).await else {
+        return unnamed();
+    };
+    let Ok(Some(topic)) = state.topic_store.get(topic_id).await else {
+        return unnamed();
+    };
+    let Ok(own) =
+        crate::turn::agent_model_choice(state, &topic.location(), &agent_id, topic_id).await
+    else {
+        return unnamed();
+    };
+    if own.names_model {
+        return left_to_agent;
+    }
+    if own.light_work
+        && let Ok(config) = crate::turn::load_session_config(state, &topic.location(), &agent_id)
+        && let light = config.models.light_work_key("")
+        && !light.is_empty()
+    {
+        return WorkerModel {
+            choice: WorkerModelChoice::LightWork,
+            key: Some(light.to_owned()),
+            opened_on: None,
+        };
+    }
+    unnamed()
 }
 
 /// The agent a new workflow worker runs as. A script that names one names
@@ -1201,45 +1582,86 @@ pub(super) async fn admitted_call_agent(
     }
 }
 
+/// A call's configuration, read in one catalogue.
+struct CallConfig {
+    agent_id: String,
+    config: swage_config::ResolvedConfig,
+    /// A continued worker's own selection.
+    selected_model: Option<String>,
+    /// The scope whose catalogue replaced the agent's own, where one did.
+    applied_scope: Option<swage_storage::ModelProviderScope>,
+    /// The model a continued worker's key named when it was created.
+    created_on: Option<swage_storage::WorkflowModelIdentity>,
+    /// Why a continued worker has no model it can run on, where an upgrade
+    /// could not match its earlier choice.
+    unmatched_refusal: Option<String>,
+}
+
+/// Read a call's configuration in `catalogue_scope`'s catalogue (or, for a
+/// continued worker, the one it was created on). `task_model` applies the
+/// model the call's task names, except for a continued worker whose session
+/// records the model it opened on.
 async fn resolve_agent_call_config(
     state: &AppState,
     topic_id: Uuid,
     catalogue_scope: Option<&swage_storage::WorkflowCatalogueScope>,
     request: &AgentCallRequest,
-) -> Result<(String, swage_config::ResolvedConfig, Option<String>), AgentCallRouteError> {
-    let (agent_id, selected_model, task_id, unmatched_refusal) = match request.session.as_ref() {
-        Some(session_ref) => {
-            let session = state
-                .storage
-                .get_session(session_ref.session_id)
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("session {} no longer exists", session_ref.session_id))?;
-            let unmatched_refusal = crate::turn::unmatched_model_refusal(
-                &session,
-                "Choose an offered model and try again.",
-            );
-            (
-                session.agent_id,
-                session.selected_model_id,
-                session.dispatch_bounds.task_definition_id,
-                unmatched_refusal,
-            )
-        }
-        None => {
-            let agent_id = match (request.worker, request.agent.as_deref()) {
-                // A held worker's opening pinned its agent, just as it pinned its model.
-                (Some(_), Some(id)) => {
-                    crate::service::admit_named_agent(state.storage.as_ref(), id, topic_id)
-                        .await?
-                        .definition
-                        .id
-                }
-                (_, agent) => admitted_call_agent(state, topic_id, agent).await?,
-            };
-            (agent_id, None, request.task.clone(), None)
-        }
-    };
+    task_model: bool,
+) -> Result<CallConfig, AgentCallRouteError> {
+    let (agent_id, selected_model, task_id, unmatched_refusal, catalogue_scope, created_on) =
+        match request.session.as_ref() {
+            Some(session_ref) => {
+                let session = state
+                    .storage
+                    .get_session(session_ref.session_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| {
+                        format!("session {} no longer exists", session_ref.session_id)
+                    })?;
+                let unmatched_refusal = crate::turn::unmatched_model_refusal(
+                    &session,
+                    "Choose an offered model and try again.",
+                );
+                // A continued worker keeps the catalogue its model was read in
+                // when it was created.
+                let recorded = crate::turn::recorded_catalogue_scope(&session).map(|scope| {
+                    swage_storage::WorkflowCatalogueScope {
+                        topic_id: scope.topic_id,
+                        agent_id: Some(scope.agent_id),
+                    }
+                });
+                let created_on = crate::turn::recorded_worker_model(&session);
+                (
+                    session.agent_id,
+                    session.selected_model_id,
+                    session.dispatch_bounds.task_definition_id,
+                    unmatched_refusal,
+                    recorded,
+                    created_on,
+                )
+            }
+            None => {
+                let agent_id = match (request.worker, request.agent.as_deref()) {
+                    // A held worker's opening pinned its agent, just as it pinned its model.
+                    (Some(_), Some(id)) => {
+                        crate::service::admit_named_agent(state.storage.as_ref(), id, topic_id)
+                            .await?
+                            .definition
+                            .id
+                    }
+                    (_, agent) => admitted_call_agent(state, topic_id, agent).await?,
+                };
+                (
+                    agent_id,
+                    None,
+                    request.task.clone(),
+                    None,
+                    catalogue_scope.cloned(),
+                    None,
+                )
+            }
+        };
     let topic = state
         .topic_store
         .get(topic_id)
@@ -1248,34 +1670,56 @@ async fn resolve_agent_call_config(
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
     let mut config = crate::turn::load_session_config(state, &topic.location(), &agent_id)
         .map_err(|error| error.to_string())?;
+    let mut applied_scope = None;
     if let Some(scope) = catalogue_scope {
-        let scoped = super::staffing::scoped_catalogue_config(state, scope)
+        let scoped = super::staffing::scoped_catalogue_config(state, &scope)
             .await
             .map_err(|error| error.message().to_owned())?;
         crate::turn::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
+        applied_scope = Some(swage_storage::ModelProviderScope {
+            topic_id: scope.topic_id,
+            agent_id: scope
+                .agent_id
+                .unwrap_or_else(|| swage_config::RESERVED_WORKFLOW_AGENT_ID.to_owned()),
+        });
     }
     config = crate::turn::apply_stored_agent_definition(state, config, &agent_id, topic_id, None)
         .await?;
     if let Some(task_id) = task_id {
-        let definition =
+        let mut definition =
             crate::service::resolve_task_definition(state.storage.as_ref(), &task_id).await?;
+        let holds_its_model = selected_model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty());
+        if !task_model || holds_its_model {
+            definition.model_id = None;
+        }
         config = crate::turn::apply_task_definition(config, &definition)
             .map_err(|error| error.to_string())?;
     }
-    // Nobody can choose another model while every model is switched off,
-    // so that is said before any remedy that asks for one.
-    crate::turn::ensure_any_model_offered(
-        &config.models,
-        "the workflow call",
-        "Switch one on and try again.",
-    )
-    .map_err(AgentCallRouteError::from)?;
-    if let Some(refusal) = unmatched_refusal {
-        return Err(AgentCallRouteError::Refused(format!(
-            "AgentCallError: {refusal}"
-        )));
-    }
-    Ok((agent_id, config, selected_model))
+    Ok(CallConfig {
+        agent_id,
+        config,
+        selected_model,
+        applied_scope,
+        created_on,
+        unmatched_refusal,
+    })
+}
+
+/// Which model `key` names in `config`, where it names one.
+pub(super) fn model_identity(
+    config: &swage_config::ResolvedConfig,
+    key: &str,
+) -> Option<swage_storage::WorkflowModelIdentity> {
+    config
+        .models
+        .entries
+        .get(key)
+        .map(|entry| swage_storage::WorkflowModelIdentity {
+            provider_id: entry.provider_id.clone(),
+            model_id: entry.model_id.clone(),
+        })
 }
 
 /// Check whether the resolved model can serve the call's minimum effort.
@@ -1388,7 +1832,7 @@ pub(super) async fn complete_agent_entry(
     cancellation: CancellationToken,
     mut budget: WorkerBudget<'_>,
     admission: Option<AgentCallAdmission>,
-    captured_model: Option<&str>,
+    worker_model: Option<WorkerModel>,
 ) -> (Result<AgentCallResult, WorkflowHostError>, CallSpend) {
     let entry_id = entry.id;
     state
@@ -1425,7 +1869,7 @@ pub(super) async fn complete_agent_entry(
         cancellation,
         Some(&mut budget),
         admission,
-        captured_model,
+        worker_model,
     )
     .await;
     let spend =

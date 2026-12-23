@@ -23,7 +23,7 @@ use swage_agent::{
 use swage_core::DelegateCompletionMode;
 use swage_protocol::client::turn_graph::{HookPoint, TurnGraphAccount, TurnHookAccount};
 use swage_provider::attribution::CompletionAttribution;
-use swage_storage::{DelegatedSelection, SessionRuntime};
+use swage_storage::SessionRuntime;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
@@ -591,6 +591,7 @@ impl GatewayDelegatedContextAssembler {
             &self.topic.location(),
             &self.agent_id,
             Some(&self.swage_root),
+            &self.state.skill_switches.current(),
         );
         let operator_guidance = operator_guidance_rules(Some(&self.swage_root), &workspace_policy);
         let hierarchy = configuration_hierarchy(
@@ -1332,6 +1333,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         topic_id: Uuid,
         cancel_token: CancellationToken,
         completion_mode: DelegateCompletionMode,
+        light_work: bool,
     ) -> Result<DelegationOutcome, AgentError> {
         let topic = self.state.topic_store.get(topic_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegation topic {topic_id} no longer exists"))
@@ -1463,12 +1465,17 @@ impl DelegationHandler for GatewayDelegationHandler {
             })
             .transpose()?;
         let mut prompt_decision = None;
+        let mut task_names_model = false;
         let mut target_resolved = match task_definition.as_deref() {
             Some(id) => {
                 let mut definition =
                     crate::service::resolve_task_definition(self.state.storage.as_ref(), id)
                         .await
                         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                task_names_model = definition
+                    .model_id
+                    .as_deref()
+                    .is_some_and(|model| !model.trim().is_empty());
                 if fixed_selection.is_some() {
                     // The permissions still resolve on every call; the child's
                     // model and prompt choice belong to its creation record.
@@ -1502,8 +1509,12 @@ impl DelegationHandler for GatewayDelegationHandler {
             .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
         }
         let retain_effort = fixed_selection.is_some();
+        let mut conversation_effort = None;
         let mut selection = match fixed_selection {
             Some(selection) => {
+                super::restore_conversation_model(&self.state, &mut target_resolved, &selection)
+                    .await
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 if !selection.model_key.is_empty() {
                     super::ensure_model_offered(
                         &target_resolved.models,
@@ -1526,6 +1537,45 @@ impl DelegationHandler for GatewayDelegationHandler {
                 selection
             }
             None => {
+                let agent_choice = super::agent_model_choice(
+                    &self.state,
+                    &topic.location(),
+                    target_agent_id,
+                    topic_id,
+                )
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                let sender_session = self
+                    .state
+                    .storage
+                    .get_session(sender_session_id)
+                    .await?
+                    .ok_or(AgentError::SessionNotFound(sender_session_id))?;
+                let conversation = super::conversation_model(&self.state, &sender_session)
+                    .await
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                let settled = super::settle_child_model(
+                    &mut target_resolved,
+                    super::ChildModelRequest {
+                        task_names_model,
+                        light: light_work || agent_choice.light_work,
+                    },
+                    agent_choice.names_model,
+                    conversation,
+                );
+                conversation_effort = settled.effort;
+                // A child on the conversation's model is refused by that
+                // model's name before anything else can refuse it in other
+                // words, even where it was the last model offered.
+                if settled.source == swage_storage::DelegatedModelSource::Conversation {
+                    super::ensure_model_offered(
+                        &target_resolved.models,
+                        &target_resolved.models.default,
+                        "The conversation's model",
+                        "Switch it back on, or choose an offered model for the conversation.",
+                    )
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                }
                 super::ensure_some_model_offered(
                     &target_resolved.models,
                     &format!("delegated agent '{target_agent_id}'"),
@@ -1541,27 +1591,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     )
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 }
-                let model = target_resolved
-                    .models
-                    .default_model()
-                    .cloned()
-                    .map(Box::new);
-                DelegatedSelection {
-                    model_key: target_resolved.models.default.clone(),
-                    model_id: if target_resolved.default_model_id().is_empty() {
-                        self.state.active_provider().model_id().to_owned()
-                    } else {
-                        target_resolved.default_model_id().to_owned()
-                    },
-                    preset: model
-                        .as_ref()
-                        .and_then(|model| model.generation_preset.as_ref())
-                        .and_then(|id| target_resolved.generation.presets.get(id))
-                        .cloned(),
-                    model,
-                    effort: None,
-                    prompt: prompt_decision,
-                }
+                super::delegated_selection(&self.state, &target_resolved, &settled, prompt_decision)
             }
         };
         target_resolved.models.default = selection.model_key.clone();
@@ -1583,12 +1613,23 @@ impl DelegationHandler for GatewayDelegationHandler {
         let child_provider =
             crate::startup::selected_model_provider(&self.state, &target_resolved).await;
         if !retain_effort {
-            selection.effort = default_delegated_effort(&target_resolved, child_provider.as_ref());
+            // A child on its conversation's model starts at the effort the
+            // conversation chose for it, where it chose one.
+            selection.effort = match conversation_effort {
+                Some(requested) => Some(super::runtime_launch::resolve_turn_effort(
+                    &target_resolved,
+                    &target_resolved.models.default,
+                    Some(child_provider.as_ref()),
+                    requested,
+                )),
+                None => default_delegated_effort(&target_resolved, child_provider.as_ref()),
+            };
         }
         resolve_requested_skills_for_agent(
             &topic.location(),
             target_agent_id,
             Some(resolve_swage_root(&self.state)),
+            &self.state.skill_switches.current(),
             skills.as_deref().unwrap_or_default(),
         )
         .map_err(AgentError::InvalidConfig)?;
@@ -2761,6 +2802,8 @@ mod settlement_tests {
     }
 }
 
+#[cfg(test)]
+mod child_model_tests;
 #[cfg(test)]
 mod child_run_tests;
 #[cfg(test)]

@@ -21,17 +21,14 @@ pub(super) async fn capture_models(
     if roles.is_empty() && captured.inherited.is_none() {
         return Ok(captured);
     }
+    if captured.inherited.is_some() {
+        let origin = inherited_catalogue_config(state, topic_id, &captured).await?;
+        ensure_inherited_model_offered(&origin, &captured).map_err(ApiError::validation)?;
+    }
     let config = match &captured.catalogue_scope {
         Some(scope) => scoped_catalogue_config(state, scope).await?,
         None => catalogue_config(state, topic_id, swage_config::RESERVED_WORKFLOW_AGENT_ID).await?,
     };
-    if let Some(key) = &captured.inherited
-        && !config.models.entries.contains_key(key)
-    {
-        return Err(ApiError::validation(format!(
-            "inherited workflow model '{key}' is no longer configured"
-        )));
-    }
     for (name, role) in roles {
         let invalid =
             |reason: String| ApiError::validation(format!("model role '{name}': {reason}"));
@@ -82,6 +79,77 @@ pub(super) async fn scoped_catalogue_config(
             .unwrap_or(swage_config::RESERVED_WORKFLOW_AGENT_ID),
     )
     .await
+}
+
+/// The configuration a run's own model choices resolve against: the scope
+/// that supplied its catalogue, where one did, else its topic's.
+pub(super) async fn run_catalogue_config(
+    state: &AppState,
+    run: &swage_storage::WorkflowRunRecord,
+) -> Result<swage_config::ResolvedConfig, ApiError> {
+    match &run.models.catalogue_scope {
+        Some(scope) => scoped_catalogue_config(state, scope).await,
+        None => {
+            catalogue_config(
+                state,
+                run.topic_id,
+                swage_config::RESERVED_WORKFLOW_AGENT_ID,
+            )
+            .await
+        }
+    }
+}
+
+/// The configuration whose catalogue a run's inherited model is a key of:
+/// the scope it came from, else the run's own catalogue.
+pub(super) async fn inherited_catalogue_config(
+    state: &AppState,
+    topic_id: Uuid,
+    models: &WorkflowRunModels,
+) -> Result<swage_config::ResolvedConfig, ApiError> {
+    match models
+        .inherited_scope
+        .as_ref()
+        .or(models.catalogue_scope.as_ref())
+    {
+        Some(scope) => scoped_catalogue_config(state, scope).await,
+        None => catalogue_config(state, topic_id, swage_config::RESERVED_WORKFLOW_AGENT_ID).await,
+    }
+}
+
+/// Refuse work that would run on the model of the conversation that started
+/// its run, `models.inherited`, once `origin` (the configuration it came
+/// from) no longer offers it as the model the run started on. The work is
+/// the conversation's, so it never moves to another model.
+pub(super) fn ensure_inherited_model_offered(
+    origin: &swage_config::ResolvedConfig,
+    models: &WorkflowRunModels,
+) -> Result<(), String> {
+    let Some(key) = models.inherited.as_deref() else {
+        return Ok(());
+    };
+    let reason = match origin.models.entries.get(key) {
+        Some(entry)
+            if models.inherited_model.as_ref().is_some_and(|started_on| {
+                started_on.provider_id != entry.provider_id || started_on.model_id != entry.model_id
+            }) =>
+        {
+            "now the name of a different model"
+        }
+        Some(_) => return Ok(()),
+        None => crate::turn::model_unavailable_reason(&origin.models, key),
+    };
+    Err(conversation_model_refusal(key, reason))
+}
+
+/// Why work on the model of the conversation that started a workflow,
+/// `key`, cannot run: that model is `reason`.
+pub(super) fn conversation_model_refusal(key: &str, reason: &str) -> String {
+    format!(
+        "the model of the conversation that started this workflow, '{key}', is {reason}. \
+         Switch it back on, or choose an offered model for the conversation and start the \
+         workflow again."
+    )
 }
 
 async fn catalogue_config(

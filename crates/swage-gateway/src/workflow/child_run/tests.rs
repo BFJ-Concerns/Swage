@@ -105,6 +105,7 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
     );
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
+    state.skill_switches.switch_on_unrecorded(&["maestro"]);
     let (parent, _) = storage
         .create_workflow_script(NewWorkflowScript {
             topic_id: topic.id,

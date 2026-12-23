@@ -148,10 +148,21 @@ pub(crate) async fn run_saved_workflow_for_slot(
         ),
         None => None,
     };
-    let catalogue_scope = catalogue_topic_id.map(|topic_id| WorkflowCatalogueScope {
-        topic_id,
-        agent_id: session.as_ref().map(|session| session.agent_id.clone()),
-    });
+    // A run for a conversation's turn works with that conversation's
+    // models, as a run the conversation starts itself does.
+    let run_models = match session.as_ref() {
+        Some(session) => super::launcher::conversation_run_models(&state, session, inherited_model)
+            .await
+            .map_err(host)?,
+        None => WorkflowRunModels {
+            catalogue_scope: catalogue_topic_id.map(|topic_id| WorkflowCatalogueScope {
+                topic_id,
+                agent_id: None,
+            }),
+            inherited: inherited_model,
+            ..Default::default()
+        },
+    };
     let (topic_id, bounds) = match session {
         Some(session) => (
             session.topic_id,
@@ -185,10 +196,8 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 bounds.workflow_call_tools,
                 bounds.worker_placement,
                 Some(WorkflowRunModels {
-                    catalogue_scope,
-                    inherited: inherited_model,
                     graph_step,
-                    ..Default::default()
+                    ..run_models
                 }),
                 Some(stop),
             )

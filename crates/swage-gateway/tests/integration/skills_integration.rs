@@ -99,6 +99,28 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
             .iter()
             .all(|skill| skill["shipped"] == true)
     );
+    // A fresh install leaves the skills for building Swage itself off.
+    let switched_off = catalogue["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|skill| skill["switched_on"] == false)
+        .map(|skill| skill["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        switched_off,
+        ["assembly", "commission", "maestro", "shakedown"]
+    );
+
+    let (status, switched) = http_with_body(
+        &router,
+        "PUT",
+        "/api/skills/commission/switch",
+        Some(json!({"switched_on": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{switched}");
+    assert_eq!(switched, json!({"name": "commission", "switched_on": true}));
 
     let (status, conversation) = http(&router, "POST", "/api/conversations").await;
     assert_eq!(status, StatusCode::CREATED);
@@ -122,7 +144,11 @@ async fn fresh_root_lists_orients_and_activates_a_shipped_skill() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(prompt.contains("commission —"));
-    assert!(prompt.contains("assembly —"));
+    assert!(prompt.contains("research —"));
+    assert!(
+        !prompt.contains("assembly —"),
+        "assembly is still off: {prompt}"
+    );
     assert!(!prompt.contains("(shipped)"));
     assert!(
         prompt.contains("Planning is building joint understanding between the user and the model")
@@ -214,17 +240,23 @@ async fn start_test_server_with_config(
 }
 
 async fn http(router: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
-    let resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(uri)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    http_with_body(router, method, uri, None).await
+}
+
+async fn http_with_body(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder().method(method).uri(uri);
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    };
+    let resp = router.clone().oneshot(request.unwrap()).await.unwrap();
     let status = resp.status();
     let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);

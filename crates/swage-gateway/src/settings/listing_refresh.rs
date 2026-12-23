@@ -101,7 +101,9 @@ fn listing_entries(listing: &[DiscoveredModel]) -> Vec<(String, swage_config::Li
 /// the time the listing is saved, it describes another endpoint's models
 /// and is dropped, as is a listing answered after a later `read` of the
 /// provider was followed. Returns whether anything changed; a listing that
-/// matches what was saved writes nothing.
+/// matches what was saved writes nothing. The change is recorded as the
+/// gateway following a listing: [`follow_listing_for`] records it against
+/// the caller who asked for the listing.
 pub(crate) async fn follow_listing(
     state: &AppState,
     keys: &ProviderKeys,
@@ -109,6 +111,28 @@ pub(crate) async fn follow_listing(
     provider_id: &str,
     queried: &swage_config::ProviderEndpointConfig,
     listing: &[DiscoveredModel],
+) -> Result<bool, ApiError> {
+    follow_listing_for(
+        state,
+        keys,
+        read,
+        provider_id,
+        queried,
+        listing,
+        ConfigChangeCaller::MODEL_LISTING,
+    )
+    .await
+}
+
+/// [`follow_listing`], with any change recorded against `caller`.
+pub(crate) async fn follow_listing_for(
+    state: &AppState,
+    keys: &ProviderKeys,
+    read: ListingRead,
+    provider_id: &str,
+    queried: &swage_config::ProviderEndpointConfig,
+    listing: &[DiscoveredModel],
+    caller: ConfigChangeCaller<'_>,
 ) -> Result<bool, ApiError> {
     {
         // Judged under the configuration lock, against the listing as saved:
@@ -140,8 +164,9 @@ pub(crate) async fn follow_listing(
     let followed = Box::pin(change_catalogue_on_publish(
         state,
         keys,
-        ConfigChangeCaller::MODEL_LISTING,
+        caller,
         SettingsEntity::ModelProvider(provider_id),
+        &[],
         |document, listings| {
             let saved = document
                 .providers
@@ -2532,6 +2557,7 @@ mod tests {
     ) -> swage_protocol::client::settings::ModelCatalogueBaseline {
         let document = super::super::saved_document(page);
         swage_protocol::client::settings::ModelCatalogueBaseline {
+            light_model: None,
             default_provider: document.default_provider,
             providers: document.providers,
             default_model: document.default_model,

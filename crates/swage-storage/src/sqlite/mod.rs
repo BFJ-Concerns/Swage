@@ -28,6 +28,7 @@ pub mod session;
 pub(super) mod session_question;
 pub mod session_variable;
 pub mod skill_activation;
+pub mod skill_switch;
 mod standing;
 pub mod surface;
 pub mod surface_annotation;

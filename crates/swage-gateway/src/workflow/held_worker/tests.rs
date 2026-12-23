@@ -224,7 +224,15 @@ fn held_worker_replay_accepts_the_same_model_aliases_as_opening() {
         ..HeldWorkerOpen::default()
     };
 
-    assert!(held_worker_replay_matches(&config, &requested, &recorded));
+    let catalogues = super::HeldWorkerCatalogues {
+        model: config.clone(),
+        fallback: Some(config),
+    };
+    assert!(held_worker_replay_matches(
+        &catalogues,
+        &requested,
+        &recorded
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]

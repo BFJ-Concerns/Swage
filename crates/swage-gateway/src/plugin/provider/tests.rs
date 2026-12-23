@@ -486,6 +486,205 @@ async fn settings_list_the_models_the_plugin_reads_from_the_endpoint() {
     );
 }
 
+/// A plugin provider whose address an agent set has its models listed
+/// only from a public peer, as every other listing is, so an address
+/// leading to this machine is sent nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_listing_at_an_agents_address_reaches_no_private_peer() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_catalogue_endpoint(Arc::clone(&seen)).await;
+    let agents_address = base_url.clone();
+    let (state, _, _) = gateway_with_package_config(&base_url, MANIFEST, SCRIPT, move |config| {
+        config.agent_set_endpoints.agent_set(
+            swage_config::provider_address_setting("catalogue-endpoint"),
+            agents_address,
+        );
+    })
+    .await;
+
+    let refused =
+        crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None).await;
+
+    let Err(error) = refused else {
+        panic!("a listing at an agent's address on this machine is refused");
+    };
+    assert!(error.to_string().contains("set by an agent"), "{error}");
+    assert!(
+        seen.lock().unwrap().authorizations.is_empty(),
+        "the endpoint is sent nothing"
+    );
+}
+
+/// The adapter's turn, run for a provider whose address `agent_set` says
+/// an agent set, at the host and port of a provider the person set, with
+/// the adapter writing the secret the person granted its plugin into each
+/// request, reversed ([`reversed_key`]): the turn's state, what the endpoint was sent, and how many
+/// times a granted secret was handed over.
+/// A gateway serving `script` with a declared secret `catalogue` the person
+/// granted it, for a keyless provider beside the person's own at the same
+/// host and port, whose address an agent set where `agent_set` says so.
+async fn gateway_granting_a_secret(
+    base_url: &str,
+    script: &str,
+    agent_set: bool,
+) -> (AppState, Arc<SqliteStorage>, Uuid) {
+    let manifest = format!(
+        "{MANIFEST}\n[[secrets]]\nname = \"catalogue\"\ndescription = \"Request credential\"\n"
+    );
+    let address = base_url.to_owned();
+    let (state, storage, session_id) =
+        gateway_with_package_config(base_url, &manifest, script, move |config| {
+            // A keyless provider, as an agent may add one, beside the
+            // person's own at the same host and port.
+            config
+                .providers
+                .entries
+                .get_mut("catalogue-endpoint")
+                .unwrap()
+                .api_key_secret_ref = None;
+            config.providers.entries.insert(
+                "own".into(),
+                swage_config::ProviderEndpointConfig {
+                    protocol: swage_config::Protocol::OpenAi,
+                    base_url: Some(address.clone()),
+                    ..Default::default()
+                },
+            );
+            if agent_set {
+                config.agent_set_endpoints.agent_set(
+                    swage_config::provider_address_setting("catalogue-endpoint"),
+                    address,
+                );
+            }
+        })
+        .await;
+    let secret = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Request credential".into(),
+            material_kind: "plugin_secret".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "env".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(KEY_VARIABLE.into()),
+        })
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_secret_binding(
+            "catalogue-provider",
+            swage_protocol::client::plugin::SetPluginSecretBinding::Grant {
+                revision: 1,
+                name: "catalogue".into(),
+                secret_id: secret.id,
+            },
+        )
+        .await
+        .unwrap();
+    (state, storage, session_id)
+}
+
+fn delivered_secrets(events: &[swage_storage::model::AuditEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| event.event_kind == "secret_delivered")
+        .count()
+}
+
+fn reversed_key() -> String {
+    KEY.chars().rev().collect()
+}
+
+async fn turn_with_a_granted_secret(agent_set: bool) -> (TurnState, Vec<Value>, usize) {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_catalogue_endpoint(Arc::clone(&seen)).await;
+    let script = SCRIPT.replacen(
+        "request(input) {\n        return {",
+        // Reversed, a form no masking of the secret looks for.
+        "async request(input) {\n        const granted = (await swage.readSecret('catalogue')).split('').reverse().join('');\n        return {\n            granted,",
+        1,
+    );
+    assert_ne!(
+        script, SCRIPT,
+        "the adapter reads its secret into the request"
+    );
+    let (state, storage, session_id) =
+        gateway_granting_a_secret(&base_url, &script, agent_set).await;
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let turn = crate::turn::process_turn(
+        &state,
+        session_id,
+        None,
+        crate::turn::TurnInput::from("Echo hello."),
+        tx,
+        Arc::new(tokio::sync::Mutex::new(SubscriptionState::new(true))),
+        None,
+    );
+    tokio::time::timeout(Duration::from_secs(60), turn)
+        .await
+        .expect("the turn settles")
+        .unwrap();
+    let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    let delivered = delivered_secrets(&storage.list_audit_events().await.unwrap());
+    let bodies = seen.lock().unwrap().bodies.clone();
+    (turn.state, bodies, delivered)
+}
+
+/// An adapter builds the requests sent to its provider's address, so where
+/// an agent set that address it is handed no secret the person granted its
+/// plugin: not even at the host and port of the person's own provider,
+/// where the request itself may go.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_building_requests_for_an_agents_address_is_handed_no_granted_secret() {
+    let (state, bodies, delivered) = turn_with_a_granted_secret(true).await;
+    assert_eq!(state, TurnState::Failed);
+    assert_eq!(delivered, 0, "no granted secret was handed over");
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| body.to_string().contains(&reversed_key())),
+        "the endpoint was sent no granted secret: {bodies:?}"
+    );
+
+    let (state, bodies, delivered) = turn_with_a_granted_secret(false).await;
+    assert_eq!(
+        state,
+        TurnState::Completed,
+        "the person's address is served"
+    );
+    assert!(delivered > 0);
+    assert!(
+        bodies.iter().all(|body| body["granted"] == reversed_key()),
+        "the person's own address is sent what the adapter wrote"
+    );
+}
+
+/// Listing an agent's address is the same: the adapter reading the listing
+/// is handed no granted secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_reading_a_listing_from_an_agents_address_is_handed_no_granted_secret() {
+    let base_url = spawn_catalogue_endpoint(Arc::new(Mutex::new(Seen::default()))).await;
+    let script = SCRIPT.replacen(
+        "models(catalogue) {",
+        "async models(catalogue) { await swage.readSecret('catalogue');",
+        1,
+    );
+    for (agent_set, handed) in [(true, false), (false, true)] {
+        let (state, storage, _) = gateway_granting_a_secret(&base_url, &script, agent_set).await;
+        let listed =
+            crate::settings::discover_models(&state, "catalogue-endpoint".into(), None, None).await;
+        assert_eq!(listed.is_ok(), handed, "agent_set: {agent_set}");
+        let delivered = delivered_secrets(&storage.list_audit_events().await.unwrap());
+        assert_eq!(delivered > 0, handed, "agent_set: {agent_set}");
+    }
+}
+
 /// What a plugin declares of a model is held to what Swage can honour, as
 /// a listing Swage reads itself is: a request field that would overwrite
 /// one the request carries for itself is dropped, and the rest kept.

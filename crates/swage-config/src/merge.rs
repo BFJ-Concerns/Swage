@@ -38,6 +38,8 @@ pub struct PartialProviderCatalogConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartialModelCatalogConfig {
     pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
     pub default_model_id: Option<String>,
     pub entries: Option<HashMap<String, ModelEndpointConfig>>,
 }
@@ -147,6 +149,12 @@ pub struct PartialConfig {
     /// back.
     #[serde(skip)]
     pub model_listings: Option<crate::model_listing::ModelListings>,
+    /// The service addresses an agent set. Never read from or written to a
+    /// configuration file: the global load takes it from the record kept
+    /// beside `config.toml` ([`crate::agent_set_endpoints`]), and a resolved
+    /// configuration carries it back.
+    #[serde(skip)]
+    pub agent_set_endpoints: Option<crate::AgentSetEndpoints>,
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +167,8 @@ impl From<ResolvedConfig> for PartialConfig {
     /// configuration, so a field left behind here would reset to its default
     /// on every turn. The exhaustive destructuring makes a new field a
     /// compile error until it is carried. Instructions and declared skills
-    /// are not configuration fields and are carried by the resolver.
+    /// are not configuration fields and are carried by the resolver; the
+    /// revision numbers the running configuration alone.
     fn from(r: ResolvedConfig) -> Self {
         let ResolvedConfig {
             server,
@@ -179,6 +188,8 @@ impl From<ResolvedConfig> for PartialConfig {
             dangerously_skip_permissions,
             default_agent,
             permission_preset,
+            agent_set_endpoints,
+            revision: _,
         } = r;
         PartialConfig {
             server: Some(PartialServerConfig {
@@ -202,6 +213,7 @@ impl From<ResolvedConfig> for PartialConfig {
                 } else {
                     models.default
                 }),
+                light: (!models.light.is_empty()).then_some(models.light),
                 default_model_id: None,
                 entries: if models.entries.is_empty() && models.withheld.is_empty() {
                     None
@@ -271,6 +283,7 @@ impl From<ResolvedConfig> for PartialConfig {
             default_agent,
             permission_preset: Some(permission_preset),
             model_listings: Some(models.listings),
+            agent_set_endpoints: Some(agent_set_endpoints),
         }
     }
 }
@@ -386,6 +399,7 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
             };
             PartialModelCatalogConfig {
                 default: o.default.or(b.default),
+                light: o.light.or(b.light),
                 default_model_id: if o.default_model_id.is_some() {
                     o.default_model_id
                 } else if overlay_changes_default || overlay_replaces_default_entry {
@@ -449,6 +463,7 @@ pub fn merge_partial(base: PartialConfig, overlay: PartialConfig) -> PartialConf
         default_agent: overlay.default_agent.or(base.default_agent),
         permission_preset: overlay.permission_preset.or(base.permission_preset),
         model_listings: overlay.model_listings.or(base.model_listings),
+        agent_set_endpoints: overlay.agent_set_endpoints.or(base.agent_set_endpoints),
     }
 }
 
@@ -485,6 +500,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
 
     let mut model_catalog = ModelCatalogConfig::default();
     model_catalog.default = models.default.unwrap_or(model_catalog.default);
+    model_catalog.light = models.light.unwrap_or_default();
     if let Some(entries) = models.entries {
         model_catalog.entries.extend(entries);
     }
@@ -615,6 +631,8 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         dangerously_skip_permissions: partial.dangerously_skip_permissions.unwrap_or(false),
         default_agent: partial.default_agent,
         permission_preset: partial.permission_preset.unwrap_or_default(),
+        agent_set_endpoints: partial.agent_set_endpoints.unwrap_or_default(),
+        revision: 0,
     }
 }
 
@@ -892,6 +910,7 @@ mod tests {
     fn changing_default_model_clears_inherited_default_model_id_override() {
         let base = PartialConfig {
             models: Some(PartialModelCatalogConfig {
+                light: None,
                 default: Some("smart".to_string()),
                 default_model_id: Some("parent-model-id".to_string()),
                 entries: Some(HashMap::from([(
@@ -947,6 +966,7 @@ mod tests {
     fn replacing_default_entry_clears_inherited_default_model_id_override() {
         let base = PartialConfig {
             models: Some(PartialModelCatalogConfig {
+                light: None,
                 default: Some("smart".to_string()),
                 default_model_id: Some("parent-model-id".to_string()),
                 entries: Some(HashMap::from([(
@@ -1816,5 +1836,32 @@ mod tests {
         let encoded = toml::to_string(&PartialConfig::from(resolved.clone())).unwrap();
         let again = resolve(toml::from_str(&encoded).unwrap());
         assert_eq!(again.runtime.attachments, resolved.runtime.attachments);
+    }
+
+    #[test]
+    fn an_inner_layer_light_work_model_overrides_the_installations_and_survives_resolution() {
+        let base = PartialConfig {
+            models: Some(PartialModelCatalogConfig {
+                light: Some("install-small".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let topic = PartialConfig {
+            models: Some(PartialModelCatalogConfig {
+                light: Some("topic-small".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let silent = PartialConfig::default();
+        let merged = merge_partial(merge_partial(base, topic), silent);
+        let resolved = resolve(merged);
+        assert_eq!(resolved.models.light, "topic-small");
+        let round_trip = PartialConfig::from(resolved);
+        assert_eq!(
+            round_trip.models.and_then(|models| models.light).as_deref(),
+            Some("topic-small")
+        );
     }
 }

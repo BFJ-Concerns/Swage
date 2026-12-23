@@ -1789,6 +1789,7 @@ async fn a_control_reads_the_folders_of_the_sessions_active_skills() {
         &fixture.state.config_root,
         &scope,
         Some(swage_storage::fixtures::FIXTURE_AGENT_ID),
+        &fixture.state.skill_switches.current(),
     );
     crate::skill::SkillManager::activate(
         fixture.session_id,

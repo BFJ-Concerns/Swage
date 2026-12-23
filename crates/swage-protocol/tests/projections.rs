@@ -199,6 +199,7 @@ fn typescript_bindings_are_regenerated() {
     client::settings::SettingsResponse::export_all(&cfg).expect("export settings");
     client::settings::EffortCapability::export_all(&cfg).expect("export effort capability");
     client::settings::SaveSettingsRequest::export_all(&cfg).expect("export save settings");
+    client::settings::SettingsChangeRequest::export_all(&cfg).expect("export settings change");
     client::settings::ModelDiscoveryQuery::export_all(&cfg).expect("export model discovery query");
     client::host::WorkflowCapabilitiesResponse::export_all(&cfg)
         .expect("export workflow capabilities");
@@ -290,6 +291,9 @@ fn typescript_bindings_are_regenerated() {
         .expect("export workflow completed event");
     client::workflow::WorkerIsolation::export_all(&cfg).expect("export worker isolation");
     client::skill::SkillListResponse::export_all(&cfg).expect("export skill catalogue");
+    client::skill::SkillListQuery::export_all(&cfg).expect("export skill catalogue query");
+    client::skill::SkillSwitchRequest::export_all(&cfg).expect("export skill switch request");
+    client::skill::SkillSwitchResponse::export_all(&cfg).expect("export skill switch");
     hosting::CreateSecretRequest::export_all(&cfg).expect("export secret creation request");
     hosting::RotateSecretRequest::export_all(&cfg).expect("export secret rotation request");
     hosting::GenerateSecretRequest::export_all(&cfg).expect("export secret generation request");

@@ -123,8 +123,11 @@ them on resume. Each child run captures its own applicable roles. If the
 parent catches a role refusal, replay returns the recorded refusal even if
 the model becomes available later.
 
-A saved graph workflow uses the calling turn's catalogue for role resolution
-and inherits its selected key for calls without a model. The run stays in
+A workflow a conversation starts, and a saved graph workflow, use the
+calling conversation's catalogue for role resolution, and calls without a
+model run on the model that conversation is on. A call whose agent or task
+names a model runs on that model instead, and an agent whose definition
+marks its work light runs on the Light work model where one is chosen. The run stays in
 the saved workflow's execution scope. Read the captured keys under
 `run.models` in the run detail response, or under `metadata.models` in the
 `workflow_run` start event.
@@ -179,9 +182,9 @@ if (reading.stale !== true) {
 await close(reviewer);
 ```
 
-Leave `task` unset for repeated sends. A task-bound worker can take its
-first turn, but the gateway rejects the next send once the worker has a
-continuation token.
+A worker opened with a `task` keeps it for every send: each turn runs under
+the task's instructions, permissions and output schema as they then stand, on
+the model the worker opened on.
 
 `send()` accepts `schema`, `maxAttempts`, `timeoutMs`, and `label`. Turns are
 sequential: a second turn cannot start while the worker is busy. Effective
@@ -221,10 +224,10 @@ is unavailable or the provider refuses or fails it before output; schema
 exhaustion and failures after output still return the established `null` result
 or throw. The completed call record's `served_model` names the model that
 actually served the call. Continuation calls ignore `fallbackModel` and never
-make a fallback attempt. A persisted selection, including a selected
-fallback, carries forward. An ordinary `agentStart()` worker with neither
-can use the current configured default on continuation. Held workers
-resolve their model when opened.
+make a fallback attempt. A continued worker stays on the model it opened on,
+or on the fallback that served it, whatever its task, its agent or the
+Default names by then. If that model has since been switched off or removed,
+or its key now names another model, the turn is refused by the model's name.
 
 ### Effort floor
 
@@ -880,7 +883,9 @@ workflow in the topic.
 
 Each shipped skill carries its own workflows: the development-process
 skills — commission, maestro, assembly, and shakedown — carry their
-pipelines and waves, and the research skill carries its sweep. A
+pipelines and waves, and the research skill carries its sweep. The development-process skills ship switched off; a skill
+switched off carries no workflows until it is switched on in Settings →
+Skills. A
 session's workflows are those saved in its topic and those carried by every
 skill available to the session's topic and agent, whether or not the skill
 has been activated; `workflow_list` lists them, and any of them starts by

@@ -32,6 +32,8 @@ export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string
       return `Allow ${subject.access === "write" ? "writing" : "reading"} here ${reach}`;
     case "site":
       return `Allow ${subject.host} ${reach}`;
+    case "secret":
+      return `Allow ${subject.name} on ${subject.site} ${reach}`;
     case "unsandboxed":
       return `Run without the sandbox ${reach}`;
     case "unrestricted":
@@ -50,6 +52,8 @@ export function allowedWords(subject: QuestionSubject): string {
       return `${subject.access === "write" ? "Read and write" : "Read"} ${subject.path}`;
     case "site":
       return `Use the browser on ${subject.host}`;
+    case "secret":
+      return `Enter the secret ${subject.name} on ${subject.site}`;
     case "unsandboxed":
       return "Run commands without the sandbox";
     case "unrestricted":
