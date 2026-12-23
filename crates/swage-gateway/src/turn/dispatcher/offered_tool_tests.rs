@@ -13,7 +13,7 @@ use crate::test_support::{
     WorkingDirReadTool, codex_turn_config, make_state_offering_memory_read,
     make_storage_with_session,
 };
-use crate::turn::test_support::{answers_at, tool_question};
+use crate::turn::test_support::tool_question;
 use crate::turn::{TurnInput, process_turn};
 
 /// A granted tool that still needs approval is offered whichever program

@@ -7,7 +7,12 @@
 //! before it runs, meets the hooks and the dispatcher's gates, asks the
 //! person where one asks, and settles with its result masked.
 
-use super::*;
+use super::{
+    Agent, AgentError, AgentEvent, Arc, ChatMessage, NewToolCall, PreToolUseOutcome, ToolCall,
+    ToolDispatchResult, TurnApprovalScope, TurnExecutionContext, Value,
+    compact_tool_result_for_model_with_reference, extract_tool_result_metadata,
+    tool_dispatch_result, tool_result_reference,
+};
 
 /// A call that has settled, as the model is handed it.
 pub(super) struct SettledCall {

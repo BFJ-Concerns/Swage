@@ -25,7 +25,11 @@
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::*;
+use super::{
+    Agent, AgentConfig, AgentError, AgentEvent, AgentToolContext, ChatMessage, PreToolUseOutcome,
+    ReplyEvents, ToolCall, ToolDispatcher, TurnApprovalScope, TurnExecutionContext, TurnState,
+    Value,
+};
 use crate::approval::ApprovalGateOutcome;
 
 /// Something the program asks leave to do itself.
@@ -370,6 +374,7 @@ mod tests {
     use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
     use swage_tool::tool::Tool;
 
+    use super::super::{ApprovalChannelRegistrar, LeakDetector, Storage};
     use super::*;
     use crate::approval::ApprovalDecisionValue;
 

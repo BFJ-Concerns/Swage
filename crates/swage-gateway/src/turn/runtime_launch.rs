@@ -413,7 +413,7 @@ pub(super) async fn launch_turn_runtime(
         let codex_state = state.clone();
         tokio::spawn(async move {
             let _admission = admission;
-            crate::codex::run_turn(codex_state, codex_request).await
+            Box::pin(crate::codex::run_turn(codex_state, codex_request)).await
         })
     } else {
         let turn_request = TurnRequest {

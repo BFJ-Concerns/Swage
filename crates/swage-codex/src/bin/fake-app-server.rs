@@ -40,7 +40,7 @@ fn run_default_scenario() {
                 "requiresOpenaiAuth":true
             }),
             "model/list" => {
-                json!({"data":[{"id":"fake-codex","displayName":"Fake Codex","contextWindow":128000}]})
+                json!({"data":[{"id":"fake-codex","displayName":"Fake Codex","contextWindow":128_000}]})
             }
             "thread/start" => {
                 let params = frame.get("params").expect("thread/start params");
