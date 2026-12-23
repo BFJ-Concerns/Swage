@@ -295,6 +295,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         std::time::Duration::from_secs(10),
         invoke(
             state,
+            &RouteCaller::default(),
             super::tests::call_for(
                 &fixture,
                 fixture.reply_id,

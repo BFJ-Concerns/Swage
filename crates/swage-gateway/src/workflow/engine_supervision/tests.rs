@@ -17,7 +17,7 @@ use crate::error::{Json, Path};
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
 use crate::workflow::resumption::resume_owed_workflow_runs;
-use crate::workflow::run_event::post_operator_run_event;
+use crate::workflow::run_event::post_run_event;
 use crate::workflow::staged_pauses::workflow_cleanup_test_hook;
 use crate::workflow::start::start_inline_run;
 use crate::workflow::test_support::{
@@ -181,8 +181,9 @@ async fn external_post_relaunch_keeps_the_replacement_cancellation_token() {
         .cloned()
         .expect("the original generation remains installed while cleanup is paused");
 
-    let Json(posted) = Box::pin(post_operator_run_event(
+    let Json(posted) = Box::pin(post_run_event(
         State(state.clone()),
+        crate::config_change::RouteCaller::default(),
         Path(run.id),
         Json(PostWorkflowRunEventRequest {
             kind: "operator.decision".into(),

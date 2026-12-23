@@ -899,6 +899,18 @@ enum SecondEntrySelection {
 async fn external_delegate_served_by(
     selection: SecondEntrySelection,
 ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let (first, second, _) = external_delegate_run(selection).await;
+    (first, second)
+}
+
+/// [`external_delegate_served_by`], with the store the delegation ran on.
+async fn external_delegate_run(
+    selection: SecondEntrySelection,
+) -> (
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Arc<swage_storage::SqliteStorage>,
+) {
     use swage_agent::MessageRouter;
     use swage_core::MessageKind;
     use swage_storage::model::NewAgentMessage;
@@ -984,6 +996,7 @@ async fn external_delegate_served_by(
         SecondEntrySelection::DurableDefinition => {
             storage
                 .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    light_work: false,
                     id: "routed".into(),
                     topic_id: None,
                     display_name: "Routed".into(),
@@ -1046,7 +1059,32 @@ async fn external_delegate_served_by(
     .expect("external delegation should complete");
 
     let served = |requests: ServedRequests| requests.lock().expect("served requests").clone();
-    (served(first_served), served(second_served))
+    (served(first_served), served(second_served), storage)
+}
+
+/// The delegate's session keeps the model it ran on, which its own
+/// delegations read as their conversation's.
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_keeps_the_model_it_ran_on() {
+    use swage_storage::store::SessionStore;
+
+    let (_, _, storage) = external_delegate_run(SecondEntrySelection::AgentConfigFile).await;
+    let session = storage
+        .list_sessions_by_agent_id("routed")
+        .await
+        .unwrap()
+        .pop()
+        .expect("the delegate's session");
+    let selection = session.delegated_selection.expect("its model selection");
+    assert_eq!(selection.model_key, "second-entry");
+    assert_eq!(
+        selection.model_source,
+        Some(swage_storage::DelegatedModelSource::Named)
+    );
+    assert_eq!(
+        selection.effort.map(|effort| effort.requested),
+        Some(swage_core::Effort::High)
+    );
 }
 
 /// How many requests each endpoint served.
@@ -1201,6 +1239,7 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
     let topic = storage.general_scope().await.unwrap();
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "child".into(),
             topic_id: Some(topic.id),
             display_name: "Child".into(),

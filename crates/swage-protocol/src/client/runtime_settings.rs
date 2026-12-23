@@ -505,10 +505,18 @@ runtime_settings! {
         problems
     }
 
-    /// Model routes for voice, served by the default provider's endpoint. An
+    /// Model routes for voice, served by the voice provider's endpoint. An
     /// unset id leaves that capability unavailable; voice never falls back to
     /// the default chat model.
     section voice in "voice" as VoiceConfig / PartialVoiceConfig {
+        /// The provider, by id, whose audio API serves speech-to-text and
+        /// text-to-speech. Unset, the one provider that serves audio does,
+        /// and with several none does until one is chosen.
+        provider: Option<String> = None => {
+            label: "Voice provider",
+            levels: [Global],
+            input_label: "Voice provider",
+        },
         /// Model id sent with speech-to-text requests, such as whisper-1.
         transcription_model: Option<String> = None => {
             label: "Transcription model",
@@ -523,6 +531,14 @@ runtime_settings! {
         },
     }
     problems(section) {
+        let blank_provider = section
+            .provider
+            .as_deref()
+            .is_some_and(|provider| provider.trim().is_empty())
+            .then(|| SettingsProblem {
+                field: "provider".into(),
+                message: "a provider id must not be blank; leave it unset for the one provider that serves audio".into(),
+            });
         [("transcription_model", &section.transcription_model), ("speech_model", &section.speech_model)]
             .into_iter()
             .filter(|(_, model)| model.as_deref().is_some_and(|model| model.trim().is_empty()))
@@ -530,6 +546,7 @@ runtime_settings! {
                 field: field.into(),
                 message: "a model id must not be blank; leave it unset to turn the capability off".into(),
             })
+            .chain(blank_provider)
             .collect()
     }
 

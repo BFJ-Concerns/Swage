@@ -14,8 +14,9 @@ pub(super) const WORKFLOW: ResourceRoutes = ResourceRoutes {
         It applies when the person asks what workflows a topic keeps or what one's script \
         says, asks how a run went or why it stopped, or asks for a run to be stopped or an \
         interrupted run to be resumed. Saving or changing a workflow is `workflow_save`'s, \
-        starting one is `workflow_run`'s, and sending a run an event it waits for is \
-        `run_event_post`'s. Before changing a saved workflow, read its script here and save it \
+        starting one is `workflow_run`'s. Answering a run that is waiting is \
+        `workflow_hold`'s or `run_event_post`'s in this session's topic, and \
+        `workflow_question`'s in any topic, in the person's place. Before changing a saved workflow, read its script here and save it \
         whole with the change made, so that nothing the person did not mention is lost. A \
         workflow carried by a skill or shipped with Swage cannot be changed in place; saving \
         under its name gives the topic its own copy.\n\n\

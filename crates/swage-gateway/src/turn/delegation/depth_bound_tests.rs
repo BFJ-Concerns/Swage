@@ -78,6 +78,7 @@ async fn exercise_delegation_bound(
             topic,
             CancellationToken::new(),
             completion,
+            false,
         )
         .await
         .unwrap();

@@ -174,6 +174,7 @@ mod tests {
     async fn store_test_agent(storage: &SqliteStorage, topic_id: Uuid, agent_id: &str) {
         storage
             .upsert_agent_definition(NewAgentDefinition {
+                light_work: false,
                 id: agent_id.into(),
                 topic_id: Some(topic_id),
                 display_name: agent_id.into(),

@@ -3,4 +3,10 @@
 /**
  * Whole definition supplied when creating a durable agent.
  */
-export type CreateAgentDefinitionRequest = { id: string, topic_id?: string | null, display_name: string, description: string, instructions: string, model_id?: string | null, tool_permissions?: unknown, skills?: Array<string>, output_schema?: unknown, output_max_retries?: number | null, };
+export type CreateAgentDefinitionRequest = { id: string, topic_id?: string | null, display_name: string, description: string, instructions: string, model_id?: string | null, tool_permissions?: unknown, skills?: Array<string>, output_schema?: unknown, output_max_retries?: number | null,
+/**
+ * Whether the agent's work is light: a session another agent
+ * delegates to it runs on the Light work model where one is chosen
+ * and no model is named for it. Absent, false.
+ */
+light_work?: boolean, };

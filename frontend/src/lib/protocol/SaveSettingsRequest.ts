@@ -30,7 +30,12 @@ export type SaveSettingsRequest = { default_provider: string, providers: { [key 
  * choice whatever this says; unset, a named `default_model` is the
  * owner's, the model already in force included.
  */
-default_model_automatic?: boolean, models: { [key in string]: ModelSettings },
+default_model_automatic?: boolean,
+/**
+ * The Light work model by catalogue key, or empty for none. Absent,
+ * the save leaves the Light work model as it stands.
+ */
+light_model?: string | null, models: { [key in string]: ModelSettings },
 /**
  * With a baseline, apply only the catalogue fields the caller edited.
  * Without one, replace the catalogue with the supplied settings.

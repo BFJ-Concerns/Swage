@@ -1086,6 +1086,19 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "provider": {
+        "default": null,
+        "description": "The provider, by id, whose audio API serves speech-to-text and\ntext-to-speech. Unset, the one provider that serves audio does,\nand with several none does until one is chosen.",
+        "title": "Voice provider",
+        "type": [
+          "string",
+          "null"
+        ],
+        "x-input-label": "Voice provider",
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
       "speech_model": {
         "default": null,
         "description": "Model id sent with text-to-speech requests, such as tts-1.",

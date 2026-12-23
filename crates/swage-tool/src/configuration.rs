@@ -79,6 +79,8 @@ pub const TOPIC: ConfigurationResource = resource("topic");
 pub const TURN_GRAPH: ConfigurationResource = resource("turn_graph");
 /// Saved workflows as a topic holds them, and the runs Activity shows.
 pub const WORKFLOW: ConfigurationResource = resource("workflow");
+/// The questions workflow runs are waiting on an answer to, in any topic.
+pub const WORKFLOW_QUESTION: ConfigurationResource = resource("workflow_question");
 
 /// Every registered configuration resource.
 pub const RESOURCES: &[ConfigurationResource] = &[
@@ -100,17 +102,20 @@ pub const RESOURCES: &[ConfigurationResource] = &[
     TOPIC,
     TURN_GRAPH,
     WORKFLOW,
+    WORKFLOW_QUESTION,
 ];
 
 /// The resources through which an agent stands in for the person in a
 /// session that is not its own. What the agent does there runs on that
 /// session's authority and not on the agent's: a turn it starts has the
 /// other conversation's agent and grants, and a question it answers lets
-/// through a call the other session's checks held back. No wildcard grants
+/// through a call the other session's checks held back. A question it
+/// answers for a workflow run decides what that run's workers do. No wildcard grants
 /// one ([`crate::permission::EXPLICIT_GRANT_TOOLS`]) and no shipped bundle
 /// holds one, so an agent has one only where a person named it. What else
 /// each is held to, and where, is `swage_gateway::stand_in`'s to say.
-pub const STAND_INS: &[ConfigurationResource] = &[CONVERSATION_TURN, PENDING_QUESTION];
+pub const STAND_INS: &[ConfigurationResource] =
+    &[CONVERSATION_TURN, PENDING_QUESTION, WORKFLOW_QUESTION];
 
 #[cfg(test)]
 mod tests {

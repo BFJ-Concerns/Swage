@@ -3,6 +3,8 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
+import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldResponse";
 import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
 import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
@@ -376,6 +378,11 @@ export async function getWorkflowRun(id: string): Promise<WorkflowRunDetailRespo
 /** Post an event to a workflow run. */
 export async function postWorkflowRunEvent(id: string, body: PostWorkflowRunEventRequest): Promise<PostWorkflowRunEventResponse> {
   return request<PostWorkflowRunEventResponse>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/events`, body);
+}
+
+/** Answer a decision a workflow run is waiting on. */
+export async function answerWorkflowRunHold(id: string, body: AnswerWorkflowRunHoldRequest): Promise<AnswerWorkflowRunHoldResponse> {
+  return request<AnswerWorkflowRunHoldResponse>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/holds`, body);
 }
 
 /** Request cancellation of a workflow run. */

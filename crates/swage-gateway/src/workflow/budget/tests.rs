@@ -3310,7 +3310,7 @@ protocol = "openai"
         resolve_agent_admission(
             &state,
             topic.id,
-            None,
+            &Default::default(),
             &route_test_request("topic default", None),
             None
         )

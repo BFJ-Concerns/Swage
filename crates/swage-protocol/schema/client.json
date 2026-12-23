@@ -67,6 +67,22 @@
         }
       ]
     },
+    "AnswerWorkflowRunHoldRequest": {
+      "properties": {
+        "hold_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "verdict": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "hold_id",
+        "verdict"
+      ],
+      "type": "object"
+    },
     "AnswerWorkflowRunHoldResponse": {
       "properties": {
         "hold": {
@@ -4963,6 +4979,13 @@
           },
           "type": "object"
         },
+        "light_model": {
+          "description": "The Light work model the page read; absent, the page did not read one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "models": {
           "additionalProperties": {
             "$ref": "#/$defs/ModelSettings"
@@ -7198,6 +7221,34 @@
           "type": "object"
         },
         {
+          "description": "Handing a registered secret to a site: a tool call that names the\nsecret by reference and would put its value into a page there. A\nremembered answer covers this secret on this site alone, whatever the\ntool, and no answer about the tool covers it.",
+          "properties": {
+            "kind": {
+              "const": "secret",
+              "type": "string"
+            },
+            "name": {
+              "description": "The secret's name, as the person stored it.",
+              "type": "string"
+            },
+            "secret_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "site": {
+              "description": "The site's origin: its scheme, host and any port of its own,\nsuch as `https://example.org`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "secret_id",
+            "name",
+            "site"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Running the turn's commands without the sandbox.",
           "properties": {
             "kind": {
@@ -8318,6 +8369,13 @@
             }
           ],
           "default": null
+        },
+        "light_model": {
+          "description": "The Light work model by catalogue key, or empty for none. Absent,\nthe save leaves the Light work model as it stands.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "memory": {
           "anyOf": [
@@ -10981,6 +11039,11 @@
         },
         "judge": {
           "$ref": "#/$defs/JudgeConfig"
+        },
+        "light_model": {
+          "default": "",
+          "description": "The installation's Light work model, by catalogue key: what work\nmarked light runs on. Empty where none is chosen, and light work\nthen runs on the model the same work would run on unmarked.",
+          "type": "string"
         },
         "listed_model_counts": {
           "additionalProperties": {
@@ -13705,8 +13768,21 @@
     },
     "VoiceConfig": {
       "additionalProperties": false,
-      "description": "Model routes for voice, served by the default provider's endpoint. An\nunset id leaves that capability unavailable; voice never falls back to\nthe default chat model.",
+      "description": "Model routes for voice, served by the voice provider's endpoint. An\nunset id leaves that capability unavailable; voice never falls back to\nthe default chat model.",
       "properties": {
+        "provider": {
+          "default": null,
+          "description": "The provider, by id, whose audio API serves speech-to-text and\ntext-to-speech. Unset, the one provider that serves audio does,\nand with several none does until one is chosen.",
+          "title": "Voice provider",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-input-label": "Voice provider",
+          "x-settings-levels": [
+            "Global"
+          ]
+        },
         "speech_model": {
           "default": null,
           "description": "Model id sent with text-to-speech requests, such as tts-1.",
@@ -15955,7 +16031,7 @@
       ]
     },
     "WorkflowRunHold": {
-      "description": "A decision a running script is waiting on: what is being decided and the\nclosed set of answers it will accept. A hold is raised by the script, is\nanswered by an agent through a granted tool, and is the validated shape\nover the run's event queue rather than a second queue.",
+      "description": "A decision a running script is waiting on: what is being decided and the\nclosed set of answers it will accept. A hold is raised by the script, is\nanswered by the person's client or by an agent through a granted tool, and is the validated shape\nover the run's event queue rather than a second queue.",
       "properties": {
         "answered_at": {
           "format": "date-time",
@@ -17061,6 +17137,9 @@
     "answer_pending_question": {
       "$ref": "#/$defs/ApprovalDecisionRequest"
     },
+    "answer_workflow_run_hold_request": {
+      "$ref": "#/$defs/AnswerWorkflowRunHoldRequest"
+    },
     "answer_workflow_run_hold_response": {
       "$ref": "#/$defs/AnswerWorkflowRunHoldResponse"
     },
@@ -17708,6 +17787,7 @@
     "workflow_run_list_query",
     "workflow_run_list",
     "workflow_run_ending_notice",
+    "answer_workflow_run_hold_request",
     "answer_workflow_run_hold_response",
     "workflow_worker_activity",
     "workflow_run_status_request",
