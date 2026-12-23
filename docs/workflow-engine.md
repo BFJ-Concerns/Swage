@@ -393,11 +393,14 @@ needs a ceiling beside it and may not exceed it, or the start is refused.
 
 ### Per-route budgets
 
-Token budgets can be partitioned by provider route. The `per_route` map on
-`WorkflowBudget` assigns each named provider entry its own ceiling
-(`max_total_tokens`) and optional closing reserve (`reserved_closing_tokens`).
-An agent call uses the ledger for its resolved provider route when one is
-configured. Routes without a `per_route` entry share the top-level ledger.
+Token budgets can be partitioned by provider. A call's *route* is the provider
+entry its model runs on. The `per_route` map in the budget gives each provider
+entry it names a ceiling of its own (`max_total_tokens`) and, if you want one,
+a closing reserve (`reserved_closing_tokens`).
+
+A *ledger* is a running count of the tokens spent against one ceiling. Each
+`per_route` entry has its own, and calls on every other route share one, the
+top-level ledger, which counts against the budget's own `max_total_tokens`.
 
 For an explicit route entry, admission checks settled spend against the
 working limit (`max_total_tokens - reserved_closing_tokens`). If a call
@@ -621,38 +624,55 @@ hold, below.
 ### Decision holds
 
 `hold({ content, verdicts })` waits on a decision, parking the run when
-nothing else in it is live (see *Parking conditions*). The script names
-the question and the verdicts it accepts — at least two distinct strings; a
-hold with fewer is refused at raise and never reaches a decider. The hold is
-registered on the run: the run page lists it, and an agent granted the
-`workflow_hold` tool lists the open holds in its topic (`action: "list"`) and
-answers one (`action: "answer"` with the `hold_id` and a `verdict` from the
-set), the answering session recorded; the script names no decider. An agent
-granted `workflow_question` can answer one in any topic in your place, except
-on a run its own work started, and `POST /api/workflow-runs/{id}/holds` with
-`{hold_id, verdict}` takes your own answer. An answer outside the
-set is refused with feedback and the hold keeps waiting. The run resumes with
-`{ verdict }`; cancelling the run releases its holds. The raise and the answer
-are journalled, each refused answer is kept on the hold's record with its
-feedback and source, and a replayed `hold` returns its recorded verdict. A hold differs from `awaitEvent` in who validates the
-reply: the engine checks the answer against the declared set, so a script
-never loops over events to find an acceptable one.
+nothing else in it is live (see [Parking conditions](#parking-conditions)).
+The script names the question and the verdicts it accepts, at least two
+distinct strings; a hold with fewer is refused when it is raised.
+
+To answer one yourself, send the hold's ID and one of its verdicts. The run
+page shows the question and the verdicts but takes no answer, and
+`GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`:
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/workflow-runs/<run-id>/holds \
+  -H 'Content-Type: application/json' \
+  -d '{"hold_id": "<hold-id>", "verdict": "approve"}'
+```
+
+An agent can answer in your place with one of two tools:
+
+- `workflow_hold` lists the open holds in the agent's own topic
+  (`action: "list"`) and answers one (`action: "answer"` with the `hold_id`
+  and a `verdict`).
+- `workflow_question` answers one in any topic, except on a run the agent's
+  own work started.
+
+The script does not choose who answers, and an agent's answer is recorded with
+the session it came from.
+
+An answer outside the set is refused with feedback and the hold keeps waiting.
+The run resumes with `{ verdict }`; cancelling the run releases its holds. The
+raise and the answer are journalled, each refused answer is kept on the hold's
+record with its feedback and source, and a replayed `hold` returns its recorded
+verdict. With `awaitEvent` the script has to judge the reply itself; with a
+hold the engine checks it against the declared set.
 
 ## Worker session continuity
 
-A worker's session survives across parked and replayed runs through
-`AgentSessionRef`, a continuation token carrying `session_id` and `thread_id`.
-The flow:
+A later call can continue an earlier worker's conversation. Pass the `.session`
+of a finished `agentStart()` handle as the `session` option of the next
+`agent()` or `agentStart()` call:
 
-1. The first `agent()` or `agentStart()` call creates a new session and thread.
-2. The host returns both IDs in `AgentCallResult`.
-3. The engine surfaces them on the `agentStart` handle's `.session` field.
-4. The script passes the token back in the next call's `options.session`.
-5. The host validates the session was created by this run, then routes the turn
-   to the existing session and thread.
+```js
+const draft = agentStart("Draft the summary.");
+await draft.result;
+return await agent("Shorten it to one paragraph.", { session: draft.session });
+```
 
-Because the tokens come from journalled results, a replayed run rebuilds
-identical tokens.
+The session must come from the same run; one from any other run is refused. The
+worker keeps its model, so a continued call that names one is refused too.
+The session can still be continued after the run has parked and resumed,
+because a replayed run gets it back from its journal. To send a worker several turns,
+use a [held worker](#held-workers).
 
 ## Cancellation
 

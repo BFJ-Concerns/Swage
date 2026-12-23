@@ -5522,7 +5522,7 @@ override, but `undefined` at the call site falls back to the default.
 | `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present where the script has a `delivery_grant` (`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`: an array of targets, each with `kind` `webhook` (`url`, optional `secret_ref`) or `surface` (`surface_id`, a surface in the run's topic), and a `name`). `payload` is `{content: string, metadata?: Value}`; `options` is `{target?: string}`, the `name` of a granted target, defaulting to the first granted `webhook` target. A target not granted rejects with `DeliveryNotGrantedError` (`workflow_delivery::capability_from_grant`). Resolves to `{delivered: bool, target: string, effect_seq: number}`. |
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
-| `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once an agent holding the `workflow_hold` tool answers; see *Decision holds*. |
+| `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once the hold is answered; see [Decision holds](#decision-holds). |
 | `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string), `model` (optional override). `gate()` with no argument, or without `criteria`, is accepted and sends an empty string as the criteria, so the model judges the events against nothing stated; give `criteria` for a meaningful verdict. |
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
@@ -6083,58 +6083,36 @@ work that the closing partition cannot fund.
 
 ### Threshold
 
-`PARK_TIMER_THRESHOLD_MS = 60_000` (one minute). Timers shorter than
-this run as in-process sleeps.
+One minute. A shorter timer runs as an in-process sleep.
 
 ### Parking conditions
 
 A timer parks the run when all four hold:
 
-1. Remaining sleep ≥ `PARK_TIMER_THRESHOLD_MS`.
-2. No other timer is armed (`armed_timers` is empty).
-3. No host work is outstanding (`in_flight == 0`).
-4. No host command is queued or deferred (`ParkRefusal::QueuedCommand`).
+1. At least one minute of the sleep remains.
+2. No other timer is armed.
+3. No agent call, workflow call or wake-gate evaluation is under way.
+4. No host command is queued or deferred.
 
-Conditions 2–4 are the park guard (`RunParking::try_park`), which `hold()`
-and `awaitEvent()` also pass through; a hold additionally refuses to park
-while an answered concurrent sibling hold has not yet reached the script.
-When the guard refuses, the engine stays up and watches the wait in
+Conditions 2–4 also apply to `hold()` and `awaitEvent()`; a hold additionally
+does not park while an answered concurrent sibling hold has not yet reached
+the script. Where the conditions do not hold, the engine stays up and waits in
 process.
 
 ### How parking works
 
-1. `storage.set_workflow_run_parked(run_id, due)` sets state to `parked`
-   with `wake_at`.
-2. The `park` cancellation token fires, which triggers the `halt` token
-   (combined with `cancellation`), stopping the engine.
-3. The timer's reply sender is stashed (never resolved — the engine is
-   being torn down).
-4. Later timers arriving while parking join: their reply senders are
-   stashed, and `wake_at` is lowered to `min(current_due, new_due)`.
-
-Post-park, the run is removed from `active_workflow_runs`. No terminal
-state update — the run is dormant, not finished.
+A parked run has state `parked` and a `wake_at`. Its engine is stopped, and it
+has no terminal account: it is dormant, not finished. A timer that arrives
+while the run is parking lowers `wake_at` to the earlier of the two.
 
 ### Resumption
 
-The wake loop (`spawn_workflow_wake_loop`) runs on a 5-second tick
-(`WORKFLOW_WAKE_TICK`). Each pass (`resume_owed_workflow_runs`) first ends
-every `parked` run owed an ending, due or not, then takes the runs
-`resumable_workflow_runs` lists:
-
-- All `interrupted` runs.
-- All `parked` runs whose `wake_at ≤ now`.
-
-Each run owed an ending is ended with it; every other goes through
-`resume_workflow_run_record`:
-
-1. Compare-and-swap state transition to `running`
-   (`try_transition_workflow_run_state`).
-2. `relaunch_existing_run` replays the journal and continues execution. A
-   relaunch that fails before its engine starts returns the run to
-   `interrupted` for the next pass and writes no account; where that write
-  fails it is tried again apart from the pass until it succeeds or the
-  gateway stops (`return_unlaunched_run`).
+The gateway looks for runs to resume every 5 seconds. Each pass first ends
+every `parked` run owed an ending, due or not, then every `interrupted` run and
+every `parked` run whose `wake_at` has come is ended if it is owed an ending,
+or set to `running` and continued by replaying its journal. A run whose engine
+cannot be started returns to `interrupted` for the next pass and gets no
+account.
 
 Only a run that cannot be resumed at all (its source is gone or no longer
 matches) gets an `interrupted_without_resume` account; a pass that fails
@@ -6148,12 +6126,9 @@ A replayed timer entry in status `started` re-arms with remaining time:
 
 ### Boot recovery
 
-At gateway startup, `record_gateway_interruption` appends an interruption
-record (`detected_at`, `run_state`) to the `interruptions_json` of every
-`running` and `parked` run, then transitions the `running` runs to
-`interrupted`; parked runs stay parked. The wake loop's first pass
-(immediate at spawn) picks these up alongside due parked runs and
-relaunches them by replay.
+When the gateway starts, every `running` and `parked` run gets an interruption
+record (`detected_at`, `run_state`). The `running` runs become `interrupted`,
+the parked ones stay parked, and the first resumption pass runs at once.
 
 ## Run events and the wake gate
 
@@ -6245,23 +6220,11 @@ as delivered. Journalled, idempotent.
 `AgentSessionRef { session_id: Uuid, thread_id: Uuid }` is the
 continuation token.
 
-Flow:
-
-1. Host returns `session_id` and `thread_id` in `AgentCallResult`.
-2. Engine wraps them in the `agentStart` handle's `.session` field.
-3. Script passes `handle.session` back as `options.session` in the next
-   `agent()` / `agentStart()` call.
-4. `AgentCallRequest.session` carries it to the host, which routes the
-   turn to the existing session/thread.
-
-Session validation: `run_ephemeral_agent_call` verifies the session was
-created by this run (checking completed `agent_call` journal entries for
-a matching `session_id`). Unrecognised sessions are rejected.
-
-Replay determinism: tokens come from journalled results, so a replayed
-run rebuilds identical tokens. `AgentCallRequest.session` uses
-`skip_serializing_if = "Option::is_none"` — without it, the args hash
-would change and replay would fail.
+Pass a finished `agentStart()` handle's `.session` as the `session` option of
+the next `agent()` or `agentStart()` call; that call continues the worker's
+session and thread. The session must have been created by this run; any other
+is refused with `AgentCallError`, as is a continued call that names a `model`.
+It holds through parking and replay.
 
 ## Cancellation
 
@@ -6389,14 +6352,7 @@ can still be looked up even though the gateway could not read it back.
 |---|---|---|
 | Active-run cap | `start_run` callers | 4 (soft — bypassed by child runs and resumptions) |
 | Agent-call semaphore | Per-run | `max_concurrent_agent_calls` (default 4; 0 counts as 1) |
-| `in_flight` counter | Per-run | Guards parking — no park while > 0 |
-| `agent_calls` counter | Per-run lifetime | Checked against `max_agent_calls` budget |
-
-The `in_flight` counter tracks agent calls, workflow calls, and gate
-evaluations. It is incremented in the host-command loop (deterministic
-boundary) and decremented in the spawned task on completion. The park
-guard reads this counter — the journal can lag a dispatch, so it must not
-be the guard.
+| Agent-call cap | Per-run lifetime | `max_agent_calls` (none unless set) |
 
 ## Run detail
 
@@ -6694,16 +6650,3 @@ observations, an organising pass signposts what landed using
 orientation cards), and a synthesis pass delivers cited findings. The
 sweep's roles — scout, gatherers, organiser, synthesist — are bare
 dispatches inside the script, not standalone agent definitions.
-
-## Storage
-
-SQLite. Key tables:
-
-- `workflow_runs` — run records with `state`, `handover_json`,
-  `wake_at`, `dispatch_bound_agent_ids_json`.
-- `workflow_journal` — journal entries with `seq`, `completed_order`,
-  `kind`, `status`, `args_hash`, `request_json`, `result_json`,
-  `effect_kind`, `idempotency_key`.
-- `workflow_run_events` — run events with `seq`, `kind`,
-  `payload_json`, `delivered_wake_seq`, `delivered_at`. Partial index on
-  `(run_id, seq) WHERE delivered_at IS NULL` for pending-event queries.
