@@ -109,6 +109,18 @@ pub enum QuestionSubject {
     /// Driving the browser on a site. `host` is the site's host name in
     /// lower case.
     Site { host: String },
+    /// Handing a registered secret to a site: a tool call that names the
+    /// secret by reference and would put its value into a page there. A
+    /// remembered answer covers this secret on this site alone, whatever the
+    /// tool, and no answer about the tool covers it.
+    Secret {
+        secret_id: Uuid,
+        /// The secret's name, as the person stored it.
+        name: String,
+        /// The site's origin: its scheme, host and any port of its own,
+        /// such as `https://example.org`.
+        site: String,
+    },
     /// Running the turn's commands without the sandbox.
     Unsandboxed,
     /// Switching a session to the unrestricted preset, where it asks
@@ -390,7 +402,9 @@ pub struct RememberedAnswerListResponse {
 impl QuestionSubject {
     pub fn kind(&self) -> QuestionKind {
         match self {
-            Self::ToolCall { .. } | Self::Skill { .. } => QuestionKind::ToolCall,
+            Self::ToolCall { .. } | Self::Skill { .. } | Self::Secret { .. } => {
+                QuestionKind::ToolCall
+            }
             Self::Location { .. } => QuestionKind::Location,
             Self::Site { .. } => QuestionKind::Site,
             Self::Unsandboxed => QuestionKind::Unsandboxed,
@@ -404,7 +418,10 @@ impl QuestionSubject {
     /// exactly these, and the decision route refuses any other.
     pub fn offered_scopes(&self, place: &QuestionPlace) -> Vec<AnswerScope> {
         let kind_offers: &[AnswerScope] = match self {
-            Self::ToolCall { .. } | Self::Skill { .. } | Self::Location { .. } => &[
+            Self::ToolCall { .. }
+            | Self::Skill { .. }
+            | Self::Location { .. }
+            | Self::Secret { .. } => &[
                 AnswerScope::Once,
                 AnswerScope::Session,
                 AnswerScope::Topic,
@@ -456,6 +473,7 @@ impl QuestionSubject {
                 access.includes(*asked_access) && Path::new(asked_path).starts_with(Path::new(path))
             }
             (Self::Skill { .. }, Self::Skill { .. }) => self == asked,
+            (Self::Secret { .. }, Self::Secret { .. }) => self == asked,
             (Self::Site { host }, Self::Site { host: asked }) => host == asked,
             (Self::Unsandboxed, Self::Unsandboxed) => true,
             (Self::Unrestricted, Self::Unrestricted) => true,
@@ -464,6 +482,7 @@ impl QuestionSubject {
                 | Self::Skill { .. }
                 | Self::Location { .. }
                 | Self::Site { .. }
+                | Self::Secret { .. }
                 | Self::Unsandboxed
                 | Self::Unrestricted,
                 _,
@@ -494,6 +513,14 @@ mod tests {
         QuestionSubject::ToolCall {
             tool: tool.to_string(),
             action: Some(action.to_string()),
+        }
+    }
+
+    fn secret(id: u128, site: &str) -> QuestionSubject {
+        QuestionSubject::Secret {
+            secret_id: Uuid::from_u128(id),
+            name: "Example password".to_string(),
+            site: site.to_string(),
         }
     }
 
@@ -535,6 +562,9 @@ mod tests {
             QuestionSubject::Site {
                 host: "example.org".to_string(),
             },
+            secret(1, "https://example.org"),
+            secret(1, "http://example.org"),
+            secret(2, "https://example.org"),
             QuestionSubject::Unsandboxed,
             QuestionSubject::Unrestricted,
         ];

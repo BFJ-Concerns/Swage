@@ -1156,8 +1156,8 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
 | `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. |
 | `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
-| `scope_kind` | Yes | Scope category — `"provider"`, `"global"`, etc. |
-| `scope_id` | No | Scope within the category |
+| `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. |
+| `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
 | `external_reference` | No | File path (for `file`) or env var name (for `env`) |
 | `metadata` | No | Backend-specific; `{"json_pointer": "..."}` for `file` |
 | `value` | No | The secret material (for `managed` backend) |
@@ -1204,6 +1204,31 @@ kind's minimum it is raised to it. By `material_kind`: `token`,
 `swg-` and lower-case hex (minimum 20); `password` is `Pw!` and hex
 (minimum 19); `totp_secret` is base32 with no prefix (minimum 20). Any
 other kind is refused.
+
+### Where a tool may use a secret
+
+A tool that takes a secret by reference lists the parameter in
+`Tool::device_secret_keys` and says where the value would go in
+`Tool::secret_destination`; `browser_act` does both for `text`, and its
+destination is the document holding the field `ref` names. The gateway
+(`GatewayExecutionStrategy::secret_use`) resolves a reference for that
+origin alone, through `SecretManager::resolve_for_site`, and refuses the
+call before anyone is asked where the secret's scope does not cover it:
+
+| Secret | Origins it is handed to |
+|---|---|
+| `scope_kind` `site` | The one in `scope_id` |
+| `scope_kind` `global` | Any |
+| Any other `scope_kind` | None |
+| `material_kind` in `KINDS_SWAGE_PRESENTS` (`provider_key`, `channel_token`, `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`, `oauth_refresh_token`), at any scope | None |
+
+An origin is scheme, host and port. A call names one secret at most. A tool
+that names no destination has no reference resolved. A reviewed call is
+bound to the secret and origin the person was asked about (a `secret`
+question) and is refused if the page has left that origin; the browser
+checks the field's own `location.origin` again as it types. A use is
+audited as `accessed` and a refusal as `access_failed` with `reason`
+`outside_scope`, each with `site`, in the event's `metadata.detail`.
 
 ### Codex auth store registration
 
@@ -2494,7 +2519,9 @@ Set `action` to `click`, `type`, `select` or `scroll`. Use the latest
 snapshot's `ref` to click an element, type `text` into a field or choose
 an `option` by exact label or value. To scroll, pass `direction` (`up` or
 `down`) or bring an element into view by passing its `ref`. The
-`browser_actions` permission bundle grants `browser_act`.
+`browser_actions` permission bundle grants `browser_act`. A `text` that is
+a `secret://` reference is typed as the secret's value, only where
+[its scope covers the page](#where-a-tool-may-use-a-secret).
 
 Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 (`[tools.browser]`, default `40000`) the snapshot is elided

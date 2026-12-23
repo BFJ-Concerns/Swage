@@ -1018,12 +1018,13 @@ A question has a **subject** (`QuestionSubject`), the one thing asked about:
 | `tool_call { tool, action }` | A call of a granted tool that needs review (`require_approval`, or a hook's request). `tool` is the registered name; `action` is present only for a tool asked about one action at a time | `once`, `session`, `topic`, `everywhere` |
 | `location { path, access }` | A directory outside the granted locations, for `read` or `write`: the requested directory, or a file's parent (`tool/workspace.rs::approval_root_for_request`); a private file the parent's answer would not open is named itself | `once`, `session`, `topic`, `everywhere` |
 | `skill { name, directory, digest }` | In a sandboxed turn, a call that needs review and either is `skill_activate` or is a `shell` call running a script of an active skill directly (`skill/trust.rs`). `directory` is the skill's directory under the data root; `digest` is the SHA-384 of the whole bundle, so a changed file asks again. Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
+| `secret { secret_id, name, site }` | A call that needs review and would hand a stored secret to a website: `browser_act` typing a `secret://` reference. `site` is the origin of the document holding the field. A secret whose scope does not cover the site is refused with no question ([Where a tool may use a secret](interfaces-and-tooling.md#where-a-tool-may-use-a-secret)). Timed by the `tool_call` table | `once`, `session`, `topic`, `everywhere` |
 | `site { host }` | Driving the browser on a site | `session`, `everywhere` |
 | `unsandboxed` | Running the turn's commands without the sandbox | `session` |
 | `unrestricted` | Switching the session to the unrestricted preset | `once`, `everywhere` |
 
 `tool_call` and `location` are raised by the agent's gates
-(`handle_approval_gate`), `skill` in place of `tool_call` where
+(`handle_approval_gate`), `secret` or `skill` in place of `tool_call` where
 `ToolExecutionStrategy::review_subject` names one, and `unsandboxed` by
 `turn/sandbox_approval.rs`, which reads its remembered answer before it asks. `site` is raised by
 `browser_navigate`, `unrestricted` by a preset switch, and a running tool
@@ -1039,7 +1040,9 @@ argument is then a subject of its own, under the same registered name.
 `ToolError::RequiresApproval`, and the agent loop, a Python program's
 nested runtime and a plugin's reply action ask about that subject; a
 pre-tool hook's request, which precedes dispatch, takes it from
-`ToolDispatcher::approval_subject`.
+`ToolDispatcher::review_subject`, narrowed to a `secret` or `skill` as
+`dispatch` narrows it, with the tool's `approval_note` beneath the hook's
+prompt.
 
 `topic` is offered only in a session that runs under a topic. The question
 is raised with its offered scopes (`QuestionSubject::offered_scopes`), the
@@ -1072,6 +1075,8 @@ A remembered answer covers a later question only by the subject's own rule
 - a skill answer covers a question about the same skill `name`,
   `directory` and `digest` alone, so a changed file in the bundle asks
   again;
+- a secret answer covers the same secret on the same origin, and no
+  `tool_call` answer covers a `secret` question;
 - the sandbox answer covers the sandbox question;
 - the unrestricted answer covers the question that confirms a switch to
   the Unrestricted preset.

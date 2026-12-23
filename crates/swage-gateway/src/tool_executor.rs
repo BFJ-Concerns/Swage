@@ -17,10 +17,10 @@ use swage_config::ResolvedConfig;
 use swage_core::{SandboxError, ToolError};
 use swage_protocol::client::question::QuestionSubject;
 use swage_sandbox::Sandbox;
-use swage_storage::store::Storage;
+use swage_storage::{SecretRecord, store::Storage};
 use swage_tool::context::{SerializableToolContext, ToolContext, serialise_tool_context};
 use swage_tool::dispatch::{ToolDispatcher, ToolExecutionStrategy};
-use swage_tool::tool::Tool;
+use swage_tool::tool::{SecretDestination, Tool};
 
 use crate::device::RegisteredDevice;
 use crate::plugin::reply_control::ReplyAction;
@@ -107,10 +107,10 @@ pub struct GatewayToolContext {
     /// stop, and has one of its own only where its caller gives it one
     /// ([`Self::with_call_stop`]).
     call_stop: Option<swage_tool::call_stop::CallStop>,
-    /// The values of registered secrets this call's parameters named by
-    /// reference, as resolved for it: a tool that shows its work, as a
-    /// browser does in screenshots, keeps them out of what it records.
-    resolved_secrets: Vec<String>,
+    /// The registered secret this call's parameters named by reference, as
+    /// resolved for it: a tool that shows its work, as a browser does in
+    /// screenshots, keeps the value out of what it records.
+    resolved_secret: Option<SecretForSite>,
     /// Whether this context serves a call a host-side tool makes on the
     /// session's behalf. Such a call's native file changes are checked
     /// against the gateway's attachments where it executes, on the call as
@@ -120,6 +120,14 @@ pub struct GatewayToolContext {
     /// Where the call reports what it has done, shared with the context
     /// the agent settles the call from.
     call_progress: Option<swage_tool::context::CallProgress>,
+}
+
+/// A registered secret's value as resolved for one call, and the one site
+/// (an origin) the call may hand it to.
+#[derive(Clone)]
+pub(crate) struct SecretForSite {
+    value: String,
+    pub(crate) site: String,
 }
 
 impl GatewayToolContext {
@@ -148,16 +156,18 @@ impl GatewayToolContext {
             plugin_completion_config: None,
             call_admission: None,
             call_stop: None,
-            resolved_secrets: Vec::new(),
+            resolved_secret: None,
             on_session_behalf: false,
             call_progress: ctx.call_progress().cloned(),
         }
     }
 
-    /// Whether `value` is a registered secret's value that this call's
-    /// parameters named by reference.
-    pub(crate) fn is_resolved_secret(&self, value: &str) -> bool {
-        self.resolved_secrets.iter().any(|secret| secret == value)
+    /// The registered secret `value` was resolved from, where this call's
+    /// parameters named one by reference.
+    pub(crate) fn resolved_secret(&self, value: &str) -> Option<&SecretForSite> {
+        self.resolved_secret
+            .as_ref()
+            .filter(|secret| secret.value == value)
     }
 
     /// Report what this context's call does into `progress`, for a call
@@ -538,23 +548,29 @@ impl GatewayExecutionStrategy {
 
 #[async_trait]
 impl ToolExecutionStrategy for GatewayExecutionStrategy {
+    /// A call that would hand a secret to a site is asked about as that,
+    /// and one the secret's scope does not cover is refused with nobody
+    /// asked. A sandboxed call of a skill is asked about as the skill.
     async fn review_subject(
         &self,
-        tool_name: &str,
+        tool: &dyn Tool,
         params: &Value,
         ctx: &dyn ToolContext,
-    ) -> Option<QuestionSubject> {
-        if !self.call_policy.is_some_and(|policy| policy.sandboxed) {
-            return None;
+    ) -> Result<Option<QuestionSubject>, ToolError> {
+        if let Some(secret) = self.secret_use(tool, params, ctx).await? {
+            return Ok(Some(secret.subject()));
         }
-        self.skill_files
-            .review_subject(
-                self.app_state.as_ref()?,
-                ctx.session_id(),
-                tool_name,
-                params,
-            )
-            .await
+        let Some(state) = self
+            .app_state
+            .as_ref()
+            .filter(|_| self.call_policy.is_some_and(|policy| policy.sandboxed))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .skill_files
+            .review_subject(state, ctx.session_id(), tool.name(), params)
+            .await)
     }
 
     async fn approval_note(
@@ -568,6 +584,12 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         {
             return Some(format!(
                 "Allow once covers this call. Trusting {name} also allows its bundled scripts to run in the sandbox. Changing any file requires fresh approval."
+            ));
+        }
+        if let Ok(Some(secret)) = self.secret_use(tool, params, ctx).await {
+            return Some(format!(
+                "This enters the secret “{}” in the page at {}. The site {} then has its value.",
+                secret.record.name, secret.destination.address, secret.destination.site
             ));
         }
         // A context the gateway already built — a nested call's — carries
@@ -694,19 +716,39 @@ impl GatewayExecutionStrategy {
         ctx: &dyn ToolContext,
         gateway_ctx: &mut GatewayToolContext,
     ) -> Result<Value, ToolError> {
-        let (mut resolved_params, resolved_secrets) = if tool.device_secret_keys().is_empty() {
-            (params.clone(), Vec::new())
-        } else {
-            resolve_secret_params(
-                params,
-                tool.device_secret_keys(),
-                &self.secret_manager,
-                ctx.session_id().parse().ok(),
-            )
-            .await?
-        };
+        let mut resolved_params = params.clone();
+        let review = ctx
+            .call_admission()
+            .and_then(|admission| admission.review());
+        let secret = self.secret_use(tool, params, ctx).await?;
+        if matches!(review, Some(QuestionSubject::Secret { .. }))
+            && review != secret.as_ref().map(SecretUse::subject)
+        {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.into(),
+                message: "the page is no longer on the site this secret was allowed on, so the secret was not used. Look at the page again before retrying".into(),
+            }
+            .before_execution());
+        }
+        if let Some(secret) = secret {
+            let value = self
+                .secret_manager
+                .resolve_for_site(
+                    &secret.record.reference,
+                    ctx.session_id().parse().ok(),
+                    &secret.destination.site,
+                )
+                .await
+                .map_err(secret_refusal)?
+                .value;
+            resolved_params[secret.key.as_str()] = Value::String(value.clone());
+            gateway_ctx.resolved_secret = Some(SecretForSite {
+                value,
+                site: secret.destination.site,
+            });
+        }
         self.check_admission(tool_name)?;
-        if let Some(review) = ctx.call_admission().and_then(|a| a.review()) {
+        if let Some(review @ QuestionSubject::Skill { .. }) = &review {
             let state = self.app_state.as_ref().ok_or_else(|| {
                 ToolError::ExecutionFailed {
                     name: tool_name.into(),
@@ -724,7 +766,6 @@ impl GatewayExecutionStrategy {
                 )
                 .await?;
         }
-        gateway_ctx.resolved_secrets = resolved_secrets;
         let gateway_ctx = &*gateway_ctx;
 
         if let Some(device) = self.remote_device() {
@@ -808,38 +849,74 @@ impl GatewayExecutionStrategy {
     }
 }
 
-async fn resolve_secret_params(
-    params: &Value,
-    keys: &[&str],
-    secret_manager: &SecretManager,
-    session_id: Option<uuid::Uuid>,
-) -> Result<(Value, Vec<String>), ToolError> {
-    let mut resolved = params.clone();
-    let mut secrets = Vec::new();
-    let Some(object) = resolved.as_object_mut() else {
-        return Ok((resolved, secrets));
-    };
-    for key in keys {
-        let Some(value) = object.get_mut(*key) else {
-            continue;
-        };
-        let Some(reference) = value.as_str() else {
-            continue;
-        };
-        if !reference.starts_with("secret://") {
-            continue;
+/// A secret a call names by reference, where its scope covers the site the
+/// call would hand it to.
+struct SecretUse {
+    /// The parameter holding the reference.
+    key: String,
+    record: SecretRecord,
+    destination: SecretDestination,
+}
+
+impl SecretUse {
+    /// The question a review of the call asks.
+    fn subject(&self) -> QuestionSubject {
+        QuestionSubject::Secret {
+            secret_id: self.record.id,
+            name: self.record.name.clone(),
+            site: self.destination.site.clone(),
         }
-        let secret = secret_manager
-            .resolve_for_session(reference, session_id)
-            .await
-            .map_err(|error| ToolError::ExecutionFailed {
-                name: "secret_resolution".into(),
-                message: error.to_string(),
-            })?;
-        secrets.push(secret.value.clone());
-        *value = Value::String(secret.value);
     }
-    Ok((resolved, secrets))
+}
+
+fn secret_refusal(error: swage_core::GatewayError) -> ToolError {
+    ToolError::ExecutionFailed {
+        name: "secret_resolution".into(),
+        message: error.to_string(),
+    }
+    .before_execution()
+}
+
+impl GatewayExecutionStrategy {
+    /// The secret a call of `tool` with `params` names by reference and the
+    /// site it goes to, without reading the secret's value; `None` where the
+    /// call names none. An error refuses the call: the secret may not go
+    /// there, or the tool cannot say where it would.
+    async fn secret_use(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Option<SecretUse>, ToolError> {
+        let mut named = tool.device_secret_keys().iter().filter_map(|key| {
+            let reference = params.get(*key)?.as_str()?;
+            reference
+                .starts_with("secret://")
+                .then_some((*key, reference))
+        });
+        let Some((key, reference)) = named.next() else {
+            return Ok(None);
+        };
+        // A person is asked about one secret, so a call hands over one.
+        if named.next().is_some() {
+            return Err(ToolError::ExecutionFailed {
+                name: tool.name().into(),
+                message: "one call uses one secret; use each in a call of its own".into(),
+            }
+            .before_execution());
+        }
+        let destination = tool.secret_destination(params, ctx).await?;
+        let record = self
+            .secret_manager
+            .secret_for_site(reference, ctx.session_id().parse().ok(), &destination.site)
+            .await
+            .map_err(secret_refusal)?;
+        Ok(Some(SecretUse {
+            key: key.to_string(),
+            record,
+            destination,
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,7 +1101,29 @@ mod tests {
         }
     }
 
-    struct SecretAwareTool;
+    /// A tool that takes secrets, on the page `at` gives; it names no
+    /// destination where that is `None`.
+    #[derive(Default)]
+    struct SecretAwareTool {
+        at: std::sync::Mutex<Option<&'static str>>,
+        ran: std::sync::atomic::AtomicBool,
+    }
+
+    impl SecretAwareTool {
+        fn on(address: &'static str) -> Self {
+            let tool = Self::default();
+            tool.go_to(address);
+            tool
+        }
+
+        fn go_to(&self, address: &'static str) {
+            *self.at.lock().unwrap() = Some(address);
+        }
+
+        fn ran(&self) -> bool {
+            self.ran.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
 
     #[async_trait]
     impl Tool for SecretAwareTool {
@@ -1040,17 +1139,35 @@ mod tests {
             json!({
                 "type": "object",
                 "properties": {
-                    "secret": { "type": "string" }
+                    "secret": { "type": "string" },
+                    "other": { "type": "string" }
                 },
                 "required": ["secret"]
             })
         }
 
         fn device_secret_keys(&self) -> &[&str] {
-            &["secret"]
+            &["secret", "other"]
+        }
+
+        async fn secret_destination(
+            &self,
+            _params: &Value,
+            _ctx: &dyn ToolContext,
+        ) -> Result<SecretDestination, ToolError> {
+            let address = self.at.lock().unwrap().ok_or(ToolError::ExecutionFailed {
+                name: "secret_aware".into(),
+                message: "no page is open".into(),
+            })?;
+            let url = url::Url::parse(address).unwrap();
+            Ok(SecretDestination {
+                site: url.origin().ascii_serialization(),
+                address: address.into(),
+            })
         }
 
         async fn execute(&self, params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({"secret": params["secret"].as_str().unwrap_or_default()}))
         }
     }
@@ -1583,11 +1700,11 @@ mod tests {
         let secret = secret_manager
             .create_secret(crate::secret::CreateSecretRequest {
                 name: "Tool secret".into(),
-                material_kind: "plugin_secret".into(),
-                owner_kind: "service".into(),
+                material_kind: "password".into(),
+                owner_kind: "operator".into(),
                 backend_kind: "managed".into(),
-                scope_kind: "plugin".into(),
-                scope_id: Some("demo".into()),
+                scope_kind: "global".into(),
+                scope_id: None,
                 metadata: None,
                 value: Some("host-only-secret".into()),
                 external_reference: None,
@@ -1605,7 +1722,7 @@ mod tests {
 
         let result = executor
             .execute(
-                &SecretAwareTool,
+                &SecretAwareTool::on("https://example.org/login"),
                 "secret_aware",
                 &json!({"secret": secret.reference}),
                 &ctx(),
@@ -1618,5 +1735,210 @@ mod tests {
             inner.last_call.lock().await.is_none(),
             "secret-aware tool should bypass the inner strategy so raw secrets do not enter sandbox IPC"
         );
+    }
+
+    /// A call's context with an admission of its own, as the agent loop
+    /// raises one.
+    struct RaisedCall {
+        call: MockToolContext,
+        admission: swage_tool::admission::Admission,
+    }
+
+    impl RaisedCall {
+        fn new() -> Self {
+            Self {
+                call: ctx(),
+                admission: Default::default(),
+            }
+        }
+    }
+
+    impl ToolContext for RaisedCall {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn agent_id(&self) -> &str {
+            self.call.agent_id()
+        }
+
+        fn session_id(&self) -> &str {
+            self.call.session_id()
+        }
+
+        fn working_directory(&self) -> &std::path::Path {
+            self.call.working_directory()
+        }
+
+        fn allowed_paths(&self) -> &[std::path::PathBuf] {
+            self.call.allowed_paths()
+        }
+
+        fn user_info(&self) -> Option<&swage_tool::context::UserInfo> {
+            self.call.user_info()
+        }
+
+        fn call_admission(&self) -> Option<&swage_tool::admission::Admission> {
+            Some(&self.admission)
+        }
+    }
+
+    /// A dispatcher that asks a person about each call of the
+    /// secret-taking `tool`, and the secrets it resolves from.
+    fn asking_dispatcher(
+        tool: Arc<SecretAwareTool>,
+    ) -> (ToolDispatcher, Arc<crate::secret::SecretManager>) {
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let storage: Arc<dyn swage_storage::store::Storage> =
+            Arc::new(SqliteStorage::in_memory().unwrap());
+        let secrets = Arc::new(crate::secret::SecretManager::new(Arc::clone(&storage)));
+        let strategy =
+            GatewayExecutionStrategy::new(None, ws_tx, None, Arc::clone(&secrets), storage, None);
+        let open = ToolDispatcher::allow_all([tool as Arc<dyn Tool>]);
+        let mut permissions = open.permissions().clone();
+        permissions.require_approval = vec![swage_tool::permission::RequireApprovalEntry {
+            tool_name: "secret_aware".into(),
+            timeout_secs: None,
+            timeout_policy: None,
+        }];
+        let dispatcher = ToolDispatcher::new(
+            Arc::clone(open.registry()),
+            permissions,
+            Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+            Default::default(),
+            Arc::new(swage_safety::LeakDetector::default()),
+            false,
+        )
+        .with_execution_strategy(Arc::new(strategy));
+        (dispatcher, secrets)
+    }
+
+    async fn stored(
+        secrets: &crate::secret::SecretManager,
+        name: &str,
+        material_kind: &str,
+        owner_kind: &str,
+    ) -> swage_protocol::hosting::SecretResponse {
+        secrets
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: name.into(),
+                material_kind: material_kind.into(),
+                owner_kind: owner_kind.into(),
+                backend_kind: "managed".into(),
+                scope_kind: "global".into(),
+                scope_id: None,
+                metadata: None,
+                value: Some(format!("the value of {name}")),
+                external_reference: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_providers_key_is_refused_to_a_page_with_nobody_asked() {
+        let _key = crate::secret::tests::with_secret_env().await;
+        let tool = Arc::new(SecretAwareTool::on("https://example.org/login"));
+        let (dispatcher, secrets) = asking_dispatcher(Arc::clone(&tool));
+        // As Settings keeps a key a person pastes.
+        let key = stored(
+            &secrets,
+            "provider:main:api-key",
+            "provider_key",
+            "provider",
+        )
+        .await;
+        let arguments = json!({"secret": key.reference});
+
+        let refused = dispatcher
+            .dispatch("secret_aware", arguments.clone(), &RaisedCall::new(), "a")
+            .await
+            .expect_err("the key is not for a website");
+        assert!(
+            !matches!(refused, ToolError::RequiresApproval { .. })
+                && refused.to_string().contains("a model provider's key")
+                && refused.to_string().contains("https://example.org"),
+            "{refused}"
+        );
+        // An answer already given lets it through no more than a review does.
+        dispatcher
+            .dispatch_approved("secret_aware", arguments, &RaisedCall::new(), "a")
+            .await
+            .expect_err("no approval widens the key's scope");
+        assert!(!tool.ran());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_person_is_asked_about_the_secret_and_the_page_and_the_answer_holds_there() {
+        let _key = crate::secret::tests::with_secret_env().await;
+        let tool = Arc::new(SecretAwareTool::on("https://example.org/login"));
+        let (dispatcher, secrets) = asking_dispatcher(Arc::clone(&tool));
+        let password = stored(&secrets, "Library card", "password", "operator").await;
+        let arguments = json!({"secret": password.reference});
+        let call = RaisedCall::new();
+
+        let paused = dispatcher
+            .dispatch("secret_aware", arguments.clone(), &call, "a")
+            .await
+            .expect_err("a person is asked");
+        let ToolError::RequiresApproval { call: paused } = paused else {
+            panic!("the call waits for an answer: {paused}");
+        };
+        assert_eq!(
+            paused.subject,
+            QuestionSubject::Secret {
+                secret_id: password.id,
+                name: "Library card".into(),
+                site: "https://example.org".into(),
+            }
+        );
+        let prompt = dispatcher
+            .approval_prompt("secret_aware", None, &arguments, &call)
+            .await;
+        assert!(
+            prompt.contains("“Library card”") && prompt.contains("https://example.org/login"),
+            "{prompt}"
+        );
+
+        tool.go_to("https://elsewhere.example/login");
+        let moved = dispatcher
+            .dispatch_approved("secret_aware", arguments.clone(), &call, "a")
+            .await
+            .expect_err("the page moved to another site while the person was asked");
+        assert!(
+            moved.to_string().contains("no longer on the site"),
+            "{moved}"
+        );
+        assert!(!tool.ran());
+
+        tool.go_to("https://example.org/login/next");
+        let entered = dispatcher
+            .dispatch_approved("secret_aware", arguments, &call, "a")
+            .await
+            .expect("the same site is what was allowed");
+        assert!(tool.ran(), "{entered:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_names_no_page_or_two_secrets_uses_none() {
+        let _key = crate::secret::tests::with_secret_env().await;
+        let tool = Arc::new(SecretAwareTool::default());
+        let (dispatcher, secrets) = asking_dispatcher(Arc::clone(&tool));
+        let password = stored(&secrets, "Library card", "password", "operator").await;
+        let one = json!({"secret": password.reference});
+        let two = json!({"secret": password.reference, "other": password.reference});
+
+        let nowhere = dispatcher
+            .dispatch_approved("secret_aware", one, &RaisedCall::new(), "a")
+            .await
+            .expect_err("no page is open");
+        assert!(nowhere.to_string().contains("no page is open"), "{nowhere}");
+        tool.go_to("https://example.org/login");
+        let both = dispatcher
+            .dispatch_approved("secret_aware", two, &RaisedCall::new(), "a")
+            .await
+            .expect_err("one question names one secret");
+        assert!(both.to_string().contains("one secret"), "{both}");
+        assert!(!tool.ran());
     }
 }
