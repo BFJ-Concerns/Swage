@@ -857,8 +857,6 @@ mod tests {
             swage_config::Protocol::Plugin,
             swage_config::Protocol::Codex,
         ] {
-            // Seed the serving configuration directly because the settings
-            // loader currently rejects enabling the built-in Codex runtime.
             let mut config = state.active_config();
             config.providers.entries.get_mut("local").unwrap().protocol = protocol;
             config

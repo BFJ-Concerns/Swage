@@ -8,7 +8,9 @@ pub mod fake;
 mod protocol;
 mod supervisor;
 
-pub use client::{AppServerClient, ClientError, ServerEvent, ServerRequest};
+pub use client::{
+    AppServerClient, ClientError, ServerEvent, ServerRequest, ThreadEvent, ThreadEvents,
+};
 pub use protocol::*;
 pub use supervisor::{
     AppServerConfig, AppServerHandle, AppServerSupervisor, RuntimeEvent, SupervisorError,

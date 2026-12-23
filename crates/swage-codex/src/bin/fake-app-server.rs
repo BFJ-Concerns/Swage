@@ -72,11 +72,11 @@ fn run_default_scenario() {
         stdout.flush().expect("flush JSON-RPC frame");
         if method == "turn/start" {
             for notification in [
-                json!({"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":"fake-turn","status":"inProgress"}}}),
+                json!({"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"fake-thread","turn":{"id":"fake-turn","status":"inProgress"}}}),
                 json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"fake-thread","turnId":"fake-turn","itemId":"message-1","delta":"fake response"}}),
-                json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"message-1","type":"agentMessage","text":"fake response"}}}),
+                json!({"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"fake-thread","turnId":"fake-turn","item":{"id":"message-1","type":"agentMessage","text":"fake response"}}}),
                 json!({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"fake-thread","turnId":"fake-turn","tokenUsage":{"last":{"inputTokens":12,"cachedInputTokens":0,"outputTokens":3,"reasoningOutputTokens":0,"totalTokens":15}}}}),
-                json!({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"fake-turn","status":"completed","error":null}}}),
+                json!({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"fake-thread","turn":{"id":"fake-turn","status":"completed","error":null}}}),
             ] {
                 writeln!(stdout, "{notification}").expect("write notification");
             }

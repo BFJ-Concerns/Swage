@@ -3,6 +3,48 @@
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+/// The thread and turn a scenario has opened, which the real server names on
+/// everything it sends about them.
+#[derive(Default)]
+struct Opened {
+    thread: Option<String>,
+    turn: Option<String>,
+}
+
+impl Opened {
+    /// Note the thread or turn `frame` opens, and name them on a frame about
+    /// a turn that leaves them out, so a scenario says only what it is about.
+    /// A frame that names its own thread or turn keeps it.
+    fn stamp(&mut self, frame: &mut Value) {
+        let id = |frame: &Value, path: &str| {
+            frame
+                .pointer(path)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        self.thread = id(frame, "/result/thread/id").or(self.thread.take());
+        self.turn = id(frame, "/result/turn/id").or(self.turn.take());
+        let Some(params) = frame.get_mut("params").and_then(Value::as_object_mut) else {
+            return;
+        };
+        if params.contains_key("thread") {
+            return;
+        }
+        if let Some(thread) = &self.thread {
+            params
+                .entry("threadId")
+                .or_insert_with(|| Value::from(thread.as_str()));
+        }
+        if let Some(turn) = &self.turn
+            && !params.contains_key("turn")
+        {
+            params
+                .entry("turnId")
+                .or_insert_with(|| Value::from(turn.as_str()));
+        }
+    }
+}
+
 /// Run ordered JSON-RPC receive/send steps and return every received frame.
 pub async fn run_scenario<R, W>(
     scenario: &Value,
@@ -18,6 +60,7 @@ where
         .and_then(Value::as_array)
         .ok_or_else(|| "scenario.steps must be an array".to_string())?;
     let mut line = String::new();
+    let mut opened = Opened::default();
     let mut received = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
         line.clear();
@@ -71,6 +114,7 @@ where
             if frame.get("id").and_then(Value::as_str) == Some("$request_id") {
                 frame["id"] = request_id.clone().unwrap_or(Value::Null);
             }
+            opened.stamp(&mut frame);
             output
                 .write_all(frame.to_string().as_bytes())
                 .await

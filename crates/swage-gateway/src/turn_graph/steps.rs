@@ -91,19 +91,17 @@ impl StepFailurePlan {
             actions: self.actions,
             stopped: Arc::new(OnceLock::new()),
             settling: tokio::sync::Mutex::new(()),
-            stop_signal: CancellationToken::new(),
         })
     }
 }
 
 /// The choices made by the caller of one reply, shared by every site it visits.
-/// A required failure settles once, and wakes runtimes that make their own rounds.
+/// A required failure settles once.
 #[derive(Default)]
 pub(crate) struct StepFailurePolicy {
     actions: BTreeMap<String, StepFailureAction>,
     stopped: Arc<OnceLock<String>>,
     settling: tokio::sync::Mutex<()>,
-    stop_signal: CancellationToken,
 }
 
 impl StepFailurePolicy {
@@ -116,16 +114,7 @@ impl StepFailurePolicy {
     }
 
     pub(crate) fn stop(&self, message: String) {
-        if self.stopped.set(message).is_ok() {
-            self.stop_signal.cancel();
-        }
-    }
-
-    pub(crate) async fn wait_for_failure(&self) -> String {
-        self.stop_signal.cancelled().await;
-        self.stopped()
-            .expect("the reason is set before signalling")
-            .to_owned()
+        let _ = self.stopped.set(message);
     }
 }
 
@@ -1108,7 +1097,6 @@ mod tests {
             actions: BTreeMap::from([("fail".to_owned(), StepFailureAction::Report)]),
             stopped: Arc::new(OnceLock::new()),
             settling: tokio::sync::Mutex::new(()),
-            stop_signal: CancellationToken::new(),
         });
         let stop = CancellationToken::new();
         let runner = StepRunner::for_turn(

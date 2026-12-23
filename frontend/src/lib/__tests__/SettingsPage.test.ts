@@ -1518,7 +1518,7 @@ describe("SettingsPage", () => {
     buttonContaining("Add provider").click(); await flushUi();
     const kinds = document.querySelector('[role="group"][aria-label="Kind of provider"]')!;
     const options = [...kinds.querySelectorAll("li button")];
-    expect(options).toHaveLength(6);
+    expect(options).toHaveLength(7);
     for (const option of options) expect(option.querySelector(".kind-guidance")?.textContent?.length ?? 0).toBeGreaterThan(15);
     expect(kinds.textContent).toContain("Responses API");
     expect(kinds.textContent).toContain("Chat Completions API");
@@ -2180,6 +2180,21 @@ describe("SettingsPage", () => {
       undefined,
       expect.objectContaining({ protocol: "openrouter", base_url: "https://openrouter.ai/api/v1" }),
     ));
+  });
+
+  it("adds Codex as the installed program, asking for a sign-in and no key", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    buttonContaining("signed in to a ChatGPT account").click();
+    await flushUi();
+    await waitForSaveCall();
+
+    const added = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.codex;
+    expect(added).toMatchObject({ protocol: "codex", command: "codex", base_url: null });
+    expect(document.body.textContent).toContain("This provider uses a ChatGPT sign-in in place of a key.");
+    expect(document.querySelector('input[aria-label^="API key"]')).toBeNull();
   });
 
   it("adds OpenRouter with its canonical base URL", async () => {

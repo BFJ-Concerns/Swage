@@ -679,33 +679,6 @@ pub fn validate_resolved_catalog_references(
         ));
     }
 
-    // The built-in Codex app server is temporarily disabled: its adapter
-    // cannot yet put Codex's command and file-change approval requests to
-    // the operator, so under the default approval list a Codex session could
-    // neither run commands nor edit files.
-    let mut codex_provider_ids = config
-        .providers
-        .entries
-        .iter()
-        .filter(|(_, provider)| provider.protocol == crate::Protocol::Codex)
-        .map(|(provider_id, _)| provider_id)
-        .collect::<Vec<_>>();
-    codex_provider_ids.sort();
-    for provider_id in codex_provider_ids {
-        problems.push(make_problem(
-            file_path,
-            Some(format!("providers.entries.{provider_id}.protocol")),
-            ConfigProblemKind::SemanticError {
-                message: format!(
-                    "provider '{provider_id}' uses the built-in Codex app server, which is \
-                     temporarily disabled while Swage cannot ask the operator to approve its \
-                     commands and file changes; reach Codex models through an OpenAI-protocol \
-                     provider instead"
-                ),
-            },
-        ));
-    }
-
     // A plugin provider is an adapter speaking for an endpoint: it needs both.
     let mut plugin_providers = config
         .providers
@@ -2805,7 +2778,7 @@ offered = false
     }
 
     #[test]
-    fn a_codex_provider_is_refused() {
+    fn a_codex_provider_needs_no_address_and_no_key() {
         let mut config = ResolvedConfig::default();
         config.providers.entries.insert(
             "codex".into(),
@@ -2814,16 +2787,17 @@ offered = false
                 ..Default::default()
             },
         );
-        config
-            .providers
-            .entries
-            .insert("p".into(), crate::ProviderEndpointConfig::default());
+        config.models.default = "codex:gpt".into();
+        config.models.entries.insert(
+            "codex:gpt".into(),
+            crate::ModelEndpointConfig {
+                provider_id: "codex".into(),
+                model_id: "gpt".into(),
+                ..Default::default()
+            },
+        );
         let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
-        let fields: Vec<_> = problems
-            .iter()
-            .filter_map(|problem| problem.field_path.as_deref())
-            .collect();
-        assert_eq!(fields, ["providers.entries.codex.protocol"], "{problems:?}");
+        assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[test]

@@ -81,6 +81,7 @@
     { description: "Use the Google Gemini API.", id: "Google", label: "Google", protocol: "google" },
     { description: "Use OpenRouter to access its model catalogue.", id: "OpenRouter", label: "OpenRouter", protocol: "openrouter" },
     { description: "Use a proxy or local server offering the OpenAI Chat Completions API.", id: "OpenAiCompatible", label: "OpenAI compatible", protocol: "openai" },
+    { description: "Use the Codex program installed on the computer Swage runs on, signed in to a ChatGPT account.", id: "Codex", label: "Codex", protocol: "codex" },
     { description: "Use an installed plugin's adapter for an endpoint no other kind speaks.", id: "Plugin", label: "Plugin adapter", protocol: "plugin" },
   ] as const satisfies readonly ProviderKindDefinition[];
   // The model provider adapters installed plugins declare. A plugin kind is

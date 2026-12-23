@@ -16,59 +16,32 @@ use crate::test_support::{
 use crate::turn::test_support::{answers_at, tool_question};
 use crate::turn::{TurnInput, process_turn};
 
-/// The offering answer follows the runtime that will run the turn: a granted
-/// tool that still needs approval is offered by the agent runtime, which
-/// pauses for the approval, and withheld by the Codex runtime until a grant
-/// lifts the gate.
+/// A granted tool that still needs approval is offered whichever program
+/// runs the turn's model: the turn pauses for the approval when it is called.
 #[tokio::test]
-async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
+async fn an_approval_gated_tool_is_offered_on_either_runtime() {
     use crate::tool::memory::MEMORY_READ_TOOL;
     use crate::turn::dispatcher::turn_offered_tools;
 
     let (state, _session_id, _captured) =
         make_state_offering_memory_read(&["*"], &[], None, None).await;
     let agent_config = swage_agent::AgentConfig::new("gateway");
-    let mut gated = swage_config::ResolvedConfig::default();
-    gated.runtime.tools.permissions.allow = vec!["*".into()];
-    gated.runtime.tools.permissions.require_approval =
-        vec![swage_config::model::RequireApprovalEntry::Simple(
-            MEMORY_READ_TOOL.into(),
-        )];
     let no_answers = crate::question::SessionAnswers::default();
     let dispatcher = state.active_tool_dispatcher();
     let registry = dispatcher
         .registry()
         .for_agent(&agent_config.agent_id, true);
-    assert!(
-        turn_offered_tools(&state, &gated, &agent_config, &registry, None, &no_answers)
-            .is_offered(MEMORY_READ_TOOL),
-        "the agent runtime offers a gated tool and pauses for the approval"
-    );
-
-    let mut codex = codex_turn_config();
-    codex.runtime.tools.permissions = gated.runtime.tools.permissions.clone();
-    assert!(
-        !turn_offered_tools(&state, &codex, &agent_config, &registry, None, &no_answers)
-            .is_offered(MEMORY_READ_TOOL),
-        "the Codex runtime withholds a gated tool"
-    );
-
-    let place = QuestionPlace {
-        session_id: Uuid::new_v4(),
-        topic_id: None,
-    };
-    let allowed = answers_at(
-        &place,
-        tool_question(MEMORY_READ_TOOL),
-        RememberedFor::Session {
-            session_id: place.session_id,
-        },
-    );
-    assert!(
-        turn_offered_tools(&state, &codex, &agent_config, &registry, None, &allowed)
-            .is_offered(MEMORY_READ_TOOL),
-        "a remembered answer lifts the gate and the Codex runtime offers the tool"
-    );
+    for mut config in [swage_config::ResolvedConfig::default(), codex_turn_config()] {
+        config.runtime.tools.permissions.allow = vec!["*".into()];
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::model::RequireApprovalEntry::Simple(
+                MEMORY_READ_TOOL.into(),
+            )];
+        assert!(
+            turn_offered_tools(&state, &config, &agent_config, &registry, None, &no_answers)
+                .is_offered(MEMORY_READ_TOOL),
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

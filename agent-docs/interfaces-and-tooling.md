@@ -1084,20 +1084,43 @@ The provider form under **Settings → Providers** exposes the policy as
 - `refuse` blocks the request and records the refusal once.
 - `allow` sends the request without a warning.
 
-The built-in Codex app server (`protocol = "codex"`, the gateway spawning
-`codex app-server` and driving it over stdio) is temporarily disabled.
-`validate_resolved_catalog_references` in `swage-config/src/validation.rs`
-refuses such a provider entry at configuration load and at settings save:
-the Codex adapter accepts Codex's command and file-change approval requests
-only for tools granted without approval, so under the default
-`require_approval` list a Codex session could neither run commands nor edit
-files. The adapter (`swage-gateway/src/codex/`) and its tests remain, and
-settings do not offer it as a provider kind. Codex models reached through a
-supported API provider are unaffected. For GPT/Codex-family models served
-over Responses, use `openai-responses`; use `openai` only for an endpoint
-serving Chat Completions. Add its upstream model ID under that provider and
-select it with **Make default**. A CLI sign-in does not enable the disabled app-server
-route or automatically supply an API credential for these routes.
+A Codex provider (`protocol = "codex"`) has the gateway spawn
+`codex app-server` and drive it over stdio (`swage-codex`;
+`swage-gateway/src/codex/`). It needs no `base_url` and no key. Codex owns the
+model loop; `HostedTurn` (`swage-agent/src/agent/hosted_turn.rs`) owns the
+Swage side of the turn, so its tool calls, questions, stop and stored reply
+take the paths of a native turn:
+
+- `item/tool/call` runs one of the session's tools as a native call does,
+  questions included. Tools under `require_approval` are offered.
+- `item/commandExecution/requestApproval` is reviewed as a `shell` call that
+  nothing confines, because Codex may run an accepted command outside its
+  sandbox. `item/fileChange/requestApproval` is reviewed as `file_edit` where
+  every change updates an existing file in place, otherwise as `file_write`.
+  The answer to Codex is always a plain `accept` or `decline`: remembered
+  answers are Swage's.
+- Declined without a question: a command whose `cwd` is outside the
+  workspace, a change with any path, move target or `grantRoot` outside it, a
+  change whose files are unknown, network access, and
+  `item/permissions/requestApproval`.
+- Requests are served one at a time in arrival order. Each answer is recorded
+  first as a `codex_approval` audit event (`reviewed_as` names the tool and
+  arguments); if the record cannot be written, the answer is `decline`.
+- The `approvalPolicy` sent is `untrusted` (ask about every command and
+  change) where `shell`, `file_write` or `file_edit` is asked about in this
+  turn, otherwise `on-request` (ask only to leave the sandbox). An unattended
+  turn asks nobody: its commands and changes run in Codex's sandbox on their
+  grants, and a request to leave it is declined unless the preset is
+  unrestricted, questions are skipped, or the session's sandbox is off; a
+  remembered answer does not cover it.
+
+Codex's own commands and file changes are recorded as `codex_item` audit
+events and do not appear as tool calls in the conversation.
+
+GPT/Codex-family models are also reachable by API key: `openai-responses`
+where they are served over Responses, `openai` only for an endpoint serving
+Chat Completions. Add the upstream model ID under that provider and select it
+with **Make default**. A Codex sign-in supplies no credential for these routes.
 
 ### Secret manager and backends
 
@@ -1210,9 +1233,10 @@ other kind is refused.
 At startup the gateway registers `<data-root>/codex/auth.json` under the
 file backend as two records. The data root is `~/.swage` or `SWAGE_HOME`;
 the normal path is `~/.swage/codex/auth.json`, not `~/.codex/auth.json`.
-The retained supervisor uses this directory as its `CODEX_HOME`. Registration
-still occurs while the integration is disabled; it does not enable sign-in
-or turns through `protocol = "codex"`.
+The app server runs with this directory as its `CODEX_HOME`. Registration
+occurs whether or not a Codex provider is configured, and does not sign in:
+sign-in is Settings → Providers, or
+`POST /api/settings/providers/{id}/sign-in`.
 
 The records select:
 

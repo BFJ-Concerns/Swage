@@ -1862,7 +1862,6 @@ async fn coordinate_turn(
                 thread_id,
                 prepared_turn_id,
                 topic_id,
-                agent_id: &session.agent_id,
                 model_name: &model_name,
                 failure_wording: &failure_wording,
                 requested_effort,

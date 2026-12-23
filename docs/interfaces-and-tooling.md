@@ -1127,16 +1127,34 @@ route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
 carries none. The voice provider shares
 the default provider's route and follows the same setting.
 
-The built-in Codex app server (`protocol = "codex"`) is temporarily
-disabled: a configuration naming it does not load, until Swage can ask you
-to approve the commands and file changes it makes. Settings offers no Codex
-provider kind. Codex models stay
-reachable through a supported API provider: use `openai-responses` for a
-GPT/Codex-family model served over Responses, or `openai` for an endpoint
-that serves it over Chat Completions. Add the upstream model ID to that
-provider and choose **Make default** on its row. An existing CLI sign-in does not enable the
-disabled app-server route or automatically supply an API credential for
-these routes.
+A Codex provider (`protocol = "codex"`) runs the Codex program installed on
+the computer Swage runs on, on a ChatGPT sign-in, so it takes no address and
+no key. Add it in Settings → Providers, sign in there, then add a model.
+Codex runs the model and its own commands and file edits; Swage supplies the
+conversation and the session's tools. The session's permissions cover both:
+
+- Where the session asks before `shell`, `file_write` or `file_edit`, as it
+  does by default, a command or file change Codex wants to make raises an
+  approval card, and the turn goes on by your answer. A command is asked
+  about as `shell`; a change that only edits existing files as `file_edit`;
+  one that creates, deletes or moves a file as `file_write`. An answer you
+  chose to have remembered covers later requests, and Codex's requests are
+  put to you one at a time.
+- Codex runs a command you allow itself, and may run it outside its sandbox.
+- A file change that reaches outside the workspace is declined without
+  asking, and so is a request for network access or a wider sandbox.
+- Under the read-only preset, or with none of those three tools granted,
+  Codex's sandbox is read-only.
+- A turn with nobody to ask, such as a scheduled one, runs commands and edits
+  inside Codex's sandbox as its grants allow. A request to run a command
+  outside that sandbox is declined unless the session's preset is
+  unrestricted, its questions are skipped, or its sandbox is turned off.
+
+Codex models can also be reached with an API key through another provider:
+use `openai-responses` for a GPT/Codex-family model served over Responses, or
+`openai` for an endpoint that serves it over Chat Completions. Add the
+upstream model ID to that provider and choose **Make default** on its row. A
+Codex sign-in supplies no credential for these routes.
 
 ### Secret manager and backends
 
@@ -1219,13 +1237,14 @@ in `revealed_value`; keep the response out of logs and reports.
 
 The file backend is how the gateway governs credentials that a companion
 tool manages itself. The Codex CLI keeps its ChatGPT OAuth tokens in an
-`auth.json` file. Swage's retained integration uses
-`~/.swage/codex/auth.json`, or `$SWAGE_HOME/codex/auth.json` when that data
-root is set; it does not read `~/.codex/auth.json`. At startup, the gateway
-registers file-backed access-token and refresh-token records pointing into
-that document, even while the integration is disabled. Registration enables
-neither sign-in nor Codex turns. These OAuth-token records cannot be used as
-`provider_key` secrets for API providers.
+`auth.json` file. Swage runs Codex with `~/.swage/codex/auth.json`, or
+`$SWAGE_HOME/codex/auth.json` when that data root is set; it does not read
+`~/.codex/auth.json`, so a sign-in made with the Codex CLI outside Swage is
+not used. At startup, the gateway registers file-backed access-token and
+refresh-token records pointing into that document, whether or not a Codex
+provider is configured. Signing in is a separate step, in Settings →
+Providers. These OAuth-token records cannot be used as `provider_key`
+secrets for API providers.
 
 ## Surfaces
 

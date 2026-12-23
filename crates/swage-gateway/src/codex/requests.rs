@@ -1,0 +1,262 @@
+//! What Codex asks of the turn while its model works: calls of the session's
+//! tools, and leave to run a command or change files itself.
+//!
+//! Everything here is translation. A call runs, and a command or change is
+//! judged, by the turn itself ([`HostedTurn`]), on the same grants, preset,
+//! remembered answers and questions as any other turn's. This module says
+//! which of the session's tools a request amounts to, declines what Codex is
+//! never given, and records and sends the answer.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use swage_agent::{ActionReview, AgentError, HostedTurn, ProposedAction};
+use swage_codex::{AppServerClient, ContentItem, RequestId, ServerRequest, ToolCallResponse};
+use swage_core::ToolCall;
+use tokio::sync::mpsc;
+
+use super::record_audit;
+use crate::state::AppState;
+
+/// Codex's own command runs as this tool of the session would.
+pub(super) const COMMAND_TOOL: &str = "shell";
+/// Codex's own patch, where it only changes files that exist.
+pub(super) const EDIT_TOOL: &str = "file_edit";
+/// Codex's own patch, where it creates, deletes or moves a file.
+pub(super) const WRITE_TOOL: &str = "file_write";
+
+/// One request, with what was known of it when it arrived.
+pub(super) struct Asked {
+    pub(super) request: ServerRequest,
+    /// The model round it was made in.
+    pub(super) round: usize,
+    /// The item of Codex's work the request is about.
+    pub(super) item: Option<Value>,
+}
+
+/// Serve the turn's requests one at a time in the order they were made,
+/// until `asked` closes. An error ends the turn, and Codex is owed no answer
+/// to what is left: a stand-in answer could start another model call.
+pub(super) async fn serve(
+    state: &AppState,
+    client: &AppServerClient,
+    turn: &HostedTurn,
+    mut asked: mpsc::UnboundedReceiver<Asked>,
+) -> Result<(), AgentError> {
+    while let Some(Asked {
+        request,
+        round,
+        item,
+    }) = asked.recv().await
+    {
+        if request.method == "item/tool/call" {
+            let response = call_tool(turn, &request.params, round).await?;
+            answer(client, request.id, response);
+        } else {
+            answer_approval(state, client, turn, request, item.as_ref()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A transport that has closed ends the turn where its events are read.
+fn answer(client: &AppServerClient, id: RequestId, response: Value) {
+    if let Err(error) = client.respond(id, response) {
+        tracing::debug!(%error, "Codex could not be answered");
+    }
+}
+
+async fn call_tool(turn: &HostedTurn, params: &Value, round: usize) -> Result<Value, AgentError> {
+    let text = |key: &str| params[key].as_str().unwrap_or_default().to_owned();
+    let call = ToolCall {
+        call_id: text("callId"),
+        name: text("tool"),
+        arguments: params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+    };
+    let result = turn.call_tool(&call, round).await?;
+    Ok(json!(ToolCallResponse {
+        success: !result.is_error,
+        content_items: vec![ContentItem::text(result.content)],
+    }))
+}
+
+async fn answer_approval(
+    state: &AppState,
+    client: &AppServerClient,
+    turn: &HostedTurn,
+    request: ServerRequest,
+    item: Option<&Value>,
+) -> Result<(), AgentError> {
+    let roots = &turn.config().allowed_paths;
+    let proposed = match request.method.as_str() {
+        "item/commandExecution/requestApproval" => command(&request.params, roots),
+        "item/fileChange/requestApproval" => file_change(&request.params, item, roots),
+        "item/permissions/requestApproval" => Err("sandbox widening is never granted mid-turn"),
+        _ => {
+            let _ = record_answer(
+                state,
+                turn,
+                &request,
+                None,
+                "json_rpc_error",
+                "unknown request kind",
+            )
+            .await;
+            let _ = client.respond_error(
+                request.id,
+                -32601,
+                "request kind is outside the granted envelope",
+            );
+            return Ok(());
+        }
+    };
+    let (reviewed, review) = match proposed {
+        Ok(action) => {
+            let reviewed = json!({"tool": action.tool, "arguments": action.arguments});
+            (Some(reviewed), turn.review(action).await?)
+        }
+        Err(reason) => (None, ActionReview::Declined(reason.to_owned())),
+    };
+    let (allowed, reason) = match &review {
+        ActionReview::Allowed(reason) => (true, reason),
+        ActionReview::Declined(reason) => (false, reason),
+    };
+    let decision = if allowed { "accept" } else { "decline" };
+    let recorded = record_answer(state, turn, &request, reviewed, decision, reason).await;
+    // An approval without a durable audit record would make this path less
+    // strict than a call the session runs itself, so a failed write narrows
+    // the answer to a refusal.
+    let decision = if recorded { decision } else { "decline" };
+    let response = if request.method == "item/permissions/requestApproval" {
+        json!({"permissions":{"fileSystem":null,"network":null},"scope":"turn"})
+    } else {
+        json!({ "decision": decision })
+    };
+    answer(client, request.id, response);
+    Ok(())
+}
+
+/// A command Codex asks to run, as a call of the session's shell.
+///
+/// Codex runs a command it has been given leave for outside its sandbox
+/// where the command asks for that, and under some approval policies
+/// wherever it was asked about, so every such command counts as one nothing
+/// confines.
+fn command(params: &Value, roots: &[PathBuf]) -> Result<ProposedAction, &'static str> {
+    let given = |key: &str| params.get(key).filter(|value| !value.is_null());
+    if given("cwd")
+        .and_then(Value::as_str)
+        .is_some_and(|cwd| !path_allowed(Path::new(cwd), roots))
+    {
+        return Err("the command would run outside the workspace");
+    }
+    if given("networkApprovalContext").is_some() {
+        return Err("network access is never granted mid-turn");
+    }
+    let mut arguments = serde_json::Map::new();
+    for (shown_as, key) in [
+        ("command", "command"),
+        ("cwd", "cwd"),
+        ("permissions", "additionalPermissions"),
+        ("justification", "reason"),
+    ] {
+        if let Some(value) = given(key) {
+            arguments.insert(shown_as.to_owned(), value.clone());
+        }
+    }
+    let to_terminal = params["kind"] == "writeStdin";
+    if to_terminal {
+        arguments.insert("input_to_running_command".to_owned(), true.into());
+    }
+    Ok(ProposedAction {
+        tool: COMMAND_TOOL.to_owned(),
+        arguments: arguments.into(),
+        confined: false,
+        note: Some(
+            "Codex runs the command itself. A command you allow may run outside its sandbox."
+                .to_owned(),
+        ),
+    })
+}
+
+/// A patch Codex asks to apply, as a call of the session's file tools: every
+/// path it touches lies in the workspace, or it is declined.
+fn file_change(
+    params: &Value,
+    item: Option<&Value>,
+    roots: &[PathBuf],
+) -> Result<ProposedAction, &'static str> {
+    let changes = item
+        .and_then(|item| item["changes"].as_array())
+        .filter(|changes| !changes.is_empty())
+        .ok_or("the files the change would touch are not known")?;
+    let moved_to = |change: &Value| change.pointer("/kind/move_path").cloned();
+    let touched = changes
+        .iter()
+        .flat_map(|change| [change.get("path").cloned(), moved_to(change)])
+        .chain([params.get("grantRoot").cloned()])
+        .flatten()
+        .filter(|path| !path.is_null());
+    for path in touched {
+        if !path
+            .as_str()
+            .is_some_and(|path| path_allowed(Path::new(path), roots))
+        {
+            return Err("the change reaches outside the workspace");
+        }
+    }
+    let edits_only = changes.iter().all(|change| {
+        change.get("path").is_some_and(Value::is_string)
+            && change.pointer("/kind/type").and_then(Value::as_str) == Some("update")
+            && moved_to(change).is_none_or(|path| path.is_null())
+    });
+    let mut arguments = json!({ "changes": changes });
+    if let Some(reason) = params.get("reason").filter(|reason| !reason.is_null()) {
+        arguments["justification"] = reason.clone();
+    }
+    Ok(ProposedAction {
+        tool: if edits_only { EDIT_TOOL } else { WRITE_TOOL }.to_owned(),
+        arguments,
+        confined: true,
+        note: None,
+    })
+}
+
+pub(super) fn path_allowed(path: &Path, roots: &[PathBuf]) -> bool {
+    roots
+        .iter()
+        .any(|root| crate::tool::workspace::validate_path(root, path).is_ok())
+}
+
+/// Record what was asked and how it was answered, before it is answered.
+/// Whether the record was written.
+async fn record_answer(
+    state: &AppState,
+    turn: &HostedTurn,
+    request: &ServerRequest,
+    reviewed: Option<Value>,
+    decision: &str,
+    reason: &str,
+) -> bool {
+    let execution = turn.execution();
+    record_audit(
+        &state.storage,
+        execution.session_id,
+        execution.turn_id,
+        "codex_approval",
+        reason,
+        json!({
+            "request_kind": request.method,
+            "request": request.params,
+            "reviewed_as": reviewed,
+            "decision": decision,
+            "reason": reason,
+        }),
+    )
+    .await
+    .inspect_err(|error| tracing::warn!(%error, "failed to record the answer to a Codex request"))
+    .is_ok()
+}
