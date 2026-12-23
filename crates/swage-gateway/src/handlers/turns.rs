@@ -117,39 +117,65 @@ pub async fn submit_turn(
     caller: RouteCaller,
     Json(req): Json<SubmitTurnRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    crate::stand_in::refuse_own_work(&state, &caller, Some(req.conversation_id)).await?;
+    crate::stand_in::refuse_sending_to_own_work(&state, &caller, req.conversation_id).await?;
     let storage = state.storage.clone();
     let conversation_id = req.conversation_id;
+    let submission_id = Uuid::new_v4();
+    if caller.agent().is_some() {
+        if storage
+            .get_session(conversation_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .is_none()
+        {
+            return Err(ApiError::not_found("conversation", conversation_id));
+        }
+        // Kept before the turn can begin, so nothing the turn starts finds
+        // it missing.
+        let behind = crate::work_behind::of_caller(&state, &caller).await?;
+        crate::work_behind::keep(
+            &state,
+            Some(conversation_id),
+            crate::work_behind::TURN,
+            submission_id,
+            &behind,
+        )
+        .await?;
+    }
     let detail = serde_json::json!({
         "message": req.message,
         "thread_id": req.thread_id,
         "retry_of": req.retry_of,
         "attachments": req.attachments.len(),
     });
-    let (response, thread_id) =
+    let recorded = state.clone();
+    let response = crate::stand_in::to_its_end(async move {
+        let (response, thread_id) =
         // A message an agent sends stands in for one the person sends from
         // the composer, which activates the skills it names; a program on
         // the API sends text it means as data, and activates none.
-        tokio::spawn(accept_submission(
-            state.clone(),
+        accept_submission(
+            state,
             req,
-            Uuid::new_v4(),
+            submission_id,
             caller.agent().is_some(),
-        ))
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))??;
-    crate::stand_in::record(
-        &state,
-        &caller,
-        crate::stand_in::Act {
-            session_id: Some(conversation_id),
-            entity_kind: "turn",
-            entity_id: response.turn_id.to_string(),
-            action: "submit_turn",
-            summary: format!("{} sent a message to the conversation", caller.author()),
-            detail: serde_json::json!({ "thread_id": thread_id, "sent": detail }),
-        },
-    )
+        )
+            .await?;
+        crate::stand_in::record(
+            &recorded,
+            &caller,
+            crate::stand_in::Act {
+                session_id: Some(conversation_id),
+                entity_kind: "turn",
+                entity_id: response.turn_id.to_string(),
+                action: "submit_turn",
+                summary: format!("{} sent a message to the conversation", caller.author()),
+                detail: serde_json::json!({ "thread_id": thread_id, "sent": detail }),
+            },
+        )
+        .await?;
+        Ok(response)
+    })
     .await?;
     Ok((
         StatusCode::ACCEPTED,

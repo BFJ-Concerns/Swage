@@ -501,6 +501,9 @@ pub struct ConversationService {
     /// Which turn holds each conversation, where this service runs in the
     /// gateway beside its turns.
     turns: Option<Arc<crate::turn::ownership::TurnOwnership>>,
+    /// The work the conversations this service creates are opened in:
+    /// nothing where the person opens them.
+    opened_in: crate::work_behind::Behind,
 }
 
 impl ConversationService {
@@ -512,7 +515,15 @@ impl ConversationService {
             config: None,
             broadcast,
             turns: None,
+            opened_in: crate::work_behind::Behind::NOTHING,
         }
+    }
+
+    /// Keep the work of the agent opening it with each conversation created
+    /// ([`crate::work_behind`]).
+    pub(crate) fn opened_in(mut self, work: crate::work_behind::Behind) -> Self {
+        self.opened_in = work;
+        self
     }
 
     pub(crate) fn with_turn_ownership(
@@ -604,10 +615,26 @@ impl ConversationService {
         }
     }
 
-    fn effort_metadata(
+    /// What a new conversation keeps in its metadata: the effort chosen for
+    /// it, and the work an agent opened it in.
+    fn created_metadata(
+        &self,
         effort: Option<swage_protocol::client::settings::Effort>,
     ) -> Option<JsonValue> {
-        effort.map(|effort| serde_json::json!({"effort": effort}))
+        let mut metadata = serde_json::Map::new();
+        if let Some(effort) = effort {
+            metadata.insert(
+                crate::conversation_effort::EFFORT_METADATA_KEY.into(),
+                serde_json::json!(effort),
+            );
+        }
+        if self.opened_in != crate::work_behind::Behind::NOTHING {
+            metadata.insert(
+                crate::work_behind::METADATA_KEY.into(),
+                serde_json::json!(self.opened_in),
+            );
+        }
+        (!metadata.is_empty()).then_some(JsonValue::Object(metadata))
     }
 
     /// Create a new conversation without a topic, in the general scope.
@@ -654,7 +681,7 @@ impl ConversationService {
                     topic_id: topic.id,
                     agent_id,
                     origin: swage_storage::SessionOrigin::Direct,
-                    metadata: Self::effort_metadata(effort),
+                    metadata: self.created_metadata(effort),
                     active_workspace_attachment_id,
                 },
                 selected_model_id,
@@ -930,7 +957,7 @@ impl ConversationService {
                     topic_id,
                     agent_id: agent_id.to_string(),
                     origin,
-                    metadata: Self::effort_metadata(effort),
+                    metadata: self.created_metadata(effort),
                     active_workspace_attachment_id,
                 },
                 selected_model_id,

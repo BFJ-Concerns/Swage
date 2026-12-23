@@ -132,7 +132,12 @@ impl Agent {
                         // question the tool's own approval
                         // requirement asks, about the same
                         // subject.
-                        let subject = self.approval_subject(call);
+                        let ctx = self.tool_context(call, execution, Some(record.id), &admission);
+                        let question = self.hook_question(call, &ctx, prompt).await;
+                        let (subject, prompt) = match question {
+                            Ok(question) => question,
+                            Err(refusal) => return tool_dispatch_result(Err(refusal)),
+                        };
                         if approval_scope.passes_review(&subject) {
                             // The person already allowed this
                             // tool, or the turn is unattended and

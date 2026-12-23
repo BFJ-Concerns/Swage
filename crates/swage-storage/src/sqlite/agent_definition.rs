@@ -15,7 +15,7 @@ use crate::store::AgentDefinitionStore;
 
 const DEFINITION_COLUMNS: &str = "id, topic_id, display_name, description, instructions,
      model_id, tool_permissions_json, skills_json, output_schema_json,
-     output_max_retries, created_at, updated_at";
+     output_max_retries, created_at, updated_at, light_work";
 
 fn row_to_definition(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDefinition> {
     let topic_id: Option<String> = row.get(1)?;
@@ -61,6 +61,7 @@ fn row_to_definition(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDefinitio
         output_max_retries: row.get(9)?,
         created_at: parse_dt(&row.get::<_, String>(10)?)?,
         updated_at: parse_dt(&row.get::<_, String>(11)?)?,
+        light_work: row.get(12)?,
     })
 }
 
@@ -127,7 +128,8 @@ impl AgentDefinitionStore for SqliteStorage {
                         "UPDATE agent_definitions
                          SET display_name = ?3, description = ?4, instructions = ?5,
                              model_id = ?6, tool_permissions_json = ?7, skills_json = ?8,
-                             output_schema_json = ?9, output_max_retries = ?10, updated_at = ?11
+                             output_schema_json = ?9, output_max_retries = ?10, updated_at = ?11,
+                             light_work = ?12
                          WHERE id = ?1 AND topic_id IS ?2",
                         params![
                             definition.id,
@@ -141,6 +143,7 @@ impl AgentDefinitionStore for SqliteStorage {
                             output_schema_json,
                             definition.output_max_retries,
                             now,
+                            definition.light_work,
                         ],
                     )?;
                     let _ = created_at;
@@ -150,8 +153,8 @@ impl AgentDefinitionStore for SqliteStorage {
                         "INSERT INTO agent_definitions (
                              id, topic_id, display_name, description, instructions,
                              model_id, tool_permissions_json, skills_json, output_schema_json,
-                             output_max_retries, created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                             output_max_retries, created_at, updated_at, light_work
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
                         params![
                             definition.id,
                             definition.topic_id.map(|id| id.to_string()),
@@ -164,6 +167,7 @@ impl AgentDefinitionStore for SqliteStorage {
                             output_schema_json,
                             definition.output_max_retries,
                             now,
+                            definition.light_work,
                         ],
                     )?;
                 }
@@ -248,6 +252,7 @@ mod tests {
 
     fn definition(id: &str, topic_id: Option<Uuid>, instructions: &str) -> NewAgentDefinition {
         NewAgentDefinition {
+            light_work: false,
             id: id.into(),
             topic_id,
             display_name: id.into(),
@@ -370,6 +375,19 @@ mod tests {
         assert_eq!(stored.skills, ["source-checking", "citation-format"]);
         assert_eq!(stored.output_schema.unwrap()["type"], "object");
         assert_eq!(stored.output_max_retries, Some(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_light_work_mark_is_kept_and_removed() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let mut new = definition("gatherer", None, "collect the sources");
+        new.light_work = true;
+        let stored = storage.upsert_agent_definition(new.clone()).await.unwrap();
+        assert!(stored.light_work);
+
+        new.light_work = false;
+        let stored = storage.upsert_agent_definition(new).await.unwrap();
+        assert!(!stored.light_work);
     }
 
     #[tokio::test(flavor = "multi_thread")]

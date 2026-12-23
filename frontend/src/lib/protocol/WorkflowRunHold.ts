@@ -6,7 +6,7 @@ import type { WorkflowRunHoldState } from "./WorkflowRunHoldState";
 /**
  * A decision a running script is waiting on: what is being decided and the
  * closed set of answers it will accept. A hold is raised by the script, is
- * answered by an agent through a granted tool, and is the validated shape
+ * answered by the person's client or by an agent through a granted tool, and is the validated shape
  * over the run's event queue rather than a second queue.
  */
 export type WorkflowRunHold = { id: string, run_id: string, seq: number,

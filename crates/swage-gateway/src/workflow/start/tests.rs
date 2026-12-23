@@ -10,7 +10,7 @@ use super::{start_inline_run, start_saved_run};
 
 use crate::error::{Json, Path};
 use crate::state::AppState;
-use crate::workflow::test_support::workflow_test_state;
+use crate::workflow::test_support::{SharedKeyCatalogues, workflow_test_state};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn saved_run_rejects_invalid_arguments_before_creating_a_run() {
@@ -535,6 +535,19 @@ provider_id = "scoped"
             Some(calling_session.agent_id.as_str())
         );
         assert_eq!(run.models.roles["summary"], key);
+        let expected_wire = match key {
+            "reserve:reserve-wire" => "scoped-wire",
+            "topic-only" => "topic-only-wire",
+            _ => "agent-only-wire",
+        };
+        assert_eq!(
+            run.models
+                .inherited_model
+                .as_ref()
+                .map(|model| model.model_id.as_str()),
+            Some(expected_wire),
+            "the run records which model the turn's key named"
+        );
         let journal = storage.list_workflow_journal(run.id).await.unwrap();
         let calls: Vec<_> = journal
             .into_iter()
@@ -1293,4 +1306,227 @@ async fn a_workflow_step_that_throws_is_told_in_its_own_words() {
         recorded.contains("signed_check") && recorded.contains("signed_only"),
         "the record keeps the step and the workflow: {recorded}"
     );
+}
+
+/// A workflow filling a step of a delegated child's turn, where the child
+/// runs on a model another agent's own catalogue handed it, works from that
+/// catalogue: its unnamed worker reaches the handed model's endpoint, and
+/// the run's light work reads the child's own configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_run_for_a_handed_model_works_from_the_catalogue_it_came_from() {
+    use swage_storage::SessionStore;
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let mut config = crate::workflow::test_support::workflow_test_config();
+    config.models.entries.insert(
+        "install-default".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: config.providers.default.clone(),
+            model_id: "install-default-wire".into(),
+            ..Default::default()
+        },
+    );
+    config.models.default = "install-default".into();
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let (url, bodies) =
+        crate::test_support::spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+    let root_dir = swage_core::ScopeLocation::General.agent_dir(&state.config_root, "root");
+    std::fs::create_dir_all(&root_dir).expect("root agent directory");
+    std::fs::write(
+        root_dir.join("config.toml"),
+        format!(
+            "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+             [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n"
+        ),
+    )
+    .expect("root agent configuration");
+    let child = storage
+        .create_session_with_runtime(
+            swage_storage::fixtures::new_session(topic.id),
+            swage_storage::SessionRuntime {
+                delegated_selection: Some(swage_storage::DelegatedSelection {
+                    model_key: "own-model".into(),
+                    model_id: "own-wire".into(),
+                    model: Some(Box::new(swage_config::ModelEndpointConfig {
+                        provider_id: "own".into(),
+                        model_id: "own-wire".into(),
+                        ..Default::default()
+                    })),
+                    preset: None,
+                    effort: None,
+                    prompt: None,
+                    model_source: Some(swage_storage::DelegatedModelSource::Conversation),
+                    provider_scope: Some(swage_storage::ModelProviderScope {
+                        topic_id: topic.id,
+                        agent_id: "root".into(),
+                    }),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("child session");
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "step-summary".into(),
+            description: String::new(),
+            source: "return await agent('Summarise this');".into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+        })
+        .await
+        .expect("workflow");
+
+    let _ = super::run_saved_workflow_for_slot(
+        state.clone(),
+        "step-summary",
+        serde_json::Value::Null,
+        std::time::Duration::from_secs(60),
+        Some(child.id),
+        Some(topic.id),
+        Some("own-model".into()),
+        None,
+        None,
+    )
+    .await;
+
+    let run = storage
+        .list_workflow_runs(topic.id)
+        .await
+        .expect("runs")
+        .pop()
+        .expect("the run");
+    let scope_agent = |scope: Option<&swage_storage::WorkflowCatalogueScope>| {
+        scope.and_then(|scope| scope.agent_id.clone())
+    };
+    assert_eq!(
+        scope_agent(run.models.catalogue_scope.as_ref()),
+        Some(child.agent_id.clone())
+    );
+    assert_eq!(
+        scope_agent(run.models.inherited_scope.as_ref()).as_deref(),
+        Some("root")
+    );
+    assert_eq!(run.models.inherited.as_deref(), Some("own-model"));
+    let bodies = bodies.lock().expect("bodies");
+    assert_eq!(
+        bodies.len(),
+        1,
+        "the handed model's endpoint serves the worker"
+    );
+    assert_eq!(bodies[0]["model"], "own-wire");
+}
+
+/// Save `source` as a general workflow named `name` and run it for a step
+/// of `session`'s turn on `turn_model`.
+async fn step_run(
+    catalogues: &SharedKeyCatalogues,
+    name: &str,
+    source: &str,
+    session: uuid::Uuid,
+    turn_model: &str,
+) -> Result<serde_json::Value, String> {
+    catalogues
+        .storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: catalogues.topic_id,
+            name: name.into(),
+            description: String::new(),
+            source: source.into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+        })
+        .await
+        .expect("workflow");
+    super::run_saved_workflow_for_slot(
+        catalogues.state.clone(),
+        name,
+        serde_json::Value::Null,
+        std::time::Duration::from_secs(60),
+        Some(session),
+        Some(catalogues.topic_id),
+        Some(turn_model.into()),
+        None,
+        None,
+    )
+    .await
+    .map_err(|failure| failure.to_string())
+}
+
+/// A step's run reads every model it names in the catalogue of the
+/// conversation whose turn it serves, never in the one that conversation's
+/// model came from: on a call, and through a model role.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_runs_names_are_read_in_its_conversations_own_catalogue() {
+    let cases = [
+        (
+            "a call naming a model",
+            "return await agent('x', {model: 'shared'});",
+        ),
+        (
+            "a call on a model role",
+            "export const meta = {\"modelRoles\": {\"r\": {\"defaultModel\": \"shared\"}}};\n\
+             return await agent('x', {model: workerModel('r')});",
+        ),
+    ];
+    for (case, source) in cases {
+        let catalogues = SharedKeyCatalogues::new().await;
+        let child = catalogues.child.id;
+        let _ = step_run(&catalogues, "step-names", source, child, "handed").await;
+        catalogues.assert_only_the_childs_catalogue_served(case);
+    }
+}
+
+/// A step's run for a conversation whose model is no longer offered where
+/// it came from as the model it is on is refused by that model's name, and
+/// nothing it would do reaches a model, the Default included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_run_for_a_withdrawn_conversation_model_is_refused_by_name() {
+    use crate::workflow::test_support::Withdrawal;
+    let cases = [
+        (true, Withdrawal::SwitchedOff),
+        (true, Withdrawal::Reassigned),
+        (true, Withdrawal::EverythingSwitchedOff),
+        (false, Withdrawal::SwitchedOff),
+        (false, Withdrawal::EverythingSwitchedOff),
+    ];
+    for (handed, withdrawal) in cases {
+        let case = format!("handed {handed}, {withdrawal:?}");
+        let catalogues = SharedKeyCatalogues::new().await;
+        let (session, key) = if handed {
+            catalogues.withdraw_handed_model(withdrawal);
+            (catalogues.child.id, "handed")
+        } else {
+            let session = catalogues.conversation_on_its_own_shared_model().await;
+            catalogues.withdraw_the_childs_shared_model(withdrawal);
+            (session, "shared")
+        };
+
+        let refused = step_run(
+            &catalogues,
+            "step-unnamed",
+            "return await agent('x');",
+            session,
+            key,
+        )
+        .await
+        .expect_err("the step is refused");
+
+        assert!(
+            refused.contains(&format!("'{key}'")) && refused.contains(withdrawal.reason()),
+            "{case}: {refused}"
+        );
+        catalogues.assert_nothing_served(&case);
+    }
 }

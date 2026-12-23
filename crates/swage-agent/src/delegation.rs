@@ -922,6 +922,7 @@ pub trait DelegationHandler: Send + Sync {
         topic_id: Uuid,
         cancel_token: tokio_util::sync::CancellationToken,
         completion_mode: DelegateCompletionMode,
+        light_work: bool,
     ) -> Result<DelegationOutcome, AgentError>;
 }
 

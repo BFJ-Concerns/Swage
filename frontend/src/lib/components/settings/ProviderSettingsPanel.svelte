@@ -486,11 +486,14 @@
       settings.default_model = "";
       settings.default_model_automatic = true;
     }
+    // Removing the Light work model leaves light work on each
+    // conversation's own model, as choosing none does.
+    if (settings.light_model === id) settings.light_model = "";
   }
 </script>
 
 <div class="provider-settings-surface">
-  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} />
+  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} lightModel={settings.light_model ?? ""} onlightselect={(id) => settings.light_model = id} />
 
   <section class="settings-group" aria-label="Providers">
     <div class="settings-group-head">

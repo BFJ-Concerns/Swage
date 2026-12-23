@@ -1,0 +1,442 @@
+//! The work behind something an agent set going, kept from when it was.
+//!
+//! A schedule fires, a queued message runs and a workflow run waits long
+//! after what led to it, and by then any of the conversations, schedules
+//! and turns on the way there may have been deleted. So whose work it was
+//! is never worked out afterwards. It is read as the thing starts, while
+//! what started it is still there, and kept whole with it ([`Behind`]): each
+//! thing takes the record of whatever started it and adds itself, so no
+//! record needs another to be read.
+//!
+//! - A conversation an agent opens keeps it in its metadata
+//!   ([`METADATA_KEY`]), written with the conversation.
+//! - Everything else keeps it as an event of its own in the audit trail
+//!   ([`EVENT_KIND`]), against the schedule, firing, turn, reply control,
+//!   session or run.
+//!   One that must outlive every session is filed under none, since
+//!   deleting a session deletes the events filed under it.
+//!
+//! What reads it is the rule that an agent never acts for the person in its
+//! own work ([`crate::stand_in`]). Work whose beginnings could not be read
+//! when it was recorded is marked so ([`Behind::whole`]), and counts as
+//! anyone's own: nothing shows it is a stranger's.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use swage_core::GatewayError;
+use swage_protocol::client::schedule::ScheduleCreator;
+use swage_storage::{
+    AuditEventFilter, NewAuditEvent, Schedule, Session, SessionOrigin, WorkflowRunRecord,
+};
+use uuid::Uuid;
+
+use crate::{config_change::RouteCaller, session_lineage, state::AppState};
+
+/// The session metadata key of the work a conversation was opened in.
+/// Absent from one a person opened.
+pub(crate) const METADATA_KEY: &str = "opened_in_work";
+
+/// The audit event that keeps the work behind the thing it names.
+pub(crate) const EVENT_KIND: &str = "work_behind";
+
+/// What an agent set going in a conversation, as its record names it: a
+/// turn, by the turn's id, and a reply control, by its invocation's. Each is
+/// behind what the conversation does while it runs.
+pub(crate) const TURN: &str = "turn";
+pub(crate) const REPLY_CONTROL: &str = "reply_control";
+
+/// How many sessions work is followed back through where no record cuts the
+/// walk short.
+const MAX_SESSIONS: usize = 64;
+
+/// The work behind something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Behind {
+    /// The sessions that led to it, nearest first.
+    pub sessions: Vec<Uuid>,
+    /// The workflow runs any of those sessions was a worker of, each the
+    /// first of its chain.
+    pub runs: Vec<Uuid>,
+    /// Whether everything that led to it could be read.
+    pub whole: bool,
+}
+
+impl Behind {
+    /// Nothing but the person.
+    pub(crate) const NOTHING: Self = Self {
+        sessions: Vec::new(),
+        runs: Vec::new(),
+        whole: true,
+    };
+
+    /// Take in what else was behind the same thing.
+    pub(crate) fn add(&mut self, other: Self) {
+        for session in other.sessions {
+            if !self.sessions.contains(&session) {
+                self.sessions.push(session);
+            }
+        }
+        for run in other.runs {
+            if !self.runs.contains(&run) {
+                self.runs.push(run);
+            }
+        }
+        self.whole &= other.whole;
+    }
+
+    /// Whether two things are parts of one piece of work. Work that could
+    /// not be read whole is taken to be.
+    pub(crate) fn meets(&self, other: &Self) -> bool {
+        !self.whole
+            || !other.whole
+            || self.sessions.iter().any(|id| other.sessions.contains(id))
+            || self.runs.iter().any(|id| other.runs.contains(id))
+    }
+}
+
+/// The work a conversation was opened in, where an agent opened it. A
+/// record that cannot be read is work that cannot.
+pub(crate) fn opened_in(session: &Session) -> Option<Behind> {
+    let kept = session.metadata.as_ref()?.get(METADATA_KEY)?;
+    Some(serde_json::from_value(kept.clone()).unwrap_or(Behind {
+        whole: false,
+        ..Behind::NOTHING
+    }))
+}
+
+/// The work `caller` acts in: an agent's, or nothing for the person.
+pub(crate) async fn of_caller(
+    state: &AppState,
+    caller: &RouteCaller,
+) -> Result<Behind, GatewayError> {
+    match caller.session_id() {
+        Some(session_id) => of_session(state, session_id).await,
+        None => Ok(Behind::NOTHING),
+    }
+}
+
+/// The work `session_id` is doing now: the session, what started it, and
+/// what started the turn and the reply controls it is running.
+pub(crate) async fn of_session(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayError> {
+    Box::pin(follow(state, session_id)).await
+}
+
+async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayError> {
+    let mut behind = Behind::NOTHING;
+    // Each session with the moments its work led here: when it made what
+    // is below it, and when that did what is asked about.
+    let mut next = Some((session_id, vec![Utc::now()]));
+    // A turn's last steps run once its reply is complete and before it hands
+    // the session on, and are its work still.
+    let mut held_by = state.turn_ownership.session(session_id).holder().await;
+    while let Some((session_id, mut moments)) = next.take() {
+        if behind.sessions.len() == MAX_SESSIONS {
+            behind.whole = false;
+            break;
+        }
+        behind.add(Behind {
+            sessions: vec![session_id],
+            ..Behind::NOTHING
+        });
+        let Some(session) = state.storage.get_session(session_id).await? else {
+            behind.whole = false;
+            break;
+        };
+        behind.add(of_running(state, session_id, &moments, held_by.take()).await?);
+        if let Some(opened) = opened_in(&session) {
+            behind.add(opened);
+        }
+        moments.push(session.created_at);
+        next = match session.origin {
+            SessionOrigin::Direct => None,
+            SessionOrigin::Delegation { parent_session_id } => Some((parent_session_id, moments)),
+            SessionOrigin::MemoryCuration {
+                attended_session_id,
+            } => attended_session_id.map(|attended| (attended, moments)),
+            SessionOrigin::ScheduleRun { .. } => {
+                match of_scheduled_session(state, session_id).await? {
+                    Some(kept) => {
+                        behind.add(kept);
+                        None
+                    }
+                    None => session_lineage::parent_session(state, &session.origin)
+                        .await?
+                        .map(|creator| (creator, moments)),
+                }
+            }
+            SessionOrigin::WorkflowWorker { run_id } => {
+                let run = match state.storage.get_workflow_run(run_id).await? {
+                    Some(run) => crate::workflow::originating_run(state, &run).await?,
+                    None => None,
+                };
+                match run {
+                    Some(run) => {
+                        behind.add(Behind {
+                            runs: vec![run.id],
+                            ..Behind::NOTHING
+                        });
+                        behind.add(of_run(state, &run).await?);
+                    }
+                    None => behind.whole = false,
+                }
+                None
+            }
+        };
+    }
+    Ok(behind)
+}
+
+/// The work behind what was running in `session_id` at one of `moments`, or
+/// is the turn `held_by` that holds it: a session runs one turn at a time,
+/// so what it did at a moment is that turn's, or a reply control's.
+///
+/// A control runs beside whatever turn there is, and what the conversation
+/// did meanwhile does not say which of the two did it. It is taken as the
+/// work of both.
+async fn of_running(
+    state: &AppState,
+    session_id: Uuid,
+    moments: &[DateTime<Utc>],
+    held_by: Option<Uuid>,
+) -> Result<Behind, GatewayError> {
+    let mut behind = Behind::NOTHING;
+    let events = |event_kind: &str| AuditEventFilter {
+        session_id: Some(session_id),
+        event_kind: Some(event_kind.into()),
+        limit: usize::MAX,
+        ..Default::default()
+    };
+    let kept = state
+        .storage
+        .list_audit_events_filtered(events(EVENT_KIND))
+        .await?;
+    let controls_ended = if kept.iter().any(|event| event.entity_kind == REPLY_CONTROL) {
+        state
+            .storage
+            .list_audit_events_filtered(events(crate::plugin::reply_control::INVOKED_EVENT_KIND))
+            .await?
+    } else {
+        Vec::new()
+    };
+    for event in kept {
+        let ran = match event.entity_kind.as_str() {
+            TURN => {
+                let Ok(turn_id) = event.entity_id.parse() else {
+                    continue;
+                };
+                if held_by == Some(turn_id) {
+                    behind.add(read(event.metadata));
+                    continue;
+                }
+                state
+                    .storage
+                    .get_turn(turn_id)
+                    .await?
+                    .map(|turn| (turn.created_at, turn.completed_at))
+            }
+            REPLY_CONTROL => Some((
+                event.created_at,
+                controls_ended
+                    .iter()
+                    .find(|ended| ended.id == event.entity_id)
+                    .map(|ended| ended.created_at),
+            )),
+            _ => None,
+        };
+        if ran.is_some_and(|(began, ended)| {
+            moments
+                .iter()
+                .any(|moment| began <= *moment && ended.is_none_or(|ended| *moment <= ended))
+        }) {
+            behind.add(read(event.metadata));
+        }
+    }
+    Ok(behind)
+}
+
+/// The work behind a chain's first run: nothing for one the person started,
+/// and what was kept with one a session dispatched. One with nothing kept
+/// cannot be read.
+pub(crate) async fn of_run(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+) -> Result<Behind, GatewayError> {
+    if run.dispatching_session_id.is_none() {
+        return Ok(Behind::NOTHING);
+    }
+    Ok(kept(state, "workflow_run", run.id)
+        .await?
+        .unwrap_or(Behind {
+            whole: false,
+            ..Behind::NOTHING
+        }))
+}
+
+/// The work behind the turn that a queued input goes on with: one waiting on
+/// a delegated agent when the gateway stopped is continued as a new turn of
+/// its thread, queued as it is ended (`crate::shutdown`). It is the newest
+/// turn the thread had then.
+pub(crate) async fn of_continued_turn(
+    state: &AppState,
+    thread_id: Uuid,
+    queued_at: DateTime<Utc>,
+) -> Result<Behind, GatewayError> {
+    let continued = state
+        .storage
+        .list_turns_by_thread(thread_id)
+        .await?
+        .into_iter()
+        .filter(|turn| turn.created_at <= queued_at)
+        .max_by_key(|turn| turn.created_at);
+    Ok(match continued {
+        Some(turn) => kept(state, TURN, turn.id).await?,
+        None => None,
+    }
+    .unwrap_or(Behind::NOTHING))
+}
+
+/// The work behind a session a schedule opened, where any was kept.
+pub(crate) async fn of_scheduled_session(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<Option<Behind>, GatewayError> {
+    kept(state, "session", session_id).await
+}
+
+/// The work behind a schedule: that of each agent that made it, changed it
+/// or set it going again.
+pub(crate) async fn of_schedule(
+    state: &AppState,
+    schedule: &Schedule,
+) -> Result<Behind, GatewayError> {
+    let mut behind = kept(state, "schedule", schedule.id)
+        .await?
+        .unwrap_or(Behind::NOTHING);
+    // A schedule from 0.0.8 has only the record of its changes, each filed
+    // under the session that made it.
+    let changes = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some("schedule".into()),
+            entity_id: Some(schedule.id.to_string()),
+            event_kind: Some("configuration_change".into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?;
+    for change in changes {
+        let sets_going = matches!(
+            change.metadata["action"].as_str(),
+            Some("create_schedule" | "update_schedule" | "resume_schedule")
+        );
+        if let Some(author) = change.session_id
+            && sets_going
+            && !behind.sessions.contains(&author)
+        {
+            behind.add(of_session(state, author).await?);
+        }
+    }
+    if behind.sessions.is_empty() && matches!(schedule.creator, ScheduleCreator::Agent { .. }) {
+        behind.whole = false;
+    }
+    Ok(behind)
+}
+
+/// Keep `behind` with the thing `entity_kind` and `entity_id` name, filed
+/// under `session_id` where the record is of no use once that session is
+/// gone. The person's own work is not recorded.
+pub(crate) async fn keep(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    entity_kind: &str,
+    entity_id: Uuid,
+    behind: &Behind,
+) -> Result<(), GatewayError> {
+    if *behind == Behind::NOTHING {
+        return Ok(());
+    }
+    state
+        .storage
+        .create_audit_event(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id,
+            entity_kind: entity_kind.to_owned(),
+            entity_id: entity_id.to_string(),
+            event_kind: EVENT_KIND.to_owned(),
+            summary: format!(
+                "Started by the work of {} session{}",
+                behind.sessions.len(),
+                if behind.sessions.len() == 1 { "" } else { "s" }
+            ),
+            metadata: serde_json::to_value(behind)
+                .map_err(|error| GatewayError::RuntimeError(error.to_string()))?,
+        })
+        .await?;
+    Ok(())
+}
+
+/// Everything kept with the thing `entity_kind` and `entity_id` name.
+pub(crate) async fn kept(
+    state: &AppState,
+    entity_kind: &str,
+    entity_id: Uuid,
+) -> Result<Option<Behind>, GatewayError> {
+    let events = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some(entity_kind.into()),
+            entity_id: Some(entity_id.to_string()),
+            event_kind: Some(EVENT_KIND.into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?;
+    Ok(events
+        .into_iter()
+        .map(|event| read(event.metadata))
+        .reduce(|mut all, one| {
+            all.add(one);
+            all
+        }))
+}
+
+fn read(metadata: serde_json::Value) -> Behind {
+    serde_json::from_value(metadata).unwrap_or(Behind {
+        whole: false,
+        ..Behind::NOTHING
+    })
+}
+
+/// Keep, for an agent calling from `session_id`, its work with a schedule it
+/// is making, changing or setting going again. Before the change, so that no
+/// firing of it finds the record missing. What can be read of who set it
+/// going earlier is kept with it.
+pub(crate) async fn keep_with_schedule(
+    state: &AppState,
+    schedule_id: Uuid,
+    session_id: Option<Uuid>,
+) -> Result<(), GatewayError> {
+    let Some(session_id) = session_id else {
+        return Ok(());
+    };
+    let mut behind = of_session(state, session_id).await?;
+    if let Some(schedule) = state.storage.get_schedule(schedule_id).await? {
+        behind.add(of_schedule(state, &schedule).await?);
+    }
+    keep(state, None, "schedule", schedule_id, &behind).await
+}
+
+/// Keep with a run a test wrote straight to the store what starting it from
+/// its session would.
+#[cfg(test)]
+pub(crate) async fn keep_as_dispatched(state: &AppState, run: &WorkflowRunRecord) {
+    if let Some(session_id) = run.dispatching_session_id {
+        let behind = of_session(state, session_id).await.expect("its work");
+        keep(state, None, "workflow_run", run.id, &behind)
+            .await
+            .expect("the record is kept");
+    }
+}
+
+#[cfg(test)]
+mod tests;

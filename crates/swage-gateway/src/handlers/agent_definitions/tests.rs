@@ -14,6 +14,7 @@ fn effective_agent_response_maps_each_source_scope() {
     ) -> crate::service::EffectiveAgentDefinition {
         crate::service::EffectiveAgentDefinition {
             definition: swage_storage::NewAgentDefinition {
+                light_work: false,
                 id: "agent".into(),
                 topic_id,
                 display_name: "Agent".into(),

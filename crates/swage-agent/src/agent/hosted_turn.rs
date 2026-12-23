@@ -218,22 +218,26 @@ impl HostedTurn {
         if progress.approval_scope.passes_review(&subject) {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
-        let mut prompt = match hook_question {
-            Some(prompt) => prompt,
-            None => {
-                let ctx = AgentToolContext::new(
-                    &self.agent.config.agent_id,
-                    self.execution.session_id.to_string(),
-                    self.agent.config.working_directory.clone(),
-                )
-                .with_turn_id(self.execution.turn_id)
-                .with_thread_id(self.execution.thread_id);
+        let ctx = AgentToolContext::new(
+            &self.agent.config.agent_id,
+            self.execution.session_id.to_string(),
+            self.agent.config.working_directory.clone(),
+        )
+        .with_turn_id(self.execution.turn_id)
+        .with_thread_id(self.execution.thread_id);
+        let (mut prompt, tool_note) = match hook_question {
+            Some(prompt) => (
+                prompt,
+                dispatcher.approval_note(&tool, &arguments, &ctx).await,
+            ),
+            None => (
                 dispatcher
                     .approval_prompt(&tool, None, &arguments, &ctx)
-                    .await
-            }
+                    .await,
+                None,
+            ),
         };
-        if let Some(note) = note {
+        for note in tool_note.into_iter().chain(note) {
             prompt.push_str("\n\n");
             prompt.push_str(&note);
         }

@@ -588,6 +588,7 @@ async fn an_agent_whose_chosen_model_has_gone_is_not_run_on_the_default() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "reviewer".into(),
             topic_id: None,
             display_name: "Agent".into(),

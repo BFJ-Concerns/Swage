@@ -377,6 +377,7 @@ async fn invoke_on(
 ) -> Result<ReplyControlOutcome, ReplyControlError> {
     invoke(
         &conversation.state,
+        &RouteCaller::default(),
         ReplyControlCall {
             session_id: conversation.session_id,
             message_id,
@@ -1181,4 +1182,89 @@ async fn step_failure_policy_ignores_an_unselected_failure_and_a_selected_step_t
     assert_eq!(turn.state, swage_storage::TurnState::Completed);
     assert!(turn.failure_message.is_none());
     assert!(turn.step_failure_notices.is_empty());
+}
+
+/// Whose work a fresh reply is stands on the record before the reply begins,
+/// so what it starts finds it, and an agent that stops waiting on its
+/// control takes nothing from the account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_reply_an_agent_asked_for_is_its_work_before_it_begins() {
+    use swage_storage::store::SessionStore;
+
+    let conversation = conversation().await;
+    let state = conversation.state.clone();
+    let reply = conversation
+        .storage
+        .list_messages_by_thread(conversation.thread_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|message| message.role == Role::Assistant)
+        .unwrap();
+    let topic = conversation.storage.general_scope().await.unwrap();
+    let agents_session = conversation
+        .storage
+        .create_session(new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let agent: RouteCaller = crate::config_change::AgentCaller {
+        tool: "conversation_turn",
+        session_id: agents_session,
+        agent_id: "gateway".into(),
+    }
+    .into();
+    let (events, mut heard) = mpsc::unbounded_channel();
+    state
+        .listen_to_session(conversation.session_id, events)
+        .await;
+
+    let begun = async {
+        loop {
+            if let crate::websocket::ServerEvent::TurnStarted { turn_id, .. } =
+                heard.recv().await.expect("the reply begins")
+            {
+                break turn_id;
+            }
+        }
+    };
+    let asked = invoke(
+        &state,
+        &agent,
+        ReplyControlCall {
+            session_id: conversation.session_id,
+            message_id: reply.id,
+            plugin: "redo",
+            control: "redo",
+            request: InvokeReplyControlRequest {
+                revision: 1,
+                text: None,
+            },
+        },
+    );
+    // The agent stops waiting as soon as the reply begins.
+    let turn_id = tokio::select! {
+        biased;
+        turn_id = begun => turn_id,
+        asked = asked => asked
+            .expect("the control runs")
+            .started_reply
+            .expect("a reply was started")
+            .turn_id,
+    };
+    let behind = crate::work_behind::kept(&state, crate::work_behind::TURN, turn_id)
+        .await
+        .unwrap()
+        .expect("kept before the reply begins");
+    assert_eq!(behind.sessions, [agents_session]);
+    let acts: Vec<_> = conversation
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == crate::stand_in::EVENT_KIND)
+        .collect();
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].entity_id, reply.id.to_string());
 }
