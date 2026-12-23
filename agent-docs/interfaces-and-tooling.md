@@ -1180,8 +1180,11 @@ What Codex may do without a request is `Confinement`
   while `threads.codex_thread_setup_json` (tools and settings) is unchanged;
   otherwise a new one is started. A response that does not name the `session`
   profile as active fails the turn before anything is sent to the model.
-- The profile is fixed for the turn. A grant withdrawn while the turn runs
-  reaches Codex's patches that ask at once, and its sandbox at the next turn.
+- The profile is fixed for the turn, since Codex takes no narrower one while a
+  turn runs. When `SandboxGrants` changes, the reach is derived again
+  (`check_still_granted`): one that closes a place the profile leaves open to
+  Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), and any
+  other change reaches its sandbox at the next turn.
 
 `require_approval` is empty by default, so by default only a request to
 leave the sandbox asks.

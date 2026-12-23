@@ -80,20 +80,24 @@ impl CodexTurns {
     /// Stop what is still going: every turn that has not ended, then every
     /// command left running on their threads, which an interrupted turn
     /// leaves behind it.
-    pub(super) async fn stop(self) {
-        let Some(client) = self.client else {
+    pub(super) async fn stop(&mut self) {
+        let Some(client) = &self.client else {
             return;
         };
-        let running = self.turns.iter().filter(|(_, turn)| turn.running);
-        let interrupts = running
-            .map(|(id, turn)| json!({"threadId": turn.thread_id, "turnId": id}))
-            .map(|params| ("turn/interrupt", params));
+        let running = self.turns.iter_mut().filter(|(_, turn)| turn.running);
+        let interrupts: Vec<_> = running
+            .map(|(id, turn)| {
+                turn.running = false;
+                json!({"threadId": turn.thread_id, "turnId": id})
+            })
+            .map(|params| ("turn/interrupt", params))
+            .collect();
         let threads: BTreeSet<_> = self.turns.values().map(|turn| &turn.thread_id).collect();
         let commands = threads
             .into_iter()
             .map(|thread_id| json!({ "threadId": thread_id }))
             .map(|params| ("thread/backgroundTerminals/clean", params));
-        let requests: Vec<_> = interrupts.chain(commands).collect();
+        let requests: Vec<_> = interrupts.into_iter().chain(commands).collect();
         for (method, params) in requests {
             if let Err(error) = client.request(method, params).await {
                 tracing::debug!(%error, method, "Codex could not be asked to stop its work");

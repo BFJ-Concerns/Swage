@@ -1248,9 +1248,11 @@ conversation and the session's tools. The session's permissions cover both:
   The session's tools work on the device as usual.
 
 When a turn ends or you stop it, the commands and agents Codex still has
-running for it are stopped too. A change to what the session may do reaches
-Codex's sandbox at its next turn; a file change it asks to make is checked
-against the grants as they stand at that moment. If Swage says the installed
+running for it are stopped too. If you take away access to a folder while
+Codex is working, its turn is stopped, and the next one works within the
+access that is left. Access you add reaches Codex's sandbox at its next turn;
+a file change it asks to make is checked against the grants as they stand at
+that moment. If Swage says the installed
 Codex did not take the session's permissions, update Codex.
 
 A Codex model serves conversations only. Work that asks a model for one

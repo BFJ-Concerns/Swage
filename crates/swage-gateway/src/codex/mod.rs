@@ -199,6 +199,29 @@ impl CodexTurnRequest {
         self.turn.execution().thread_id
     }
 
+    /// What Codex may do by itself, as the record stands now.
+    async fn confinement(&self) -> Result<Confinement, AgentError> {
+        let reach = match &self.reach {
+            Some(reach) => Some(reach.reach().await.map_err(|error| {
+                AgentError::InvalidConfig(format!(
+                    "what Codex may reach in this session could not be settled: {error}"
+                ))
+            })?),
+            None => None,
+        };
+        Confinement::of(&self.turn, reach.as_ref())
+    }
+
+    /// Refuse to go on under `started` where the record no longer grants all
+    /// of it. Codex cannot be given a narrower sandbox while its turn runs. A
+    /// wider one it is given at its next turn.
+    async fn check_still_granted(&self, started: &Confinement) -> Result<(), AgentError> {
+        if started.opens_more_than(&self.confinement().await?) {
+            return Err(AgentError::AccessWithdrawn);
+        }
+        Ok(())
+    }
+
     /// Whether steps rewrite a round's text once it is whole.
     fn serves_after(&self) -> bool {
         self.model_call_steps
@@ -501,15 +524,9 @@ async fn run_model(
         None => turn.context().to_vec(),
     };
     request.required_step_error()?;
-    let reach = match &request.reach {
-        Some(reach) => Some(reach.reach().await.map_err(|error| {
-            AgentError::InvalidConfig(format!(
-                "what Codex may reach in this session could not be settled: {error}"
-            ))
-        })?),
-        None => None,
-    };
-    let confinement = Confinement::of(turn, reach.as_ref())?;
+    // Listened to before the grants are read, so that no change is missed.
+    let mut grants = state.sandbox_grants.changes();
+    let confinement = request.confinement().await?;
     let (codex_thread_id, thread_model) = open_thread(
         state,
         request,
@@ -614,6 +631,15 @@ async fn run_model(
             let event = tokio::select! {
                 biased;
                 () = turn.stopped() => break Err(AgentError::Cancelled),
+                Ok(()) = grants.changed() => {
+                    let Err(error) = request.check_still_granted(&confinement).await else {
+                        continue;
+                    };
+                    // Before anything else of the turn is seen to: Codex is
+                    // still acting on what was withdrawn.
+                    codex_turns.stop().await;
+                    break Err(error);
+                }
                 result = &mut serving => {
                     served = Some(());
                     break result;
@@ -1134,21 +1160,19 @@ mod tests {
             .unwrap()
     }
 
-    /// What the record grants, and what it grants once a change has been
-    /// asked about: the turn reads it when it starts and when it is asked.
+    /// What the record grants, and what it grants once the person has been
+    /// asked something.
     struct Granted {
         reach: swage_sandbox::SandboxConfig,
         once_asked: Option<swage_sandbox::SandboxConfig>,
-        reads: std::sync::atomic::AtomicUsize,
+        asked: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait::async_trait]
     impl crate::turn::GrantedReach for Granted {
         async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-            let reads = self
-                .reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let once_asked = self.once_asked.as_ref().filter(|_| reads >= 2);
+            let asked = self.asked.load(std::sync::atomic::Ordering::SeqCst);
+            let once_asked = self.once_asked.as_ref().filter(|_| asked);
             Ok(once_asked.unwrap_or(&self.reach).clone())
         }
     }
@@ -1170,6 +1194,9 @@ mod tests {
         answers: Vec<(ApprovalDecisionValue, AnswerScope)>,
         /// Stop the turn once a question is open that nobody answers.
         stops_at_an_open_question: bool,
+        /// Say that the record's grants changed when a question opens, before
+        /// it is answered.
+        grants_change_at_a_question: bool,
         /// The Codex thread the conversation has, and what it was started
         /// with.
         kept_thread: Option<(String, String)>,
@@ -1231,6 +1258,7 @@ mod tests {
                 step_failures: None,
                 answers: Vec::new(),
                 stops_at_an_open_question: false,
+                grants_change_at_a_question: false,
                 kept_thread: None,
             }
         }
@@ -1307,6 +1335,7 @@ mod tests {
             if let Some(policy) = &self.step_failures {
                 agent = agent.required_step_failure(policy.stop_reason());
             }
+            let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let request = CodexTurnRequest {
                 turn: HostedTurn::new(
                     agent.build().expect("the turn's agent"),
@@ -1323,7 +1352,7 @@ mod tests {
                 reach: Some(Arc::new(Granted {
                     reach: self.reach,
                     once_asked: self.reach_once_asked,
-                    reads: Default::default(),
+                    asked: Arc::clone(&asked),
                 })),
                 model: "fake-codex".to_string(),
                 provider_id: Some("test-codex".into()),
@@ -1336,11 +1365,16 @@ mod tests {
             let person_state = state.clone();
             let mut answers = self.answers.into_iter();
             let stops = self.stops_at_an_open_question;
+            let grants_change = self.grants_change_at_a_question;
             let cancellation = self.cancellation;
             let person = tokio::spawn(async move {
                 let mut seen = Vec::new();
                 while let Some(event) = events.recv().await {
                     if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
+                        asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if grants_change {
+                            person_state.sandbox_grants.changed();
+                        }
                         if let Some((decision, scope)) = answers.next() {
                             let approval = person_state
                                 .storage
@@ -3570,6 +3604,47 @@ mod tests {
         .run()
         .await;
         assert_eq!(ran.questions().len(), 1);
+        assert_eq!(ran.result.expect("the turn completes").response, "done");
+    }
+
+    /// A grant withdrawn while Codex works stops it, since its sandbox stays
+    /// as open as it started. One that leaves what it has goes unnoticed.
+    #[tokio::test]
+    async fn a_grant_withdrawn_mid_turn_stops_codex() {
+        let changes = json!([{"path":"/work/a","kind":{"type":"update"},"diff":"@@"}]);
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            grants_change_at_a_question: true,
+            reach_once_asked: Some(swage_sandbox::SandboxConfig {
+                read_only_paths: vec!["/work/kept".into()],
+                ..workspace_reach()
+            }),
+            ..Scripted::new(json!({"steps":[
+                opening(),
+                turn_sending([
+                    json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":changes}}}),
+                    json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
+                ]),
+                interrupted(),
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(matches!(ran.result, Err(AgentError::AccessWithdrawn)));
+        assert_eq!(ran.turn().await.state, TurnState::Failed);
+
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            grants_change_at_a_question: true,
+            answers: vec![(ApprovalDecisionValue::Approved, AnswerScope::Once)],
+            reach_once_asked: Some(swage_sandbox::SandboxConfig {
+                write_paths: vec!["/work".into(), "/more".into()],
+                ..workspace_reach()
+            }),
+            ..Scripted::new(patch_answered(&changes, "accept"))
+        }
+        .run()
+        .await;
         assert_eq!(ran.result.expect("the turn completes").response, "done");
     }
 

@@ -29,9 +29,9 @@
 //! fails: the call is refused, never run under a policy the record no longer
 //! gives.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission,
@@ -46,7 +46,7 @@ use super::{
 /// count serves the whole gateway: a change names no session, and a turn it
 /// does not touch derives the policy it already has.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SandboxGrants(Arc<AtomicU64>);
+pub(crate) struct SandboxGrants(Arc<watch::Sender<u64>>);
 
 impl SandboxGrants {
     /// Say that the record now holds something a sandbox policy is derived
@@ -55,11 +55,17 @@ impl SandboxGrants {
     /// waits on it goes on: that turn's next tool call then runs under the
     /// policy the record gives.
     pub(crate) fn changed(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.send_modify(|revision| *revision += 1);
+    }
+
+    /// Hears of every change from now on, for a turn whose model runs in a
+    /// program that acts between tool calls.
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+        self.0.subscribe()
     }
 
     fn revision(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        *self.0.borrow()
     }
 }
 
@@ -213,13 +219,11 @@ pub(crate) trait GrantedReach: Send + Sync {
 
 #[async_trait::async_trait]
 impl GrantedReach for TurnSandbox {
-    /// Given where the turn's own sandbox is switched off too: a program
-    /// that confines itself is still told where.
+    /// Derived afresh, not read from the turn's own sandbox: a program that
+    /// confines itself is told where that sandbox is switched off too, and
+    /// without waiting for a call that is running in it.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-        match self.policy().await? {
-            Some(policy) => Ok(policy.reach().clone()),
-            None => self.source.reach().await,
-        }
+        self.source.reach().await
     }
 }
 
