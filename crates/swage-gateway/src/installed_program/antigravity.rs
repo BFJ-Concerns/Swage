@@ -408,7 +408,7 @@ impl Work<'_> {
         match (call["name"].as_str(), call["kind"].as_str()) {
             (Some("run_command"), _) => ActionKind::Command {
                 shown: json!({ "command": input["CommandLine"] }),
-                confined: self.task.roots_are_whole && input["BypassSandbox"] != true,
+                confined: input["BypassSandbox"] != true,
             },
             (Some("read_file"), _) => ActionKind::Read {
                 paths: touched(call),

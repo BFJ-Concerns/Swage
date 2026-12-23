@@ -11,9 +11,10 @@
 //!   call the agent's own loop makes.
 //! - **An action the program would carry out itself**, and asks leave for,
 //!   goes through [`HostedTurn::review`], judged as the call of the
-//!   session's own tool it amounts to. The same grants, session preset,
-//!   remembered answers and question decide it.
-//! - **The reply** is sent to views through [`HostedTurn::reply`].
+//!   session's own tool it amounts to. The same hooks, grants, session
+//!   preset, remembered answers and question decide it.
+//! - **The reply** is shown to views through [`HostedTurn::show`], and kept as
+//!   [`HostedTurn::safe_reply`] gives it.
 //!
 //! The adapter translates: it says which tool an action amounts to, and
 //! tells the program the answer. It decides nothing about what is allowed.
@@ -147,6 +148,10 @@ impl HostedTurn {
         self.cancel_token.cancelled().await;
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.cancel_token.is_cancelled()
+    }
+
     /// Stop the turn's calls and questions, because the turn is ending. A
     /// call being served hears it, and a question open is withdrawn.
     pub fn stop(&self) {
@@ -213,7 +218,16 @@ impl HostedTurn {
         };
         let mut weighed = Vec::with_capacity(parts.len());
         for part in parts {
-            match self.weigh(dispatcher, &part).await {
+            let question = tokio::select! {
+                biased;
+                () = self.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                question = self.weigh(dispatcher, &part) => question,
+            };
+            // A step the turn cannot go on without may have failed here.
+            if let Some(error) = self.agent.required_step_error() {
+                return Err(error);
+            }
+            match question {
                 Ok(question) => weighed.push((part, question)),
                 Err(reason) => return Ok(ActionReview::Declined(named(&part.tool, reason))),
             }
@@ -232,7 +246,22 @@ impl HostedTurn {
                 }
             }
         }
+        // A Stop that came meanwhile outranks the leave.
+        if self.is_stopped() {
+            return Err(AgentError::Cancelled);
+        }
         Ok(ActionReview::Allowed(reasons.join("; ")))
+    }
+
+    /// What a proposed action is judged in: the turn, and no call of its own.
+    fn tool_context(&self) -> AgentToolContext {
+        AgentToolContext::new(
+            &self.agent.config.agent_id,
+            self.execution.session_id.to_string(),
+            self.agent.config.working_directory.clone(),
+        )
+        .with_turn_id(self.execution.turn_id)
+        .with_thread_id(self.execution.thread_id)
     }
 
     /// What is to be asked about `action`, where anything is, or why it is
@@ -245,7 +274,10 @@ impl HostedTurn {
         let ProposedAction {
             tool, arguments, ..
         } = action;
-        let gate = match dispatcher.review_action(tool, arguments, action.confined) {
+        let gate = match dispatcher
+            .review_action(tool, arguments, action.confined, &self.tool_context())
+            .await
+        {
             Ok(()) => None,
             Err(swage_core::ToolError::RequiresApproval { call }) => Some(*call),
             Err(refused) => return Err(refused.to_string()),
@@ -303,13 +335,7 @@ impl HostedTurn {
         if progress.approval_scope.passes_review(&subject) {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
-        let ctx = AgentToolContext::new(
-            &self.agent.config.agent_id,
-            self.execution.session_id.to_string(),
-            self.agent.config.working_directory.clone(),
-        )
-        .with_turn_id(self.execution.turn_id)
-        .with_thread_id(self.execution.thread_id);
+        let ctx = self.tool_context();
         let (mut prompt, tool_note) = match hook_prompt {
             Some(prompt) => (
                 prompt,
@@ -369,9 +395,8 @@ impl HostedTurn {
     /// End the turn short of its reply, in one write: `text`, the safe text
     /// ([`Self::safe_reply`]) it had reached, joins the transcript, with the
     /// calls the turn ended on. `None` keeps no reply, for a turn whose reply
-    /// is already recorded or was never the person's to see. Views are then
-    /// sent what they lack of the text. A call or question still being served
-    /// is waited for, so stop them first ([`Self::stop`]).
+    /// is already recorded or was never the person's to see. A call or question
+    /// still being served is waited for, so stop them first ([`Self::stop`]).
     ///
     /// Returns the state the turn ended in, which is another's where
     /// something else ended it first, or `None` where the ending could not
@@ -380,7 +405,6 @@ impl HostedTurn {
         &self,
         text: Option<&str>,
         ending: swage_storage::model::TurnEnding,
-        reply: &mut HostedReply<'_>,
     ) -> Option<TurnState> {
         use swage_storage::model::TurnEnding;
         let TurnExecutionContext {
@@ -396,47 +420,31 @@ impl HostedTurn {
                 }),
             (Some(text), _) => self.agent.terminal_reply(&self.execution, text).await,
         };
+        let mut views = ReplyEvents {
+            sender: &self.event_tx,
+            shown_since_record: String::new(),
+        };
         self.agent
-            .end_turn_with_reply(thread_id, turn_id, kept, calls, ending, &mut reply.0)
+            .end_turn_with_reply(thread_id, turn_id, kept, calls, ending, &mut views)
             .await
     }
 
-    /// The turn's reply as views are sent it. A `held` reply is sent whole
-    /// at the end: one a later step may rewrite, or whose schema may refuse
-    /// it.
-    pub fn reply(&self, held: bool) -> HostedReply<'_> {
-        HostedReply(ReplyEvents::new(
-            &self.event_tx,
-            self.agent.storage.registered_secret_values(),
-            held,
-        ))
-    }
-
-    /// `text` as it may be shown and kept: registered secrets masked, inside
-    /// the strings of a JSON reply where the session asked for one.
-    pub fn safe_reply(&self, text: &str) -> String {
-        if self.agent.config.output_schema.is_some() {
-            self.agent.scan_schema_reply(text)
-        } else {
-            self.agent.scan_output(text)
+    /// Show views the next piece of the reply, as the model wrote it. What
+    /// is kept of the reply is [`Self::safe_reply`]'s, which takes the place
+    /// of what was shown once the turn ends.
+    pub fn show(&self, text: &str) {
+        if !text.is_empty() {
+            self.send(AgentEvent::Token {
+                content: text.to_owned(),
+            });
         }
     }
-}
 
-/// The reply's text on its way to views.
-pub struct HostedReply<'a>(ReplyEvents<'a>);
-
-impl HostedReply<'_> {
-    /// Send the next piece of the reply, less any end of it that may be the
-    /// start of a secret.
-    pub fn push(&mut self, text: &str) {
-        self.0.push(text);
-    }
-
-    /// Send whatever of `reply`, the whole safe text
-    /// ([`HostedTurn::safe_reply`]), views have not been sent.
-    pub fn finish(&mut self, reply: &str) {
-        self.0.finish(reply, None);
+    /// `text` as it may be kept, and handed to anything but the turn's own
+    /// views: registered secrets masked, inside the strings of a JSON reply
+    /// where the session asked for one.
+    pub fn safe_reply(&self, text: &str) -> String {
+        self.agent.scan_reply(text)
     }
 }
 
@@ -698,33 +706,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_secret_split_between_pieces_of_the_reply_is_neither_shown_nor_kept() {
+    async fn a_reply_is_shown_as_it_is_written_and_kept_without_its_secret() {
         let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
         let (start, end) = SECRET.split_at(9);
-        let whole = format!("The key is {SECRET}, keep it.");
-        let safe = hosted.turn.safe_reply(&whole);
+        let pieces = ["The key is ", start, end, ", keep it."];
+        for piece in pieces {
+            hosted.turn.show(piece);
+        }
+        let safe = hosted.turn.safe_reply(&pieces.concat());
         assert!(!safe.contains(SECRET), "{safe}");
-
-        let mut reply = hosted.turn.reply(false);
-        reply.push("The key is ");
-        reply.push(start);
-        reply.push(end);
-        reply.push(", keep it.");
         hosted.turn.stop();
         let ended = hosted
             .turn
-            .end_short(Some(&safe), TurnEnding::Cancelled, &mut reply)
+            .end_short(Some(&safe), TurnEnding::Cancelled)
             .await;
         assert_eq!(ended, Some(TurnState::Cancelled));
-        drop(reply);
 
-        let shown: String = std::iter::from_fn(|| hosted.events.try_recv().ok())
+        let shown: Vec<_> = std::iter::from_fn(|| hosted.events.try_recv().ok())
             .filter_map(|event| match event {
                 AgentEvent::Token { content } => Some(content),
                 _ => None,
             })
             .collect();
-        assert_eq!(shown, safe);
+        assert_eq!(shown, pieces);
         let kept = hosted
             .storage
             .list_messages_by_thread(hosted.turn.execution().thread_id)

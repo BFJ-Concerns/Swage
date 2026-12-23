@@ -532,16 +532,12 @@ pub(super) async fn project_agent_events<T>(
                 max_retries,
                 errors,
             } => {
-                // Retry progress is observability noise — only deliver to context subscribers.
-                let retry_event = ServerEvent::OutputSchemaRetry {
+                let _ = ws_tx.send(ServerEvent::OutputSchemaRetry {
                     turn_id,
                     attempt,
                     max_retries,
                     errors,
-                };
-                if subscription.lock().await.should_deliver(&retry_event) {
-                    let _ = ws_tx.send(retry_event);
-                }
+                });
             }
             AgentEvent::ProviderRetryStarted {
                 turn_id,

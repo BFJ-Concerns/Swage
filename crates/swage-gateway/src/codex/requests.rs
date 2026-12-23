@@ -145,7 +145,16 @@ async fn answer_approval(
         ActionReview::Declined(reason) => (false, reason),
     };
     let decision = if allowed { "accept" } else { "decline" };
-    let recorded = record_answer(state, turn, &request, reviewed, decision, reason).await;
+    // A Stop that came while the request was judged is owed to the person
+    // before any answer is to Codex, which would act on a leave at once.
+    let recorded = tokio::select! {
+        biased;
+        () = turn.stopped() => return Err(AgentError::Cancelled),
+        recorded = record_answer(state, turn, &request, reviewed, decision, reason) => recorded,
+    };
+    if turn.is_stopped() {
+        return Err(AgentError::Cancelled);
+    }
     // An approval without a durable audit record would make this path less
     // strict than a call the session runs itself, so a failed write narrows
     // the answer to a refusal.

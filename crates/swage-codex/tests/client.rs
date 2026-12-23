@@ -1,5 +1,3 @@
-#![cfg(feature = "fake-app-server")]
-
 use std::{path::PathBuf, time::Duration};
 
 use swage_codex::{
@@ -191,14 +189,14 @@ async fn a_request_after_the_transport_closed_does_not_wait_its_time_out() {
 /// long reply read slowly is late, never lost.
 #[tokio::test]
 async fn a_slow_listener_loses_nothing() {
-    let deltas: Vec<_> = (0..2000)
-        .map(|index| {
+    let answer = serde_json::json!({"jsonrpc":"2.0","id":"$request_id","result":{}});
+    let sent: Vec<_> = std::iter::once(answer)
+        .chain((0..2000).map(|index| {
             serde_json::json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"one","delta":index}})
-        })
-        .chain([serde_json::json!({"jsonrpc":"2.0","id":"$request_id","result":{}})])
+        }))
         .collect();
     let (client, server) = scripted_client(serde_json::json!({"steps":[
-        {"receive":{"method":"turn/start"},"send":deltas,"close":true}
+        {"receive":{"method":"turn/start"},"send":sent,"close":true}
     ]}));
     let mut events = client.subscribe_thread("one");
     client
@@ -229,6 +227,7 @@ async fn failed_start_is_backed_off_before_another_spawn() {
     ));
 }
 
+#[cfg(feature = "fake-app-server")]
 #[tokio::test]
 async fn fake_server_handshakes_and_serves_requests() {
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-app-server"));
@@ -252,6 +251,7 @@ async fn fake_server_handshakes_and_serves_requests() {
     supervisor.shutdown().await;
 }
 
+#[cfg(feature = "fake-app-server")]
 #[tokio::test]
 async fn fake_server_pins_thread_start_and_stream_order() {
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-app-server"));

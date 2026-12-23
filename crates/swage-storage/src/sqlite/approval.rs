@@ -542,7 +542,13 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
+    async fn forget_answer(
+        &self,
+        id: Uuid,
+        source: &str,
+        made_in: Option<Uuid>,
+    ) -> Result<Option<RememberedAnswer>, StorageError> {
+        let source = source.to_owned();
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
             let kept = transaction
@@ -579,6 +585,8 @@ impl ApprovalStore for SqliteStorage {
                         "subject": kept.answer.subject,
                         "remembered_for": kept.answer.remembered_for,
                         "leaves_out": kept.answer.leaves_out,
+                        "source": source,
+                        "made_in_session": made_in,
                     }),
                 },
             )?;
@@ -1146,7 +1154,10 @@ mod tests {
 
         storage.delete_session(agent_session_id).await.unwrap();
         assert_eq!(
-            storage.forget_answer(first.id).await.unwrap(),
+            storage
+                .forget_answer(first.id, "operator_http", None)
+                .await
+                .unwrap(),
             Some(agents),
             "the work left out outlives the agent's session"
         );
@@ -1285,10 +1296,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            storage.forget_answer(stored.id).await.unwrap(),
+            storage
+                .forget_answer(stored.id, "operator_http", None)
+                .await
+                .unwrap(),
             Some(stored.answer)
         );
-        assert_eq!(storage.forget_answer(stored.id).await.unwrap(), None);
+        assert_eq!(
+            storage
+                .forget_answer(stored.id, "operator_http", None)
+                .await
+                .unwrap(),
+            None
+        );
 
         assert!(storage.remembered_answers(place).await.unwrap().is_empty());
         let events = storage.list_audit_events().await.unwrap();
@@ -1351,7 +1371,10 @@ mod tests {
             let expected = serde_json::to_value(answer.remembered_for).unwrap();
             let stored = storage.remember_answer(answer, None).await.unwrap();
             assert_eq!(
-                storage.forget_answer(stored.id).await.unwrap(),
+                storage
+                    .forget_answer(stored.id, "operator_http", None)
+                    .await
+                    .unwrap(),
                 Some(stored.answer)
             );
 

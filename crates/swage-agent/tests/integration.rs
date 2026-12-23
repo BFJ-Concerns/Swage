@@ -1275,7 +1275,7 @@ async fn streaming_turn_reuses_existing_pending_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn streaming_turn_applies_after_response_hook_and_leak_scan() {
+async fn a_reply_is_shown_as_written_and_recorded_hooked_and_scanned() {
     let raw_secret = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
     let (first, second) = raw_secret.split_at(20);
 
@@ -1328,7 +1328,7 @@ async fn streaming_turn_applies_after_response_hook_and_leak_scan() {
         let turn = storage.get_turn(outbound.turn_id).await.unwrap().unwrap();
         assert_eq!(outbound.response, expected);
         assert_eq!(turn.assistant_response.as_deref(), Some(expected.as_str()));
-        assert_eq!(shown, expected);
+        assert_eq!(shown, format!("secret: {raw_secret}"));
     }
 }
 
@@ -1410,15 +1410,17 @@ async fn output_schema_retry_reuses_streaming_runtime() {
     assert!(retry_feedback_text.contains(&first_declaration_text));
 
     let events = drain_events(event_rx);
-    let shown: String = events
+    // Each attempt is shown as it is written, with the retry between them.
+    let shown: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
             AgentEvent::Token { content } => Some(content.as_str()),
+            AgentEvent::OutputSchemaRetry { .. } => Some("retry"),
             _ => None,
         })
         .collect();
-    assert_eq!(shown, r#"{"answer":"ok"}"#);
-    assert_eq!(shown, outbound.response);
+    assert_eq!(shown, ["not json", "retry", r#"{"answer":"ok"}"#]);
+    assert_eq!(outbound.response, r#"{"answer":"ok"}"#);
     let prepared_requests: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -3645,19 +3647,21 @@ async fn native_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
     }
 }
 
-/// A round's text is recorded with whether views had been sent any of the
-/// reply's text when the round ended. A reply that hooks may yet rewrite is
-/// sent whole when its turn ends, after its calls; one that may be a
-/// document holding a registered secret is kept until it reads as prose.
+/// Each round's text reaches views before its calls, and is recorded so, with
+/// nothing, a hook or a registered secret waiting on the whole reply.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_round_s_text_is_recorded_with_whether_views_had_been_sent_the_reply() {
+async fn a_round_s_text_is_shown_and_recorded_before_its_calls_whatever_settles_the_reply() {
     use swage_storage::{ProviderRoundStore, SecretStore};
-    enum Kept {
-        Never,
-        ForHooks,
-        ForARegisteredSecret,
+    enum Settling {
+        Nothing,
+        Hooks,
+        ARegisteredSecret,
     }
-    for kept_from_views in [Kept::Never, Kept::ForHooks, Kept::ForARegisteredSecret] {
+    for settling in [
+        Settling::Nothing,
+        Settling::Hooks,
+        Settling::ARegisteredSecret,
+    ] {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
         let call = |call_id: &str| StreamChunk::ToolUse {
             call_id: call_id.into(),
@@ -3696,10 +3700,10 @@ async fn a_round_s_text_is_recorded_with_whether_views_had_been_sent_the_reply()
             .tool_dispatcher(ToolDispatcher::allow_all([
                 Arc::new(CountingTool::new()) as Arc<dyn Tool>
             ]));
-        match kept_from_views {
-            Kept::Never => {}
-            Kept::ForHooks => builder = builder.hook_registry(Arc::new(HookRegistry::new())),
-            Kept::ForARegisteredSecret => storage
+        match settling {
+            Settling::Nothing => {}
+            Settling::Hooks => builder = builder.hook_registry(Arc::new(HookRegistry::new())),
+            Settling::ARegisteredSecret => storage
                 .registered_secret_values()
                 .replace(vec!["hidden-value".into()]),
         }
@@ -3741,28 +3745,16 @@ async fn a_round_s_text_is_recorded_with_whether_views_had_been_sent_the_reply()
             .map(|kept| (kept.text.as_str(), kept.emitted_text.as_deref()))
             .collect();
 
-        match kept_from_views {
-            Kept::Never => {
-                assert_eq!(sent, ["call-1", "Counting. ", "call-2", "Counted."]);
-                assert_eq!(kept, [("", Some("")), ("Counting. ", Some("Counting. "))]);
-            }
-            Kept::ForHooks => {
-                assert_eq!(sent, ["call-1", "call-2", "Counting. Counted."]);
-                assert_eq!(kept, [("", Some("")), ("Counting. ", Some(""))]);
-            }
-            Kept::ForARegisteredSecret => {
-                assert_eq!(sent, ["call-1", "Counting. ", "call-2", "Counted."]);
-                assert_eq!(kept, [("", Some("")), ("Counting. ", Some("Counting. "))]);
-            }
-        }
+        assert_eq!(sent, ["call-1", "Counting. ", "call-2", "Counted."]);
+        assert_eq!(kept, [("", Some("")), ("Counting. ", Some("Counting. "))]);
     }
 }
 
-/// When the stream masker holds a trailing prefix of a registered secret across
-/// a tool call, `emitted_text` records only what views actually received before
-/// the call — and a secret in a round's text is stored masked.
+/// Text is shown as the model writes it, a registered secret included, and
+/// recorded with the secret masked. Reasoning that came between two pieces
+/// keeps its place in the masked text.
 #[tokio::test(flavor = "multi_thread")]
-async fn stream_masker_held_suffix_and_redacted_round_record_exact_emitted_text() {
+async fn a_round_is_shown_as_written_and_recorded_masked_with_its_reasoning_in_place() {
     use swage_storage::{ProviderRoundStore, SecretStore};
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
     storage
@@ -3772,7 +3764,14 @@ async fn stream_masker_held_suffix_and_redacted_round_record_exact_emitted_text(
     let provider = Arc::new(StreamingProvider::new(vec![
         vec![
             StreamChunk::Delta {
-                content: "Key hidden-value. Look h".into(),
+                content: "Key hidden-value.".into(),
+            },
+            StreamChunk::Reasoning {
+                content: "Try hidden-value.".into(),
+                details: None,
+            },
+            StreamChunk::Delta {
+                content: " Look h".into(),
             },
             StreamChunk::ToolUse {
                 call_id: "call-1".into(),
@@ -3821,6 +3820,10 @@ async fn stream_masker_held_suffix_and_redacted_round_record_exact_emitted_text(
                 }
                 in_text = true;
             }
+            swage_agent::AgentEvent::Reasoning { content } => {
+                sent.push(format!("({content})"));
+                in_text = false;
+            }
             swage_agent::AgentEvent::ToolStart { call_id, .. } => {
                 sent.push(call_id);
                 in_text = false;
@@ -3828,7 +3831,17 @@ async fn stream_masker_held_suffix_and_redacted_round_record_exact_emitted_text(
             _ => {}
         }
     }
-    assert_eq!(sent, ["Key [REDACTED_SECRET]. Look ", "call-1", "here."]);
+    assert_eq!(
+        sent,
+        [
+            "Key hidden-value.",
+            "(Try hidden-value.)",
+            " Look h",
+            "call-1",
+            "ere."
+        ]
+    );
+    assert_eq!(outbound.response, "Key [REDACTED_SECRET]. Look here.");
 
     let kept = storage
         .list_provider_round_text(outbound.turn_id)
@@ -3838,7 +3851,17 @@ async fn stream_masker_held_suffix_and_redacted_round_record_exact_emitted_text(
     assert_eq!(kept[0].text, "Key [REDACTED_SECRET]. Look h");
     assert_eq!(
         kept[0].emitted_text.as_deref(),
-        Some("Key [REDACTED_SECRET]. Look ")
+        Some("Key [REDACTED_SECRET]. Look h")
+    );
+    assert_eq!(
+        kept[0].reasoning.as_deref(),
+        Some(
+            [swage_storage::model::ReasoningPassage {
+                after_bytes: "Key [REDACTED_SECRET].".len(),
+                text: "Try [REDACTED_SECRET].".into(),
+            }]
+            .as_slice()
+        )
     );
 }
 

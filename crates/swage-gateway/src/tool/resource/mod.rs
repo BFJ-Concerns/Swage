@@ -78,7 +78,10 @@ mod conversation;
 mod conversation_turn;
 mod definition;
 mod pending_question;
+mod recovery_export;
+mod remembered_answer;
 mod route_call;
+mod secret;
 mod settings;
 mod skill;
 mod surface;
@@ -117,10 +120,12 @@ pub(crate) struct ResourceRoutes {
     /// The `operation_id` of each manifest route the resource's screen
     /// calls, readings included.
     pub(crate) operations: &'static [&'static str],
-    /// The operations among them whose change widens what a later turn may
-    /// reach outside its sandbox, as attaching a folder to a topic does. A
+    /// The operations among them that go past the turn's sandbox: a change
+    /// that widens what a later turn may reach, as attaching a folder to a
+    /// topic does, or a reading of the gateway's machine outside the
+    /// session's own folders, as browsing it for one to attach does. A
     /// session that asks reviews each such call whether or not this turn is
-    /// sandboxed ([`CallEffect::Admit`]).
+    /// sandboxed ([`CallEffect::Admit`]), and a read-only one refuses it.
     pub(crate) admits: &'static [&'static str],
 }
 
@@ -217,10 +222,12 @@ impl Tool for ResourceTool {
         let reading = operation
             .and_then(|id| self.operation(id))
             .is_some_and(reads);
-        if reading || params["explain"] == true {
+        if params["explain"] == true {
             CallEffect::Observe
         } else if operation.is_some_and(|id| self.admits.contains(&id)) {
             CallEffect::Admit
+        } else if reading {
+            CallEffect::Observe
         } else {
             CallEffect::Act
         }

@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 use swage_agent::event::SchemaValidationError;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
 use swage_agent::{
-    AgentError, AgentEvent, HostedReply, HostedTurn, OutboundMessage,
-    extraction::extract_json_values,
+    AgentError, AgentEvent, HostedTurn, OutboundMessage, extraction::extract_json_values,
 };
 use swage_codex::{AppServerClient, ClientError, DynamicToolSpec, ThreadEvent};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ResolvedEffort, Role, StorageError};
@@ -200,6 +199,29 @@ impl CodexTurnRequest {
         self.turn.execution().thread_id
     }
 
+    /// What Codex may do by itself, as the record stands now.
+    async fn confinement(&self) -> Result<Confinement, AgentError> {
+        let reach = match &self.reach {
+            Some(reach) => Some(reach.reach().await.map_err(|error| {
+                AgentError::InvalidConfig(format!(
+                    "what Codex may reach in this session could not be settled: {error}"
+                ))
+            })?),
+            None => None,
+        };
+        Confinement::of(&self.turn, reach.as_ref())
+    }
+
+    /// Refuse to go on under `started` where the record no longer grants all
+    /// of it. Codex cannot be given a narrower sandbox while its turn runs. A
+    /// wider one it is given at its next turn.
+    async fn check_still_granted(&self, started: &Confinement) -> Result<(), AgentError> {
+        if started.opens_more_than(&self.confinement().await?) {
+            return Err(AgentError::AccessWithdrawn);
+        }
+        Ok(())
+    }
+
     /// Whether steps rewrite a round's text once it is whole.
     fn serves_after(&self) -> bool {
         self.model_call_steps
@@ -244,7 +266,7 @@ impl CodexTurnRequest {
 
 /// The reply as far as it has got.
 struct ReplySoFar<'a> {
-    views: HostedReply<'a>,
+    turn: &'a HostedTurn,
     /// The safe text of attempts whose shape was refused. A turn that ends
     /// without an accepted reply keeps it; a completed one shows only the
     /// accepted attempt.
@@ -252,7 +274,7 @@ struct ReplySoFar<'a> {
     /// The current attempt's text as Codex sent it.
     current: String,
     /// Whether steps have yet to rewrite `current`, which until then is not
-    /// the person's to see.
+    /// the person's to see. Any other text is shown as it arrives.
     awaits_steps: bool,
     /// Whether the whole reply is on the record already.
     recorded: bool,
@@ -261,7 +283,16 @@ struct ReplySoFar<'a> {
 impl ReplySoFar<'_> {
     fn push(&mut self, text: &str) {
         self.current.push_str(text);
-        self.views.push(text);
+        if !self.awaits_steps {
+            self.turn.show(text);
+        }
+    }
+
+    /// Take `text` for the current attempt's, as the steps after it left it.
+    fn settle(&mut self, text: String) {
+        self.current = text;
+        self.awaits_steps = false;
+        self.turn.show(&self.current);
     }
 
     /// Give up on the current attempt, keeping its text.
@@ -271,13 +302,13 @@ impl ReplySoFar<'_> {
     }
 
     /// What a turn ending here keeps of the reply.
-    fn kept(&self, turn: &HostedTurn) -> Option<String> {
+    fn kept(&self) -> Option<String> {
         if self.recorded {
             return None;
         }
         let mut kept = self.refused.clone();
         if !self.awaits_steps {
-            kept.push_str(&turn.safe_reply(&self.current));
+            kept.push_str(&self.turn.safe_reply(&self.current));
         }
         Some(kept)
     }
@@ -307,12 +338,11 @@ pub async fn run_turn(
     request: CodexTurnRequest,
 ) -> Result<OutboundMessage, AgentError> {
     let turn = &request.turn;
-    let awaits_steps = request.serves_after();
     let mut reply = ReplySoFar {
-        views: turn.reply(awaits_steps || turn.config().output_schema.is_some()),
+        turn,
         refused: String::new(),
         current: String::new(),
-        awaits_steps,
+        awaits_steps: request.serves_after(),
         recorded: false,
     };
     let mut schema_failure = None;
@@ -361,10 +391,7 @@ pub async fn run_turn(
             }
         }
     };
-    let kept = reply.kept(turn);
-    let ended = turn
-        .end_short(kept.as_deref(), ending, &mut reply.views)
-        .await;
+    let ended = turn.end_short(reply.kept().as_deref(), ending).await;
     if let Some(failed) = failed.filter(|_| ended == Some(TurnState::Failed)) {
         turn.send(failed);
     }
@@ -436,6 +463,12 @@ async fn open_thread(
         .and_then(Value::as_str)
         .ok_or_else(|| provider_error("thread/start response omitted the thread id"))?
         .to_string();
+    // A thread without a setup is never resumed, so whichever of these writes
+    // is the last to land, no thread is taken for one of another setup.
+    state
+        .storage
+        .set_codex_thread_setup_json(request.thread_id(), None)
+        .await?;
     state
         .storage
         .set_codex_thread_id(request.thread_id(), Some(&thread_id))
@@ -497,15 +530,9 @@ async fn run_model(
         None => turn.context().to_vec(),
     };
     request.required_step_error()?;
-    let reach = match &request.reach {
-        Some(reach) => Some(reach.reach().await.map_err(|error| {
-            AgentError::InvalidConfig(format!(
-                "what Codex may reach in this session could not be settled: {error}"
-            ))
-        })?),
-        None => None,
-    };
-    let confinement = Confinement::of(turn, reach.as_ref())?;
+    // Listened to before the grants are read, so that no change is missed.
+    let mut grants = state.sandbox_grants.changes();
+    let confinement = request.confinement().await?;
     let (codex_thread_id, thread_model) = open_thread(
         state,
         request,
@@ -558,6 +585,9 @@ async fn run_model(
             "outputSchema": config.output_schema,
         });
         add_codex_effort(&mut params, request.effort.as_ref());
+        if turn.is_stopped() {
+            return Err(AgentError::Cancelled);
+        }
         let response = request
             .ask_codex(&client, round, "turn/start", params)
             .await?;
@@ -610,6 +640,15 @@ async fn run_model(
             let event = tokio::select! {
                 biased;
                 () = turn.stopped() => break Err(AgentError::Cancelled),
+                Ok(()) = grants.changed() => {
+                    let Err(error) = request.check_still_granted(&confinement).await else {
+                        continue;
+                    };
+                    // Before anything else of the turn is seen to: Codex is
+                    // still acting on what was withdrawn.
+                    codex_turns.stop().await;
+                    break Err(error);
+                }
                 result = &mut serving => {
                     served = Some(());
                     break result;
@@ -723,12 +762,10 @@ async fn run_model(
                         .or_else(|| params.get("last"));
                     record_cache_use(state, request, last, serving_model.as_ref()).await;
                     attempt_cache_recorded = true;
-                    attempt_usage = last
-                        .and_then(|last| {
-                            let count = |key: &str| u32::try_from(last.get(key)?.as_u64()?).ok();
-                            Some((count("inputTokens")?, count("outputTokens")?))
-                        })
-                        .or(attempt_usage);
+                    attempt_usage = last.and_then(|last| {
+                        let count = |key: &str| u32::try_from(last.get(key)?.as_u64()?).ok();
+                        Some((count("inputTokens")?, count("outputTokens")?))
+                    });
                 }
                 "turn/completed" => {
                     if params.pointer("/turn/status").and_then(Value::as_str) != Some("completed") {
@@ -810,10 +847,9 @@ async fn run_model(
                 biased;
                 () = turn.stopped() => return Err(AgentError::Cancelled),
                 settled = steps.after(round, whole, ReplyCalls::Closed) => {
-                    reply.current = settled.text;
+                    reply.settle(settled.text);
                 }
             }
-            reply.awaits_steps = false;
             request.required_step_error()?;
         }
 
@@ -880,7 +916,6 @@ async fn run_model(
         })
         .await?;
     reply.recorded = true;
-    reply.views.finish(&response);
     if usage_complete {
         record_usage(state, turn_id, input_tokens, output_tokens).await?;
     }
@@ -1132,21 +1167,19 @@ mod tests {
             .unwrap()
     }
 
-    /// What the record grants, and what it grants once a change has been
-    /// asked about: the turn reads it when it starts and when it is asked.
+    /// What the record grants, and what it grants once the person has been
+    /// asked something.
     struct Granted {
         reach: swage_sandbox::SandboxConfig,
         once_asked: Option<swage_sandbox::SandboxConfig>,
-        reads: std::sync::atomic::AtomicUsize,
+        asked: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait::async_trait]
     impl crate::turn::GrantedReach for Granted {
         async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-            let reads = self
-                .reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let once_asked = self.once_asked.as_ref().filter(|_| reads >= 2);
+            let asked = self.asked.load(std::sync::atomic::Ordering::SeqCst);
+            let once_asked = self.once_asked.as_ref().filter(|_| asked);
             Ok(once_asked.unwrap_or(&self.reach).clone())
         }
     }
@@ -1168,6 +1201,9 @@ mod tests {
         answers: Vec<(ApprovalDecisionValue, AnswerScope)>,
         /// Stop the turn once a question is open that nobody answers.
         stops_at_an_open_question: bool,
+        /// Say that the record's grants changed when a question opens, before
+        /// it is answered.
+        grants_change_at_a_question: bool,
         /// The Codex thread the conversation has, and what it was started
         /// with.
         kept_thread: Option<(String, String)>,
@@ -1229,6 +1265,7 @@ mod tests {
                 step_failures: None,
                 answers: Vec::new(),
                 stops_at_an_open_question: false,
+                grants_change_at_a_question: false,
                 kept_thread: None,
             }
         }
@@ -1305,6 +1342,7 @@ mod tests {
             if let Some(policy) = &self.step_failures {
                 agent = agent.required_step_failure(policy.stop_reason());
             }
+            let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let request = CodexTurnRequest {
                 turn: HostedTurn::new(
                     agent.build().expect("the turn's agent"),
@@ -1321,7 +1359,7 @@ mod tests {
                 reach: Some(Arc::new(Granted {
                     reach: self.reach,
                     once_asked: self.reach_once_asked,
-                    reads: Default::default(),
+                    asked: Arc::clone(&asked),
                 })),
                 model: "fake-codex".to_string(),
                 provider_id: Some("test-codex".into()),
@@ -1334,11 +1372,16 @@ mod tests {
             let person_state = state.clone();
             let mut answers = self.answers.into_iter();
             let stops = self.stops_at_an_open_question;
+            let grants_change = self.grants_change_at_a_question;
             let cancellation = self.cancellation;
             let person = tokio::spawn(async move {
                 let mut seen = Vec::new();
                 while let Some(event) = events.recv().await {
                     if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
+                        asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if grants_change {
+                            person_state.sandbox_grants.changed();
+                        }
                         if let Some((decision, scope)) = answers.next() {
                             let approval = person_state
                                 .storage
@@ -1507,32 +1550,6 @@ mod tests {
         )
         .await
         .0
-    }
-
-    async fn run_cancelled_scripted_turn(
-        scenario: Value,
-    ) -> (Result<OutboundMessage, AgentError>, Vec<AgentEvent>) {
-        let cancellation = CancellationToken::new();
-        cancellation.cancel();
-        let (result, _, storage, events) = run_scripted_turn_inner(
-            scenario,
-            ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
-            None,
-            AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
-            cancellation,
-            None,
-            None,
-        )
-        .await;
-        let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
-        let threads = storage.list_by_session(sessions[0].id).await.unwrap();
-        let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
-        assert_eq!(
-            turns[0].state.to_string(),
-            "cancelled",
-            "provider cancellation must persist the turn's cancelled state"
-        );
-        (result, events)
     }
 
     fn successful_turn_notifications() -> Vec<Value> {
@@ -2021,34 +2038,20 @@ mod tests {
         assert_eq!(observations[0].turn_id, Some(output.turn_id));
     }
 
+    /// A turn stopped before its first round gives Codex none to work on.
     #[tokio::test]
-    async fn scripted_mid_turn_cancellation_interrupts_the_provider_round() {
-        let scenario = json!({"steps":[
-            {
-                "receive":{"method":"thread/start"},
-                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
-            },
-            {
-                "receive":{"method":"turn/start"},
-                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}}]
-            },
-            {
-                "receive":{"method":"turn/interrupt"},
-                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
-            }
-        ]});
-
-        let (result, events) = run_cancelled_scripted_turn(scenario).await;
-
-        assert!(matches!(result, Err(AgentError::Cancelled)));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            AgentEvent::ProviderRoundSettled {
-                round: 1,
-                outcome: swage_agent::ProviderRoundOutcome::Interrupted,
-                ..
-            }
-        )));
+    async fn a_turn_stopped_while_its_thread_opens_starts_no_round() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let ran = Scripted {
+            cancellation,
+            ..Scripted::new(json!({"steps":[opening()]}))
+        }
+        .run()
+        .await;
+        assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+        assert_eq!(ran.frames.len(), 1, "{:?}", ran.frames);
+        assert_eq!(ran.turn().await.state, TurnState::Cancelled);
     }
 
     /// A Stop after the person was shown part of the reply keeps that part
@@ -2093,6 +2096,14 @@ mod tests {
         assert!(events.iter().any(
             |event| matches!(event, AgentEvent::Token { content } if content == "half a reply")
         ));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ProviderRoundSettled {
+                round: 1,
+                outcome: swage_agent::ProviderRoundOutcome::Interrupted,
+                ..
+            }
+        )));
         let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
         let threads = storage.list_by_session(sessions[0].id).await.unwrap();
         let turn = storage.list_turns_by_thread(threads[0].id).await.unwrap()[0].clone();
@@ -2573,76 +2584,118 @@ mod tests {
         use swage_protocol::client::turn_graph::{
             StepFailureAction, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
         };
-        let mut graph = TurnGraph::shipped();
-        let body = graph
-            .steps
-            .iter()
-            .position(|step| step.slot == TurnSlot::ToolDispatch)
-            .unwrap();
-        graph.steps.insert(
-            body,
-            TurnStep {
-                id: "prepare_call".into(),
-                slot: TurnSlot::ToolDispatch,
-                position: StepPosition::Before,
-                filler: StepFiller::Plugin {
-                    name: "prepare".into(),
-                },
-                placed_by: None,
-            },
-        );
-        let policy = crate::turn_graph::steps::StepFailurePlan::validate(
-            Arc::new(crate::turn_graph::ActiveGraph { revision: 1, graph }),
-            [("prepare_call".into(), StepFailureAction::Stop)].into(),
-        )
-        .unwrap()
-        .unwrap()
-        .into_policy();
-        let dispatcher =
-            ToolDispatcher::allow_all([Arc::new(NamedTool::echoing("file_read")) as Arc<dyn Tool>])
-                .with_call_hook(Arc::new(StopOnTool(policy.clone())));
-        let scenario = json!({"steps":[
-            {
-                "receive":{"method":"thread/start"},
-                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
-            },
-            {
-                "receive":{"method":"turn/start"},
-                "send":[
-                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
-                    {"jsonrpc":"2.0","id":"tool-request","method":"item/tool/call","params":{"tool":"file_read","callId":"call-1","arguments":{}}}
-                ]
-            },
-            {
-                "receive":{"method":"turn/interrupt","params":{"threadId":"fake-thread","turnId":"fake-turn"}},
-                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
-            }
-        ]});
-        let (result, _, storage, events) = run_scripted_turn_inner(
-            scenario,
-            dispatcher,
-            None,
-            AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
-            CancellationToken::new(),
-            None,
-            Some(policy),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(AgentError::RequiredStepFailed(message)) if message == "The prerequisite for this call failed.")
-        );
-        let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
-        let threads = storage.list_by_session(sessions[0].id).await.unwrap();
-        let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
-        assert_eq!(turns[0].state, TurnState::Failed);
-        assert!(events.iter().any(
-            |event| matches!(event, AgentEvent::ToolEnd { call_id, .. } if call_id == "call-1")
-        ));
-        assert!(
-            !events
+        let call = json!({"jsonrpc":"2.0","id":"tool-request","method":"item/tool/call","params":{"tool":"file_read","callId":"call-1","arguments":{}}});
+        for request in [call, command_request("command", "make")] {
+            let mut graph = TurnGraph::shipped();
+            let body = graph
+                .steps
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnCompleted { .. }))
+                .position(|step| step.slot == TurnSlot::ToolDispatch)
+                .unwrap();
+            graph.steps.insert(
+                body,
+                TurnStep {
+                    id: "prepare_call".into(),
+                    slot: TurnSlot::ToolDispatch,
+                    position: StepPosition::Before,
+                    filler: StepFiller::Plugin {
+                        name: "prepare".into(),
+                    },
+                    placed_by: None,
+                },
+            );
+            let policy = crate::turn_graph::steps::StepFailurePlan::validate(
+                Arc::new(crate::turn_graph::ActiveGraph { revision: 1, graph }),
+                [("prepare_call".into(), StepFailureAction::Stop)].into(),
+            )
+            .unwrap()
+            .unwrap()
+            .into_policy();
+            let dispatcher = ToolDispatcher::allow_all([
+                Arc::new(NamedTool::echoing("file_read")) as Arc<dyn Tool>
+            ])
+            .with_call_hook(Arc::new(StopOnTool(policy.clone())));
+            let scenario = json!({"steps":[
+                {
+                    "receive":{"method":"thread/start"},
+                    "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+                },
+                {
+                    "receive":{"method":"turn/start"},
+                    "send":[
+                        {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                        request
+                    ]
+                },
+                {
+                    "receive":{"method":"turn/interrupt","params":{"threadId":"fake-thread","turnId":"fake-turn"}},
+                    "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+                }
+            ]});
+            let (result, _, storage, events) = run_scripted_turn_inner(
+                scenario,
+                dispatcher,
+                None,
+                AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
+                CancellationToken::new(),
+                None,
+                Some(policy),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(AgentError::RequiredStepFailed(message)) if message == "The prerequisite for this call failed.")
+            );
+            let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
+            let threads = storage.list_by_session(sessions[0].id).await.unwrap();
+            let turns = storage.list_turns_by_thread(threads[0].id).await.unwrap();
+            assert_eq!(turns[0].state, TurnState::Failed);
+            assert_eq!(
+            events.iter().any(
+                |event| matches!(event, AgentEvent::ToolEnd { call_id, .. } if call_id == "call-1")
+            ),
+            request["method"] == "item/tool/call"
         );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::TurnCompleted { .. }))
+            );
+        }
+    }
+
+    /// A hook over the session's tool calls has its say on a command Codex
+    /// asks to run itself, before anyone is asked about it.
+    #[tokio::test]
+    async fn a_command_a_call_hook_refuses_is_declined_unasked() {
+        struct Refuses;
+        #[async_trait::async_trait]
+        impl swage_tool::dispatch::ToolCallHook for Refuses {
+            async fn before_dispatch(
+                &self,
+                tool: &str,
+                arguments: Value,
+                _: &dyn swage_tool::context::ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                assert_eq!((tool, &arguments["command"]), ("shell", &json!("make")));
+                swage_tool::dispatch::CallHookDecision::Veto(Some("not on a Friday".into()))
+            }
+        }
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()).with_call_hook(Arc::new(Refuses)),
+            ..Scripted::new(json!({"keepOpen":true,"steps":[
+                opening(),
+                turn_sending([command_request("command", "make")]),
+                answered("command", "decline", successful_turn_notifications()),
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(ran.questions().is_empty());
+        let recorded = ran.storage.list_audit_events().await.unwrap();
+        assert!(recorded.iter().any(|event| {
+            event.event_kind == "codex_approval" && event.summary.contains("not on a Friday")
+        }));
+        assert_eq!(ran.result.expect("the turn completes").response, "done");
     }
 
     #[tokio::test]
@@ -3121,7 +3174,7 @@ mod tests {
         );
     }
 
-    /// The grants of a session under the default approval list.
+    /// The grants of a session that asks about each of Codex's own actions.
     fn asked_about() -> PermissionConfig {
         permissions(&["*"], &["shell", "file_write", "file_edit"])
     }
@@ -3147,7 +3200,13 @@ mod tests {
         let mut send =
             vec![json!({"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}})];
         send.extend(events);
-        json!({"receive":{"method":"turn/start"},"send":send})
+        json!({"receive":{"method":"turn/start","params":{"approvalsReviewer":"user"}},"send":send})
+    }
+
+    /// `turn`, started under the approval policy `policy`.
+    fn under(policy: &str, mut turn: Value) -> Value {
+        turn["receive"]["params"]["approvalPolicy"] = policy.into();
+        turn
     }
 
     fn command_request(id: &str, command: &str) -> Value {
@@ -3171,7 +3230,7 @@ mod tests {
         })
     }
 
-    /// Under the default approval list Codex's own command and patch are
+    /// Where the session asks about them, Codex's own command and patch are
     /// each put to the person, and Codex goes on by the answer.
     #[tokio::test]
     async fn codex_s_command_and_patch_go_on_by_the_person_s_answers() {
@@ -3191,7 +3250,7 @@ mod tests {
                         }},
                         "send":opening()["send"]
                     },
-                    turn_sending([command_request("command", "make")]),
+                    under("untrusted", turn_sending([command_request("command", "make")])),
                     answered("command", decision, vec![
                         json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":changes}}}),
                         json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
@@ -3311,7 +3370,7 @@ mod tests {
                     }},
                     "send":opening()["send"]
                 },
-                turn_sending([command_request("command", "make")]),
+                under("on-request", turn_sending([command_request("command", "make")])),
                 answered("command", "decline", successful_turn_notifications()),
             ]}))
         }
@@ -3326,6 +3385,7 @@ mod tests {
     /// in it the session may only read, or where the paths are not known.
     #[tokio::test]
     async fn a_patch_reaching_where_the_session_may_not_write_is_declined_unasked() {
+        let inside = json!({"path":"/work/a","kind":{"type":"update"}});
         let patch = |id: &str, change: Value| {
             vec![
                 json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":id,"type":"fileChange","changes":[change]}}}),
@@ -3350,7 +3410,17 @@ mod tests {
                 answered("reference", "decline", patch("into-reference", json!({
                     "path":"/work/a","kind":{"type":"update","move_path":"/work/reference/a"}
                 }))),
+                // A patch is judged whole and as it was last told.
                 answered("into-reference", "decline", vec![
+                    json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"grown","type":"fileChange","changes":[inside]}}}),
+                    json!({"jsonrpc":"2.0","method":"item/fileChange/patchUpdated","params":{"itemId":"grown","changes":[inside, {"path":"/work/reference/a","kind":{"type":"update"}}]}}),
+                    json!({"jsonrpc":"2.0","id":"grown","method":"item/fileChange/requestApproval","params":{"itemId":"grown"}}),
+                ]),
+                answered("grown", "decline", vec![
+                    json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"root","type":"fileChange","changes":[inside]}}}),
+                    json!({"jsonrpc":"2.0","id":"root","method":"item/fileChange/requestApproval","params":{"itemId":"root","grantRoot":"/work/reference"}}),
+                ]),
+                answered("root", "decline", vec![
                     json!({"jsonrpc":"2.0","id":"unknown","method":"item/fileChange/requestApproval","params":{"itemId":"never-announced"}}),
                 ]),
                 answered("unknown", "decline", successful_turn_notifications()),
@@ -3529,6 +3599,47 @@ mod tests {
         assert_eq!(ran.result.expect("the turn completes").response, "done");
     }
 
+    /// A grant withdrawn while Codex works stops it, since its sandbox stays
+    /// as open as it started. One that leaves what it has goes unnoticed.
+    #[tokio::test]
+    async fn a_grant_withdrawn_mid_turn_stops_codex() {
+        let changes = json!([{"path":"/work/a","kind":{"type":"update"},"diff":"@@"}]);
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            grants_change_at_a_question: true,
+            reach_once_asked: Some(swage_sandbox::SandboxConfig {
+                read_only_paths: vec!["/work/kept".into()],
+                ..workspace_reach()
+            }),
+            ..Scripted::new(json!({"steps":[
+                opening(),
+                turn_sending([
+                    json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":changes}}}),
+                    json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
+                ]),
+                interrupted(),
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(matches!(ran.result, Err(AgentError::AccessWithdrawn)));
+        assert_eq!(ran.turn().await.state, TurnState::Failed);
+
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            grants_change_at_a_question: true,
+            answers: vec![(ApprovalDecisionValue::Approved, AnswerScope::Once)],
+            reach_once_asked: Some(swage_sandbox::SandboxConfig {
+                write_paths: vec!["/work".into(), "/more".into()],
+                ..workspace_reach()
+            }),
+            ..Scripted::new(patch_answered(&changes, "accept"))
+        }
+        .run()
+        .await;
+        assert_eq!(ran.result.expect("the turn completes").response, "done");
+    }
+
     /// A change that names no file is of files not known.
     #[tokio::test]
     async fn a_patch_with_a_change_that_names_no_file_is_declined_unasked() {
@@ -3568,6 +3679,45 @@ mod tests {
                 .collect()
         };
         assert_eq!(approvals, [swage_storage::model::ApprovalState::Expired]);
+    }
+
+    /// A Stop that comes while a change is being judged is not followed by
+    /// leave to make it, though nothing stood in the change's way.
+    #[tokio::test]
+    async fn a_stop_while_a_change_is_judged_gives_no_leave() {
+        struct Stops(CancellationToken);
+        #[async_trait::async_trait]
+        impl swage_tool::dispatch::ToolCallHook for Stops {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                arguments: Value,
+                _: &dyn swage_tool::context::ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                self.0.cancel();
+                swage_tool::dispatch::CallHookDecision::Continue(arguments)
+            }
+        }
+        let cancellation = CancellationToken::new();
+        let changes = json!([{"path":"/work/a","kind":{"type":"update"},"diff":"@@"}]);
+        let ran = Scripted {
+            dispatcher: attended_workspace(permissions(&["*"], &[]))
+                .with_call_hook(Arc::new(Stops(cancellation.clone()))),
+            cancellation,
+            ..Scripted::new(json!({"steps":[
+                opening(),
+                turn_sending([
+                    json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":changes}}}),
+                    json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
+                ]),
+                interrupted(),
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+        assert_eq!(ran.frames.len(), 3, "{:?}", ran.frames);
+        assert_eq!(ran.turn().await.state, TurnState::Cancelled);
     }
 
     /// A question nobody answers in time ends the turn where its timer says
@@ -3813,7 +3963,11 @@ mod tests {
         }]}))
         .run()
         .await;
-        assert!(matches!(ran.result, Err(AgentError::ProviderFailed(_))));
+        let refused = ran.result.expect_err("no turn is started").to_string();
+        assert!(
+            refused.contains("did not take the session's permissions"),
+            "{refused}"
+        );
         assert_eq!(ran.frames.len(), 1);
     }
 
@@ -3843,10 +3997,11 @@ mod tests {
         workspace_config().with_output_schema(json!({"type":"object","required":["result"]}), 1)
     }
 
-    /// Views are shown the accepted attempt alone; a turn stopped in a retry
-    /// keeps the text of the attempts it made.
+    /// Views are shown each attempt as it is written, and told where the
+    /// reply starts again; the accepted attempt alone is kept. A turn stopped
+    /// in a retry keeps the text of the attempts it made.
     #[tokio::test]
-    async fn a_reply_retried_against_its_schema_shows_only_the_accepted_attempt() {
+    async fn a_reply_retried_against_its_schema_keeps_only_the_accepted_attempt() {
         let attempt = |turn: &str, text: &str| {
             vec![
                 json!({"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":turn}}}),
@@ -3871,7 +4026,16 @@ mod tests {
         .run()
         .await;
         ran.result.as_ref().expect("the retry is accepted");
-        assert_eq!(ran.shown(), r#"{"result":true}"#);
+        let written: Vec<_> = ran
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Token { content } => Some(content.as_str()),
+                AgentEvent::OutputSchemaRetry { .. } => Some("retry"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written, ["not json", "retry", r#"{"result":true}"#]);
         assert_eq!(
             ran.turn().await.assistant_response.as_deref(),
             Some(r#"{"result":true}"#)

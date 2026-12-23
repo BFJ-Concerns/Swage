@@ -87,7 +87,9 @@ pub enum TurnFollowEvent {
     Incomplete { reason: String },
     /// The gateway could not keep a complete audit record for this turn.
     RecordLost { message: String },
-    /// A piece of the reply's text, in the order the model produced it.
+    /// A piece of the reply's text, in the order the model produced it, with
+    /// registered secrets masked. Where an output schema or a hook may settle
+    /// the reply on other words, the recorded reply comes whole before `ended`.
     Token { content: String },
     /// The turn raised a question and waits for a person's answer. The
     /// question is the one `GET /api/approvals` lists.

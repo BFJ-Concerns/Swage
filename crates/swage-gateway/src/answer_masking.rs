@@ -1,6 +1,7 @@
 //! Registered secret values masked out of what the gateway answers its
 //! clients with: every JSON answer under `/api/` and every frame of a
-//! conversation's socket.
+//! conversation's socket but the model's words as it writes them, its reply
+//! and its reasoning ([`mask_server_event`]).
 //!
 //! Typed answers mask their content before serialisation. For other answers,
 //! a field named as a key (`secret_masking::is_key_field`) keeps its value when the store

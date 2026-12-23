@@ -1213,7 +1213,9 @@ conversation and the session's tools. The session's permissions cover both:
   attached for reading only, and does not see the private files Swage hides
   from commands. Its commands have no network and are not given Swage's own
   environment variables. When it asks to run a command outside that sandbox,
-  an approval card is raised and the turn goes on by your answer.
+  an approval card is raised and the turn goes on by your answer, unless the
+  session asks nothing: its preset is unrestricted or its questions are
+  skipped.
 - Codex's commands need the `shell` tool, its edits to existing files
   `file_edit`, and its creating, deleting or moving a file `file_write`. Each
   is granted for itself. Without `shell`, Codex has no commands. With `shell`
@@ -1225,10 +1227,15 @@ conversation and the session's tools. The session's permissions cover both:
 - With `shell`, `file_write` or `file_edit` on the session's
   `require_approval` list, every command and file change Codex wants to make
   is checked against the list first, and one that needs a review raises a
-  card. While any of the three is listed, each command is asked about,
-  because Codex may run a command it was allowed outside its sandbox.
+  card. While any of the three is listed, each command raises one too,
+  because Codex may run a command it was allowed outside its sandbox. A
+  session that asks nothing raises no card for any of these.
 - An answer you chose to have remembered covers later requests, and Codex's
   requests are put to you one at a time.
+- A plugin or hook that checks the session's tool calls also checks what
+  Codex asks to do, and one that would change a request declines it. It does
+  not see the commands and edits Codex makes inside its sandbox without
+  asking.
 - A file change that reaches outside the workspace, or into a folder attached
   for reading only, is declined without asking, and so is a request for
   network access or a wider sandbox.
@@ -1245,10 +1252,15 @@ conversation and the session's tools. The session's permissions cover both:
   The session's tools work on the device as usual.
 
 When a turn ends or you stop it, the commands and agents Codex still has
-running for it are stopped too. A change to what the session may do reaches
-Codex's sandbox at its next turn; a file change it asks to make is checked
-against the grants as they stand at that moment. If Swage says the installed
-Codex did not take the session's permissions, update Codex.
+running for it are stopped too. If you take away access to a folder while
+Codex is working, its turn is stopped, and the next one works within the
+access that is left. Access you add reaches Codex's sandbox at its next turn;
+a file change it asks to make is checked against the grants as they stand at
+that moment. If Swage says the installed Codex did not take the session's
+permissions, update Codex.
+
+Swage runs one Codex, on one sign-in. A second Codex provider that names
+another program or sign-in folder in the configuration file is refused.
 
 A Codex model serves conversations only. Work that asks a model for one
 completion, and an agent a conversation delegates to, is refused on it, so
@@ -1545,9 +1557,10 @@ screen refetches when an entry is saved or removed anywhere.
 
 ## Workspace relinking
 
-In the topic's settings, open the **Folders** tab. On a row marked **Missing
-folder**, enter the replacement path on the gateway host and click
-**Relink**. Relinking updates the
+In the topic's settings, open the **Folders** tab. On the row of a folder
+that is no longer at its path, click **Browse folders…**, which opens at the
+nearest folder above the old path that is still there, or type the new path
+on the gateway host. Then click **Use this path**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 
@@ -2195,14 +2208,18 @@ the conversational route and its grant.
 change the install's settings from a conversation. `conversation`, `surface`
 and `workflow` work on conversations, surfaces and workflow runs, and
 `conversation_turn`, `pending_question` and `workflow_question` act in your
-place in another conversation or a workflow run that is waiting; see
+place in another conversation or a workflow run that is waiting. `secret`,
+`remembered_answer` and `recovery_export` manage the stored secrets, the
+remembered answers and the recovery exports; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 **Plugins** — `plugin_package` lists the installed plugins with where each
 is enabled and where it places itself in the turn, installs a package from
 a path on the gateway host and enables it, and enables or disables an
-installed plugin. A session that reviews actions asks the person before
-each install or enablement, with what the plugin would bring in. See
+installed plugin. It also removes one, and grants it a secret or takes the
+grant away. A session that reviews actions asks the person before each
+install or enablement, with what the plugin would bring in, and before each
+secret grant. See
 [Installing from a conversation](#installing-from-a-conversation).
 
 **Session and memory** — `skill_activate`, `session_values`,

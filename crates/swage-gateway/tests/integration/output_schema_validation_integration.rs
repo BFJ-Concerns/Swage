@@ -11,7 +11,7 @@
 //! | `invalid_output_retries_with_visible_event_then_succeeds` | Typed Agent Output — retry succeeds | extraction + validation + events + gateway |
 //! | `zero_retries_causes_immediate_failure` | Zero-retry failure proof | config + validation + events + gateway |
 //! | `no_schema_preserves_existing_behaviour` | No-schema preserved behaviour | config absence + gateway |
-//! | `only_validated_retry_text_reaches_the_client` | Accepted text after the retry event | validation + gateway |
+//! | `a_view_is_told_where_a_refused_attempt_ends_and_the_next_begins` | Each attempt shown, the retry event between them | validation + gateway |
 
 #![allow(clippy::unwrap_used)]
 
@@ -556,10 +556,10 @@ async fn no_schema_preserves_existing_behaviour() {
     );
 }
 
-/// The client receives the retry notice followed by the accepted reply's
-/// text. Tokens from the rejected attempt never enter the reply.
+/// A view is shown each attempt as the model writes it, and told between them
+/// that the reply starts again, whatever channels it asked for.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_validated_retry_text_reaches_the_client() {
+async fn a_view_is_told_where_a_refused_attempt_ends_and_the_next_begins() {
     let _guard = SwageHomeGuard::isolate();
     let schema = json!({
         "type": "object",
@@ -603,33 +603,30 @@ async fn only_validated_retry_text_reaches_the_client() {
     let (mut sink, mut stream) = connect_ws(addr, conv_id).await;
     ws_send(
         &mut sink,
-        json!({"type": "subscribe", "channels": ["context"]}),
-    )
-    .await;
-    ws_send(
-        &mut sink,
         json!({"type": "send_message", "content": "Name?"}),
     )
     .await;
 
     let events = ws_collect_until(&mut stream, "turn_complete", Duration::from_secs(5)).await;
 
-    let retry_index = events
+    let shown: Vec<_> = events
         .iter()
-        .position(|event| event["type"] == "output_schema_retry")
-        .expect("expected the client to receive a retry event");
-    assert!(
-        events[..retry_index]
-            .iter()
-            .all(|event| event["type"] != "token"),
-        "no reply tokens should precede the retry event: {events:?}"
-    );
-    let shown: String = events[retry_index + 1..]
-        .iter()
-        .filter(|event| event["type"] == "token")
-        .map(|event| event["content"].as_str().expect("token text"))
+        .filter_map(|event| match event["type"].as_str() {
+            Some("token") => event["content"].as_str(),
+            Some("output_schema_retry") => Some("retry"),
+            _ => None,
+        })
         .collect();
-    assert_eq!(shown, r#"{"name": "Alice"}"#);
+    assert_eq!(
+        shown,
+        [
+            r#"{"wrong":"#,
+            r#" "field"}"#,
+            "retry",
+            r#"{"name":"#,
+            r#" "Alice"}"#
+        ]
+    );
 
     // And the turn should complete successfully with structured_output.
     let turn_complete = events.iter().find(|e| e["type"] == "turn_complete");

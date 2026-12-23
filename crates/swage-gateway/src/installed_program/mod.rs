@@ -36,9 +36,7 @@ use swage_agent::event::SchemaValidationError;
 use swage_agent::extraction::extract_json_values;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
 use swage_agent::schema_contract::{output_correction, output_requirements};
-use swage_agent::{
-    AgentError, AgentEvent, HostedReply, HostedTurn, OutboundMessage, ProviderRoundOutcome,
-};
+use swage_agent::{AgentError, AgentEvent, HostedTurn, OutboundMessage, ProviderRoundOutcome};
 use swage_core::{
     ChatMessage, EffortControl, FinishReason, ProviderError, ResolvedEffort, Role, TokenUsage,
 };
@@ -235,7 +233,7 @@ impl Handed {
 
 /// The reply as far as it has got.
 struct ReplySoFar<'a> {
-    views: HostedReply<'a>,
+    turn: &'a HostedTurn,
     /// The safe text of attempts whose shape was refused. A turn that ends
     /// without an accepted reply keeps it; a completed one shows only the
     /// accepted attempt.
@@ -245,7 +243,7 @@ struct ReplySoFar<'a> {
     /// The program's message `current` ends in.
     message: String,
     /// Whether steps have yet to rewrite `current`, which until then is not
-    /// the person's to see.
+    /// the person's to see. Any other text is shown as it arrives.
     awaits_steps: bool,
     /// Whether the whole reply is on the record already.
     recorded: bool,
@@ -258,12 +256,24 @@ impl ReplySoFar<'_> {
         if message != self.message {
             self.message = message;
             if !self.current.is_empty() {
-                self.current.push_str("\n\n");
-                self.views.push("\n\n");
+                self.add("\n\n");
             }
         }
+        self.add(text);
+    }
+
+    fn add(&mut self, text: &str) {
         self.current.push_str(text);
-        self.views.push(text);
+        if !self.awaits_steps {
+            self.turn.show(text);
+        }
+    }
+
+    /// Take `text` for the current attempt's, as the steps after it left it.
+    fn settle(&mut self, text: String) {
+        self.current = text;
+        self.awaits_steps = false;
+        self.turn.show(&self.current);
     }
 
     /// Give up on the current attempt, keeping its text.
@@ -274,13 +284,13 @@ impl ReplySoFar<'_> {
     }
 
     /// What a turn ending here keeps of the reply.
-    fn kept(&self, turn: &HostedTurn) -> Option<String> {
+    fn kept(&self) -> Option<String> {
         if self.recorded {
             return None;
         }
         let mut kept = self.refused.clone();
         if !self.awaits_steps {
-            kept.push_str(&turn.safe_reply(&self.current));
+            kept.push_str(&self.turn.safe_reply(&self.current));
         }
         Some(kept)
     }
@@ -294,13 +304,12 @@ pub(crate) async fn run_turn(
     request: ProgramTurn,
 ) -> Result<OutboundMessage, AgentError> {
     let turn = &request.turn;
-    let awaits_steps = request.serves_after();
     let mut reply = ReplySoFar {
-        views: turn.reply(awaits_steps || turn.config().output_schema.is_some()),
+        turn,
         refused: String::new(),
         current: String::new(),
         message: String::new(),
-        awaits_steps,
+        awaits_steps: request.serves_after(),
         recorded: false,
     };
     // How the turn's views are told of a failure, where the error itself
@@ -347,10 +356,7 @@ pub(crate) async fn run_turn(
             }
         }
     };
-    let kept = reply.kept(turn);
-    let ended = turn
-        .end_short(kept.as_deref(), ending, &mut reply.views)
-        .await;
+    let ended = turn.end_short(reply.kept().as_deref(), ending).await;
     if let Some(failed) = failed.filter(|_| ended == Some(TurnState::Failed)) {
         turn.send(failed);
     }
@@ -471,10 +477,9 @@ async fn run_model(
                 biased;
                 () = turn.stopped() => return Err(AgentError::Cancelled),
                 settled = steps.after(round, whole, ReplyCalls::Closed) => {
-                    reply.current = settled.text;
+                    reply.settle(settled.text);
                 }
             }
-            reply.awaits_steps = false;
             request.required_step_error()?;
         }
 
@@ -541,7 +546,6 @@ async fn run_model(
         })
         .await?;
     reply.recorded = true;
-    reply.views.finish(&response);
     work.record_usage().await?;
     // The structured result is kept before the turn reads as completed.
     if let Some(structured) = structured_output.as_ref() {
@@ -635,7 +639,7 @@ impl Work<'_> {
         let turn = &request.turn;
         let turn_id = request.turn_id();
         let config = turn.config();
-        let place = Place::of(request).await.map_err(Ended::Turn)?;
+        let place = Place::of(request).map_err(Ended::Turn)?;
         let effort = match request.effort.as_ref().map(|effort| &effort.control) {
             Some(EffortControl::Level { level }) => Some(*level),
             // No program is given another control (`Protocol::carries_effort`).
@@ -668,7 +672,6 @@ impl Work<'_> {
             instructions: &handed.instructions,
             prompt: &handed.prompt,
             conversation: going_on.as_deref(),
-            roots_are_whole: place.roots_are_whole,
             link: &self.link,
             asks: self.asks.clone(),
             heard,
@@ -772,8 +775,6 @@ impl Work<'_> {
 
 /// Where a program works.
 struct Place {
-    /// Whether commands kept to the session's roots are kept to its reach.
-    roots_are_whole: bool,
     working_directory: std::path::PathBuf,
     /// An empty folder to stand in, for a session whose files are on another
     /// machine.
@@ -781,31 +782,22 @@ struct Place {
 }
 
 impl Place {
-    async fn of(request: &ProgramTurn) -> Result<Self, AgentError> {
-        let config = request.turn.config();
-        let unsettled = |error: &dyn std::fmt::Display| {
+    fn of(request: &ProgramTurn) -> Result<Self, AgentError> {
+        if request.reach.is_some() {
+            return Ok(Self {
+                working_directory: request.turn.config().working_directory.clone(),
+                stand_in: None,
+            });
+        }
+        let stand_in = tempfile::tempdir().map_err(|error| {
             AgentError::InvalidConfig(format!(
-                "where {} may work could not be settled: {error}",
+                "a folder for {} to work in could not be made: {error}",
                 request.program.name()
             ))
-        };
-        Ok(match &request.reach {
-            Some(reach) => {
-                let reach = reach.reach().await.map_err(|error| unsettled(&error))?;
-                Self {
-                    roots_are_whole: reach::holds_whole(&reach, &config.allowed_paths),
-                    working_directory: config.working_directory.clone(),
-                    stand_in: None,
-                }
-            }
-            None => {
-                let stand_in = tempfile::tempdir().map_err(|error| unsettled(&error))?;
-                Self {
-                    roots_are_whole: false,
-                    working_directory: stand_in.path().to_owned(),
-                    stand_in: Some(stand_in),
-                }
-            }
+        })?;
+        Ok(Self {
+            working_directory: stand_in.path().to_owned(),
+            stand_in: Some(stand_in),
         })
     }
 

@@ -137,7 +137,10 @@ impl crate::turn::GrantedReach for Workspace {
             } else {
                 vec![self.0.clone()]
             },
-            read_only_paths: vec![self.0.join(".git")],
+            read_only_paths: Some(self.0.join(".git"))
+                .filter(|git| git.exists())
+                .into_iter()
+                .collect(),
             ..swage_sandbox::SandboxConfig::builder()
                 .working_directory(&self.0)
                 .build()
@@ -789,7 +792,7 @@ async fn a_reply_of_the_wrong_shape_is_corrected_where_it_was_given() {
         )
         .await;
     assert_eq!(ran.reply(), r#"{"answer":"yes"}"#);
-    assert_eq!(ran.shown(), r#"{"answer":"yes"}"#);
+    assert_eq!(ran.shown(), r#"It is yes.{"answer":"yes"}"#);
     assert_eq!(
         ran.result.unwrap().structured_output,
         Some(json!({ "answer": "yes" }))
@@ -1022,6 +1025,31 @@ async fn leave_the_session_lost_while_the_person_thought_is_not_given() {
     assert_eq!(
         session.actions().await[0]["reason"],
         "it changes a place the session may only read"
+    );
+}
+
+/// The program's sandbox goes on opening what the session has lost, so a
+/// command that sandbox was to hold is no longer held by it.
+#[tokio::test]
+async fn a_command_is_not_let_run_in_a_sandbox_that_opens_more_than_the_session_has_left() {
+    let mut session = Session::new(Program::Antigravity).await;
+    std::fs::remove_dir(session.workspace().join(".git")).unwrap();
+    session.answers = vec![ApprovalDecisionValue::Approved];
+    for withdraws in [false, true] {
+        session.withdraws_at_an_open_question = withdraws;
+        let ran = session
+            .run(
+                vec![user("Go.")],
+                "Go.",
+                [asks_leave_for(vec![(command("make"), !withdraws)])],
+            )
+            .await;
+        assert_eq!(ran.questions(), ["shell"]);
+    }
+    let actions = session.actions().await;
+    assert_eq!(
+        actions[1]["reason"],
+        "what the session may reach narrowed while it was reviewed"
     );
 }
 

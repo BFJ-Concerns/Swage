@@ -116,14 +116,33 @@ pub async fn start_provider_sign_in(
     ))
 }
 
+/// Sign the provider out and record whose change it was, the person's or
+/// the agent's the route serves.
 pub async fn provider_sign_out(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(provider_id): Path<String>,
 ) -> Result<Json<swage_protocol::client::provider_signin::ProviderSignInState>, ApiError> {
     ensure_sign_in_from_here(&state, &provider_id)?;
-    Ok(Json(crate::codex::sign_out(&state).await.map_err(
-        |error| ApiError::from(GatewayError::SignInFailed(error)),
-    )?))
+    let signed_out = crate::codex::sign_out(&state)
+        .await
+        .map_err(|error| ApiError::from(GatewayError::SignInFailed(error)))?;
+    let (source, session_id) = caller.config_change().audit_fields();
+    crate::config_change::record_config_change(
+        &state,
+        crate::config_change::ConfigChange {
+            entity_kind: swage_tool::configuration::MODEL_PROVIDER.kind(),
+            entity_id: &provider_id,
+            action: "sign_out_provider",
+            source,
+            session_id,
+            summary: "Signed the provider out",
+            prior_state: None,
+            new_state: serde_json::to_value(&signed_out).ok(),
+        },
+    )
+    .await?;
+    Ok(Json(signed_out))
 }
 
 #[cfg(test)]
@@ -209,7 +228,11 @@ esac
             started.into_response().status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        assert!(provider_sign_out(State(state), id()).await.is_err());
+        assert!(
+            provider_sign_out(State(state), RouteCaller::default(), id())
+                .await
+                .is_err()
+        );
     }
 
     /// Listing a program's models runs it, so a program a request names and

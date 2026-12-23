@@ -730,6 +730,32 @@ pub fn validate_resolved_catalog_references(
         }
     }
 
+    // The gateway runs one Codex, on one sign-in, for every Codex provider.
+    let mut codex_providers = config
+        .providers
+        .entries
+        .iter()
+        .filter(|(_, provider)| provider.protocol == crate::Protocol::Codex)
+        .collect::<Vec<_>>();
+    codex_providers.sort_by_key(|(provider_id, _)| *provider_id);
+    if let Some(((first_id, first), others)) = codex_providers.split_first() {
+        for (provider_id, provider) in others {
+            if (&provider.command, &provider.state_dir) != (&first.command, &first.state_dir) {
+                problems.push(make_problem(
+                    file_path,
+                    Some(format!("providers.entries.{provider_id}")),
+                    ConfigProblemKind::SemanticError {
+                        message: format!(
+                            "provider '{provider_id}' names another Codex program or sign-in \
+                             folder than provider '{first_id}'. Swage runs one Codex for them \
+                             both, so give them the same `command` and `state_dir`, or remove one"
+                        ),
+                    },
+                ));
+            }
+        }
+    }
+
     // A model switched off is judged as one offered: switching it back on
     // must not bring in a row the configuration would refuse.
     for (model_id, model) in config.models.every_row() {
@@ -2810,6 +2836,31 @@ offered = false
         assert!(found[0].1.contains("offerred"), "{found:?}");
         assert_eq!(found[1].0, Some("models.entries.reader"));
         assert!(found[1].1.contains("reads_imagez"), "{found:?}");
+    }
+
+    /// One Codex serves them all, so two may differ in name and not in which
+    /// program or sign-in they are.
+    #[test]
+    fn codex_providers_that_name_different_sign_ins_are_refused() {
+        let codex = |state_dir: Option<&str>| crate::ProviderEndpointConfig {
+            protocol: crate::Protocol::Codex,
+            state_dir: state_dir.map(Into::into),
+            ..Default::default()
+        };
+        for (second, refused) in [(None, false), (Some("/other"), true)] {
+            let mut config = ResolvedConfig::default();
+            let entries = &mut config.providers.entries;
+            entries.insert("home".into(), codex(None));
+            entries.insert("work".into(), codex(second));
+            let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+            assert_eq!(!problems.is_empty(), refused, "{problems:?}");
+            if let [problem] = problems.as_slice() {
+                assert_eq!(
+                    problem.field_path.as_deref(),
+                    Some("providers.entries.work")
+                );
+            }
+        }
     }
 
     #[test]

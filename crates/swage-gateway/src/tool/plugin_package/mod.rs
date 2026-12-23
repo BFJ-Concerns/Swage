@@ -1,6 +1,6 @@
 //! Granted tool through which an agent lists the installed plugins,
-//! installs a package and enables or disables a plugin, when the person
-//! asks it to.
+//! installs a package, enables, disables or removes a plugin, and grants or
+//! revokes a secret a plugin declares, when the person asks it to.
 //!
 //! A conversational front on `crate::plugin::installation`, the service the
 //! settings surface installs and enables through: the same checks, the same
@@ -22,7 +22,9 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_protocol::client::plugin::{PluginInstallEnablement, PluginServiceState, PluginSummary};
+use swage_protocol::client::plugin::{
+    PluginInstallEnablement, PluginServiceState, PluginSummary, SetPluginSecretBinding,
+};
 use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::turn_graph::GraphPlacement;
 use swage_tool::{
@@ -30,6 +32,7 @@ use swage_tool::{
 };
 use uuid::Uuid;
 
+use crate::config_change::ConfigChangeCaller;
 use crate::plugin::{PluginServiceError, installation};
 use crate::state::AppState;
 use crate::tool::workspace::{location_approval_error, resolve_context_path};
@@ -57,6 +60,20 @@ enum Request {
         plugin: String,
         #[serde(flatten)]
         scope: ScopeArguments,
+    },
+    Remove {
+        plugin: String,
+    },
+    GrantSecret {
+        plugin: String,
+        revision: u32,
+        secret_name: String,
+        secret_id: Uuid,
+    },
+    RevokeSecret {
+        plugin: String,
+        revision: u32,
+        secret_name: String,
     },
 }
 
@@ -107,7 +124,7 @@ impl super::Tool for PluginPackageTool {
     fn effect(&self, params: &Value) -> CallEffect {
         match params["action"].as_str() {
             Some("list") => CallEffect::Observe,
-            Some("disable") => CallEffect::Act,
+            Some("disable" | "remove" | "revoke_secret") => CallEffect::Act,
             _ => CallEffect::Admit,
         }
     }
@@ -132,6 +149,20 @@ impl super::Tool for PluginPackageTool {
                 let target = resolve(state, context, scope, false).await.ok()?;
                 Some(enablement_note(state, &plugin, &target, false).await)
             }
+            Request::Remove { plugin } => Some(format!(
+                "Remove plugin {plugin}: its tools, steps and hooks stop serving everywhere, and \
+                 its enablement, secret grants and settings are cleared."
+            )),
+            Request::GrantSecret {
+                plugin,
+                secret_name,
+                secret_id,
+                ..
+            } => Some(format!(
+                "Grant plugin {plugin} the stored secret {secret_id} as {secret_name}: the \
+                 plugin's code can read its value."
+            )),
+            Request::RevokeSecret { .. } => None,
         }
     }
 
@@ -175,8 +206,74 @@ impl super::Tool for PluginPackageTool {
             Request::Disable { plugin, scope } => {
                 switch(state, context, &plugin, scope, false, session_id).await
             }
+            Request::Remove { plugin } => {
+                let caller = ConfigChangeCaller::from_tool(NAME, context)?;
+                // Finish stopping the plugin's execution even if the call is
+                // abandoned once the removal is recorded, as the route does.
+                let plugins = std::sync::Arc::clone(&state.plugins);
+                let removing = plugin.clone();
+                tokio::spawn(async move { plugins.remove(&removing, caller).await })
+                    .await
+                    .map_err(|error| ToolError::ExecutionFailed {
+                        name: NAME.into(),
+                        message: format!(
+                            "The removal stopped before it finished ({error}). Check with list before repeating the call."
+                        ),
+                    })?
+                    .map_err(service_error)?;
+                Ok(json!({ "changed": format!("Removed plugin {plugin}.") }))
+            }
+            Request::GrantSecret {
+                plugin,
+                revision,
+                secret_name,
+                secret_id,
+            } => {
+                let request = SetPluginSecretBinding::Grant {
+                    revision,
+                    name: secret_name.clone(),
+                    secret_id,
+                };
+                let summary = bind(state, context, &plugin, request).await?;
+                Ok(json!({
+                    "changed": format!("Granted plugin {plugin} the secret {secret_id} as {secret_name}."),
+                    "plugin": plugin_view(&summary),
+                }))
+            }
+            Request::RevokeSecret {
+                plugin,
+                revision,
+                secret_name,
+            } => {
+                let request = SetPluginSecretBinding::Revoke {
+                    revision,
+                    name: secret_name.clone(),
+                };
+                let summary = bind(state, context, &plugin, request).await?;
+                Ok(json!({
+                    "changed": format!("Revoked plugin {plugin}'s secret {secret_name}."),
+                    "plugin": plugin_view(&summary),
+                }))
+            }
         }
     }
+}
+
+/// Grant or revoke one of `plugin`'s declared secrets, as the Plugins page
+/// does, recorded against the calling session.
+async fn bind(
+    state: &AppState,
+    context: &dyn ToolContext,
+    plugin: &str,
+    request: SetPluginSecretBinding,
+) -> Result<PluginSummary, ToolError> {
+    let caller = ConfigChangeCaller::from_tool(NAME, context)?;
+    let summary = state
+        .plugins
+        .set_secret_binding(plugin, request, caller)
+        .await
+        .map_err(service_error)?;
+    Ok(installation::with_placements(state, summary).await)
 }
 
 /// Enable or disable `plugin` where `scope` resolves to.
@@ -290,6 +387,11 @@ fn plugin_view(plugin: &PluginSummary) -> Value {
         "tools": plugin.provides.tools.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
         "steps": plugin.provides.slots,
         "hooks": plugin.provides.hooks,
+        "secrets": plugin.secrets.iter().map(|secret| json!({
+            "name": secret.name,
+            "description": secret.description,
+            "granted_secret_id": secret.secret_id,
+        })).collect::<Vec<_>>(),
         "settings_sections": plugin
             .provides
             .settings_sections

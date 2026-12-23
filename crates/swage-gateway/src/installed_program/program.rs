@@ -97,9 +97,6 @@ pub(super) struct Task<'a> {
     pub(super) prompt: &'a str,
     /// The program's own conversation to go on with; a new one without.
     pub(super) conversation: Option<&'a str>,
-    /// Whether a sandbox that lets commands write in every root keeps them
-    /// inside what the session may reach.
-    pub(super) roots_are_whole: bool,
     pub(super) link: &'a ToolLink,
     pub(super) asks: mpsc::UnboundedSender<Asked>,
     pub(super) heard: mpsc::UnboundedSender<Heard>,

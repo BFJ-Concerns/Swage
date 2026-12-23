@@ -40,7 +40,7 @@ impl Stance {
         if !dispatcher.offered_tools().contains(tool) {
             return Self::Refused;
         }
-        match dispatcher.review_action(tool, &json!({}), true) {
+        match dispatcher.standing_of_action(tool, &json!({}), true) {
             Ok(()) => Self::Allowed,
             Err(ToolError::RequiresApproval { .. }) => Self::Asks,
             Err(_) => Self::Refused,
@@ -56,6 +56,11 @@ pub(super) struct Confinement {
     /// The settings its thread is opened under. A thread keeps the ones it
     /// started with while Codex has it loaded.
     pub(super) config: Value,
+    /// Whether it runs commands, which act within `places` without a request.
+    /// A patch is applied so only where they may write.
+    runs_commands: bool,
+    /// How far each place is open to it, as `config` says.
+    places: BTreeMap<PathBuf, Access>,
 }
 
 impl Confinement {
@@ -83,10 +88,11 @@ impl Confinement {
         let writes = command != Stance::Refused
             && (asks_first || patches.iter().all(|patch| *patch == Stance::Allowed));
         let runs_commands = command != Stance::Refused;
+        let places = places_open(reach, writes);
         let config = json!({
             "default_permissions": PROFILE,
             "permissions": { PROFILE: {
-                "filesystem": filesystem(reach, writes)?,
+                "filesystem": filesystem(&places)?,
                 "network": { "enabled": false },
             }},
             "features": {
@@ -114,7 +120,19 @@ impl Confinement {
                 "on-request"
             },
             config,
+            runs_commands,
+            places,
         })
+    }
+
+    /// Whether `now` closes to Codex any place that this leaves open to it.
+    pub(super) fn opens_more_than(&self, now: &Self) -> bool {
+        self.runs_commands
+            && self
+                .places
+                .keys()
+                .chain(now.places.keys())
+                .any(|place| access(&self.places, place) > access(&now.places, place))
     }
 }
 
@@ -128,20 +146,20 @@ fn command_variables() -> Vec<String> {
         .collect()
 }
 
-/// How far a place is open.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// How far a place is open, from the least.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Access {
     Hidden,
-    Write,
     Read,
+    Write,
 }
 
 /// The places `reach` says something about, each with its access. The
 /// deepest place holding a path decides for it, and at one place a write
 /// grant wins over a mask and a read-only grant over both, as in the
 /// session's own sandbox.
-fn places(reach: &SandboxConfig) -> BTreeMap<&Path, Access> {
-    let paths = |paths| <[PathBuf]>::iter(paths).map(PathBuf::as_path);
+fn places(reach: &SandboxConfig) -> BTreeMap<PathBuf, Access> {
+    let paths = |paths| <[PathBuf]>::iter(paths).cloned();
     let mut places = BTreeMap::new();
     places.extend(paths(&reach.masked_paths).map(|path| (path, Access::Hidden)));
     places.extend(paths(&reach.write_paths).map(|path| (path, Access::Write)));
@@ -152,27 +170,43 @@ fn places(reach: &SandboxConfig) -> BTreeMap<&Path, Access> {
         reach
             .substituted_files
             .iter()
-            .map(|file| (file.path.as_path(), Access::Hidden)),
+            .map(|file| (file.path.clone(), Access::Hidden)),
     );
     places
 }
 
-/// Whether the session may write `path`, with its links resolved.
-pub(super) fn may_write(reach: &SandboxConfig, path: &Path) -> bool {
-    let places = places(reach);
-    path.ancestors().find_map(|place| places.get(place)) == Some(&Access::Write)
+/// How far `path` is open: as the deepest of `places` holding it says, and
+/// readable where none does, as in the session's own sandbox.
+fn access(places: &BTreeMap<PathBuf, Access>, path: &Path) -> Access {
+    path.ancestors()
+        .find_map(|place| places.get(place).copied())
+        .unwrap_or(Access::Read)
 }
 
-/// The profile's filesystem: everything readable, as in the session's own
-/// sandbox, but for the places `reach` hides, and writable where it says so
-/// and `writes` allows.
-fn filesystem(reach: Option<&SandboxConfig>, writes: bool) -> Result<Value, AgentError> {
+/// Whether the session may write `path`, with its links resolved.
+pub(super) fn may_write(reach: &SandboxConfig, path: &Path) -> bool {
+    access(&places(reach), path) == Access::Write
+}
+
+/// The places `reach` says something about, writable only where `writes`
+/// allows it too.
+fn places_open(reach: Option<&SandboxConfig>, writes: bool) -> BTreeMap<PathBuf, Access> {
+    let most = if writes { Access::Write } else { Access::Read };
+    let mut places = reach.map(places).unwrap_or_default();
+    for access in places.values_mut() {
+        *access = (*access).min(most);
+    }
+    places
+}
+
+/// The profile's filesystem: everything readable, but for what `places` says.
+fn filesystem(places: &BTreeMap<PathBuf, Access>) -> Result<Value, AgentError> {
     let mut filesystem = Map::from_iter([(":root".to_owned(), json!("read"))]);
-    for (path, access) in reach.map(places).unwrap_or_default() {
+    for (path, access) in places {
         let access = match access {
             Access::Hidden => "deny",
-            Access::Write if writes => "write",
-            Access::Write | Access::Read => "read",
+            Access::Read => "read",
+            Access::Write => "write",
         };
         let path = path.to_str().ok_or_else(|| {
             AgentError::InvalidConfig(format!(
@@ -183,4 +217,48 @@ fn filesystem(reach: Option<&SandboxConfig>, writes: bool) -> Result<Value, Agen
         filesystem.insert(path.to_owned(), json!(access));
     }
     Ok(filesystem.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_closed_since_is_told_from_one_opened() {
+        use Access::{Hidden, Read, Write};
+        let under = |places: &[(&str, Access)], runs_commands| Confinement {
+            approval_policy: "on-request",
+            config: Value::Null,
+            runs_commands,
+            places: places
+                .iter()
+                .map(|(place, access)| (PathBuf::from(place), *access))
+                .collect(),
+        };
+        let started = [
+            ("/work", Write),
+            ("/work/kept", Read),
+            ("/home/keys", Hidden),
+        ];
+        for (now, closes) in [
+            (&started[..], false),
+            // Opened wider, and said another way.
+            (&[("/work", Write), ("/more", Write)], false),
+            (
+                &[("/work", Write), ("/work/src", Write), ("/work/kept", Read)],
+                false,
+            ),
+            // The folder, a part of it, and a place that could be read.
+            (&[("/work", Read)], true),
+            (&[], true),
+            (&[("/work", Write), ("/work/src", Read)], true),
+            (&[("/work", Write), ("/etc/private", Hidden)], true),
+        ] {
+            assert_eq!(
+                under(&started, true).opens_more_than(&under(now, true)),
+                closes
+            );
+            assert!(!under(&started, false).opens_more_than(&under(now, false)));
+        }
+    }
 }

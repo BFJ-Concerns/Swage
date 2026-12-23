@@ -48,7 +48,7 @@ pub(super) enum ActionKind {
         /// What the person is shown of it.
         shown: Value,
         /// Whether the program's own sandbox holds the command to the
-        /// session's reach.
+        /// session's roots.
         confined: bool,
     },
     Read {
@@ -111,13 +111,19 @@ async fn judge(
     let (reviewed, review) = match proposed(turn, reach, &kind).await {
         Ok(action) => {
             let reviewed = json!({"tool": action.tool, "arguments": action.arguments});
+            let confined = action.confined;
             let mut review = turn.review(action).await?;
             // The program goes ahead on this answer alone, and what the
             // session may touch can have narrowed while the person thought.
-            if matches!(review, ActionReview::Allowed(_))
-                && let Err(reason) = proposed(turn, reach, &kind).await
-            {
-                review = ActionReview::Declined(reason.to_owned());
+            if matches!(review, ActionReview::Allowed(_)) {
+                let withdrawn = match proposed(turn, reach, &kind).await {
+                    Ok(now) => (confined && !now.confined)
+                        .then_some("what the session may reach narrowed while it was reviewed"),
+                    Err(reason) => Some(reason),
+                };
+                if let Some(reason) = withdrawn {
+                    review = ActionReview::Declined(reason.to_owned());
+                }
             }
             (Some(reviewed), review)
         }
@@ -176,15 +182,20 @@ async fn proposed(
             .ok_or("it changes a place the session may only read")
     };
     let (tool, arguments, confined, note) = match kind {
-        ActionKind::Command { shown, confined } => (
-            "shell",
-            shown.clone(),
-            *confined,
-            (!confined).then(|| {
-                "The model's own program runs this command itself, outside the session's sandbox."
-                    .to_owned()
-            }),
-        ),
+        ActionKind::Command { shown, confined } => {
+            // The program's sandbox opens every root whole, however little
+            // of one the session may write in by now.
+            let confined = *confined && reach::holds_whole(&granted, roots);
+            (
+                "shell",
+                shown.clone(),
+                confined,
+                (!confined).then(|| {
+                    "The model's own program runs this command itself, outside the session's sandbox."
+                        .to_owned()
+                }),
+            )
+        }
         ActionKind::Read { paths } => {
             if !within(paths)?
                 .iter()
