@@ -403,6 +403,13 @@ pub(super) async fn run_ephemeral_agent_call(
     .await
 }
 
+/// Why a continued worker is refused a task it was not created with.
+fn task_on_continuation(task: &str) -> String {
+    format!(
+        "AgentCallError: task {task:?} cannot be selected on a continued session; select it when creating the worker"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ephemeral_agent_call_with_admission(
     state: &AppState,
@@ -418,13 +425,13 @@ async fn run_ephemeral_agent_call_with_admission(
     admission: Option<AgentCallAdmission>,
     worker_model: Option<WorkerModel>,
 ) -> Result<AgentCallResult, WorkflowHostError> {
+    // A held worker's every send repeats the task it was opened with, which
+    // is checked against its session below; any other continuation names none.
     if request.session.is_some()
+        && request.worker.is_none()
         && let Some(task) = request.task.as_deref()
     {
-        return Err(format!(
-            "AgentCallError: task {task:?} cannot be selected on a continued session; select it when creating the worker"
-        )
-        .into());
+        return Err(task_on_continuation(task).into());
     }
     let run_models_and_tools = state
         .storage
@@ -440,7 +447,6 @@ async fn run_ephemeral_agent_call_with_admission(
         primary_model,
         refusal,
         source,
-        pins_model,
         catalogue_scope: model_catalogue_scope,
         fallback: fallback_catalogue,
         ..
@@ -513,11 +519,8 @@ async fn run_ephemeral_agent_call_with_admission(
                     .await
                     .map_err(|error| error.to_string())?
                     .and_then(|session| session.dispatch_bounds.task_definition_id);
-                if request.worker.is_none() || persisted_task.as_deref() != Some(task) {
-                    return Err(format!(
-                        "AgentCallError: task {task:?} cannot be selected on a continued session; select it when creating the worker"
-                    )
-                    .into());
+                if persisted_task.as_deref() != Some(task) {
+                    return Err(task_on_continuation(task).into());
                 }
             }
             if request.model.is_some() && request.worker.is_none() {
@@ -716,7 +719,9 @@ async fn run_ephemeral_agent_call_with_admission(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            if let Some(model) = primary_model.as_deref().filter(|_| pins_model) {
+            // The worker keeps the model it opens on, whoever chose it, so
+            // its later turns, delegations and workflows run on it.
+            if let Some(model) = primary_model.as_deref() {
                 record_worker_model(
                     state,
                     session.id,
@@ -1133,9 +1138,6 @@ pub(super) struct AgentCallAdmission {
     pub(super) route: Option<String>,
     /// Where the worker's model came from, as its turn records it.
     source: &'static str,
-    /// A new worker's session records its model as its own selection: one
-    /// the script named, the conversation's, or the Light work model.
-    pins_model: bool,
     /// The scope whose catalogue the worker's model was read in, where it
     /// is not the worker's own.
     catalogue_scope: Option<swage_storage::ModelProviderScope>,
@@ -1237,8 +1239,10 @@ pub(super) async fn resolve_agent_admission(
         super::staffing::ensure_inherited_model_offered(&origin, run_models)
             .map_err(|error| AgentCallRouteError::Refused(format!("AgentCallError: {error}")))?;
     }
-    // A task's own model is the call's only where nothing else names one.
-    let named_for_the_call = request.session.is_none() && chosen_by == WorkerModelChoice::Named;
+    // A continued worker's own selection decides whether its task's model is
+    // read, so that is settled where its session is.
+    let task_model =
+        request.session.is_some() || worker_model.is_some_and(WorkerModel::left_to_configuration);
     let CallConfig {
         agent_id,
         mut config,
@@ -1251,7 +1255,7 @@ pub(super) async fn resolve_agent_admission(
         topic_id,
         chosen_by.catalogue(run_models),
         request,
-        !named_for_the_call,
+        task_model,
     )
     .await?;
     // A declared fallback is a model the script names, so it is read in the
@@ -1401,9 +1405,6 @@ pub(super) async fn resolve_agent_admission(
         refusal,
         route,
         source,
-        // A held worker keeps the model it opened on whoever chose it.
-        pins_model: request.session.is_none()
-            && (chosen_by.pins_selection() || request.worker.is_some()),
         catalogue_scope: applied_scope,
         fallback,
     })
@@ -1450,13 +1451,6 @@ impl WorkerModelChoice {
         }
     }
 
-    /// The worker's session records its model as its own selection, so its
-    /// later turns, delegations and workflows run on it; a model left to its
-    /// configuration is not recorded.
-    fn pins_selection(self) -> bool {
-        matches!(self, Self::Named | Self::LightWork | Self::Conversation)
-    }
-
     /// How the worker's turn records where its model came from.
     fn source(self) -> &'static str {
         match self {
@@ -1476,6 +1470,15 @@ impl WorkerModelChoice {
 pub(super) struct WorkerModel {
     pub(super) choice: WorkerModelChoice,
     pub(super) key: Option<String>,
+}
+
+impl WorkerModel {
+    /// Whether the worker's task or agent still decides its model. Once a
+    /// key is settled, or where neither named a model when it was chosen,
+    /// what the task names now is not the worker's and is left unread.
+    pub(super) fn left_to_configuration(&self) -> bool {
+        self.choice == WorkerModelChoice::Agent && self.key.is_none()
+    }
 }
 
 /// Choose the model of a new worker for agent `agent` and task `task`,
@@ -1594,8 +1597,8 @@ struct CallConfig {
 
 /// Read a call's configuration in `catalogue_scope`'s catalogue (or, for a
 /// continued worker, the one it was created on). `task_model` applies the
-/// model the call's task names; where another model is named for the call,
-/// the task's is not the call's and is left unread.
+/// model the call's task names, except for a continued worker whose session
+/// records the model it opened on.
 async fn resolve_agent_call_config(
     state: &AppState,
     topic_id: Uuid,
@@ -1683,7 +1686,10 @@ async fn resolve_agent_call_config(
     if let Some(task_id) = task_id {
         let mut definition =
             crate::service::resolve_task_definition(state.storage.as_ref(), &task_id).await?;
-        if !task_model {
+        let holds_its_model = selected_model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty());
+        if !task_model || holds_its_model {
             definition.model_id = None;
         }
         config = crate::turn::apply_task_definition(config, &definition)

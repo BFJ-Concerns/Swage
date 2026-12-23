@@ -2161,6 +2161,9 @@ async fn run_host_commands_inner(
                         {
                             chosen.choice = choice;
                         }
+                        // The opening settled the worker's model, so what
+                        // its task names now is left unread.
+                        chosen.key.clone_from(&recorded.model);
                         // The script's names are read again in the
                         // catalogues the opening read them in.
                         let resolved_agent = entry.request["resolved_agent"]

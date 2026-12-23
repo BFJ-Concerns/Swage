@@ -1139,6 +1139,182 @@ async fn a_task_naming_a_model_yields_to_the_model_the_script_names() {
     }
 }
 
+/// A continued worker runs on the model and in the catalogue its opening
+/// recorded, whatever its task or its agent's definition would choose now:
+/// a held worker's second send, a call continuing an `agentStart()` worker's
+/// session, and a held worker's first send after its run resumed, for a model the script named, a fallback that served
+/// the opening, the conversation's handed model, and the task's or the
+/// agent's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_worker_keeps_the_model_its_opening_recorded() {
+    use swage_storage::store::{AgentDefinitionStore, TaskDefinitionStore};
+
+    const FIRST_SEND: &str = "a held worker's first send after the hold";
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Serves {
+        /// The starting conversation's own `shared`.
+        Child,
+        /// `handed`, at the endpoint of the catalogue it came from.
+        Handed,
+        /// The reviewer's own `private`, at the same endpoint.
+        Private,
+    }
+    let hold = "await hold({content: 'Carry on?', verdicts: ['ship', 'stop']});\n";
+    let workers = [
+        (
+            "a held worker's second send",
+            "const w = await session({OPTIONS}); await send(w, 'a');\n",
+            "return await send(w, 'b');",
+        ),
+        (
+            "a call continuing an agentStart() worker",
+            "const w = agentStart('a', {OPTIONS}); await w.result;\n",
+            "return await agent('b', {session: w.session});",
+        ),
+        (
+            FIRST_SEND,
+            "const w = await session({OPTIONS});\n",
+            "return await send(w, 'b');",
+        ),
+    ];
+    let task = "agent: 'reviewer', task: 'review'";
+    // The opening's options, the models the task and the agent name when
+    // the worker opens, and the model that serves it.
+    let openings = [
+        (
+            format!("{task}, model: 'shared'"),
+            Some("private"),
+            None,
+            Serves::Child,
+        ),
+        (
+            format!("{task}, fallbackModel: 'shared'"),
+            Some("refused"),
+            None,
+            Serves::Child,
+        ),
+        (task.to_owned(), None, None, Serves::Handed),
+        (task.to_owned(), Some("private"), None, Serves::Private),
+        (
+            "agent: 'reviewer'".to_owned(),
+            None,
+            Some("private"),
+            Serves::Private,
+        ),
+    ];
+    for (options, task_model, agent_model, serves) in &openings {
+        for (worker, first, second) in workers {
+            let opened_with_a_turn = worker != FIRST_SEND;
+            if !opened_with_a_turn && *task_model == Some("refused") {
+                // The fallback is chosen by a turn, and none came before.
+                continue;
+            }
+            let case = format!("{worker}, opened with {{{options}}} on {serves:?}");
+            let catalogues = SharedKeyCatalogues::answering().await;
+            let (refusing_url, refused) =
+                crate::test_support::spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+            let name_models = async |task_model: Option<&str>, agent_model: Option<&str>| {
+                catalogues
+                    .storage
+                    .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                        light_work: false,
+                        id: "reviewer".into(),
+                        topic_id: Some(catalogues.topic_id),
+                        display_name: "Reviewer".into(),
+                        description: String::new(),
+                        instructions: String::new(),
+                        model_id: agent_model.map(str::to_owned),
+                        tool_permissions: None,
+                        skills: Vec::new(),
+                        output_schema: None,
+                        output_max_retries: None,
+                    })
+                    .await
+                    .expect("reviewer definition");
+                catalogues
+                    .storage
+                    .upsert_task_definition(swage_storage::NewTaskDefinition {
+                        id: "review".into(),
+                        instructions: "Review it.".into(),
+                        model_id: task_model.map(str::to_owned),
+                        tool_permissions: None,
+                        output_schema: None,
+                        output_max_retries: None,
+                    })
+                    .await
+                    .expect("review task");
+            };
+            name_models(*task_model, *agent_model).await;
+            let url = catalogues.root_url();
+            catalogues.agent_layer(
+                "reviewer",
+                &format!(
+                    "[providers.entries.own]\nprotocol = \"openai\"\nbase_url = {url:?}\n\n\
+                     [providers.entries.refusing]\nprotocol = \"openai\"\nbase_url = {refusing_url:?}\n\n\
+                     [models.entries.private]\nprovider_id = \"own\"\nmodel_id = \"private-wire\"\n\n\
+                     [models.entries.other]\nprovider_id = \"own\"\nmodel_id = \"other-wire\"\n\n\
+                     [models.entries.off]\nprovider_id = \"own\"\nmodel_id = \"off-wire\"\noffered = false\n\n\
+                     [models.entries.refused]\nprovider_id = \"refusing\"\nmodel_id = \"refused-wire\"\n\n\
+                     [models.entries.install-default]\nprovider_id = \"install\"\nmodel_id = \"default-wire\"\n"
+                ),
+            );
+            let source = format!("{first}{hold}{second}").replace("OPTIONS", options);
+            GatewayWorkflowLauncher::new(catalogues.state.clone())
+                .start_inline(catalogues.child.id, &source, Value::Null, None, false)
+                .await
+                .expect("start");
+            let run = catalogues.latest_run().await;
+            let hold_id = wait_for_open_hold(&catalogues.storage, run.id).await;
+            let (endpoint, wire) = match serves {
+                Serves::Child => (&catalogues.child_endpoint, "child-shared-wire"),
+                Serves::Handed => (&catalogues.root_endpoint, "handed-wire"),
+                Serves::Private => (&catalogues.root_endpoint, "private-wire"),
+            };
+            assert_eq!(
+                served_models(endpoint),
+                vec![wire.to_owned(); usize::from(opened_with_a_turn)],
+                "{case}: the opening"
+            );
+            assert_eq!(
+                served_models(&refused).is_empty(),
+                *task_model != Some("refused"),
+                "{case}: the fallback opening tries its primary"
+            );
+            catalogues.clear_endpoints();
+            refused.lock().expect("captured bodies").clear();
+            // Where the opening ran on `shared`, its task goes on naming a
+            // model `shared`'s catalogue does not hold. Elsewhere the task
+            // now names a model switched off, and the agent another model.
+            if *serves != Serves::Child {
+                name_models(Some("off"), Some("other")).await;
+            }
+
+            answer_open_hold(&catalogues.state, hold_id).await;
+            wait_for_run_state(&catalogues.storage, run.id, "completed").await;
+
+            let everything = [
+                &catalogues.root_endpoint,
+                &catalogues.child_endpoint,
+                &catalogues.default_endpoint,
+                &refused,
+            ]
+            .map(served_models)
+            .concat();
+            assert_eq!(
+                served_models(endpoint),
+                vec![wire.to_owned()],
+                "{case}: the next turn"
+            );
+            assert_eq!(
+                everything,
+                vec![wire.to_owned()],
+                "{case}: nothing else is sent"
+            );
+        }
+    }
+}
+
 /// A conversation whose model is no longer offered as the model it is on
 /// starts no workflow: the start is refused by the model's name, for a
 /// delegated child whose handed model was switched off, pointed elsewhere

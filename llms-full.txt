@@ -5126,12 +5126,14 @@ catalogue the model is read in and the source the worker's turn records
 journal records the choice beside the request (`model_choice`, outside the
 request's hash), so a replayed call or held worker opening reads its names
 again in the catalogues it read them in (`held_worker_catalogues`) whatever
-its agent's settings say by then. A held worker keeps its opening's choice
-for every turn. A worker created on a
-catalogue other than its own records that scope in its session metadata
-(`model_catalogue_scope`), so its continued turns, delegations and
-workflows read its model, and that model's endpoint, from there. A worker
-holding its own model also records the provider and model id its key named
+its agent's settings say by then. Every worker's session records the model it
+opened on as its selection (`selected_model_id`), whoever chose it, so a held
+worker's later `send()` and a call continuing its `session` run on that model
+whatever its task, its agent's definition or the configured default would
+choose by then. A worker created on a catalogue other than its own records
+that scope in its session metadata (`model_catalogue_scope`), so its continued
+turns, delegations and workflows read its model, and that model's endpoint,
+from there. A worker also records the provider and model id its key named
 (`worker_model`); a continued turn is refused by the model's name, before
 any other refusal, once that key is switched off, gone, or names another
 model. A worker on its fallback records the fallback's scope and model
@@ -5221,10 +5223,8 @@ is unavailable or the provider refuses or fails it before any output; schema
 exhaustion and failures after output do not fall back. A completed `agent_call`
 result records `served_model`, the catalogue model that actually served the
 call. Continuation calls ignore `fallbackModel` and never make a fallback
-attempt. Continuations use a persisted selection, including a selected
-fallback, when present. An ordinary `agentStart()` worker with neither
-can follow a changed configured default. Held workers resolve their model
-when opened.
+attempt. A continuation runs on the model the worker's session records: the
+one it opened on, or the fallback that served it.
 
 A fallback attempt is admitted against the ledger for the fallback model's
 own route before it runs. A refusal there fails the call with the requested
@@ -5304,11 +5304,11 @@ opening a worker; per-turn defaults such as `maxAttempts` do not make
 `task` is a creation option: give it to `session()`, never to `send()`.
 The worker's first turn opens its session with that task definition
 applied. Every later `send()` forwards the creation options again,
-`task` included, together with the continuation token, and the gateway
-refuses any continued turn that names a task (`AgentCallError: task …
-cannot be selected on a continued session`). A worker opened with `task`
-therefore takes one turn; open a worker that will take several turns
-without `task`.
+`task` included, together with the continuation token, and runs under the
+task's instructions, permissions and output schema as they then stand, on the
+model the worker opened on. `agent()` and `agentStart()` continuing a
+`session` cannot name a task (`AgentCallError: task … cannot be selected on a
+continued session`); the worker keeps the one it was created with.
 
 `send()` accepts only `schema`, `maxAttempts`, `timeoutMs`, and `label` for the
 new turn. A worker takes one turn at a time; a concurrent `send()` is refused

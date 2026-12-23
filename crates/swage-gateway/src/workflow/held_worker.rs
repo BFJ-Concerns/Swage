@@ -124,7 +124,7 @@ pub(super) fn check_held_worker_turn(
 /// in the catalogue `chosen` names, and, where it declares one, its
 /// fallback's, in the run's own catalogue as any model the script names
 /// is. Each carries the worker's task; the task's own model is read only
-/// where it is the worker's, not where the script names one.
+/// where the worker's model is still left to it.
 pub(super) struct HeldWorkerCatalogues {
     pub(super) model: swage_config::ResolvedConfig,
     pub(super) fallback: Option<swage_config::ResolvedConfig>,
@@ -176,11 +176,11 @@ pub(super) async fn held_worker_catalogues(
         Ok::<_, String>(config)
     };
     let model_scope = chosen.choice.catalogue(run_models);
-    let named = chosen.choice == super::agent_call::WorkerModelChoice::Named;
-    let model = config_on(model_scope, !named).await?;
+    let task_model = chosen.left_to_configuration();
+    let model = config_on(model_scope, task_model).await?;
     let fallback = if declares_fallback {
         let fallback_scope = super::agent_call::WorkerModelChoice::Named.catalogue(run_models);
-        Some(if named && fallback_scope == model_scope {
+        Some(if !task_model && fallback_scope == model_scope {
             model.clone()
         } else {
             config_on(fallback_scope, false).await?
