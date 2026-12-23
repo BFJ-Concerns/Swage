@@ -9,10 +9,127 @@ use ts_rs::TS;
 use crate::client::settings::Effort;
 
 /// Token usage statistics.
+///
+/// `input_tokens` counts everything the model read, whether or not a prompt
+/// cache served it; the cache counts say how much of that the provider read
+/// from or wrote to its prompt cache, and are absent where it did not say.
+/// Reported usage arrives in parts that are summed, so each count is the
+/// part's own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 pub struct TokenUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// Of `input_tokens`, how many the provider read from its prompt cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u32>,
+    /// Of `input_tokens`, how many the provider wrote to its prompt cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_tokens: Option<u32>,
+    /// Of the writes, how many the provider keeps for the longer, dearer
+    /// of the two lifetimes it sells (Anthropic's hour beside its five
+    /// minutes, OpenAI's twelve hours beside its thirty minutes), where it
+    /// says which a write got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long_input_tokens: Option<u32>,
+    /// The longest lifetime, in seconds, the provider says this call's
+    /// writes got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_lifetime_seconds: Option<u32>,
+    /// Whether a read from the provider's cache restarts the lifetime of
+    /// what it read, as the provider documents its cache: Anthropic's
+    /// does, Gemini's explicit cache keeps the lifetime its write began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_lifetime_renewed_by_reads: Option<bool>,
+}
+
+impl TokenUsage {
+    /// Usage with no account of a prompt cache.
+    #[must_use]
+    pub fn new(input_tokens: u32, output_tokens: u32) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            ..Self::default()
+        }
+    }
+
+    /// The cache counts a provider reported, `read` and `written` of the
+    /// input, and of the writes, `long` kept for the longer of its two
+    /// lifetimes.
+    #[must_use]
+    pub fn with_cache(
+        mut self,
+        read: Option<u32>,
+        written: Option<u32>,
+        long: Option<u32>,
+    ) -> Self {
+        self.cache_read_input_tokens = read;
+        self.cache_write_input_tokens = written;
+        self.cache_write_long_input_tokens = long;
+        self
+    }
+
+    /// The lifetime the writes got, for a provider that sells `short` and
+    /// `long` lifetimes (in seconds) and says how many writes got the long
+    /// one: the long one where any did, the short one where it reported
+    /// none did, and nothing where it wrote nothing or did not say.
+    #[must_use]
+    pub fn with_lifetimes(mut self, short: u32, long: u32) -> Self {
+        let wrote = self
+            .cache_write_input_tokens
+            .is_some_and(|written| written > 0);
+        self.cache_write_lifetime_seconds = match self.cache_write_long_input_tokens {
+            Some(kept_long) if wrote => Some(if kept_long > 0 { long } else { short }),
+            _ => None,
+        };
+        self
+    }
+
+    /// The lifetime the provider said the writes got.
+    #[must_use]
+    pub fn with_write_lifetime(mut self, seconds: Option<u32>) -> Self {
+        self.cache_write_lifetime_seconds = seconds;
+        self
+    }
+
+    /// Whether a read restarts the lifetime of what it read in the cache
+    /// this usage reports on, where the provider documents it.
+    #[must_use]
+    pub fn with_lifetime_renewed_by_reads(mut self, renewed: Option<bool>) -> Self {
+        self.cache_lifetime_renewed_by_reads = renewed;
+        self
+    }
+
+    /// `other` added to this usage: a cache count either side reported is
+    /// summed, and stays absent only where neither did.
+    pub fn add(&mut self, other: &TokenUsage) {
+        fn sum(mine: &mut Option<u32>, theirs: Option<u32>) {
+            if let Some(theirs) = theirs {
+                *mine = Some(mine.unwrap_or(0).saturating_add(theirs));
+            }
+        }
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        sum(
+            &mut self.cache_read_input_tokens,
+            other.cache_read_input_tokens,
+        );
+        sum(
+            &mut self.cache_write_input_tokens,
+            other.cache_write_input_tokens,
+        );
+        sum(
+            &mut self.cache_write_long_input_tokens,
+            other.cache_write_long_input_tokens,
+        );
+        self.cache_write_lifetime_seconds = self
+            .cache_write_lifetime_seconds
+            .max(other.cache_write_lifetime_seconds);
+        self.cache_lifetime_renewed_by_reads = self
+            .cache_lifetime_renewed_by_reads
+            .or(other.cache_lifetime_renewed_by_reads);
+    }
 }
 
 /// Reason the model stopped generating tokens.

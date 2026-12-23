@@ -668,13 +668,7 @@ async fn a_responses_failure_before_output_keeps_the_attempts_usage() {
         .iter()
         .find(|attempt| attempt.outcome == ProviderAttemptOutcome::Failed)
         .unwrap_or_else(|| panic!("failed attempt missing from {attempts:?}: {errors:?}"));
-    assert_eq!(
-        attempt.usage,
-        Some(swage_core::TokenUsage {
-            input_tokens: 21,
-            output_tokens: 0
-        })
-    );
+    assert_eq!(attempt.usage, Some(swage_core::TokenUsage::new(21, 0)));
     assert!(
         attempt
             .error

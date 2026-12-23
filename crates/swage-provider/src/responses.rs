@@ -53,8 +53,9 @@ struct ResponseOutput {
 const RESPONSES_REQUEST_DIVERGENCES: &[(&str, &str)] = &[
     (
         "vendor_dynamic_context",
-        "client_metadata and prompt_cache_key carry the native harness's per-session \
-         identifiers, injected at run time",
+        "client_metadata carries the native harness's per-session identifiers, injected at \
+         run time; prompt_cache_key is sent as Swage's session id where the native harness \
+         sends its own",
     ),
     (
         "vendor_dynamic_context",
@@ -104,6 +105,10 @@ struct ResponsesRequest {
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
+    /// Groups a conversation's requests on the machines that hold their
+    /// prompt cache ([`crate::attribution::prompt_cache_key`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -234,12 +239,41 @@ struct IncompleteDetails {
     reason: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 struct ResponsesUsage {
     #[serde(default)]
     input_tokens: u32,
     #[serde(default)]
     output_tokens: u32,
+    #[serde(default)]
+    input_tokens_details: Option<ResponsesInputDetails>,
+}
+
+/// The part of the input the prompt cache served, and from GPT-5.6 the
+/// part written to it, which the API charges for.
+#[derive(Deserialize, Debug)]
+struct ResponsesInputDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+    #[serde(flatten)]
+    writes: crate::openai::CacheWrites,
+}
+
+impl ResponsesUsage {
+    fn token_usage(&self) -> swage_core::TokenUsage {
+        let usage = swage_core::TokenUsage::new(self.input_tokens, self.output_tokens);
+        match &self.input_tokens_details {
+            Some(details) => details.writes.reported(usage, details.cached_tokens),
+            None => usage,
+        }
+    }
+
+    /// The usage a streamed event's `usage` object reports.
+    fn from_event(usage: &Value) -> swage_core::TokenUsage {
+        serde_json::from_value::<Self>(usage.clone())
+            .unwrap_or_default()
+            .token_usage()
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -556,6 +590,7 @@ impl ResponsesProvider {
             max_output_tokens: request.max_tokens,
             temperature: request.temperature,
             stream: if stream { Some(true) } else { None },
+            prompt_cache_key: crate::attribution::prompt_cache_key(),
         }
     }
 
@@ -590,6 +625,7 @@ impl ResponsesProvider {
             max_output_tokens: request.max_tokens,
             temperature: request.temperature,
             stream: if stream { Some(true) } else { None },
+            prompt_cache_key: crate::attribution::prompt_cache_key(),
         }
     }
 
@@ -814,16 +850,7 @@ impl ResponsesProvider {
                 // go ahead of the outcome so the account keeps them.
                 let mut chunks = Vec::new();
                 if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
-                    chunks.push(StreamChunk::Usage(swage_core::TokenUsage {
-                        input_tokens: usage
-                            .get("input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as u32,
-                        output_tokens: usage
-                            .get("output_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as u32,
-                    }));
+                    chunks.push(StreamChunk::Usage(ResponsesUsage::from_event(usage)));
                 }
                 if kind == "response.failed" {
                     let message = response
@@ -906,10 +933,7 @@ impl ResponsesProvider {
             report(CallObservation::ResponseModel(model.clone()));
         }
         if let Some(usage) = &response.usage {
-            report(CallObservation::Usage(swage_core::TokenUsage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-            }));
+            report(CallObservation::Usage(usage.token_usage()));
         }
         Ok(response)
     }
@@ -962,10 +986,7 @@ impl LlmProvider for ResponsesProvider {
         let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
         let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or(ResponsesUsage {
-            input_tokens: 0,
-            output_tokens: 0,
-        });
+        let usage = response.usage.unwrap_or_default();
 
         Ok(CompletionResponse {
             input_tokens: usage.input_tokens,
@@ -1008,10 +1029,7 @@ impl LlmProvider for ResponsesProvider {
         let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
         let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or(ResponsesUsage {
-            input_tokens: 0,
-            output_tokens: 0,
-        });
+        let usage = response.usage.unwrap_or_default();
 
         Ok(ToolCompletionResponse {
             input_tokens: usage.input_tokens,
@@ -1275,12 +1293,7 @@ impl ResponsesStreamWitness {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
-                    let count =
-                        |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0) as u32;
-                    self.witness.usage = Some(swage_core::TokenUsage {
-                        input_tokens: count("input_tokens"),
-                        output_tokens: count("output_tokens"),
-                    });
+                    self.witness.usage = Some(ResponsesUsage::from_event(usage));
                 }
             }
             delta if delta.rsplit('.').next() == Some("delta") => {
@@ -1496,6 +1509,67 @@ mod tests {
         assert_eq!(body["store"], false);
         assert!(body.get("text").is_none());
         assert!(body.get("stop").is_none());
+    }
+
+    /// A request made for a session is sent the session as its cache key,
+    /// so that its turns, their tool rounds and anything forked from it
+    /// share one; a request outside a session is sent none.
+    #[tokio::test]
+    async fn a_sessions_requests_share_its_prompt_cache_key() {
+        use crate::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+        let provider = ResponsesProvider::from_config(local_provider_config());
+        let outside =
+            serde_json::to_value(provider.build_request(&empty_completion_request(), true))
+                .unwrap();
+        assert!(outside.get("prompt_cache_key").is_none());
+
+        let session_id = uuid::Uuid::new_v4();
+        let attribution = CompletionAttribution {
+            session_id,
+            turn_id: Some(uuid::Uuid::new_v4()),
+        };
+        let inside = COMPLETION_ATTRIBUTION
+            .scope(attribution, async {
+                serde_json::to_value(provider.build_request(&empty_completion_request(), true))
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(inside["prompt_cache_key"], session_id.to_string());
+    }
+
+    /// The part of the input the cache served is kept with the usage, from a
+    /// streamed event and a whole response alike.
+    #[test]
+    fn usage_says_how_much_of_the_input_the_cache_served() {
+        let usage = ResponsesUsage::from_event(&serde_json::json!({
+            "input_tokens": 2006,
+            "input_tokens_details": { "cached_tokens": 1920 },
+            "output_tokens": 300,
+        }));
+        assert_eq!(
+            usage,
+            swage_core::TokenUsage::new(2006, 300).with_cache(Some(1920), None, None)
+        );
+        let written = ResponsesUsage::from_event(&serde_json::json!({
+            "input_tokens": 3000,
+            "input_tokens_details": {
+                "cached_tokens": 1200,
+                "cache_write_tokens": 1800,
+                "cache_write_tokens_details": { "ttl_30m_tokens": 0, "ttl_12h_tokens": 1800 },
+            },
+            "output_tokens": 30,
+        }));
+        assert_eq!(
+            written,
+            swage_core::TokenUsage::new(3000, 30)
+                .with_cache(Some(1200), Some(1800), Some(1800))
+                .with_write_lifetime(Some(12 * 60 * 60))
+        );
+        let unsaid = ResponsesUsage::from_event(&serde_json::json!({
+            "input_tokens": 12,
+            "output_tokens": 3,
+        }));
+        assert_eq!(unsaid, swage_core::TokenUsage::new(12, 3));
     }
 
     #[test]
@@ -2420,13 +2494,7 @@ mod tests {
             Some("response.completed")
         );
         assert_eq!(witness.stop_reason.as_deref(), Some("completed"));
-        assert_eq!(
-            witness.usage,
-            Some(swage_core::TokenUsage {
-                input_tokens: 21,
-                output_tokens: 9
-            })
-        );
+        assert_eq!(witness.usage, Some(swage_core::TokenUsage::new(21, 9)));
         let block = |block_type: &str, bytes: usize| ProviderContentBlockWitness {
             block_type: block_type.to_owned(),
             count: 1,

@@ -55,7 +55,84 @@ const ANTHROPIC_REQUEST_DIVERGENCES: &[(&str, &str)] = &[
         "swage_supplied",
         "max_tokens is the caller's value when present, else the model's documented or API-stated output limit, else the largest documented limit, lowered to the limit the API states if it refuses that",
     ),
+    (
+        "swage_supplied",
+        "cache_control marks the system prompt, the message before the latest reply and the last message as prompt-cache breakpoints, each kept for an hour",
+    ),
 ];
+
+/// The cache lifetimes the Messages API sells, in seconds: its five
+/// minutes and the hour a breakpoint can ask for.
+const WRITE_LIFETIMES: (u32, u32) = (300, 3600);
+
+/// `usage` with the Messages API's cache terms: the lifetime its writes
+/// got, and a read restarting the lifetime of what it read, as Anthropic
+/// documents its cache refreshed each time cached content is used.
+fn with_cache_terms(usage: TokenUsage) -> TokenUsage {
+    let reported =
+        usage.cache_read_input_tokens.is_some() || usage.cache_write_input_tokens.is_some();
+    usage
+        .with_lifetimes(WRITE_LIFETIMES.0, WRITE_LIFETIMES.1)
+        .with_lifetime_renewed_by_reads(reported.then_some(true))
+}
+
+/// The breakpoint each marked block carries. The Messages API reads from
+/// its prompt cache only what a request marks, and keeps a marked prefix
+/// for the lifetime the marker names: five minutes unless an hour is
+/// asked for. An hour costs twice the input price for what is written,
+/// where five minutes costs 1.25 times, and reading costs a tenth either
+/// way; reading restarts the lifetime. A person's conversation often rests
+/// longer than five minutes between turns, and whatever is forked from it
+/// once it has fallen quiet reads it from the cache only while the cache
+/// lasts, so a request asks for the hour: a pause of up to an hour then
+/// costs the extra 0.75 of each newly written token, where five minutes
+/// would write the whole conversation again at 1.25.
+pub(crate) fn cache_breakpoint() -> serde_json::Value {
+    serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+}
+
+/// The lifetime, in seconds, each breakpoint asks for.
+pub(crate) const BREAKPOINT_LIFETIME_SECONDS: u32 = WRITE_LIFETIMES.1;
+
+/// Mark where a request's prompt cache is read and written, returning the
+/// system prompt as the block that carries its breakpoint. Three
+/// breakpoints are set, within the API's four: the system prompt, which
+/// with the tools before it opens every request of a conversation; the
+/// message before the latest reply, which the request before this one
+/// ended on and wrote, so that it is read back; and the last message, which
+/// writes this request's whole prompt for the next. A thinking block takes
+/// no breakpoint, so a message's last other block carries it.
+fn mark_cache_breakpoints(
+    system: Option<String>,
+    messages: &mut [AnthropicMessage],
+) -> Option<Vec<serde_json::Value>> {
+    let latest_reply = messages
+        .iter()
+        .rposition(|message| message.role == "assistant");
+    let before_reply = latest_reply.and_then(|reply| reply.checked_sub(1));
+    for position in [before_reply, messages.len().checked_sub(1)]
+        .into_iter()
+        .flatten()
+    {
+        let mut blocks = messages[position].content.take_blocks();
+        if let Some(block) = blocks.iter_mut().rev().find(|block| {
+            !matches!(
+                block.get("type").and_then(serde_json::Value::as_str),
+                Some("thinking" | "redacted_thinking")
+            )
+        }) {
+            block["cache_control"] = cache_breakpoint();
+        }
+        messages[position].content = MessageContent::Blocks(blocks);
+    }
+    system.map(|text| {
+        vec![serde_json::json!({
+            "type": "text",
+            "text": text,
+            "cache_control": cache_breakpoint(),
+        })]
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Anthropic wire types
@@ -75,8 +152,9 @@ struct MessagesRequest {
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_sequences: Option<Vec<String>>,
+    /// The system prompt as one text block, carrying a cache breakpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<String>,
+    system: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -289,7 +367,7 @@ struct CountTokensRequest {
     model: String,
     messages: Vec<AnthropicMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<String>,
+    system: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<AnthropicTool>,
 }
@@ -379,9 +457,18 @@ struct ApiUsage {
     input_tokens: u32,
     output_tokens: u32,
     #[serde(default)]
-    cache_creation_input_tokens: u32,
+    cache_creation_input_tokens: Option<u32>,
     #[serde(default)]
-    cache_read_input_tokens: u32,
+    cache_read_input_tokens: Option<u32>,
+    #[serde(default)]
+    cache_creation: Option<CacheCreation>,
+}
+
+/// The writes a reply's usage splits by the lifetime each got.
+#[derive(Deserialize, Clone, Copy)]
+struct CacheCreation {
+    #[serde(default)]
+    ephemeral_1h_input_tokens: Option<u32>,
 }
 
 impl ApiUsage {
@@ -389,7 +476,20 @@ impl ApiUsage {
     /// the last cache breakpoint, beside the prompt written to and read from
     /// the cache.
     fn read_tokens(&self) -> u32 {
-        self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens
+        self.input_tokens
+            + self.cache_creation_input_tokens.unwrap_or(0)
+            + self.cache_read_input_tokens.unwrap_or(0)
+    }
+
+    fn token_usage(&self) -> TokenUsage {
+        with_cache_terms(
+            TokenUsage::new(self.read_tokens(), self.output_tokens).with_cache(
+                self.cache_read_input_tokens,
+                self.cache_creation_input_tokens,
+                self.cache_creation
+                    .and_then(|creation| creation.ephemeral_1h_input_tokens),
+            ),
+        )
     }
 }
 
@@ -465,6 +565,8 @@ struct MessageDeltaUsage {
     output_tokens: Option<u32>,
     cache_creation_input_tokens: Option<u32>,
     cache_read_input_tokens: Option<u32>,
+    #[serde(default)]
+    cache_creation: Option<CacheCreation>,
 }
 
 /// `error` event payload.
@@ -485,8 +587,11 @@ struct AnthropicStreamWitness {
     tool_outputs: u32,
     current_block_type: Option<String>,
     /// The latest of each input count the stream has reported, summed into
-    /// the witness's `input_tokens`.
-    input_counts: [u32; 3],
+    /// the witness's `input_tokens`: what came after the last breakpoint,
+    /// what was written to the cache and what was read from it.
+    input_counts: [Option<u32>; 3],
+    /// Of the writes, the latest count of those kept for an hour.
+    hour_writes: Option<u32>,
 }
 
 impl AnthropicStreamWitness {
@@ -501,8 +606,21 @@ impl AnthropicStreamWitness {
             visible_text_bytes: 0,
             tool_outputs: 0,
             current_block_type: None,
-            input_counts: [0; 3],
+            input_counts: [None; 3],
+            hour_writes: None,
         }
+    }
+
+    /// The usage the stream has reported so far, with `output_tokens`.
+    fn usage(&self, output_tokens: u32) -> TokenUsage {
+        let [_, written, read] = self.input_counts;
+        with_cache_terms(
+            TokenUsage::new(self.input_counts.iter().flatten().sum(), output_tokens).with_cache(
+                read,
+                written,
+                self.hour_writes,
+            ),
+        )
     }
 
     fn observe(&mut self, event: &SseEvent) -> Result<(), serde_json::Error> {
@@ -513,14 +631,14 @@ impl AnthropicStreamWitness {
                     && let Some(usage) = payload.message.usage
                 {
                     self.input_counts = [
-                        usage.input_tokens,
+                        Some(usage.input_tokens),
                         usage.cache_creation_input_tokens,
                         usage.cache_read_input_tokens,
                     ];
-                    self.witness.usage = Some(TokenUsage {
-                        input_tokens: usage.read_tokens(),
-                        output_tokens: usage.output_tokens,
-                    });
+                    self.hour_writes = usage
+                        .cache_creation
+                        .and_then(|creation| creation.ephemeral_1h_input_tokens);
+                    self.witness.usage = Some(self.usage(usage.output_tokens));
                 }
             }
             Some("content_block_start") => {
@@ -561,17 +679,23 @@ impl AnthropicStreamWitness {
                         usage.cache_read_input_tokens,
                     ];
                     for (latest, reported) in self.input_counts.iter_mut().zip(counts) {
-                        if let Some(reported) = reported {
+                        if reported.is_some() {
                             *latest = reported;
                         }
                     }
-                    let totals = self.witness.usage.get_or_insert_with(TokenUsage::default);
-                    if counts.iter().any(Option::is_some) {
-                        totals.input_tokens = self.input_counts.iter().sum();
+                    if let Some(hour) = usage
+                        .cache_creation
+                        .and_then(|creation| creation.ephemeral_1h_input_tokens)
+                    {
+                        self.hour_writes = Some(hour);
                     }
-                    if let Some(output_tokens) = usage.output_tokens {
-                        totals.output_tokens = output_tokens;
-                    }
+                    let output_tokens = usage.output_tokens.unwrap_or_else(|| {
+                        self.witness
+                            .usage
+                            .as_ref()
+                            .map_or(0, |usage| usage.output_tokens)
+                    });
+                    self.witness.usage = Some(self.usage(output_tokens));
                 }
                 if let Some(stop_reason) = payload.delta.and_then(|delta| delta.stop_reason) {
                     self.witness.stop_reason = Some(stop_reason);
@@ -1457,7 +1581,8 @@ impl AnthropicProvider {
             .model
             .clone()
             .unwrap_or_else(|| self.config.model.clone());
-        let (system, messages) = self.wire_messages(&request.messages, &model);
+        let (system, mut messages) = self.wire_messages(&request.messages, &model);
+        let system = mark_cache_breakpoints(system, &mut messages);
         let (output_config, thinking) = request
             .effort
             .as_ref()
@@ -1511,7 +1636,8 @@ impl AnthropicProvider {
             .model
             .clone()
             .unwrap_or_else(|| self.config.model.clone());
-        let (system, messages) = self.wire_messages(&request.messages, &model);
+        let (system, mut messages) = self.wire_messages(&request.messages, &model);
+        let system = mark_cache_breakpoints(system, &mut messages);
 
         let tools = request
             .tool_definitions
@@ -1595,10 +1721,7 @@ impl AnthropicProvider {
                 if let Some(model) = &response.model {
                     report(CallObservation::ResponseModel(model.clone()));
                 }
-                report(CallObservation::Usage(TokenUsage {
-                    input_tokens: response.usage.read_tokens(),
-                    output_tokens: response.usage.output_tokens,
-                }));
+                report(CallObservation::Usage(response.usage.token_usage()));
             }
             Err(error) => self
                 .stated_output_limits
@@ -2454,10 +2577,7 @@ mod tests {
 
         assert_eq!(
             chunks[0],
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 17,
-                output_tokens: 0
-            }),
+            StreamChunk::Usage(TokenUsage::new(17, 0)),
             "the usage the stream reported goes out as it arrives"
         );
         assert!(matches!(
@@ -2700,7 +2820,7 @@ mod tests {
         let body = serde_json::to_value(provider.build_count_request(&request)).unwrap();
 
         assert_eq!(body["model"], "override-model");
-        assert_eq!(body["system"], "You are terse.");
+        assert_eq!(body["system"][0]["text"], "You are terse.");
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
         assert_eq!(body["messages"][0]["role"], "user");
         // Counting reads the prompt; generation parameters have no meaning
@@ -2741,7 +2861,7 @@ mod tests {
         let body =
             serde_json::to_value(provider.build_request_for_completion(&request, false)).unwrap();
 
-        assert_eq!(body["system"], declaration);
+        assert_eq!(body["system"][0]["text"], declaration);
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
         assert_eq!(body["messages"][0]["role"], "user");
     }
@@ -3190,7 +3310,7 @@ mod tests {
         );
         assert_eq!(snapshot["stream"], true);
         assert!(snapshot["body"].get("metadata").is_none());
-        assert_eq!(snapshot["body"]["system"], "Be careful");
+        assert_eq!(snapshot["body"]["system"][0]["text"], "Be careful");
         assert_eq!(snapshot["body"]["messages"][0]["role"], "user");
         assert_eq!(snapshot["body"]["tools"][0]["name"], "ping");
         assert_eq!(
@@ -3211,6 +3331,10 @@ mod tests {
                 [
                     "swage_supplied",
                     "max_tokens is the caller's value when present, else the model's documented or API-stated output limit, else the largest documented limit, lowered to the limit the API states if it refuses that"
+                ],
+                [
+                    "swage_supplied",
+                    "cache_control marks the system prompt, the message before the latest reply and the last message as prompt-cache breakpoints, each kept for an hour"
                 ]
             ])
         );
@@ -3867,7 +3991,9 @@ mod tests {
             tool_definitions: vec![],
         };
         let body = provider.build_request_for_completion(&request, false);
-        assert_eq!(body.system.as_deref(), Some("be helpful"));
+        let system = body.system.expect("the system prompt is sent");
+        assert_eq!(system.len(), 1);
+        assert_eq!(system[0]["text"], "be helpful");
         assert_eq!(body.messages.len(), 1);
         assert_eq!(body.messages[0].role, "user");
     }
@@ -4108,5 +4234,186 @@ mod tests {
             }
             other => panic!("expected ToolUse, got {other:?}"),
         }
+    }
+
+    fn conversation(turns: &[(Role, &str)]) -> CompletionRequest {
+        CompletionRequest {
+            effort: None,
+            messages: std::iter::once(ChatMessage::new(Role::System, "Be careful."))
+                .chain(
+                    turns
+                        .iter()
+                        .map(|(role, text)| ChatMessage::new(*role, *text)),
+                )
+                .collect(),
+            model: None,
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![],
+        }
+    }
+
+    /// The positions of the blocks a request body marks as cache
+    /// breakpoints, as (message, block); the system prompt as message -1.
+    fn breakpoints(body: &serde_json::Value) -> Vec<(i64, usize)> {
+        let marked = |blocks: &serde_json::Value| -> Vec<usize> {
+            blocks
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, block)| block.get("cache_control").is_some())
+                .map(|(position, _)| position)
+                .collect()
+        };
+        let mut found: Vec<(i64, usize)> = marked(&body["system"])
+            .into_iter()
+            .map(|block| (-1, block))
+            .collect();
+        for (position, message) in body["messages"].as_array().unwrap().iter().enumerate() {
+            for block in marked(&message["content"]) {
+                found.push((position as i64, block));
+            }
+        }
+        found
+    }
+
+    /// The Messages API reads from its cache only what a request marks: the
+    /// system prompt, the message the request before this one ended on and
+    /// the last message are marked, each for an hour, and the first request
+    /// of a conversation marks its one message.
+    #[test]
+    fn a_request_marks_its_cache_breakpoints() {
+        let provider = AnthropicProvider::new("key", "claude-opus-5-5");
+        let first = serde_json::to_value(
+            provider.build_request_for_completion(&conversation(&[(Role::User, "hello")]), true),
+        )
+        .unwrap();
+        assert_eq!(breakpoints(&first), [(-1, 0), (0, 0)]);
+        assert_eq!(
+            first["system"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+
+        let next = serde_json::to_value(provider.build_request_for_completion(
+            &conversation(&[
+                (Role::User, "hello"),
+                (Role::Assistant, "hi"),
+                (Role::User, "and again"),
+            ]),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(breakpoints(&next), [(-1, 0), (0, 0), (2, 0)]);
+    }
+
+    /// Moving a breakpoint changes nothing the cache keys on: a turn's
+    /// request opens with exactly what the turn before it sent, once the
+    /// markers are set aside.
+    #[test]
+    fn the_next_turn_opens_as_the_last_one_did() {
+        fn unmarked(mut value: serde_json::Value) -> serde_json::Value {
+            fn strip(value: &mut serde_json::Value) {
+                match value {
+                    serde_json::Value::Object(map) => {
+                        map.remove("cache_control");
+                        map.values_mut().for_each(strip);
+                    }
+                    serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                    _ => {}
+                }
+            }
+            strip(&mut value);
+            value
+        }
+        let provider = AnthropicProvider::new("key", "claude-opus-5-5");
+        let first = unmarked(
+            serde_json::to_value(
+                provider
+                    .build_request_for_completion(&conversation(&[(Role::User, "hello")]), true),
+            )
+            .unwrap(),
+        );
+        let next = unmarked(
+            serde_json::to_value(provider.build_request_for_completion(
+                &conversation(&[
+                    (Role::User, "hello"),
+                    (Role::Assistant, "hi"),
+                    (Role::User, "and again"),
+                ]),
+                true,
+            ))
+            .unwrap(),
+        );
+        assert_eq!(first["system"], next["system"]);
+        assert_eq!(first["messages"][0], next["messages"][0]);
+    }
+
+    /// A thinking block takes no breakpoint: the reply's last other block
+    /// carries it.
+    #[test]
+    fn a_breakpoint_passes_over_thinking() {
+        let mut messages = vec![AnthropicMessage {
+            role: "assistant".into(),
+            content: MessageContent::Blocks(vec![
+                serde_json::json!({ "type": "text", "text": "answer" }),
+                serde_json::json!({ "type": "thinking", "thinking": "hm", "signature": "s" }),
+            ]),
+        }];
+        assert!(mark_cache_breakpoints(None, &mut messages).is_none());
+        let blocks = messages[0].content.take_blocks();
+        assert!(blocks[0].get("cache_control").is_some());
+        assert!(blocks[1].get("cache_control").is_none());
+    }
+
+    /// A stream's usage says how much of its prompt the cache served and
+    /// how much it wrote, and of the writes how many were kept for an hour,
+    /// with every part of the prompt counted as read.
+    #[tokio::test]
+    async fn a_streams_usage_says_what_the_cache_served_and_wrote() {
+        let chunks = fixture_chunks(vec![
+            event(
+                "message_start",
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0,"cache_creation_input_tokens":40,"cache_read_input_tokens":1000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":40}}}}"#,
+            ),
+            event(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            event(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            ),
+            event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+            event(
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+            ),
+            event("message_stop", r#"{"type":"message_stop"}"#),
+        ])
+        .await;
+        let mut total = TokenUsage::default();
+        for chunk in &chunks {
+            if let StreamChunk::Usage(usage) = chunk {
+                total.add(usage);
+            }
+        }
+        assert_eq!(
+            total,
+            TokenUsage::new(1045, 3)
+                .with_cache(Some(1000), Some(40), Some(40))
+                .with_write_lifetime(Some(3600))
+                .with_lifetime_renewed_by_reads(Some(true))
+        );
+        let witness = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::ProviderResponseWitness(witness) => witness.usage.clone(),
+                _ => None,
+            })
+            .expect("the witness keeps the usage");
+        assert_eq!(witness, total);
     }
 }

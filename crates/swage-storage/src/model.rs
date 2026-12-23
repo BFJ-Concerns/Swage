@@ -1277,6 +1277,40 @@ pub struct NewTaskDefinition {
     pub output_max_retries: Option<u32>,
 }
 
+/// One provider call's use of its prompt cache: how much of its input a
+/// cache served and wrote, and how the call fared with the cache it could
+/// expect.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptCacheObservation {
+    /// The call: the id of its `completion` audit event, or for a call a
+    /// native harness made inside a turn, which has no such event, an id
+    /// of its own.
+    pub call_id: Uuid,
+    pub observed_at: DateTime<Utc>,
+    pub provider_id: String,
+    pub model: String,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    /// Everything the call read, cached or not; `None` where the provider
+    /// reported no usage.
+    pub input_tokens: Option<u32>,
+    pub cache_read_tokens: Option<u32>,
+    pub cache_write_tokens: Option<u32>,
+    pub cache_write_long_tokens: Option<u32>,
+    pub verdict: swage_protocol::hosting::PromptCacheVerdict,
+    /// The part where the call's opening first differed, for `changed`.
+    pub changed_at: Option<String>,
+    /// How long after the cache it could read was last written or read it
+    /// was sent.
+    pub wait_ms: Option<u64>,
+    /// The input of the earlier request it extended, which the cache could
+    /// have served.
+    pub expected_tokens: Option<u32>,
+    /// The lifetime the cache it could read was written for, where the
+    /// provider said.
+    pub stated_lifetime_seconds: Option<u64>,
+}
+
 /// A manually appended audit event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAuditEvent {

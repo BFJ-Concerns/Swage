@@ -97,10 +97,7 @@ async fn chat_completions_keeps_usage_after_the_finish_choice() {
     server.join().unwrap();
     assert!(
         chunks.ends_with(&[
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 12,
-                output_tokens: 4
-            }),
+            StreamChunk::Usage(TokenUsage::new(12, 4)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::Stop)
             },
@@ -114,10 +111,10 @@ fn summed_usage(chunks: &[StreamChunk]) -> TokenUsage {
     chunks
         .iter()
         .fold(TokenUsage::default(), |total, chunk| match chunk {
-            StreamChunk::Usage(usage) => TokenUsage {
-                input_tokens: total.input_tokens + usage.input_tokens,
-                output_tokens: total.output_tokens + usage.output_tokens,
-            },
+            StreamChunk::Usage(usage) => TokenUsage::new(
+                total.input_tokens + usage.input_tokens,
+                total.output_tokens + usage.output_tokens,
+            ),
             _ => total,
         })
 }
@@ -192,19 +189,7 @@ async fn chat_completions_delivers_usage_as_it_is_reported() {
     );
     let usage = usage_while_open(OpenAiProvider::from_config, frames, 2).await;
     // The second report repeats the first's totals; only its growth is sent.
-    assert_eq!(
-        usage,
-        [
-            TokenUsage {
-                input_tokens: 10,
-                output_tokens: 2
-            },
-            TokenUsage {
-                input_tokens: 0,
-                output_tokens: 3
-            },
-        ]
-    );
+    assert_eq!(usage, [TokenUsage::new(10, 2), TokenUsage::new(0, 3),]);
 }
 
 #[tokio::test]
@@ -219,19 +204,7 @@ async fn anthropic_delivers_usage_as_it_is_reported() {
         true,
     );
     let usage = usage_while_open(AnthropicProvider::from_config, frames, 2).await;
-    assert_eq!(
-        usage,
-        [
-            TokenUsage {
-                input_tokens: 12,
-                output_tokens: 1
-            },
-            TokenUsage {
-                input_tokens: 0,
-                output_tokens: 3
-            },
-        ]
-    );
+    assert_eq!(usage, [TokenUsage::new(12, 1), TokenUsage::new(0, 3),]);
 }
 
 /// An error event ends the stream after the provider reported its counts;
@@ -264,13 +237,7 @@ async fn anthropic_keeps_reported_usage_when_the_stream_fails() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        usage,
-        [TokenUsage {
-            input_tokens: 12,
-            output_tokens: 1
-        }]
-    );
+    assert_eq!(usage, [TokenUsage::new(12, 1)]);
 }
 
 /// A failed Responses reply reports what it spent before the failure; the
@@ -296,10 +263,7 @@ async fn responses_keeps_reported_usage_when_the_response_fails() {
         .unwrap_or_else(|| panic!("no error in {chunks:?}"));
     assert_eq!(
         summed_usage(&chunks[..error]),
-        TokenUsage {
-            input_tokens: 21,
-            output_tokens: 2
-        },
+        TokenUsage::new(21, 2),
         "{chunks:?}"
     );
 }
@@ -320,19 +284,7 @@ async fn gemini_delivers_usage_as_it_is_reported() {
         false,
     );
     let usage = usage_while_open(GoogleProvider::from_config, frames, 2).await;
-    assert_eq!(
-        usage,
-        [
-            TokenUsage {
-                input_tokens: 12,
-                output_tokens: 1
-            },
-            TokenUsage {
-                input_tokens: 0,
-                output_tokens: 2
-            },
-        ]
-    );
+    assert_eq!(usage, [TokenUsage::new(12, 1), TokenUsage::new(0, 2),]);
 }
 
 #[tokio::test]
@@ -385,13 +337,7 @@ async fn anthropic_reports_both_token_counts_once() {
         .await;
     server.join().unwrap();
     // A caller sums the usage it is sent: the totals arrive once.
-    assert_eq!(
-        summed_usage(&chunks),
-        TokenUsage {
-            input_tokens: 12,
-            output_tokens: 4
-        }
-    );
+    assert_eq!(summed_usage(&chunks), TokenUsage::new(12, 4));
 }
 
 #[tokio::test]
@@ -534,10 +480,7 @@ async fn gemini_delivers_text_both_calls_and_usage_from_one_event() {
     assert_eq!((calls[0].1, calls[1].1), (&json!("one"), &json!("two")));
     assert!(
         chunks.ends_with(&[
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 12,
-                output_tokens: 4
-            }),
+            StreamChunk::Usage(TokenUsage::new(12, 4)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::ToolUse)
             },
@@ -712,10 +655,7 @@ async fn chat_completions_preserves_the_filter_that_cuts_off_tool_arguments() {
                 name: Some("write_file".into()),
                 arguments: r#"{"path":"#.into(),
             },
-            StreamChunk::Usage(TokenUsage {
-                input_tokens: 75,
-                output_tokens: 30,
-            }),
+            StreamChunk::Usage(TokenUsage::new(75, 30)),
             StreamChunk::Done {
                 finish_reason: Some(FinishReason::ContentFilter),
             },
@@ -785,10 +725,7 @@ async fn anthropic_counts_the_cached_prompt_among_the_input_tokens() {
     server.join().unwrap();
     assert_eq!(
         summed_usage(&chunks),
-        TokenUsage {
-            input_tokens: 2 + 543 + 27121,
-            output_tokens: 9
-        },
+        TokenUsage::new(2 + 543 + 27121, 9),
         "{chunks:?}"
     );
 }
@@ -868,10 +805,7 @@ async fn gemini_reports_a_stream_ending_without_a_finish_reason_as_cut_off() {
     server.join().unwrap();
     assert_cut_off_after(&chunks, "Visible text");
     assert!(
-        chunks.contains(&StreamChunk::Usage(TokenUsage {
-            input_tokens: 12,
-            output_tokens: 4
-        })),
+        chunks.contains(&StreamChunk::Usage(TokenUsage::new(12, 4))),
         "{chunks:?}"
     );
 }
@@ -1019,13 +953,7 @@ async fn native_non_streamed_calls_report_the_sent_body_serving_model_and_usage(
         assert_eq!(model, "test-model");
         assert_eq!(request["body"], sent);
         assert_eq!(served, "serving-version");
-        assert_eq!(
-            usage,
-            &TokenUsage {
-                input_tokens: 3,
-                output_tokens: 2
-            }
-        );
+        assert_eq!(usage, &TokenUsage::new(3, 2));
     }
 }
 
@@ -1066,11 +994,5 @@ async fn responses_counts_before_output_are_kept_on_the_failed_attempt() {
             _ => None,
         })
         .unwrap_or_else(|| panic!("failed attempt missing from {chunks:?}"));
-    assert_eq!(
-        attempt.usage,
-        Some(TokenUsage {
-            input_tokens: 21,
-            output_tokens: 0
-        })
-    );
+    assert_eq!(attempt.usage, Some(TokenUsage::new(21, 0)));
 }

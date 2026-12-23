@@ -2356,6 +2356,8 @@ async fn admitted_skill_names(
 }
 
 #[cfg(test)]
+mod cache_opening_tests;
+#[cfg(test)]
 mod cancellation_tests;
 #[cfg(test)]
 mod completed_turn_tests;

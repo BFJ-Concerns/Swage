@@ -1667,10 +1667,7 @@ mod tests {
                             request_id: Some("discarded-attempt".into()),
                             ..ProviderResponseWitness::default()
                         }),
-                        StreamChunk::Usage(TokenUsage {
-                            input_tokens: 100,
-                            output_tokens: 50,
-                        }),
+                        StreamChunk::Usage(TokenUsage::new(100, 50)),
                         StreamChunk::ProviderAnomaly {
                             message: "first attempt failed".into(),
                         },
@@ -1684,10 +1681,7 @@ mod tests {
                         StreamChunk::Delta {
                             content: "success".into(),
                         },
-                        StreamChunk::Usage(TokenUsage {
-                            input_tokens: 10,
-                            output_tokens: 5,
-                        }),
+                        StreamChunk::Usage(TokenUsage::new(10, 5)),
                         StreamChunk::Done {
                             finish_reason: None,
                         },

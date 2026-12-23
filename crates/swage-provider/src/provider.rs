@@ -190,20 +190,65 @@ pub(crate) struct ReportedUsage {
 
 impl ReportedUsage {
     /// The part of `reported` not yet sent, or `None` when nothing grew
-    /// after the first report.
+    /// after the first report and the report says no cache count the
+    /// earlier ones left out: a count first said as zero is sent, so that
+    /// the caller knows the provider reported it.
     pub(crate) fn growth(
         &mut self,
         reported: swage_core::TokenUsage,
     ) -> Option<swage_core::TokenUsage> {
+        fn grown(reported: Option<u32>, sent: &mut Option<u32>) -> Option<u32> {
+            let reported = reported?;
+            let before = sent.unwrap_or(0);
+            *sent = Some(before.max(reported));
+            Some(reported.saturating_sub(before))
+        }
         let first = self.sent.is_none();
         let sent = self.sent.get_or_insert_with(Default::default);
-        let growth = swage_core::TokenUsage {
-            input_tokens: reported.input_tokens.saturating_sub(sent.input_tokens),
-            output_tokens: reported.output_tokens.saturating_sub(sent.output_tokens),
-        };
+        let newly_said =
+            |reported: Option<u32>, sent: Option<u32>| reported.is_some() && sent.is_none();
+        let cache_said = newly_said(
+            reported.cache_read_input_tokens,
+            sent.cache_read_input_tokens,
+        ) || newly_said(
+            reported.cache_write_input_tokens,
+            sent.cache_write_input_tokens,
+        ) || newly_said(
+            reported.cache_write_long_input_tokens,
+            sent.cache_write_long_input_tokens,
+        );
+        let growth = swage_core::TokenUsage::new(
+            reported.input_tokens.saturating_sub(sent.input_tokens),
+            reported.output_tokens.saturating_sub(sent.output_tokens),
+        )
+        .with_cache(
+            grown(
+                reported.cache_read_input_tokens,
+                &mut sent.cache_read_input_tokens,
+            ),
+            grown(
+                reported.cache_write_input_tokens,
+                &mut sent.cache_write_input_tokens,
+            ),
+            grown(
+                reported.cache_write_long_input_tokens,
+                &mut sent.cache_write_long_input_tokens,
+            ),
+        )
+        // A lifetime is said whole, not in parts.
+        .with_write_lifetime(reported.cache_write_lifetime_seconds)
+        .with_lifetime_renewed_by_reads(reported.cache_lifetime_renewed_by_reads);
         sent.input_tokens = sent.input_tokens.max(reported.input_tokens);
         sent.output_tokens = sent.output_tokens.max(reported.output_tokens);
-        (first || growth.input_tokens > 0 || growth.output_tokens > 0).then_some(growth)
+        let cache_grew = [
+            growth.cache_read_input_tokens,
+            growth.cache_write_input_tokens,
+            growth.cache_write_long_input_tokens,
+        ]
+        .into_iter()
+        .any(|count| count.is_some_and(|count| count > 0));
+        (first || growth.input_tokens > 0 || growth.output_tokens > 0 || cache_grew || cache_said)
+            .then_some(growth)
     }
 }
 
@@ -344,6 +389,45 @@ pub struct ProviderConfig {
     /// `reasoning.enabled` field (OpenRouter), where the model names no
     /// switch field of its own.
     pub(crate) switches_reasoning_itself: bool,
+    /// How a Chat Completions request asks its endpoint's prompt cache.
+    pub(crate) chat_prompt_cache: ChatPromptCache,
+}
+
+/// How a Chat Completions request asks its endpoint to cache the opening it
+/// shares with the conversation's earlier requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatPromptCache {
+    /// Nothing is asked: the endpoint caches by itself or not at all, and
+    /// a strict OpenAI-compatible server refuses a field it does not know.
+    #[default]
+    Automatic,
+    /// The session's id is sent as `prompt_cache_key`, which OpenAI's own
+    /// endpoint routes a conversation's requests to its cache by.
+    SessionKey,
+    /// Every model but Gemini, which caches a repeated prefix by itself, is
+    /// sent `cache_control` breakpoints, which OpenRouter passes to the
+    /// providers that cache only what a request marks (Anthropic, Alibaba)
+    /// and makes OpenAI's own breakpoints; every model is sent the
+    /// session's id as `prompt_cache_key`, which keeps a conversation's
+    /// requests on the provider holding its cache.
+    RoutedBreakpoints,
+}
+
+impl ChatPromptCache {
+    /// What a Chat Completions endpoint speaking `protocol` at `base_url` is
+    /// asked: breakpoints and the session key through OpenRouter, the
+    /// session key at OpenAI's own endpoint, and nothing at any other.
+    pub fn for_endpoint(protocol: &swage_config::Protocol, base_url: &str) -> Self {
+        match protocol {
+            swage_config::Protocol::OpenRouter => Self::RoutedBreakpoints,
+            _ if url::Url::parse(base_url)
+                .is_ok_and(|url| url.host_str() == Some("api.openai.com")) =>
+            {
+                Self::SessionKey
+            }
+            _ => Self::Automatic,
+        }
+    }
 }
 
 impl ProviderConfig {
@@ -364,6 +448,7 @@ impl ProviderConfig {
             reads_images: false,
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
+            chat_prompt_cache: ChatPromptCache::Automatic,
         }
     }
 
@@ -380,6 +465,7 @@ impl ProviderConfig {
             reads_images: false,
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
+            chat_prompt_cache: ChatPromptCache::Automatic,
         }
     }
 
@@ -440,6 +526,13 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_short_replies(mut self, asked: bool) -> Self {
         self.asks_for_short_replies = asked;
+        self
+    }
+
+    /// Set how a Chat Completions request asks its endpoint's prompt cache.
+    #[must_use]
+    pub fn with_chat_prompt_cache(mut self, cache: ChatPromptCache) -> Self {
+        self.chat_prompt_cache = cache;
         self
     }
 
@@ -600,6 +693,10 @@ impl
             reads_images: model.reads_images(&provider.protocol).answer,
             asks_for_short_replies: model.asks_for_short_replies(provider).answer,
             switches_reasoning_itself: provider.protocol == swage_config::Protocol::OpenRouter,
+            chat_prompt_cache: ChatPromptCache::for_endpoint(
+                &provider.protocol,
+                provider.request_base_url(),
+            ),
         })
     }
 }
@@ -964,6 +1061,30 @@ impl LlmProvider for Arc<dyn LlmProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream that first reports its totals without a cache count and
+    /// then repeats them with the count at zero sends the zero, so the
+    /// call's record holds a reported miss rather than nothing said.
+    #[test]
+    fn a_cache_count_first_said_as_zero_is_sent() {
+        let mut usage = ReportedUsage::default();
+        let totals = swage_core::TokenUsage::new(900, 10);
+        assert_eq!(usage.growth(totals.clone()), Some(totals.clone()));
+        assert_eq!(
+            usage.growth(totals.clone().with_cache(Some(0), None, None)),
+            Some(swage_core::TokenUsage::new(0, 0).with_cache(Some(0), None, None))
+        );
+        assert_eq!(
+            usage.growth(totals.clone().with_cache(Some(0), None, None)),
+            None,
+            "a zero said again is nothing new"
+        );
+        assert_eq!(
+            usage.growth(totals.with_cache(Some(0), Some(0), None)),
+            Some(swage_core::TokenUsage::new(0, 0).with_cache(Some(0), Some(0), None)),
+            "a write count said for the first time"
+        );
+    }
 
     #[test]
     fn whitespace_delta_does_not_commit_the_attempt() {

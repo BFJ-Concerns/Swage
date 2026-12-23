@@ -310,10 +310,7 @@ async fn http_turn_streams_live_events_to_the_conversation_socket() {
             );
 
             provider_tx
-                .send(StreamChunk::Usage(swage_core::TokenUsage {
-                    input_tokens: 20,
-                    output_tokens: 4,
-                }))
+                .send(StreamChunk::Usage(swage_core::TokenUsage::new(20, 4)))
                 .await
                 .unwrap();
             provider_tx

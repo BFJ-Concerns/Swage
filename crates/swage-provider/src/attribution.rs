@@ -41,6 +41,14 @@ pub fn current_attribution() -> Option<CompletionAttribution> {
         .ok()
 }
 
+/// The key a provider that routes requests to its prompt cache by one is
+/// sent, so that every request of a conversation, its tool rounds and
+/// whatever is forked from it, reach the machine holding its cache: the
+/// session's id. `None` outside a session.
+pub fn prompt_cache_key() -> Option<String> {
+    current_attribution().map(|attribution| attribution.session_id.to_string())
+}
+
 /// Names one attempt at a provider call, in the words its record uses: a
 /// retried stream names each attempt by the `id` of the
 /// `ProviderAttemptRecord` it opens for it.
