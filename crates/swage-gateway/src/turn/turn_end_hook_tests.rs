@@ -435,15 +435,18 @@ async fn drop_registered_child(
     }
     let (started, started_rx) = tokio::sync::oneshot::channel();
     started
-        .send(swage_agent::DetachedDelegation {
-            delegate_message_id: Uuid::new_v4(),
-            child_session_id: session_id,
-            child_thread_id: thread_id,
-            target_agent_id: "gateway".into(),
-            child_turn_id: turn.id,
-            status: None,
-            status_as_of: None,
-            error_message: None,
+        .send(swage_agent::ChildStart {
+            child: swage_agent::DetachedDelegation {
+                delegate_message_id: Uuid::new_v4(),
+                child_session_id: session_id,
+                child_thread_id: thread_id,
+                target_agent_id: "gateway".into(),
+                child_turn_id: turn.id,
+                status: None,
+                status_as_of: None,
+                error_message: None,
+            },
+            registered: tokio::sync::oneshot::channel().0,
         })
         .ok()
         .unwrap();
@@ -658,6 +661,50 @@ async fn a_held_turn_end_tells_the_hooks_the_turn_resolved() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(
         told[0].contains(&format!("ended {turn_id} completed on second\"")),
+        "{told:?}"
+    );
+}
+
+/// A pass whose turn ended before it resolved its end hooks has them told on
+/// the configured model, as its turn would have run, whatever model its
+/// session holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_turn_end_nothing_was_kept_in_is_told_on_the_configured_model() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = gateway_with_end_hook_under(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+        two_model_config(),
+    )
+    .await;
+    let session = state
+        .storage
+        .set_session_selected_model(session_id, Some("second".into()))
+        .await
+        .unwrap();
+    let turn_id = crate::automated_turn::create_placeholder_turn(
+        &state,
+        session_id,
+        &session.agent_id,
+        "Run me",
+    )
+    .await
+    .unwrap();
+    state
+        .storage
+        .update_turn_state(turn_id, TurnState::Failed)
+        .await
+        .unwrap();
+
+    let graph = state.turn_graph.served(Some(session.topic_id)).await;
+    HeldTurnEnd::default()
+        .tell(&state, session_id, turn_id, graph)
+        .await;
+
+    let told = told_end(&state).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains(&format!("ended {turn_id} failed on first")),
         "{told:?}"
     );
 }

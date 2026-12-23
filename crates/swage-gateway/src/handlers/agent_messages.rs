@@ -397,6 +397,8 @@ async fn execute_external_delegate_message(
             state.clone(),
         )),
         interruption: Some(Arc::clone(&state.turn_interruption)),
+        // The sender is told by the completion delivered below.
+        result_written: None,
     };
 
     let cancel = tokio_util::sync::CancellationToken::new();

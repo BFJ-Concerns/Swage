@@ -2064,6 +2064,15 @@ curator off: off, it runs no idle pass, and an instruction from the Memory
 tab still runs. The curator slot's named plugin switched off for a scope
 stops both there (`curator_switched_off_in`); the built-in does not stand
 in. `memory.curator_idle_minutes` sets the quiet time before an idle pass.
+The sweep (`curate_due_sessions` in `memory_curation.rs`) runs at start and
+60 seconds after each sweep ends, and begins at most `PASSES_PER_SWEEP` (3) passes, in
+sequence, latest-spoken conversation first; a failed pass counts. Archived
+conversations are not swept. A pass's turn runs on the model the curator's
+configuration names as the turn starts (`TurnInput::on_configured_model`):
+it ignores the curator session's `selected_model_id` and pins none. A
+failed pass keeps `memory_curation_retry` `{failures, not_before}` in the
+attended session's metadata: 5 minutes, doubling, at most 6 hours; a
+completed pass removes it.
 
 Three API routes support this:
 

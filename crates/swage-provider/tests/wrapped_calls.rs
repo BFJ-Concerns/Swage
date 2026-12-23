@@ -44,6 +44,7 @@ impl CallWrapper for Probe {
             reply: Some(Box::new(ProbeReader {
                 provider: call.provider,
                 stop_at_end: self.stop_at_end,
+                read: Vec::new(),
             })),
             ..Admitted::default()
         })
@@ -53,6 +54,8 @@ impl CallWrapper for Probe {
 struct ProbeReader {
     provider: String,
     stop_at_end: bool,
+    /// The body so far: what it says can arrive cut anywhere.
+    read: Vec<u8>,
 }
 
 #[async_trait]
@@ -65,7 +68,8 @@ impl ReplyReader for ProbeReader {
         Ok(Bytes::new())
     }
     async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
-        if String::from_utf8_lossy(&bytes).contains("endpoint failure") {
+        self.read.extend_from_slice(&bytes);
+        if String::from_utf8_lossy(&self.read).contains("endpoint failure") {
             return Err(stopped(&self.provider, ERROR_BODY_STOP));
         }
         Ok(bytes)

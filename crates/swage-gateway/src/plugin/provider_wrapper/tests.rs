@@ -850,19 +850,11 @@ const SPINNING: (&str, &str) = (
     });"#,
 );
 
-/// Wait for `check` to hold, for at most ten seconds.
-async fn eventually<F, Fut>(mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    for _ in 0..100 {
-        if check().await {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    panic!("the condition never held");
+/// Wait for `check` to hold.
+async fn eventually(mut check: impl AsyncFnMut() -> bool) {
+    crate::test_support::observe_until(async || check().await.then_some(()))
+        .await
+        .expect("the condition never held");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -886,19 +878,24 @@ async fn a_wrapper_is_told_when_each_call_it_was_handed_is_over() {
         .await
         .expect_err("stopped by the later wrapper");
     // The endpoint answers this call unsealed, which the adapter cannot
-    // read; the wrappers read its reply to the end all the same.
-    let closed_seen = || {
-        let seen = Arc::clone(&seen);
-        let provider = state.active_provider();
-        async move {
-            let _ = provider.complete(request("hi")).await;
-            let requests = &seen.lock().unwrap().requests;
-            requests
-                .last()
-                .is_some_and(|(headers, _)| headers["x-closed"] == "unfinished,end")
-        }
+    // read; the wrappers read its reply to the end all the same. Each call
+    // carries the endings told before it, and an ending is told once its call
+    // has returned, so the stopped call's can come after a later call's.
+    let provider = state.active_provider();
+    let closed = async || {
+        let _ = provider.complete(request("hi")).await;
+        let requests = &seen.lock().unwrap().requests;
+        let (headers, _) = requests.last().expect("the call reaches the endpoint");
+        headers["x-closed"].to_str().unwrap().to_owned()
     };
-    eventually(closed_seen).await;
+    let told = crate::test_support::observe_until(async || {
+        let told = closed().await;
+        (told.contains("unfinished") && told.split(',').any(|ending| ending == "end"))
+            .then_some(told)
+    })
+    .await
+    .expect("the wrapper is told how each call ended");
+    assert_eq!(told.matches("unfinished").count(), 1, "{told}");
     assert!(
         events(&storage, super::ABANDONED_EVENT).await.is_empty(),
         "a stop says what became of the call"
