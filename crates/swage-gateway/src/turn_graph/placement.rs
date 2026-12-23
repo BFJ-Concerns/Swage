@@ -357,7 +357,10 @@ impl TurnGraphService {
             count(|outcome| matches!(outcome, PlacementOutcome::Refused { .. })),
             withdrawn.len(),
         );
-        self.record_event(
+        // What the placements came to follows from the revision and what is
+        // installed, and is composed again whenever either changes, so a
+        // record that cannot be written is warned of and changes nothing.
+        let event = super::revision_event(
             None,
             revision,
             PLACEMENTS_CHANGED,
@@ -368,8 +371,10 @@ impl TurnGraphService {
                 "changed": changed,
                 "withdrawn": withdrawn,
             }),
-        )
-        .await;
+        );
+        if let Err(error) = self.storage.create_audit_event(event).await {
+            tracing::warn!(%error, "turn graph placements could not be recorded");
+        }
     }
 
     fn composition_key(&self) -> (u64, u32) {

@@ -17,7 +17,7 @@
   let skills = $state<SkillItem[]>();
   let failed = $state(false);
   let index = $state(0);
-  const matches = $derived(skills?.filter(({ name }) => name.startsWith(query)) ?? []);
+  const matches = $derived(skills?.filter(({ name, switched_on }) => switched_on && name.startsWith(query)) ?? []);
   const selected = $derived(matches[index]);
 
   $effect(() => {
