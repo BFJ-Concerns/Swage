@@ -1,0 +1,478 @@
+//! What one sweep does: how many passes it begins, which model they run on,
+//! which conversations it leaves alone, and how a failed pass is tried again.
+
+use std::sync::{Arc, Mutex};
+
+use swage_core::{CompletionRequest, FinishReason, Role, StreamChunk};
+use swage_provider::LlmProvider;
+use swage_storage::SqliteStorage;
+use swage_storage::store::{
+    AuditStore, MessageStore, SessionStore, Storage, ThreadStore, TopicStore,
+};
+
+use super::tests::{attended_conversation, attended_conversation_in, sweep};
+use super::*;
+use crate::test_support::CapturingMultiRoundProvider;
+
+type Captured = Arc<Mutex<Vec<CompletionRequest>>>;
+
+/// A gateway whose catalogue offers `earlier` and `current`, the second its
+/// default, over a provider scripted round by round.
+fn state_with(
+    rounds: Vec<Vec<StreamChunk>>,
+    root: &std::path::Path,
+) -> (AppState, Arc<SqliteStorage>, Captured) {
+    let (provider, captured) = CapturingMultiRoundProvider::new(rounds);
+    let (state, storage) = state_over(Arc::new(provider), root);
+    (state, storage, captured)
+}
+
+fn state_over(
+    provider: Arc<dyn LlmProvider>,
+    root: &std::path::Path,
+) -> (AppState, Arc<SqliteStorage>) {
+    let mut config = swage_config::ResolvedConfig::default();
+    config
+        .providers
+        .entries
+        .insert("local".into(), Default::default());
+    config.models.default = "current".into();
+    for model in ["earlier", "current"] {
+        config.models.entries.insert(
+            model.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: model.into(),
+                ..Default::default()
+            },
+        );
+    }
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        provider,
+        config,
+        crate::tool::ToolDispatcher::allow_all(Vec::new()),
+        None,
+        root.to_path_buf(),
+    );
+    (state, storage)
+}
+
+fn replied() -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::Delta {
+            content: "Nothing here belonged in memory.".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ]
+}
+
+fn failed() -> Vec<StreamChunk> {
+    vec![StreamChunk::Error {
+        message: "the model could not be loaded".into(),
+    }]
+}
+
+fn models_asked(captured: &Captured) -> Vec<String> {
+    let requests = captured.lock().unwrap();
+    requests
+        .iter()
+        .map(|request| request.model.clone().unwrap_or_default())
+        .collect()
+}
+
+/// A time by which a conversation spoken in just now has fallen quiet.
+fn later() -> DateTime<Utc> {
+    Utc::now() + Duration::minutes(11)
+}
+
+async fn sweep_at(state: &AppState, now: DateTime<Utc>) -> usize {
+    curate_due_sessions(state, now, CancellationToken::new())
+        .await
+        .unwrap()
+}
+
+async fn retry_kept(storage: &SqliteStorage, attended: &Session) -> Option<CurationRetry> {
+    metadata_retry(&storage.get_session(attended.id).await.unwrap().unwrap())
+}
+
+/// The curator session following `attended`, holding `model` as its own.
+async fn curator_session_on(state: &AppState, attended: &Session, model: &str) -> Uuid {
+    let curator = curator_session_for(state, &mut attended.clone())
+        .await
+        .unwrap();
+    state
+        .storage
+        .set_session_selected_model(curator, Some(model.into()))
+        .await
+        .unwrap();
+    curator
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_sweep_begins_a_few_passes_until_every_conversation_is_read() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with((0..5).map(|_| replied()).collect(), root.path());
+    for _ in 0..PASSES_PER_SWEEP + 2 {
+        attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+    }
+
+    assert_eq!(sweep_at(&state, later()).await, PASSES_PER_SWEEP);
+    assert_eq!(sweep_at(&state, later()).await, 2);
+    assert_eq!(sweep_at(&state, later()).await, 0);
+    assert_eq!(captured.lock().unwrap().len(), PASSES_PER_SWEEP + 2);
+}
+
+/// A failed pass has asked its model too, so it counts towards the few.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_pass_counts_towards_its_sweep() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, _) = state_with(
+        (0..PASSES_PER_SWEEP + 2).map(|_| failed()).collect(),
+        root.path(),
+    );
+    for _ in 0..PASSES_PER_SWEEP + 2 {
+        attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+    }
+
+    assert_eq!(sweep_at(&state, later()).await, 0);
+
+    let opened = storage
+        .list_sessions_by_agent_id(MEMORY_CURATOR_AGENT_ID)
+        .await
+        .unwrap();
+    assert_eq!(opened.len(), PASSES_PER_SWEEP);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_runs_on_the_configured_model_and_leaves_its_sessions_own() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![replied(), replied()], root.path());
+    let first_read_now = attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+    let read_before = attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+    let held = curator_session_on(&state, &read_before, "earlier").await;
+
+    assert_eq!(sweep_at(&state, later()).await, 2);
+
+    assert_eq!(models_asked(&captured), ["current", "current"]);
+    let held = storage.get_session(held).await.unwrap().unwrap();
+    assert_eq!(held.selected_model_id.as_deref(), Some("earlier"));
+    let attended = storage
+        .get_session(first_read_now.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let opened = metadata_curator_session(&attended).expect("its curator session");
+    let opened = storage.get_session(opened).await.unwrap().unwrap();
+    assert_eq!(
+        opened.selected_model_id, None,
+        "a pass gives its session no model to keep"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_runs_though_its_session_holds_a_model_no_longer_offered() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![replied()], root.path());
+    let attended = attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+    curator_session_on(&state, &attended, "removed-since").await;
+
+    assert_eq!(sweep_at(&state, later()).await, 1);
+
+    assert_eq!(models_asked(&captured), ["current"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archived_conversation_is_read_once_it_is_back() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![replied()], root.path());
+    let attended = attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+    let listed = sessions_due_for_curation(&state, later()).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    storage
+        .archive_inactive_sessions(later(), &[])
+        .await
+        .unwrap();
+
+    assert_eq!(sweep_at(&state, later()).await, 0);
+    assert_eq!(
+        curate_sessions(&state, listed, sweep()).await,
+        0,
+        "archived after the sweep listed it"
+    );
+    assert!(captured.lock().unwrap().is_empty());
+
+    storage.unarchive_session(attended.id).await.unwrap();
+    assert_eq!(sweep_at(&state, later()).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_pass_waits_longer_before_each_further_try() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![failed(), failed(), replied()], root.path());
+    let attended = attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+    // Quiet for longer than the configured minute well before any wait ends,
+    // so that only the wait can keep a pass back.
+    let mut config = state.active_config();
+    config.runtime.memory.curator_idle_minutes = 1;
+    *state.runtime_config.write().unwrap() = config;
+    let mut now = Utc::now() + Duration::minutes(2);
+    for failures in 1..=2 {
+        let began = Utc::now();
+        assert_eq!(sweep_at(&state, now).await, 0);
+        let kept = retry_kept(&storage, &attended).await.expect("a wait");
+        assert_eq!(kept.failures, failures);
+        assert!(kept.not_before >= began + retry_wait(failures));
+        let asked = captured.lock().unwrap().len();
+        assert_eq!(
+            sweep_at(&state, kept.not_before - Duration::seconds(1)).await,
+            0
+        );
+        assert_eq!(
+            captured.lock().unwrap().len(),
+            asked,
+            "nothing is asked before the wait is over"
+        );
+        now = kept.not_before;
+    }
+
+    assert_eq!(sweep_at(&state, now).await, 1);
+    assert_eq!(retry_kept(&storage, &attended).await, None);
+    let curated = storage
+        .list_audit_events_by_session(attended.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_kind == "memory_curated")
+        .count();
+    assert_eq!(curated, 1);
+}
+
+#[test]
+fn the_wait_doubles_with_each_failure_up_to_its_longest() {
+    let minutes: Vec<i64> = [1, 2, 3, 7, 8, u32::MAX]
+        .into_iter()
+        .map(|failures| retry_wait(failures).num_minutes())
+        .collect();
+    assert_eq!(minutes, [5, 10, 20, 320, 360, 360]);
+}
+
+/// A sweep reaches a conversation's later threads only while it has passes
+/// left, and the next takes up where it stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_with_many_branches_is_read_over_several_sweeps() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with((0..5).map(|_| replied()).collect(), root.path());
+    let attended = attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+    branch_saying(&storage, &attended, PASSES_PER_SWEEP + 1).await;
+
+    assert_eq!(sweep_at(&state, later()).await, PASSES_PER_SWEEP);
+    assert_eq!(captured.lock().unwrap().len(), PASSES_PER_SWEEP);
+    assert_eq!(sweep_at(&state, later()).await, 2);
+    assert_eq!(sweep_at(&state, later()).await, 0);
+}
+
+/// Part `count` branches from the conversation's first message, each with
+/// something said on it.
+async fn branch_saying(storage: &Arc<SqliteStorage>, attended: &Session, count: usize) {
+    let first_line = resolve_thread_for_session(storage.as_ref(), attended.id, None)
+        .await
+        .unwrap();
+    let said = storage
+        .list_messages_by_thread(first_line.id)
+        .await
+        .unwrap();
+    for _ in 0..count {
+        let branch = ThreadStore::create_branch(storage.as_ref(), first_line.id, said[0].id, false)
+            .await
+            .unwrap();
+        storage
+            .append_message(swage_storage::fixtures::append_message(
+                branch.child_thread_id,
+                Role::User,
+                "My cat is called Tom.",
+            ))
+            .await
+            .unwrap();
+    }
+}
+
+/// A pass that completes ends the run of failures, though a later branch of
+/// the same conversation then fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_pass_ends_the_wait_though_a_later_branch_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, _) = state_with(vec![failed(), replied(), failed()], root.path());
+    let attended = attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+    branch_saying(&storage, &attended, 1).await;
+
+    sweep_at(&state, later()).await;
+    sweep_at(&state, later()).await;
+
+    let kept = retry_kept(&storage, &attended).await.expect("a wait");
+    assert_eq!(kept.failures, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sweep_reads_the_conversations_spoken_in_last_first() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, _) = state_with((0..3).map(|_| replied()).collect(), root.path());
+    let mut spoken = Vec::new();
+    for hours_ago in [1, 5, 2, 4, 3] {
+        let session = attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+        let (id, at) = (session.id, Utc::now() - Duration::hours(hours_ago));
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE messages SET created_at = ?1
+                     WHERE thread_id IN (SELECT id FROM threads WHERE session_id = ?2)",
+                    [at.to_rfc3339(), id.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+        spoken.push((hours_ago, session));
+    }
+
+    sweep_at(&state, Utc::now()).await;
+
+    for (hours_ago, session) in spoken {
+        let session = storage.get_session(session.id).await.unwrap().unwrap();
+        assert_eq!(
+            !metadata_positions(&session).is_empty(),
+            hours_ago <= 3,
+            "spoken in {hours_ago} hours ago"
+        );
+    }
+}
+
+/// The curator's configured model is its topic's where the topic names one,
+/// and a choice an upgrade could not match holds no pass back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_runs_on_its_topics_model_over_an_unmatched_choice() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![replied()], root.path());
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::NewTopic {
+            name: "Plans".into(),
+            slug: "plans".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let topic_dir = topic.location().data_dir(root.path());
+    std::fs::create_dir_all(&topic_dir).unwrap();
+    std::fs::write(
+        topic_dir.join("config.toml"),
+        "[models]\ndefault = \"earlier\"\n",
+    )
+    .unwrap();
+    let attended =
+        attended_conversation_in(&storage, topic.id, &[(Role::User, "I live in Leeds.")]).await;
+    let curator = curator_session_for(&state, &mut attended.clone())
+        .await
+        .unwrap();
+    storage
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET unmatched_model_choice = 'legacy' WHERE id = ?1",
+                [curator.to_string()],
+            )
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(sweep_at(&state, later()).await, 1);
+
+    assert_eq!(models_asked(&captured), ["earlier"]);
+    let curator = storage.get_session(curator).await.unwrap().unwrap();
+    assert_eq!(curator.unmatched_model_choice.as_deref(), Some("legacy"));
+}
+
+/// A curator session a person is using refuses its pass before it begins, so
+/// it costs the sweep nothing and says nothing of whether the next would fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_curator_session_in_use_leaves_no_wait_and_the_sweep_its_passes() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, _) = state_with((0..3).map(|_| replied()).collect(), root.path());
+    for _ in 0..PASSES_PER_SWEEP {
+        attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+    }
+    let attended = attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await;
+    let curator = curator_session_on(&state, &attended, "earlier").await;
+    state
+        .occupy_session(curator, CancellationToken::new())
+        .await;
+
+    assert_eq!(sweep_at(&state, later()).await, PASSES_PER_SWEEP);
+
+    assert_eq!(retry_kept(&storage, &attended).await, None);
+}
+
+/// A provider whose gateway begins to stop as it is asked.
+struct StoppedWhileAsked {
+    stopping: CancellationToken,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for StoppedWhileAsked {
+    fn model_id(&self) -> &str {
+        "stopped-while-asked"
+    }
+
+    async fn complete(
+        &self,
+        _: CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        unreachable!("a pass streams")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        unreachable!("a pass streams")
+    }
+
+    fn stream(
+        &self,
+        _: CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.stopping.cancel();
+        Box::pin(futures::stream::iter(failed()))
+    }
+}
+
+/// A pass the stopping gateway ended is no failure, and none follows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_the_stopping_gateway_ended_leaves_no_wait_and_is_the_last() {
+    let root = tempfile::tempdir().unwrap();
+    let stopping = CancellationToken::new();
+    let provider = Arc::new(StoppedWhileAsked {
+        stopping: stopping.clone(),
+        asked: Default::default(),
+    });
+    let (state, storage) = state_over(Arc::clone(&provider) as Arc<dyn LlmProvider>, root.path());
+    let mut conversations = Vec::new();
+    for _ in 0..2 {
+        conversations
+            .push(attended_conversation(&storage, &[(Role::User, "I live in Leeds.")]).await);
+    }
+
+    let passes = curate_due_sessions(&state, later(), stopping)
+        .await
+        .unwrap();
+
+    assert_eq!(passes, 0);
+    assert_eq!(provider.asked.load(Ordering::SeqCst), 1);
+    for attended in &conversations {
+        assert_eq!(retry_kept(&storage, attended).await, None);
+    }
+}

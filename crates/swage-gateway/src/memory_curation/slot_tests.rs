@@ -269,7 +269,10 @@ async fn a_curator_plugin_switched_off_runs_no_pass_where_it_is_off() {
                 .is_empty(),
             "switched off for {topic:?}, no conversation there is due"
         );
-        assert_eq!(curate_sessions(&state, vec![attended.clone()]).await, 0);
+        assert_eq!(
+            curate_sessions(&state, vec![attended.clone()], tests::sweep()).await,
+            0
+        );
         let refused = apply_instruction(&state, attended.topic_id, "Note my spelling.")
             .await
             .expect_err("an instruction is refused where the curator's plugin is off");
@@ -290,7 +293,7 @@ async fn a_curator_plugin_switched_off_runs_no_pass_where_it_is_off() {
         due.iter().map(|session| session.id).collect::<Vec<_>>(),
         vec![attended.id]
     );
-    assert_eq!(curate_sessions(&state, due).await, 1);
+    assert_eq!(curate_sessions(&state, due, tests::sweep()).await, 1);
     let curated = storage
         .list_audit_events()
         .await
@@ -672,7 +675,9 @@ async fn a_curator_plugin_switched_off_during_a_pass_begins_no_pass_on_a_later_b
         }));
 
         let attended = storage.get_session(attended.id).await.unwrap().unwrap();
-        let passes = curate_attended_session(&state, &attended).await.unwrap();
+        let passes = curate_attended_session(&state, &attended, &mut tests::sweep())
+            .await
+            .unwrap();
 
         assert_eq!(passes.len(), 1, "switched off by {how}");
         assert_eq!(passes[0].served.served, "plugin memory-curator");
