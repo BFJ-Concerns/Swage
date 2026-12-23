@@ -852,9 +852,9 @@ async fn detach_fixture(tasks: Vec<&'static str>) -> DetachFixture {
 }
 
 impl DetachFixture {
-    /// Attach a `turn_end` hook that runs until its plugin's limit of
-    /// `seconds` stops it, on every turn the gateway runs.
-    async fn attach_slow_end_hook(&self, seconds: u64) {
+    /// Attach a `turn_end` hook that, for every turn but the parent's, runs
+    /// until its plugin's limit stops it and leaves `plugin_hook_failed`.
+    async fn attach_slow_end_hook(&self) {
         use swage_protocol::client::turn_graph::{
             HookAttachment, HookMode, HookPoint, StepFiller, TurnGraph,
         };
@@ -862,14 +862,15 @@ impl DetachFixture {
         std::fs::create_dir(&package).unwrap();
         std::fs::write(
             package.join("plugin.toml"),
-            format!(
-                "name = \"slow-end-hook\"\nversion = \"1\"\ndescription = \"Takes its time over each turn's end.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n[limits]\ncontinuous_execution_secs = {seconds}\n"
-            ),
+            "name = \"slow-end-hook\"\nversion = \"1\"\ndescription = \"Takes its time over a child's end.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n[limits]\ncontinuous_execution_secs = 5\n",
         )
         .unwrap();
         std::fs::write(
             package.join("plugin.js"),
-            r#"swage.provide.hook("turn_end", () => { while (true) {} });"#,
+            format!(
+                r#"swage.provide.hook("turn_end", (event) => {{ while (event.sessionId !== "{}") {{}} }});"#,
+                self.session_id
+            ),
         )
         .unwrap();
         self.state
@@ -952,6 +953,53 @@ impl DetachFixture {
         })
         .await
         .unwrap_or_else(|| panic!("the child given {task:?} never ended"));
+    }
+
+    /// The notice on the parent's thread that reports the child given `task`.
+    async fn notice_of(&self, task: &str) -> swage_storage::model::Message {
+        let marker = child_marker(task);
+        observe_until(async || {
+            self.state
+                .storage
+                .list_messages_by_thread(self.thread_id)
+                .await
+                .expect("list parent messages")
+                .into_iter()
+                .find(|message| {
+                    message.origin == swage_storage::MessageOrigin::Delegation
+                        && message.content.contains(&marker)
+                })
+        })
+        .await
+        .expect("the child is reported")
+    }
+
+    /// The hook of [`Self::attach_slow_end_hook`] ran for the child, and
+    /// `notice` was recorded before it finished.
+    async fn assert_told_before_the_end_hook_finished(
+        &self,
+        notice: &swage_storage::model::Message,
+    ) {
+        let hook = observe_until(async || {
+            self.state
+                .storage
+                .list_audit_events()
+                .await
+                .expect("list audit events")
+                .into_iter()
+                .find(|event| {
+                    event.event_kind == "plugin_hook_failed"
+                        && event.session_id != Some(self.session_id)
+                })
+        })
+        .await
+        .expect("the child's end hook runs until its limit");
+        assert!(
+            notice.created_at < hook.created_at,
+            "the notice waited for the child's end hook (notice {}, hook stopped {})",
+            notice.created_at,
+            hook.created_at
+        );
     }
 
     async fn turn_for(&self, input: &str) -> swage_storage::model::Turn {
@@ -1333,27 +1381,11 @@ async fn a_detached_childs_detached_child_that_ends_while_it_works_is_reported_w
 async fn a_child_whose_end_hooks_are_slow_is_reported_with_the_reply_that_followed_its_end() {
     let task = "Write one alternative heading";
     let fixture = detach_fixture(vec![task]).await;
-    let hook_seconds = 3;
-    fixture.attach_slow_end_hook(hook_seconds).await;
+    fixture.attach_slow_end_hook().await;
 
     let turn = fixture.start_turn("Delegate a heading and answer me");
     fixture.await_parent_closing().await;
-    fixture.child_gates[task].notify_one();
-    // The child's turn is recorded ended; its end hooks are still running.
-    let child_turn = observe_until(async || {
-        let launched = fixture.turn_for("Delegate a heading and answer me").await;
-        let child_turns: Vec<_> = fixture
-            .state
-            .storage
-            .list_child_turns(launched.id)
-            .await
-            .expect("list child turns");
-        child_turns
-            .into_iter()
-            .find(|turn| turn.state.is_terminal())
-    })
-    .await
-    .expect("the child's turn ends");
+    fixture.end_child(task).await;
     fixture.parent_release.notify_one();
     tokio::time::timeout(HANG_BOUND, turn)
         .await
@@ -1362,26 +1394,34 @@ async fn a_child_whose_end_hooks_are_slow_is_reported_with_the_reply_that_follow
         .expect("the parent turn completes");
 
     let parent_turn = fixture.turn_for("Delegate a heading and answer me").await;
-    let reply_ended = parent_turn.completed_at.expect("the reply's ending");
-    let notice = fixture
-        .state
-        .storage
-        .list_messages_by_thread(fixture.thread_id)
-        .await
-        .expect("list parent messages")
-        .into_iter()
-        .find(|message| {
-            message.origin == swage_storage::MessageOrigin::Delegation
-                && message.content.contains(&child_marker(task))
-        })
-        .expect("the child is reported");
+    let notice = fixture.notice_of(task).await;
     assert_eq!(notice.turn_id, Some(parent_turn.id));
-    let child_ended = child_turn.completed_at.expect("the child's ending");
-    assert!(
-        notice.created_at - child_ended < chrono::Duration::seconds(hook_seconds as i64)
-            && notice.created_at - reply_ended < chrono::Duration::seconds(1),
-        "the notice went with the reply ({reply_ended}), not after the child's end hooks \
-         (child ended {child_ended}, notice {})",
-        notice.created_at
-    );
+    fixture
+        .assert_told_before_the_end_hook_finished(&notice)
+        .await;
+}
+
+/// A parent that has already replied when its child ends is told as the
+/// child's result is written, not once the child's end hooks are done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_whose_end_hooks_are_slow_is_reported_at_once_to_a_parent_that_has_replied() {
+    let task = "Write one alternative heading";
+    let fixture = detach_fixture(vec![task]).await;
+    fixture.attach_slow_end_hook().await;
+
+    let turn = fixture.start_turn("Delegate a heading and answer me");
+    fixture.await_parent_closing().await;
+    fixture.parent_release.notify_one();
+    tokio::time::timeout(HANG_BOUND, turn)
+        .await
+        .expect("the parent turn ends once released")
+        .expect("the parent turn task")
+        .expect("the parent turn completes");
+    fixture.end_child(task).await;
+
+    let notice = fixture.notice_of(task).await;
+    assert_eq!(notice.turn_id, None, "the child ended after the reply");
+    fixture
+        .assert_told_before_the_end_hook_finished(&notice)
+        .await;
 }

@@ -435,15 +435,18 @@ async fn drop_registered_child(
     }
     let (started, started_rx) = tokio::sync::oneshot::channel();
     started
-        .send(swage_agent::DetachedDelegation {
-            delegate_message_id: Uuid::new_v4(),
-            child_session_id: session_id,
-            child_thread_id: thread_id,
-            target_agent_id: "gateway".into(),
-            child_turn_id: turn.id,
-            status: None,
-            status_as_of: None,
-            error_message: None,
+        .send(swage_agent::ChildStart {
+            child: swage_agent::DetachedDelegation {
+                delegate_message_id: Uuid::new_v4(),
+                child_session_id: session_id,
+                child_thread_id: thread_id,
+                target_agent_id: "gateway".into(),
+                child_turn_id: turn.id,
+                status: None,
+                status_as_of: None,
+                error_message: None,
+            },
+            registered: tokio::sync::oneshot::channel().0,
         })
         .ok()
         .unwrap();
