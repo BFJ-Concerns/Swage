@@ -366,7 +366,11 @@ mod tests {
             serde_json::to_vec(&frame).unwrap().len(),
             MAX_IPC_MESSAGE_BYTES
         );
-        let (sent, received) = tokio::join!(sender.send(&frame), receiver.receive());
+        // Each end closes as it finishes, so a frame one end refuses fails
+        // the other rather than leaving it waiting.
+        let (sent, received) = tokio::join!(async move { sender.send(&frame).await }, async move {
+            receiver.receive().await
+        });
         sent.unwrap();
         let received = received.unwrap();
         assert!(
