@@ -20,6 +20,9 @@ use crate::state::AppState;
 /// envelope that every turn must retain.
 pub(super) struct HeldWorker {
     pub(super) open: HeldWorkerOpen,
+    /// Who chose the worker's model when it opened, with the key it opened
+    /// on, so every turn reads that model in the same catalogue.
+    pub(super) model: super::agent_call::WorkerModel,
     pub(super) session: Arc<std::sync::Mutex<Option<swage_workflow::AgentSessionRef>>>,
     pub(super) selected_model: Arc<std::sync::Mutex<Option<String>>>,
     pub(super) last_completed_at: Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>,
@@ -117,36 +120,119 @@ pub(super) fn check_held_worker_turn(
     Ok(())
 }
 
-pub(super) async fn resolve_held_worker_open(
+/// The configurations a held worker's names are read in: its model's,
+/// in the catalogue `chosen` names, and, where it declares one, its
+/// fallback's, in the run's own catalogue as any model the script names
+/// is. Each carries the worker's task; the task's own model is read only
+/// where the worker's model is still left to it.
+pub(super) struct HeldWorkerCatalogues {
+    pub(super) model: swage_config::ResolvedConfig,
+    pub(super) fallback: Option<swage_config::ResolvedConfig>,
+}
+
+pub(super) async fn held_worker_catalogues(
     state: &AppState,
     topic_id: Uuid,
-    mut open: HeldWorkerOpen,
-) -> Result<HeldWorkerOpen, String> {
-    let agent_id = super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref())
-        .await
-        .map_err(|error| error.to_string())?;
+    run_models: &swage_storage::WorkflowRunModels,
+    chosen: &super::agent_call::WorkerModel,
+    agent_id: &str,
+    task: Option<&str>,
+    declares_fallback: bool,
+) -> Result<HeldWorkerCatalogues, String> {
     let topic = state
         .topic_store
         .get(topic_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config =
-        crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id, None)
+    let definition = match task {
+        Some(task) => Some(
+            crate::service::resolve_task_definition(state.storage.as_ref(), task)
+                .await
+                .map_err(|error| error.to_string())?,
+        ),
+        None => None,
+    };
+    let config_on = async |scope: Option<&swage_storage::WorkflowCatalogueScope>,
+                           task_model: bool| {
+        let mut config =
+            crate::turn::load_agent_config(state, &topic.location(), agent_id, topic_id, None)
+                .await
+                .map_err(|error| error.to_string())?;
+        if let Some(scope) = scope {
+            let scoped = super::staffing::scoped_catalogue_config(state, scope)
+                .await
+                .map_err(|error| error.message().to_owned())?;
+            crate::turn::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
+        }
+        if let Some(definition) = definition.as_ref() {
+            let mut definition = definition.clone();
+            if !task_model {
+                definition.model_id = None;
+            }
+            config = crate::turn::apply_task_definition(config, &definition)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok::<_, String>(config)
+    };
+    let model_scope = chosen.choice.catalogue(run_models);
+    let task_model = chosen.left_to_configuration();
+    let model = config_on(model_scope, task_model).await?;
+    let fallback = if declares_fallback {
+        let fallback_scope = super::agent_call::WorkerModelChoice::Named.catalogue(run_models);
+        Some(if !task_model && fallback_scope == model_scope {
+            model.clone()
+        } else {
+            config_on(fallback_scope, false).await?
+        })
+    } else {
+        None
+    };
+    Ok(HeldWorkerCatalogues { model, fallback })
+}
+
+/// Settle a held worker's opening: its agent, and its model as `chosen`
+/// chose it, read in the catalogue that choice names, with which model that
+/// key names there now.
+pub(super) async fn resolve_held_worker_open(
+    state: &AppState,
+    topic_id: Uuid,
+    run_models: &swage_storage::WorkflowRunModels,
+    chosen: &super::agent_call::WorkerModel,
+    mut open: HeldWorkerOpen,
+) -> Result<(HeldWorkerOpen, Option<swage_storage::WorkflowModelIdentity>), String> {
+    let agent_id = super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref())
+        .await
+        .map_err(|error| error.to_string())?;
+    // Work on the conversation's model is refused by that model's name
+    // before anything else can refuse it in other words.
+    if chosen.choice == super::agent_call::WorkerModelChoice::Conversation {
+        let origin = super::staffing::inherited_catalogue_config(state, topic_id, run_models)
             .await
-            .map_err(|error| error.to_string())?;
-    if let Some(task) = open.task.as_deref() {
-        let definition = crate::service::resolve_task_definition(state.storage.as_ref(), task)
-            .await
-            .map_err(|error| error.to_string())?;
-        config = crate::turn::apply_task_definition(config, &definition)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.message().to_owned())?;
+        super::staffing::ensure_inherited_model_offered(&origin, run_models)?;
     }
+    let HeldWorkerCatalogues {
+        model: config,
+        fallback: fallback_config,
+    } = held_worker_catalogues(
+        state,
+        topic_id,
+        run_models,
+        chosen,
+        &agent_id,
+        open.task.as_deref(),
+        open.fallback_model.is_some(),
+    )
+    .await?;
+    let pinned = chosen.key.clone();
     // An omitted model is resolved here, so the worker keeps the route it was
-    // opened against even if the configured default moves afterwards. A
-    // configuration that names no default has nothing to pin: the worker then
-    // carries no model selection, exactly as a single call would.
-    let model = match open.model.as_deref() {
+    // opened against even if the configured default moves afterwards: the
+    // model a call naming none would be pinned to, else the configured
+    // default. A configuration that names no default has nothing to pin:
+    // the worker then carries no model selection, exactly as a single call
+    // would.
+    let model = match open.model.as_deref().or(pinned.as_deref()) {
         Some(model) => Some(
             crate::turn::resolve_requested_turn_model(&config, model)
                 .map_err(|error| error.to_string())?,
@@ -166,7 +252,8 @@ pub(super) async fn resolve_held_worker_open(
     open.fallback_model = open
         .fallback_model
         .as_deref()
-        .map(|model| crate::turn::resolve_requested_turn_model(&config, model))
+        .zip(fallback_config.as_ref())
+        .map(|(model, config)| crate::turn::resolve_requested_turn_model(config, model))
         .transpose()
         .map_err(|error| error.to_string())?;
     if open.effort.is_none() {
@@ -179,23 +266,29 @@ pub(super) async fn resolve_held_worker_open(
     if open.agent.is_some() {
         open.agent = Some(agent_id);
     }
+    let opened_on = model
+        .as_deref()
+        .and_then(|model| super::agent_call::model_identity(&config, model));
     open.model = model;
-    Ok(open)
+    Ok((open, opened_on))
 }
 
+/// Whether a replayed opening asks for what `recorded` settled, its names
+/// read in the catalogues the opening read them in.
 pub(super) fn held_worker_replay_matches(
-    config: &swage_config::ResolvedConfig,
+    catalogues: &HeldWorkerCatalogues,
     requested: &HeldWorkerOpen,
     recorded: &HeldWorkerOpen,
 ) -> bool {
     let requested_model = requested
         .model
         .as_deref()
-        .and_then(|model| crate::turn::resolve_requested_turn_model(config, model).ok());
+        .and_then(|model| crate::turn::resolve_requested_turn_model(&catalogues.model, model).ok());
     let requested_fallback = requested
         .fallback_model
         .as_deref()
-        .and_then(|model| crate::turn::resolve_requested_turn_model(config, model).ok());
+        .zip(catalogues.fallback.as_ref())
+        .and_then(|(model, config)| crate::turn::resolve_requested_turn_model(config, model).ok());
     requested.agent == recorded.agent
         && requested.task == recorded.task
         && requested.tools == recorded.tools

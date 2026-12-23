@@ -314,10 +314,19 @@ pub(crate) async fn resolve_turn_admission_config(
 
     // Resolve the selected task afresh for each execution. If its definition
     // cannot be read, the worker cannot run under that task's authority.
+    // A session holding its own choice of model runs on that; the task's
+    // model is then not the turn's, and is left unread.
+    let holds_its_model = session
+        .selected_model_id
+        .as_deref()
+        .is_some_and(|model| !model.trim().is_empty());
     let (config, task_defines_output_retries) = match bounds.task_definition_id.as_deref() {
         Some(task_id) => {
-            let definition =
+            let mut definition =
                 crate::service::resolve_task_definition(state.storage.as_ref(), task_id).await?;
+            if holds_its_model {
+                definition.model_id = None;
+            }
             let defines_output_retries = definition.output_max_retries.is_some();
             (
                 apply_task_definition(config, &definition)?,

@@ -1453,6 +1453,7 @@ mod tests {
         tool_permissions: Option<serde_json::Value>,
     ) -> swage_storage::NewAgentDefinition {
         swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "researcher".into(),
             topic_id: None,
             display_name: "Researcher".into(),

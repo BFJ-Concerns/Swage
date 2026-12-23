@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import { discoverModels, fetchProviderSecrets, fetchProviderSignIn, signOutProvider, startProviderSignIn } from "../../api/settings";
+  import { discoverModels, fetchProviderSecrets, fetchProviderSignIn, signOutProvider, startProviderSignIn, trustServiceAddress } from "../../api/settings";
   import { readPluginListing } from "../../api/plugins";
   import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
@@ -60,6 +60,20 @@
       if (!secretsRequested || hasMissingCredential) void loadSecrets();
     });
   });
+
+  // An address an agent set, still saved as the agent left it.
+  function agentSetProviderAddress(id: string): boolean {
+    const saved = savedProviders[id]?.base_url;
+    return !!saved && saved === settings.providers[id]?.base_url
+      && (settings.agent_set_addresses ?? []).includes(`providers.${id}.base_url`);
+  }
+
+  async function trustProviderAddress(id: string): Promise<void> {
+    const address = savedProviders[id]?.base_url;
+    if (!address) return;
+    const answer = await trustServiceAddress({ providers: { [id]: { base_url: address } } });
+    settings.agent_set_addresses = answer.agent_set_addresses ?? [];
+  }
 
   async function loadSecrets(): Promise<void> {
     secretsRequested = true;
@@ -471,11 +485,14 @@
       settings.default_model = "";
       settings.default_model_automatic = true;
     }
+    // Removing the Light work model leaves light work on each
+    // conversation's own model, as choosing none does.
+    if (settings.light_model === id) settings.light_model = "";
   }
 </script>
 
 <div class="provider-settings-surface">
-  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} />
+  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} lightModel={settings.light_model ?? ""} onlightselect={(id) => settings.light_model = id} />
 
   <section class="settings-group" aria-label="Providers">
     <div class="settings-group-head">
@@ -494,6 +511,7 @@
         onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
         onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels}
         onbegin={beginSignIn} oncheck={loadSignInState} oncopy={copyDeviceCode} onend={endSignIn}
+        agentSetAddress={agentSetProviderAddress(id)} ontrustaddress={() => trustProviderAddress(id)}
       />
     {/each}
     <ProviderCreation kinds={offeredKinds} {adapters} hasProviders={providerIds.length > 0} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />

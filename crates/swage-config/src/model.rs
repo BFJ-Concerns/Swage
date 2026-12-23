@@ -618,6 +618,13 @@ impl Protocol {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelCatalogConfig {
     pub default: String,
+    /// The model work marked light runs on, by catalogue key; empty where
+    /// none is chosen. It names a model the way `default` does and is set
+    /// at the same levels. Light work with none chosen, or with the one
+    /// chosen not offered, runs where unmarked work would
+    /// ([`ModelCatalogConfig::light_work_key`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub light: String,
     /// The models offered wherever a model is chosen.
     #[serde(default)]
     pub entries: HashMap<String, ModelEndpointConfig>,
@@ -633,6 +640,18 @@ pub struct ModelCatalogConfig {
 impl ModelCatalogConfig {
     pub fn default_model(&self) -> Option<&ModelEndpointConfig> {
         self.entries.get(&self.default)
+    }
+
+    /// The catalogue key light work runs on: the Light work model where one
+    /// is chosen and offered, else `otherwise`, the model the same work
+    /// would run on unmarked. Light work is never refused for want of a
+    /// Light work model.
+    pub fn light_work_key<'a>(&'a self, otherwise: &'a str) -> &'a str {
+        if !self.light.is_empty() && self.entries.contains_key(&self.light) {
+            &self.light
+        } else {
+            otherwise
+        }
     }
 
     /// Resolve an exact key or a unique alias. An error means the alias is shared.
@@ -1402,6 +1421,19 @@ pub struct ResolvedConfig {
     /// configuration carries its session's preset here.
     #[serde(default)]
     pub permission_preset: swage_protocol::client::permission::PermissionPreset,
+    /// The service addresses an agent set. Never read from or written to a
+    /// configuration file: the global load takes it from the record kept
+    /// beside `config.toml` ([`crate::agent_set_endpoints`]), and a scope's
+    /// overlay keeps the running configuration's.
+    #[serde(default, skip_serializing_if = "crate::AgentSetEndpoints::is_empty")]
+    pub agent_set_endpoints: crate::AgentSetEndpoints,
+    /// Which change made this the running configuration: each one that
+    /// replaces it counts one more than the configuration it replaces, from
+    /// zero as the process loads it. It is held with the settings it numbers
+    /// so that a reader takes both at once. Only the running configuration
+    /// has one; a scope's overlay is resolved for a turn and reads as zero.
+    #[serde(skip)]
+    pub revision: u64,
 }
 
 impl ResolvedConfig {

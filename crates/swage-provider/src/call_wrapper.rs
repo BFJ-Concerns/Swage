@@ -122,6 +122,10 @@ pub struct OutgoingCall {
     /// peer is, and a way to read what the endpoint publishes over it
     /// before then.
     pub connection: HeldConnection,
+    /// Whether the request goes to an address an agent set, where nothing
+    /// that stands around it may be handed a secret the person granted
+    /// (`endpoint_reach::around_calls` sets it).
+    pub granted_secrets_withheld: bool,
 }
 
 /// A request a wrapper lets go.
@@ -322,6 +326,7 @@ pub async fn send_observed(
         headers: visible_headers(request.headers(), &secrets),
         body: masked_body.clone(),
         connection: connection.clone(),
+        granted_secrets_withheld: false,
     });
     let Admitted {
         body: replacement,

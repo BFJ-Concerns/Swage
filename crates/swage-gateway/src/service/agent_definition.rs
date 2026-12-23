@@ -39,6 +39,7 @@ pub struct EffectiveAgentDefinition {
 /// and nothing else. The one shipped agent definition besides the default.
 fn memory_curator_definition() -> NewAgentDefinition {
     NewAgentDefinition {
+        light_work: false,
         id: crate::memory::MEMORY_CURATOR_AGENT_ID.into(),
         topic_id: None,
         display_name: "Memory curator".into(),
@@ -63,6 +64,7 @@ pub(crate) const BUILTIN_ASSISTANT_ID: &str = "gateway";
 
 fn assistant_definition() -> NewAgentDefinition {
     NewAgentDefinition {
+        light_work: false,
         id: BUILTIN_ASSISTANT_ID.into(),
         topic_id: None,
         display_name: "Assistant".into(),
@@ -237,6 +239,7 @@ pub async fn effective_agent_definitions(
 fn stored_definition(definition: swage_storage::AgentDefinition) -> EffectiveAgentDefinition {
     EffectiveAgentDefinition {
         definition: NewAgentDefinition {
+            light_work: definition.light_work,
             id: definition.id,
             topic_id: definition.topic_id,
             display_name: definition.display_name,
@@ -490,6 +493,7 @@ mod validation_tests {
 
     fn definition(id: &str) -> NewAgentDefinition {
         NewAgentDefinition {
+            light_work: false,
             id: id.into(),
             topic_id: None,
             display_name: "Test agent".into(),

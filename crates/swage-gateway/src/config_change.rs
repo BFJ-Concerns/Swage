@@ -84,6 +84,12 @@ impl<'a> ConfigChangeCaller<'a> {
     pub(crate) fn audit_fields(&self) -> (&'a str, Option<Uuid>) {
         (self.source, self.session_id)
     }
+
+    /// Whether an agent made the change: only an agent's tool makes one
+    /// inside a conversation, and only such a change carries its session.
+    pub(crate) fn made_by_an_agent(&self) -> bool {
+        self.session_id.is_some()
+    }
 }
 
 /// The session a dispatched tool's call was made in.
@@ -140,7 +146,7 @@ impl AgentCaller {
 /// ```
 ///
 /// A route that must answer an agent differently from a person, as a
-/// session switching its own preset must, decides that from the caller
+/// question the agent's own work raised must, decides that from the caller
 /// here, in the handler both reach, and never in the tool.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteCaller(Option<AgentCaller>);

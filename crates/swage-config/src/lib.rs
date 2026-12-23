@@ -2,6 +2,7 @@
 // and validation for the Swage platform.
 
 pub mod agent_guidance;
+pub mod agent_set_endpoints;
 pub mod discovery;
 pub mod effort_control;
 pub mod error;
@@ -42,6 +43,10 @@ pub use model::{
     TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig, resolve_provider_route,
 };
 
+pub use agent_set_endpoints::{
+    AGENT_SET_ENDPOINTS_FILE, AgentSetEndpoints, EndpointChosenBy, SEARCH_ADDRESS_SETTING,
+    provider_address_setting,
+};
 pub use model_listing::{ListingEndpoint, ModelListings, listing_key};
 pub use provider_calls::{PROVIDER_CALLS_FILE, PlacedWrapper, ProviderCallPlacement};
 

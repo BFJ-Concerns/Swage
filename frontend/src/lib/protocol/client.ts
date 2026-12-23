@@ -3,6 +3,8 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
+import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldResponse";
 import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
 import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
@@ -83,7 +85,11 @@ import type { SetConversationEffortRequest } from "./SetConversationEffortReques
 import type { SetConversationModelRequest } from "./SetConversationModelRequest";
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
+import type { SettingsChangeRequest } from "./SettingsChangeRequest";
 import type { SettingsResponse } from "./SettingsResponse";
+import type { SkillListResponse } from "./SkillListResponse";
+import type { SkillSwitchRequest } from "./SkillSwitchRequest";
+import type { SkillSwitchResponse } from "./SkillSwitchResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
 import type { StartProviderSignInResponse } from "./StartProviderSignInResponse";
 import type { SubmitTurnRequest } from "./SubmitTurnRequest";
@@ -373,6 +379,11 @@ export async function postWorkflowRunEvent(id: string, body: PostWorkflowRunEven
   return request<PostWorkflowRunEventResponse>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/events`, body);
 }
 
+/** Answer a decision a workflow run is waiting on. */
+export async function answerWorkflowRunHold(id: string, body: AnswerWorkflowRunHoldRequest): Promise<AnswerWorkflowRunHoldResponse> {
+  return request<AnswerWorkflowRunHoldResponse>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/holds`, body);
+}
+
 /** Request cancellation of a workflow run. */
 export async function cancelWorkflowRun(id: string): Promise<WorkflowRun> {
   return request<WorkflowRun>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/cancel`);
@@ -657,6 +668,25 @@ export async function getSettings(): Promise<SettingsResponse> {
 /** Save gateway settings. */
 export async function saveSettings(body: SaveSettingsRequest): Promise<SettingsResponse> {
   return request<SettingsResponse>("PUT", `/api/settings`, body);
+}
+
+/** Read the skills a topic, or the general scope without one, resolves to, each with whether it is switched on. */
+export async function listSkills(topicId?: string | null, agentId?: string | null): Promise<SkillListResponse> {
+  const query = new URLSearchParams();
+  if (topicId != null) query.set("topic_id", topicId);
+  if (agentId != null) query.set("agent_id", agentId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<SkillListResponse>("GET", `/api/skills${suffix}`);
+}
+
+/** Switch a skill on or off for the install, by its name. */
+export async function switchSkill(name: string, body: SkillSwitchRequest): Promise<SkillSwitchResponse> {
+  return request<SkillSwitchResponse>("PUT", `/api/skills/${encodeURIComponent(name)}/switch`, body);
+}
+
+/** Change the settings named in the body, as a merge patch over the saved settings, and keep the rest as they stand. */
+export async function changeSettings(body: SettingsChangeRequest): Promise<SettingsResponse> {
+  return request<SettingsResponse>("POST", `/api/settings/changes`, body);
 }
 
 /** Whether the gateway gates this connection and whether it is admitted. */

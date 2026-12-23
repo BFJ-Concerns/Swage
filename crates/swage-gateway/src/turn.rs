@@ -53,6 +53,7 @@ pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 mod configuration;
 mod context;
 mod context_selection;
+mod delegated_model;
 mod delegation;
 mod detached_delivery;
 mod dispatcher;
@@ -77,6 +78,13 @@ pub(crate) use workspace::expand_require_approval_entries;
 pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
+pub(crate) use delegated_model::ModelStanding;
+pub(crate) use delegated_model::{
+    ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, WORKER_MODEL_METADATA_KEY,
+    agent_model_choice, conversation_model, delegated_selection, own_provider_scope,
+    recorded_catalogue_scope, recorded_worker_model, restore_conversation_model,
+    settle_child_model,
+};
 pub(crate) use delegation::*;
 pub(crate) use detached_delivery::ThreadDeliveries;
 use detached_delivery::{DeliveryPoint, deliver_detached_results};
@@ -91,7 +99,7 @@ pub(crate) use provider_record::*;
 pub(crate) use runtime_launch::effort_capability_for_model;
 use runtime_launch::{RuntimeLaunch, launch_turn_runtime};
 pub(crate) use runtime_launch::{
-    model_output_limit, requested_effort, served_effort, settle_output_limit,
+    model_output_limit, requested_effort, resolve_turn_effort, served_effort, settle_output_limit,
 };
 use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
@@ -1653,7 +1661,12 @@ async fn coordinate_turn(
         build_session_environment(&topic, &tool_root, &session, &workspace_policy);
     environment.sandboxed_ssh =
         SandboxedSsh::status_for(dispatcher_build.ssh.as_ref(), &offered_tools).await;
-    let available_skills = available_skills_for_agent(&scope, &session.agent_id, Some(swage_root));
+    let available_skills = available_skills_for_agent(
+        &scope,
+        &session.agent_id,
+        Some(swage_root),
+        &state.skill_switches.current(),
+    );
 
     let operator_guidance = operator_guidance_rules(Some(swage_root), &workspace_policy);
     let hierarchy = configuration_hierarchy(swage_root, &scope, Some(&session.agent_id));
@@ -2687,6 +2700,7 @@ mod output_scratch_regressions {
         if delegated {
             storage
                 .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                    light_work: false,
                     id: "artifact-worker".into(),
                     topic_id: Some(topic.id),
                     display_name: "Artifact Worker".into(),

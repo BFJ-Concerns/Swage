@@ -642,43 +642,6 @@ async fn provider_reasoning_is_persisted_in_context_snapshot_not_visible_respons
 
 #[tokio::test]
 async fn secret_refs_stay_out_of_snapshots_and_persisted_tool_arguments() {
-    struct SecretEchoTool;
-
-    #[async_trait::async_trait]
-    impl crate::tool::Tool for SecretEchoTool {
-        fn name(&self) -> &str {
-            "secret_echo"
-        }
-
-        fn description(&self) -> &str {
-            "returns a resolved secret"
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "secret": { "type": "string" }
-                },
-                "required": ["secret"]
-            })
-        }
-
-        fn device_secret_keys(&self) -> &[&str] {
-            &["secret"]
-        }
-
-        async fn execute(
-            &self,
-            arguments: serde_json::Value,
-            _ctx: &dyn swage_tool::context::ToolContext,
-        ) -> Result<serde_json::Value, swage_core::ToolError> {
-            Ok(serde_json::json!({
-                "resolved": arguments["secret"].as_str().unwrap_or_default()
-            }))
-        }
-    }
-
     let secret_value = "host-only-secret";
     let round_2 = vec![
         StreamChunk::Delta {
@@ -693,11 +656,11 @@ async fn secret_refs_stay_out_of_snapshots_and_persisted_tool_arguments() {
         .secret_manager
         .create_secret(crate::secret::CreateSecretRequest {
             name: "Turn secret".into(),
-            material_kind: "plugin_secret".into(),
-            owner_kind: "service".into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
             backend_kind: "managed".into(),
-            scope_kind: "plugin".into(),
-            scope_id: Some("turn-test".into()),
+            scope_kind: "global".into(),
+            scope_id: None,
             metadata: None,
             value: Some(secret_value.into()),
             external_reference: None,
@@ -721,9 +684,9 @@ async fn secret_refs_stay_out_of_snapshots_and_persisted_tool_arguments() {
             ],
             round_2.clone(),
         ])) as Arc<dyn LlmProvider>,
-        crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(SecretEchoTool) as Arc<dyn crate::tool::Tool>
-        ]),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
+            crate::turn::test_support::SecretEchoTool,
+        ) as Arc<dyn crate::tool::Tool>]),
     );
 
     let (tx, _rx) = mpsc::unbounded_channel();

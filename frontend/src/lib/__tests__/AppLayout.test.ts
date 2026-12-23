@@ -283,6 +283,7 @@ function agentDefinition(
     skills: [],
     output_schema: null,
     output_max_retries: null,
+    light_work: false,
     is_builtin: false,
     selectable: true,
     source_scope: "global",

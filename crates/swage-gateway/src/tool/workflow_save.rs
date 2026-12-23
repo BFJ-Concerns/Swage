@@ -338,6 +338,7 @@ mod tests {
             .expect("session");
         storage
             .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                light_work: false,
                 id: "current-agent".into(),
                 topic_id: Some(topic.id),
                 display_name: "Authoring agent".into(),

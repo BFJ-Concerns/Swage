@@ -25,4 +25,15 @@ describe("the words for a question about a tool call", () => {
     const subject = { kind: "tool_call" as const, tool: "page_act", action: "" };
     expect(allowedWords(subject)).toBe("Run page_act with no action named");
   });
+
+  it("names the secret and the site where a call would enter one", () => {
+    const subject = {
+      kind: "secret" as const,
+      secret_id: "00000000-0000-0000-0000-000000000001",
+      name: "Library card",
+      site: "https://example.org",
+    };
+    expect(allowLabel(subject, "session")).toBe("Allow Library card on https://example.org for this session");
+    expect(allowedWords(subject)).toBe("Enter the secret Library card on https://example.org");
+  });
 });

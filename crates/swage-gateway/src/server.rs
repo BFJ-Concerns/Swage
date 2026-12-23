@@ -256,7 +256,11 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_EVENTS_PATH,
-            post(workflow::post_operator_run_event),
+            post(workflow::post_run_event),
+        )
+        .route(
+            swage_protocol::client::routes::WORKFLOW_RUN_HOLDS_PATH,
+            post(workflow::answer_hold),
         )
         .route(
             swage_protocol::client::routes::WORKFLOW_RUN_CANCEL_PATH,
@@ -348,6 +352,10 @@ fn api_routes() -> Router<AppState> {
         )
         // Skills listing — resolved hierarchy for a topic/agent combination.
         .route("/api/skills", get(handlers::skills::list_skills))
+        .route(
+            "/api/skills/{name}/switch",
+            put(handlers::skills::switch_skill),
+        )
         // Installed plugins: list, install, remove and enable per install or topic.
         .route(
             "/api/plugins",
@@ -691,6 +699,10 @@ fn api_routes() -> Router<AppState> {
         )
         .route("/api/settings", get(handlers::settings::get_settings))
         .route("/api/settings", put(handlers::settings::save_settings))
+        .route(
+            "/api/settings/changes",
+            post(handlers::settings::change_settings),
+        )
         // The token gate on a binding beyond loopback: whether this request
         // is admitted, and pairing (crate::access_gate).
         .route("/api/access", get(handlers::access::access_status))

@@ -1153,6 +1153,7 @@ impl BrowserTurn {
                     reference,
                     receipt,
                     false,
+                    None,
                     "(el) => { el.scrollIntoView({block:'center',inline:'center'}); if (el.form && (el.type === 'submit' || el.tagName.toLowerCase() === 'button')) el.form.submit(); else el.click(); }",
                 )
                 .await?
@@ -1197,19 +1198,21 @@ impl BrowserTurn {
         .await
     }
 
-    /// Enter a registered secret's value, as `type_text` enters text. No
-    /// later screenshot of the page is written while the value is anywhere
-    /// in it.
+    /// Enter a registered secret's value on `site`, an origin, as
+    /// `type_text` enters text. A field on any other site is left as it is
+    /// and the call refused. No later screenshot of the page is written while
+    /// the value is anywhere in it.
     pub async fn type_secret(
         &self,
         reference: &str,
         value: &str,
+        site: &str,
         replace: bool,
         submit: bool,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         self.type_text_with_sites(
             reference,
-            TypedText::Secret(value),
+            TypedText::Secret { value, site },
             replace,
             submit,
             SiteDecisions::Keep,
@@ -1229,7 +1232,7 @@ impl BrowserTurn {
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         let text = typed.text();
         self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
-            if let TypedText::Secret(value) = typed
+            if let TypedText::Secret { value, .. } = typed
                 && !value.is_empty()
             {
                 let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
@@ -1238,12 +1241,23 @@ impl BrowserTurn {
                 }
             }
             let quoted_text = serde_json::to_string(text).expect("text serialises");
+            // `location` is the document's own and no script can replace it,
+            // so it is read first: a page of another site gets no chance to
+            // see the text.
+            let guard = typed.site().map(|site| {
+                format!(
+                    "if (location.origin !== {}) return {};",
+                    json!(site),
+                    json!(ANOTHER_SITE)
+                )
+            });
             if let Some(result) = self
                 .act_on_selector_ref(
                     page,
                     reference,
                     receipt,
                     true,
+                    guard.as_deref(),
                     &format!(
                         "(el) => {{ el.scrollIntoView({{block:'center',inline:'center'}}); el.focus(); el.value = ({replace} ? '' : el.value) + {quoted_text}; el.dispatchEvent(new InputEvent('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); if ({submit} && el.form) el.form.requestSubmit(); }}"
                     ),
@@ -1256,7 +1270,8 @@ impl BrowserTurn {
             self.act_on_ref(page, reference, receipt, true, move |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
-                        "function (text, replace, submit) {
+                        "function (text, replace, submit, site, anotherSite) {
+                            if (site !== null && location.origin !== site) return anotherSite;
                             this.scrollIntoView({block: 'center', inline: 'center'});
                             this.focus();
                             if (replace) {
@@ -1277,6 +1292,8 @@ impl BrowserTurn {
                     .argument(CallArgument::builder().value(text_value.clone()).build())
                     .argument(CallArgument::builder().value(json!(replace)).build())
                     .argument(CallArgument::builder().value(json!(submit)).build())
+                    .argument(CallArgument::builder().value(json!(typed.site())).build())
+                    .argument(CallArgument::builder().value(json!(ANOTHER_SITE)).build())
                     .user_gesture(true)
                     .await_promise(true)
                     .build()
@@ -1320,6 +1337,7 @@ impl BrowserTurn {
                     reference,
                     receipt,
                     false,
+                    None,
                     &format!(
                         "(el) => {{ const wanted = {quoted_value}; const option = Array.from(el.options || []).find(o => o.value === wanted || o.label === wanted || o.textContent.trim() === wanted); if (!option) throw new Error('option not found: ' + wanted); el.value = option.value; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }}"
                     ),
@@ -1388,6 +1406,7 @@ impl BrowserTurn {
                     reference,
                     receipt,
                     false,
+                    None,
                     "(el) => el.scrollIntoView({block:'center',inline:'center'})",
                 ).await? {
                     return Ok(result);
@@ -1439,6 +1458,51 @@ impl BrowserTurn {
             .await?
             .flatten()
             .map(|capture| capture.bytes))
+    }
+
+    /// The site and address of the document holding the field `reference`
+    /// names, which a secret typed there goes to: a frame's own, where the
+    /// field is in one. The page is only read: a site the session has to be
+    /// asked about again is asked about by the action.
+    pub(crate) async fn field_destination(
+        &self,
+        tool_name: &str,
+        reference: &str,
+    ) -> Result<swage_tool::tool::SecretDestination, ToolError> {
+        let refused = |message: &str| ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message: message.to_owned(),
+        };
+        let reservation = self
+            .host
+            .lifecycle
+            .lock()
+            .await
+            .sessions
+            .existing(&self.session_id);
+        let Some(reservation) = reservation else {
+            return Err(refused(NO_PAGE).before_execution());
+        };
+        reservation
+            .run(self.page_idle, async |slot| {
+                let page = slot.as_ref().ok_or_else(|| refused(NO_PAGE))?;
+                let url = field_address(page, tool_name, reference).await?;
+                let mut destination = destination_of(&url).ok_or_else(|| {
+                    refused("a secret is entered only in a document that has a web address")
+                })?;
+                let secrets = self.page_secrets(page);
+                mask_record_text(&mut destination.address, &secrets);
+                let mut shown = destination.site.clone();
+                mask_record_text(&mut shown, &secrets);
+                if shown != destination.site {
+                    return Err(refused(
+                        "the page's address contains a secret and cannot be shown for approval",
+                    ));
+                }
+                Ok(destination)
+            })
+            .await
+            .map_err(ToolError::before_execution)
     }
 
     async fn capture_locked(
@@ -1500,7 +1564,8 @@ impl BrowserTurn {
                     tool_name,
                     "that element is no longer on the page — call browser_snapshot for the current state",
                 ))?;
-            check_action_exception(called.result.exception_details)
+            check_action_exception(called.result.exception_details)?;
+            check_typed_on_site(called.result.result.value.as_ref())
         }).await
     }
 
@@ -1510,6 +1575,7 @@ impl BrowserTurn {
         reference: &str,
         receipt: &mut BrowserActionReceipt,
         mask_target_after_action: bool,
+        guard: Option<&str>,
         function: &str,
     ) -> Result<Option<(BrowserObservation, BrowserActionAudit)>, ToolError> {
         let tool_name = "browser_act";
@@ -1521,15 +1587,16 @@ impl BrowserTurn {
         };
         self.dispatch_action(page, Some(target), receipt, mask_target_after_action, async |page| {
             page.evaluate_function(format!(
-                "() => {{ const el = document.querySelector({}); if (!el) throw new Error('element no longer exists'); ({function})(el); }}",
+                "() => {{ {} const el = document.querySelector({}); if (!el) throw new Error('element no longer exists'); ({function})(el); }}",
+                guard.unwrap_or_default(),
                 serde_json::to_string(&selector).expect("selector serialises"),
             ))
             .await
-            .map(drop)
             .map_err(browser_error(
                 tool_name,
                 "that element is no longer on the page — call browser_snapshot for the current state",
             ))
+            .and_then(|called| check_typed_on_site(called.value()))
         })
         .await
         .map(Some)
@@ -1979,20 +2046,50 @@ fn snapshot_may_hold(
         })
 }
 
-/// What the browser enters when typing: text the call gave, or a registered secret's
-/// value, which no later screenshot of the page may show.
+const NO_PAGE: &str = "navigate first with browser_navigate before acting on the page";
+
+/// What the browser enters when typing: text the call gave, or a registered
+/// secret's value, which no later screenshot of the page may show.
 #[derive(Clone, Copy)]
 pub(crate) enum TypedText<'a> {
     Plain(&'a str),
-    Secret(&'a str),
+    Secret {
+        value: &'a str,
+        /// The one site the value may be entered on, as an origin. The field
+        /// takes it only where its own document is of that origin.
+        site: &'a str,
+    },
 }
 
 impl<'a> TypedText<'a> {
     fn text(self) -> &'a str {
         match self {
-            Self::Plain(text) | Self::Secret(text) => text,
+            Self::Plain(text) | Self::Secret { value: text, .. } => text,
         }
     }
+
+    /// The origin the field's document must have, where the text is for one.
+    fn site(self) -> Option<&'a str> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Secret { site, .. } => Some(site),
+        }
+    }
+}
+
+/// What the function that types into a field answers instead of typing, where
+/// the field's document is not of the site the text is for.
+const ANOTHER_SITE: &str = "another-site";
+
+fn check_typed_on_site(answer: Option<&serde_json::Value>) -> Result<(), ToolError> {
+    if answer.and_then(serde_json::Value::as_str) == Some(ANOTHER_SITE) {
+        return Err(ToolError::ExecutionFailed {
+            name: "browser_act".to_owned(),
+            message: "the field is not on the site the secret was to be entered on, so it was not entered — call browser_snapshot for the current state".into(),
+        }
+        .before_execution());
+    }
+    Ok(())
 }
 
 /// Resolves once a request `call` started has been refused. A refusal that
@@ -2019,6 +2116,69 @@ fn host_of(url: &str) -> Option<String> {
         .ok()?
         .host_str()
         .map(str::to_ascii_lowercase)
+}
+
+/// The address of the document holding the element `reference` names. A
+/// script cannot replace `location`, so the page has no say in it.
+async fn field_address(
+    page: &PageSession,
+    tool_name: &str,
+    reference: &str,
+) -> Result<String, ToolError> {
+    let target = page
+        .refs
+        .get(reference)
+        .ok_or_else(|| stale_ref_error(tool_name, reference, page.snapshot_seq))?;
+    if target.selector.is_some() {
+        // A selector names an element of the page's own document.
+        return current_url(&page.page).await;
+    }
+    let object_id = resolve_object(&page.page, target.backend_node_id, tool_name).await?;
+    let read = page
+        .page
+        .execute(
+            CallFunctionOnParams::builder()
+                .function_declaration("function () { return location.href; }")
+                .object_id(object_id)
+                .build()
+                .expect("valid address function"),
+        )
+        .await
+        .map_err(browser_error(
+            tool_name,
+            "that element is no longer on the page — call browser_snapshot for the current state",
+        ))?;
+    read.result
+        .result
+        .value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message: "the address of the page holding that element could not be read".into(),
+        })
+}
+
+/// Where a secret typed into the document at `url` goes: its origin, and the
+/// address without the parts that can carry a credential or a disguise
+/// (user, query and fragment), cut short where a page made it long. `None`
+/// for a page of no website.
+fn destination_of(url: &str) -> Option<swage_tool::tool::SecretDestination> {
+    const LONGEST_PATH: usize = 200;
+    let url = Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let site = url.origin().ascii_serialization();
+    let mut path: String = url.path().chars().take(LONGEST_PATH).collect();
+    if path.len() < url.path().len() {
+        path.push('…');
+    }
+    Some(swage_tool::tool::SecretDestination {
+        address: format!("{site}{path}"),
+        site,
+    })
 }
 
 /// The policy for a page's document requests and its current document.

@@ -90,6 +90,7 @@ async fn delegated_child_effort_uses_selected_provider() {
             topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await;
     let child = storage
@@ -156,6 +157,7 @@ async fn delegated_prompt_audit_failure_still_runs_child() {
             topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await;
     assert!(
@@ -242,6 +244,7 @@ async fn fresh_child_invalid_prompt_pin_returns_readable_tool_error() {
             topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
+            false,
         )
         .await
         .unwrap();

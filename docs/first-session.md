@@ -6,10 +6,14 @@ description: End-to-end walkthrough of a first session — starting a session wi
 
 The [README](../README.md) covers building, starting, and configuring the
 gateway. Once it is running with at least one provider configured, the web
-UI is where the first session begins. A first session needs nothing else —
-a topic and a workspace attached to it are optional steps that give agents
-their own memory, file access and project guidance, but a conversation can
-start without either.
+UI is where the first session begins. A conversation needs nothing more than
+that. Two optional steps give its agent more to work with:
+
+- A **topic** groups conversations that belong together, with a memory,
+  knowledge base and settings of their own.
+- A **workspace** is a folder on the gateway's machine that you attach to a
+  topic so that its agents can work in it. Settings lists a topic's
+  workspaces under **Folders**.
 
 ## Start a conversation
 
@@ -46,8 +50,10 @@ active tool and shows its elapsed time even with the results folded.
 
 **Sessions**, at the top of the bar on the left, lists recent sessions
 beside the one that is open. A session nobody has spoken in for seven days
-(by default) leaves the list: choose **Show archived** to find it. Sessions started by a
-schedule or a workflow are folded under what started them. See
+(by default) leaves the list: choose **Show archived** to find it. It stays
+in the list while an automated session it started is still there.
+Sessions started by a schedule or a workflow are folded under what started
+them. See
 [Recent sessions](interfaces-and-tooling.md#recent-sessions) for filters,
 grouping and archiving.
 
@@ -104,13 +110,13 @@ the read-only restriction.
 explains how workspace guidance layers into the full instruction chain and
 what happens when multiple workspaces are attached.
 
-## Revoke trust or detach
+## Stop trusting or detach
 
-Trust is reversible. **Revoke trust** marks the workspace untrusted without
+Trust is reversible. **Stop trusting** marks the workspace untrusted without
 removing the attachment: from the next turn the topic's agents get no file
 access to it and its `AGENTS.md` is no longer read. A turn already running
-when you revoke keeps the folder for its file tools until it ends, but its
-sandboxed commands lose it at once. **Trust workspace** on an untrusted row
+when you stop trusting it keeps the folder for its file tools until it ends, but its
+sandboxed commands lose it at once. **Trust** on an untrusted row
 restores the configured access.
 
 **Detach** removes the workspace from the topic entirely, without touching

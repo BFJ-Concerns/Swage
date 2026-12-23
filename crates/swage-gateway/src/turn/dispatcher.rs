@@ -1574,10 +1574,7 @@ fn scoped_builtin_registry(
         replacements.extend(crate::startup::gateway_readers(settings.max_output_bytes));
     }
     if base.get("web_search").is_some() {
-        replacements.push(Arc::new(WebSearchTool {
-            max_output_bytes: settings.max_output_bytes,
-            provider_config: config.runtime.tools.search.clone(),
-        }));
+        replacements.push(Arc::new(WebSearchTool::for_config(config)));
     }
     replacements.retain(|tool| base.get(tool.name()).is_some());
     let mut withheld: Vec<_> = replacements

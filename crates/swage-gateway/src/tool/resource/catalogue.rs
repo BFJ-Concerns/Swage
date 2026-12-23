@@ -1,23 +1,36 @@
 //! Which resource each route belongs to.
 //!
-//! Every manifest route that changes something is in exactly one of three
+//! Every manifest route that changes something is in exactly one of five
 //! places, and the tests here hold the manifest to that: a resource in
 //! [`RESOURCES`], whose tool offers it to an allowed agent;
-//! [`NOT_A_PERSONS_CHANGE`], with the reason; or [`WITHOUT_A_RESOURCE`].
+//! [`SERVED_BY_A_SIBLING`], where a sibling route in a resource makes the
+//! same change in a shape an agent can call; [`NOT_A_PERSONS_CHANGE`] or
+//! [`THE_PERSONS_ALONE`], each with the reason; or [`WITHOUT_A_RESOURCE`].
 //! A route added to the manifest therefore cannot be left out unnoticed.
 
 use super::ResourceRoutes;
 
 /// Every resource whose tool is made from its routes.
 pub(super) const RESOURCES: &[ResourceRoutes] = &[
+    super::channel::CHANNEL,
     super::conversation::CONVERSATION,
     super::conversation_turn::CONVERSATION_TURN,
     super::pending_question::PENDING_QUESTION,
+    super::settings::SETTINGS,
+    super::skill::SKILL,
     super::surface::SURFACE,
     super::topic::TOPIC,
     super::turn_graph::TURN_GRAPH,
     super::workflow::WORKFLOW,
+    super::workflow_question::WORKFLOW_QUESTION,
 ];
+
+/// Routes whose change an agent makes through a sibling route, each with
+/// the sibling's operation: the route suits a screen and not an agent, as a
+/// save of a whole document does, which would have an agent restate every
+/// setting it does not mean to change.
+#[cfg(test)]
+const SERVED_BY_A_SIBLING: &[(&str, &str)] = &[("save_settings", "change_settings")];
 
 /// Routes that change nothing a person changes by hand, each with why: a
 /// client's own plumbing, which no agent acts through.
@@ -28,6 +41,17 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
      The code is the person's to issue, with `issue_pairing_code`.",
 )];
 
+/// Changes the person makes that no agent makes for them, whatever it is
+/// granted, each with why. None is owed a resource, and none may be reached
+/// through a tool written by hand either.
+#[cfg(test)]
+const THE_PERSONS_ALONE: &[(&str, &str)] = &[(
+    "switch_permission_preset",
+    "The preset is what holds a conversation's agent to what the person allowed. \
+     One an agent could lift, from its own conversation or from another's, \
+     would check nothing.",
+)];
+
 /// Changing routes no resource here calls. A person can make each of these
 /// changes, so each is owed a resource. Some are open to an agent through a
 /// tool written by hand over the route's service (`security_settings`,
@@ -35,11 +59,8 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
 /// reaches.
 #[cfg(test)]
 const WITHOUT_A_RESOURCE: &[&str] = &[
-    "create_channel_link_code",
     "set_default_agent",
-    "switch_permission_preset",
     "set_conversation_effort",
-    "post_workflow_run_event",
     "apply_memory_instruction",
     "install_plugin",
     "remove_plugin",
@@ -52,16 +73,16 @@ const WITHOUT_A_RESOURCE: &[&str] = &[
     "revoke_secret",
     "restore_secret",
     "validate_secret",
-    "save_settings",
     "issue_pairing_code",
     "save_install_security_settings",
     "save_topic_security_settings",
     "forget_remembered_answer",
-    "discover_draft_provider_models",
-    "describe_provider_capabilities",
     "start_provider_sign_in",
     "sign_out_provider",
-    "restart_gateway",
+    // A draft provider names its key by environment variable or stored
+    // secret, and its endpoint by URL, so listing its models would send a
+    // credential the agent was never given wherever it chose.
+    "discover_draft_provider_models",
 ];
 
 #[cfg(test)]
@@ -85,11 +106,23 @@ mod tests {
                     .push(resource.resource.kind());
             }
         }
+        for (operation, _) in SERVED_BY_A_SIBLING {
+            placed
+                .entry(operation)
+                .or_default()
+                .push("SERVED_BY_A_SIBLING");
+        }
         for (operation, _) in NOT_A_PERSONS_CHANGE {
             placed
                 .entry(operation)
                 .or_default()
                 .push("NOT_A_PERSONS_CHANGE");
+        }
+        for (operation, _) in THE_PERSONS_ALONE {
+            placed
+                .entry(operation)
+                .or_default()
+                .push("THE_PERSONS_ALONE");
         }
         for operation in WITHOUT_A_RESOURCE {
             placed
@@ -117,13 +150,26 @@ mod tests {
     }
 
     #[test]
+    fn every_sibling_is_an_operation_of_a_resource() {
+        for (route, sibling) in SERVED_BY_A_SIBLING {
+            assert!(
+                RESOURCES
+                    .iter()
+                    .any(|resource| resource.operations.contains(sibling)),
+                "{route} is served by {sibling}, which no resource offers"
+            );
+        }
+    }
+
+    #[test]
     fn every_route_that_changes_something_is_catalogued() {
         let placed = placements();
         for route in routes().iter().filter(|route| !reads(route)) {
             assert!(
                 placed.contains_key(route.operation_id),
                 "{} changes something and is in no resource: add it to the resource whose \
-                 screen calls it, or say in NOT_A_PERSONS_CHANGE why no person makes this change",
+                 screen calls it, say in NOT_A_PERSONS_CHANGE why no person makes this change, or in \
+                 THE_PERSONS_ALONE why no agent makes it for them",
                 route.operation_id
             );
         }
