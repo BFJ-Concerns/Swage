@@ -332,14 +332,14 @@ pub(crate) async fn run_turn(
     // How the turn's views are told of a failure, where the error itself
     // does not word it for them.
     let mut told = None;
-    let result = run_model(&state, &request, &mut reply, &mut told).await;
-    let Err(error) = &result else {
-        return result;
+    let error = match run_model(&state, &request, &mut reply, &mut told).await {
+        Ok(sent) => return Ok(sent),
+        Err(error) => error,
     };
     turn.stop();
     let shutdown = || state.turn_interruption.get().cloned();
     let mut failed = None;
-    let ending = match error {
+    let ending = match &error {
         AgentError::Cancelled => match shutdown() {
             Some(reason) => TurnEnding::ShutDown(reason),
             None => TurnEnding::Cancelled,
@@ -377,7 +377,12 @@ pub(crate) async fn run_turn(
     if let Some(failed) = failed.filter(|_| ended == Some(TurnState::Failed)) {
         turn.send(failed);
     }
-    result
+    // A Stop that came before the failure is what the turn's views are told.
+    Err(if ended == Some(TurnState::Cancelled) {
+        AgentError::Cancelled
+    } else {
+        error
+    })
 }
 
 async fn run_model(
@@ -488,10 +493,12 @@ async fn run_model(
                 biased;
                 () = turn.stopped() => return Err(AgentError::Cancelled),
                 settled = steps.after(round, whole, ReplyCalls::Closed) => {
+                    // A reply that a required step did not get to is not the
+                    // person's to see.
+                    request.required_step_error()?;
                     reply.settle(settled.text);
                 }
             }
-            request.required_step_error()?;
         }
 
         let (Some(validator), Some(requirements)) = (&validator, &requirements) else {

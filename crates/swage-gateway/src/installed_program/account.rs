@@ -125,10 +125,16 @@ async fn sign_in(
         .output()
         .await
         .map_err(|error| Failure::broken(&error))?;
-    match program {
+    let sign_in = match program {
         Program::Antigravity => antigravity_sign_in(&format!("{}\n{}", output.text, output.errors)),
         Program::ClaudeCode => claude_sign_in(&output.text),
+    }?;
+    // A program may end with an error to say that nobody is signed in, and
+    // not where somebody is.
+    if matches!(sign_in, SignIn::OnPlan { .. }) && !output.succeeded {
+        return Err(unclear());
     }
+    Ok(sign_in)
 }
 
 fn unclear() -> Failure {
@@ -293,8 +299,14 @@ mod tests {
             not_on_plan("oauth_token")
         );
         for service in ["bedrock", "vertex", "foundry", "mantle"] {
-            assert_eq!(read(said("third_party", service)), not_on_plan(service));
+            for method in ["third_party", "claude.ai"] {
+                assert_eq!(read(said(method, service)), not_on_plan(service));
+            }
         }
+        assert!(matches!(
+            read(json!({ "loggedIn": true, "authMethod": "claude.ai" })),
+            SignIn::NotOnPlan { .. }
+        ));
         assert!(matches!(
             read(json!({ "loggedIn": true })),
             SignIn::NotOnPlan { .. }
@@ -305,6 +317,37 @@ mod tests {
         );
         for said in ["", "command not known", "{}"] {
             assert!(claude_sign_in(said).is_err(), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_that_fails_is_not_taken_at_its_word_on_the_plan() {
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("agy");
+        for (exit, taken) in [(0, true), (1, false)] {
+            let script =
+                format!("echo 'Signed in as someone@example.com (Google OAuth).'\nexit {exit}\n");
+            std::fs::write(&program, script).unwrap();
+            let command = program.to_str().unwrap();
+            let state = state_from(&ThroughAShell, Program::Antigravity, command).await;
+            assert_eq!(state.is_ok(), taken, "exit {exit}");
+        }
+    }
+
+    /// Runs a script as [`Installed`] would, without executing its file: one
+    /// just written may be open in another test's child, and the system then
+    /// refuses to run it.
+    struct ThroughAShell;
+
+    impl Launcher for ThroughAShell {
+        fn launch(&self, mut launch: Launch) -> std::io::Result<super::super::process::Running> {
+            launch.args.insert(0, launch.command.into());
+            launch.command = "sh".to_owned();
+            Installed.launch(launch)
+        }
+
+        fn home(&self) -> Option<std::path::PathBuf> {
+            None
         }
     }
 

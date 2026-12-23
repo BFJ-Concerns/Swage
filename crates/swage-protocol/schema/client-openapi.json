@@ -8318,7 +8318,7 @@
             "type": "boolean"
           },
           "environment_passthrough": {
-            "description": "Names of the gateway's environment variables a command started for\nan agent is also given, sandboxed or not. Every other variable of the\ngateway's own stays out of a command's environment, which carries\nonly the development settings (path, home, locale, terminal, tool\ncaches, git configuration), the proxy on the host's network, and\nthese.",
+            "description": "Names of the gateway's environment variables a command started for\nan agent is also given, sandboxed or not. Antigravity, Claude Code\nand the commands Antigravity runs itself are not given them. Every other variable of the\ngateway's own stays out of a command's environment, which carries\nonly the development settings (path, home, locale, terminal, tool\ncaches, git configuration), the proxy on the host's network, and\nthese.",
             "items": {
               "type": "string"
             },

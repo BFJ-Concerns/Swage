@@ -1336,7 +1336,9 @@ refused.
   session may not touch, is declined without asking, and so is anything no
   tool of the session does, such as Antigravity's own web access. In a session
   whose commands run on another device, all of Antigravity's own actions are
-  declined and it works through the session's tools.
+  declined and it works through the session's tools. The one exception, in any
+  session, is the program's own files on Swage's computer: its notes on the
+  conversation, and the descriptions it keeps of the session's tools.
 - Antigravity loads the skills, rules and tool servers you have set up for it,
   as it does in a terminal. Its calls to those servers are declined.
 

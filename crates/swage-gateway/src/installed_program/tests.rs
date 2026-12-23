@@ -149,6 +149,35 @@ impl crate::turn::GrantedReach for Workspace {
     }
 }
 
+/// Steps that change the instructions before the model call and the reply
+/// after it, or fail there where the turn requires them.
+#[derive(Default)]
+struct Steps {
+    fails: bool,
+    failures: Arc<crate::turn_graph::steps::StepFailurePolicy>,
+}
+
+#[async_trait::async_trait]
+impl ModelCallSteps for Steps {
+    async fn before(&self, _: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        messages.insert(0, system("Added by a step."));
+        messages
+    }
+
+    fn serves_after(&self) -> bool {
+        true
+    }
+
+    async fn after(&self, _: usize, mut reply: ModelReply, _: ReplyCalls) -> ModelReply {
+        if self.fails {
+            self.failures.stop("the check failed".to_owned());
+        } else {
+            reply.text = "Rewritten.".to_owned();
+        }
+        reply
+    }
+}
+
 /// One session's thread, over the turns a test runs in it.
 struct Session {
     folder: tempfile::TempDir,
@@ -159,6 +188,7 @@ struct Session {
     program: Program,
     sign_in: Option<&'static str>,
     provider_id: &'static str,
+    steps: Option<Arc<Steps>>,
     /// Whether the session's files are on this machine.
     here: bool,
     schema: Option<(Value, u32)>,
@@ -223,6 +253,7 @@ impl Session {
                 }
             }),
             provider_id: "subscription",
+            steps: None,
             here: true,
             schema: None,
             answers: Vec::new(),
@@ -348,8 +379,11 @@ impl Session {
                 },
             )),
             user_message: message.to_owned(),
-            model_call_steps: None,
-            step_failures: None,
+            model_call_steps: self
+                .steps
+                .clone()
+                .map(|steps| steps as Arc<dyn ModelCallSteps>),
+            step_failures: self.steps.as_ref().map(|steps| Arc::clone(&steps.failures)),
             failure_wording: crate::turn::TurnFailureWording::new("a-model", None),
         };
         let state = self.state.clone();
@@ -779,6 +813,44 @@ async fn a_conversation_the_program_no_longer_has_starts_over_whole() {
         )
         .await;
     assert_eq!(ran.reply(), "Two.");
+}
+
+/// The person sees a reply once the steps after it are done with it, and
+/// nothing of one that a step they require failed on.
+#[tokio::test]
+async fn a_reply_is_shown_as_its_steps_leave_it_and_not_where_one_fails() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    for fails in [false, true] {
+        session.steps = Some(Arc::new(Steps {
+            fails,
+            ..Steps::default()
+        }));
+        let ran = session
+            .run(
+                vec![user("Hello?")],
+                "Hello?",
+                [claude_replies(
+                    "kept",
+                    "As the model said it.",
+                    |stage, _| {
+                        assert_eq!(
+                            stage.argument_file("--append-system-prompt-file"),
+                            "Added by a step."
+                        );
+                    },
+                )],
+            )
+            .await;
+        if fails {
+            assert!(matches!(ran.result, Err(AgentError::RequiredStepFailed(_))));
+            assert_eq!(ran.shown(), "");
+            let kept = session.turn(ran.turn_id).await.assistant_response;
+            assert_eq!(kept.unwrap_or_default(), "");
+        } else {
+            assert_eq!(ran.reply(), "Rewritten.");
+            assert_eq!(ran.shown(), "Rewritten.");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1239,11 +1311,12 @@ async fn antigravity_keeps_its_own_notes_and_the_record_says_it_was_let() {
 #[tokio::test]
 async fn a_program_that_ends_while_a_question_is_open_ends_the_turn() {
     let session = Session::new(Program::Antigravity).await;
+    let storage = Arc::clone(&session.storage);
     let ran = session
         .run(
             vec![user("Go.")],
             "Go.",
-            [part(|mut stage: Stage| async move {
+            [part(move |mut stage: Stage| async move {
                 antigravity_opens(&mut stage).await;
                 stage
                     .say(json!({
@@ -1264,8 +1337,9 @@ async fn a_program_that_ends_while_a_question_is_open_ends_the_turn() {
                         },
                     }))
                     .await;
-                // Long enough for the question to be put.
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                while storage.db.lock().await.approvals.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             })],
         )
         .await;

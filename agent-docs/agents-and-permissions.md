@@ -209,8 +209,9 @@ would send the linked chat's replies to a second destination the person
 redeeming the code never sees, and `list_channel_links` gives an agent a
 link's `home_target` with its `url` cut to its origin. `skill` switches a skill for the
 install (`PUT /api/skills/{name}/switch`, kept in `skill_switches`). Provider
-sign-in (`/api/settings/providers/{id}/sign-in`, Codex alone) is in no
-resource, so no agent reads, starts or ends one:
+sign-in (`/api/settings/providers/{id}/sign-in`; every installed program's is
+read there, and only Codex's started or ended) is in no resource, so no agent
+reads, starts or ends one:
 `catalogue::WITHOUT_A_RESOURCE` holds `start_provider_sign_in` and
 `sign_out_provider`, which `settings` is owed. `provider_sign_out` records
 `sign_out_provider` under `model_provider` with its caller.

@@ -1230,7 +1230,9 @@ One process per prompt: the program's agent owns the model loop and
   leave, so a session tool is run while leave is pending and its result handed
   over when the call comes (`ToolLink::run_ahead`).
 - `requests.rs` reviews an action of the program's own with
-  `HostedTurn::review` and records each answer first as an
+  `HostedTurn::review`, all but one on files the program keeps for itself (its
+  notes on the conversation, the descriptions of the session's tools), which
+  is let go ahead. It records each answer first as an
   `installed_program_action` audit event (`request`, `reviewed_as`, `allowed`,
   `reason`); if the record cannot be written, the action is declined. Actions
   the program carried out are `installed_program_item` events, not tool calls.
