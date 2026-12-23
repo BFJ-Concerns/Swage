@@ -4,10 +4,25 @@ description: How Swage defines agents (including conversational authoring and th
 
 # Agents and permissions
 
-Swage governs what every agent session can do through a layered permission
-system: agent definitions narrow what the file-based config cascade grants,
-delegation chains narrow further, and attended sessions can require human
-approval for configured tool calls.
+What an agent is, what it may do, and what it asks you first. Use this page to
+create and configure agents, set their permissions, and understand the sandbox
+their commands run in.
+
+- **Setting up agents:** [definitions](#agent-definitions), [changing the
+  configuration from a conversation](#configuration-in-conversation),
+  [reasoning effort](#effort), [standing instructions in
+  `AGENTS.md`](#operator-guidance-agentsmd), [web
+  search](#search-configuration).
+- **Deciding what they may do:** [permission presets](#permission-presets),
+  [tool permissions](#tool-permission-model), [tools a wildcard leaves
+  out](#tools-a-wildcard-leaves-out), [limits on delegated
+  work](#dispatch-bound-grant-intersection).
+- **Confining commands and answering questions:** [the
+  sandbox](#sandbox-isolation), [a machine that cannot
+  sandbox](#a-machine-that-cannot-sandbox), [approvals](#approval-flow).
+- **Tuning context and voice:** [context](#context-configuration), [summaries
+  of long sessions](#succession-compaction), [voice](#voice-configuration).
+- **Comparing alternatives:** [experimentation](#experimentation-controls).
 
 ## Agent definitions
 
@@ -325,12 +340,15 @@ Most changes made with these tools appear in **Activity** under **Record**,
 **Setting changes**, with the values before and after and the conversation
 that made them. Changes to the turn graph, secrets, plugins, surfaces and
 remembered answers, and what an agent does in your place, have records of
-their own kinds in the same audit trail. Some changes leave no such record,
-whether an agent or you make them: creating or deleting a topic, starting,
-branching or deleting a conversation, attaching or archiving reference
-material, capturing a recovery export, resuming a workflow run and restarting
-the gateway. An agent's call for one of these is still in the record of its
-own turn.
+their own kinds in the same audit trail.
+
+Branching a conversation, setting a branch aside, stopping a turn and resuming
+a workflow run are in the audit trail too, but the record does not say whether
+you or an agent asked for them. Some changes have no record of their own,
+whether an agent or you make them: creating or deleting a topic, starting or
+deleting a conversation, attaching or archiving reference material, capturing a
+recovery export and restarting the gateway. For all of these, an agent's call
+is still in the record of its own turn.
 
 ## Effort
 
@@ -523,18 +541,17 @@ cannot be selected for a new session. A shipped workflow's internal roles
 are not standalone agent definitions.
 
 After a reload, the new-session picker lists the default plus authored
-definitions visible in the selected scope. Topic sessions use their topic's
-definitions alongside global ones. Sessions without a topic use general-scope
-definitions alongside global ones. In either case, a definition in the
-selected scope hides a global definition with the same id.
-The `agent_id` field when creating a conversation selects
-the default or a visible authored definition; other choices are refused.
-The same rule governs every other place a caller names an agent to run: a
-delegation from a conversation, a delegate message sent to
-`POST /api/messages`, and a workflow's `agent()` call or held worker that
-names an agent. A name that is not an agent id, not visible in the scope, or
-the memory curator is refused before the agent's files are read. A workflow
-call that names no agent runs the workflow's own bare worker.
+definitions available in the chosen topic: the topic's own alongside the
+global ones, or in **General**, General's own alongside the global ones. A
+topic's own definition, or General's, hides a global definition with the same
+id. The `agent_id` field when creating a conversation selects the default or a
+visible authored definition; other choices are refused. The same rule governs
+every other place a caller names an agent to run: a delegation from a
+conversation, a delegate message sent to `POST /api/messages`, and a
+workflow's `agent()` call or held worker that names an agent. A name that is
+not an agent id, not visible in the scope, or the memory curator is refused
+before the agent's files are read. A workflow call that names no agent runs
+the workflow's own bare worker.
 
 ## Operator guidance (`AGENTS.md`)
 
@@ -625,7 +642,7 @@ reviewed and confined.
 A new session takes its scope's default: `permission_preset` in a topic's
 configuration over the install's, which can also be set under **Settings →
 Security**. The session keeps that preset when the default later changes.
-Switch a session from the **Preset** control in the conversation's session
+Switch a session from the **Permissions** menu in the conversation's session
 bar. A switch to unrestricted waits on a question, shown by the same card as
 every other question and to every client the conversation is open in, until
 you answer it; "don't ask again" is remembered like any other answer. Each
@@ -1402,28 +1419,33 @@ In the install's `config.toml`, restart the gateway after changing either
 key; in a topic's or an agent's `config.toml` the change applies from the next
 turn under that scope (see *When changes take effect*).
 
-The shipped locations are `context.assembly`, `context.working_norms`,
-`context.material_quoting` (how much reference material a turn quotes whole),
-`task.prompt`, `prompts.memory_curator`, `prompts.succession_summary` (the
-instruction a conversation summary is written under, selected when a
-session first needs a summary), `prompts.request_judge` (the judge's
-instruction), `turn.closing_account_request` (the request for a final
-account when the model's last round after tool rounds returns none),
-`turn.reasoning_replay_default` (how far earlier reasoning is sent back to
-a model that has no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)
-setting of its own), `turn.short_replies_default` (whether a model with no
-`short_replies` setting of its own is asked for short replies),
-`turn.recent_result_images` (how many of the most recent
-[images in tool results](interfaces-and-tooling.md#images-in-tool-results)
-a model that reads images is sent as images, where no count is set),
-`browser.snapshot_priority` (what a browser snapshot
-too large for its limit keeps) and `prompts.delivered_material_frame` (the
-frame around material another conversation wrote, such as a delegated
-agent's result, when it reaches the model). Installed plugins add their
-own locations, named by what they share: `slot.<slot>`, `tools.<name>`,
-`providers.<name>`, `reply_controls.<name>`, `hooks.<point>.<function>` and
-`provider_wrappers.<name>` (see
-[plugins](interfaces-and-tooling.md#plugins)); the same `enabled` and
+The shipped locations:
+
+| Location | What it changes | Variants, the default first |
+|---|---|---|
+| `context.assembly` | How a turn's context is put together | The assembly `[context] assembly` names, then those in `[context] alternatives`: see [Alternatives](#alternatives) |
+| `context.working_norms` | The working-norms text a model is given | `authored-v1`, `family-fallback` |
+| `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
+| `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
+| `prompts.memory_curator` | The memory curator's instructions | `default` |
+| `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
+| `prompts.request_judge` | The request judge's instruction | `default`, `reach-tiers` |
+| `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
+| `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
+| `turn.reasoning_replay_default` | How far earlier reasoning is sent back to a model with no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning) setting of its own | `provider_default` |
+| `turn.short_replies_default` | Whether a model with no [Short replies](interfaces-and-tooling.md#short-replies) setting of its own is asked for short replies | `model_default` |
+| `turn.recent_result_images` | How many of the newest [images in tool results](interfaces-and-tooling.md#images-in-tool-results) a model that reads images is sent as images, where `[tools] recent_result_images` is unset | `authored`, which sends three |
+| `browser.snapshot_priority` | What a browser snapshot too large for its limit keeps | `page-outline`, and `interactive` once the location has an entry of its own |
+
+A location with one variant always serves it, and forcing any other name is
+refused.
+
+Installed plugins add their own locations, named by what they share:
+`slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
+`hooks.<point>.<function>` and `provider_wrappers.<name>` (see
+[plugins](interfaces-and-tooling.md#plugins)). Their variants are the names of
+the plugins that share the function and, for a slot, the filler the turn graph
+names. The same `enabled` and
 `forced_variant` keys control them.
 
 The request judge is configured at install scope. Set
@@ -1494,28 +1516,14 @@ which stay out. If the final composition ends up genuinely empty (every
 baseline element was declared omitted and the script added nothing else),
 the assembly also falls back to the default.
 
-For shipped locations outside `context.assembly`, the gateway determines
-which variants are available. `context.working_norms` offers `authored-v1`
-(the default) and `family-fallback`. `task.prompt` and
-`prompts.memory_curator` each have a single choice, `definition` and
-`default` respectively. `turn.reasoning_replay_default` has a single choice,
-`provider_default`, and a model's own setting always wins over it.
-`turn.short_replies_default` has a single choice, `model_default`, and a
-model's own setting always wins over it too. `turn.recent_result_images`
-has a single choice, `authored`, which sends three; it is drawn only for a
-model that reads images, and a count set as `recent_result_images` under
-`[tools]` always wins over it.
-
-`browser.snapshot_priority` offers `page-outline` (the default), which keeps
-a page's headings and navigation longest when a snapshot is cut down, and
-`interactive`, which gives them no special place: sections holding links or
-controls are kept longest, and headings or navigation without any are cut
-like prose. Both
-are drawn only once the location has an entry of its own under
-`[experimentation.locations]`; without one, every session uses
-`page-outline`. A session's choice is made the first time one of its
-snapshots from a page with an accessibility tree is too large for its
-limit; a page read as a flat list draws none.
+`browser.snapshot_priority` draws between its two variants only once the
+location has an entry of its own under `[experimentation.locations]`; without
+one, every session uses `page-outline`, which keeps a page's headings and
+navigation longest when a snapshot is cut down. `interactive` gives them no
+special place: sections holding links or controls are kept longest, and
+headings or navigation without any are cut like prose. A session's choice is
+made the first time one of its snapshots from a page with an accessibility tree
+is too large for its limit; a page read as a flat list draws none.
 
 ### Where selections are shown
 

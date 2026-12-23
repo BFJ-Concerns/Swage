@@ -221,8 +221,10 @@ the tool-call record either way.
 | By a stand-in | `agent_stood_in` |
 | By `surface`; `add_topic_default_surface`, `remove_topic_default_surface` | The surface's own events; `default_surface_designated`, `default_surface_withdrawn` |
 | `cancel_workflow_run` | The run's cancellation, `source` `agent request` |
-| `abandon_thread` | `thread_abandoned`, which does not name the caller |
-| Creating or deleting a topic; creating, branching or deleting a conversation; creating or archiving material; `create_recovery_export`; `resume_workflow_run`; `restart_gateway` | None beyond the tool call |
+| `create_conversation_branch`, `abandon_thread` | `thread_branched`, `thread_abandoned`; neither names the caller |
+| `cancel_conversation_turn` | The turn's `state_transition`, which does not name the caller |
+| `resume_workflow_run` | `started` on the run, which does not name the caller |
+| Creating or deleting a topic; creating or deleting a conversation; creating or archiving material; `create_recovery_export`; `restart_gateway` | None of its own beyond the tool call. Deleting a topic records `plugin_enablement_cleared` for each plugin the topic had an enablement answer for |
 
 Changes apply to turns that start after them; a session keeps a model or
 effort chosen for it.
@@ -273,8 +275,8 @@ or out.
 | `effort_change_costs_cache` | `true`, `false` | the listing's answer, else the protocol's for that model | Never |
 | `reads_images` | `true`, `false` | the listing's value, else the protocol's default; always false where the provider's protocol carries no images | `true` for a provider whose protocol carries no images |
 | `supports_tools` | `true`, `false` | the listing's value, else the protocol's default | Never |
-| `make_default` | `true` | — | — |
-| `make_light_work` | `true` makes the model the Light work model; `false` leaves the install with none where this model is it, and otherwise changes nothing | — | `true` for a switched-off model |
+| `make_default` | `true` | — | For a switched-off model |
+| `make_light_work` | `true` makes the model the Light work model; `false` leaves the install with none where this model is it, and otherwise changes nothing | — | `true`, for a switched-off model |
 
 - A refused `update` applies none of its settings and records no change.
 - `list` and `update` answer with `default_model` and `light_model` (null
@@ -366,42 +368,21 @@ Effort resolves through a three-step fallback:
 
 1. **Per-turn override** — an explicit `effort_override` passed by the
    caller (workflow dispatches, delegated turns).
-2. **Session metadata** — the `effort` key of the session's metadata JSON,
-   read back on each turn (`turn::requested_effort`). Set at session
-   creation via the `effort` field of `CreateConversationRequest`, and
-   changed or cleared at any point by `PUT /api/conversations/{id}/effort`
-   (`SetConversationEffortRequest { effort: Effort | null }`, answered with
-   `ConversationEffortResponse`; `conversation_effort::set`), and read by
-   `GET` on the same path. An agent holding `session_effort` reads and
-   changes its own session's the same way. `null`
-   removes the key (`clear_session_metadata_key`), so turns fall to step 3;
-   a JSON `null` *stored* under the key is a workflow worker's pin to no
-   effort and is distinct from an absent key. A change reaches the next
-   turn, never one already running; each one records a `set_session_effort`
-   config-change audit event with the effort before and after, and
-   announces `session_updated`. A session's changes, the model-switch fit
-   below included, are made one at a time (`AppState::effort_changes`),
-   each reading the effort it replaces once the one before it has
-   finished. The session's metadata is written first and the audit event
-   after, as a separate write (`conversation_effort.rs`): where the event
-   cannot be recorded the change still stands, the call fails, no
-   `session_updated` is announced, and the next change's event names that
-   unrecorded effort as its prior. `ConversationDetail.effort` and
-   `ConversationResponse.effort` carry the chosen effort (a valid level
-   only; absent otherwise). Where a person's message makes another model
-   the session's own (`turn.rs` as the turn takes the session, and
-   `websocket/dispatch.rs` `select_conversation_model` for a message that
-   waits), `conversation_effort::fit_to_selected_model` clears a chosen
-   effort the new model's `EffortChoices::serves` refuses, recording it with
-   source `model_choice`; a model the catalogue cannot describe leaves it.
-   Both paths act only where the message names a model other than the
-   session's `selected_model_id`, or the session's choice was unmatched;
-   naming the model it already has changes nothing.
-3. **Model default** — `ModelEndpointConfig::default_effort_in_force`:
-   the row's own `default_effort` (`ModelEndpointConfig` in config,
-   `ModelSettings` on the wire), else the listing's
-   `listed.default_effort` unless the model's effort control excludes that
-   level. Every turn using that model inherits it unless overridden above.
+2. **Session** — the effort chosen for the session. Set it with the `effort`
+   field when creating the conversation, read it with
+   `GET /api/conversations/{id}/effort`, and change it with `PUT` on the same
+   path (`{"effort": <level>}`; `null` clears it). `session_effort` does the
+   same for the calling session. A change reaches the next turn, never one
+   already running, and is recorded as `set_session_effort` with the effort
+   before and after. If the record cannot be written the call fails, though
+   the change stands. `ConversationDetail.effort` and
+   `ConversationResponse.effort` carry the chosen effort, and are absent
+   without one. When a person's message moves the session to another model
+   that does not take the chosen effort, the effort is cleared, recorded with
+   source `model_choice`. An effort the model does not list is otherwise kept,
+   and clamped when a turn runs.
+3. **Model default** — the row's own `default_effort`, else the listing's,
+   unless the model's effort control excludes that level.
 
 When none of these supplies a value, the turn sends no effort control.
 
@@ -409,77 +390,20 @@ Only an effort the person chose is stored: when conversation creation
 omits `effort`, the session keeps none, and each turn takes the default of
 whichever model serves it.
 
-The composer's **Effort** menu (`MessageInput.svelte`) is driven by the
-effort choices for the model the next turn runs on (the composer's choice,
-else the session's or default model):
-`ConversationModelCatalogue.effort_choices[<key>]`, or, where the
-composer's agent carries no catalogue and its model list falls back to
-Settings, `SettingsResponse.model_effort_choices[<key>]`. For a switch
-(`switch_on` set), **Reasoning off** and **On** (value `switch_on`; a
-stored level other than `off` shows as On); otherwise the `levels`, `off`
-among them where the model can switch off. With no levels and no switch,
-or no entry for the model, it offers no level: the menu shows only where a
-session keeps an effort, as a disabled `(not offered by this model)` or
-`(this model's levels are unknown)` option beside **Model's default**.
-Before a session exists the choice is a draft sent as the creation
-request's `effort`, reset to the default when the composer's model does
-not serve it. With a session open, every composer showing the
-session shows the same effort: the one the gateway last reported for it,
-read with `GET` when a composer opens the session and again on the
-session's `session_updated` and after the client's channel lags or
-reconnects. Until the gateway has answered, the composer shows
-`ConversationDetail.effort`. Changes made in quick succession are sent
-one after another, so the last one made stands. A change that lands
-becomes the shown effort; a refused change leaves the shown effort as it
-was and shows why, in whichever composer shows the session when the
-refusal arrives. A change counts as ended only once a read made after its
-answer has come back, because other clients may change the effort
-meanwhile. While a change is on its way, that session's composer refuses
-to send (Send and Queue are blocked, and a send prepared earlier, as a
-branch's is, checks again when it is used) and shows **Changing the
-effort…**; a refused change leaves the draft unsent. A model
-chosen in the composer but not yet sent changes nothing. The menu shows
-**Model's default** in place of a held effort only where sending makes
-that model the session's own (it differs from `selected_model_id`, or the
-session's choice was unmatched) and it does not serve the effort, which is
-what the gateway's fit leaves once the message goes; with the session's
-own model chosen again, the held effort is shown, as not offered where the
-model lacks it.
+`EffortChoices` says what a model takes: `levels`, `switch_on` for a model
+whose reasoning only switches, and `change_costs_cache`. Read it at
+`ConversationModelCatalogue.effort_choices[<key>]` or
+`SettingsResponse.model_effort_choices[<key>]`.
 
-Where `EffortChoices.change_costs_cache` is set for that model, or there
-is no entry for it, and a session is open, a change waits on an inline
-confirmation (**Change effort** / **Keep …**) before the route is called.
-The write reaches the session at once, while the session is still on its
-own model, so with another model chosen in the composer the session's
-model (`modelFallback`) is checked too, and the question names it.
-The question belongs to the model it was asked for: choosing another model
-drops it, and a confirmation is re-checked against the model's choices.
-`change_costs_cache` is `ModelEndpointConfig::effort_change_costs_cache`:
-the row's `capabilities.effort_change_costs_cache`, else the listing's
-(`listed.effort_change_costs_cache`, from a listing's `swage` block), else
-`Protocol::effort_change_costs_cache(model_id)` — `true` for `anthropic`,
-and for a Claude model id on any other protocol (`names_a_claude_model`:
-`claude-…` after the last `/`, so `anthropic/claude-…`, Vertex's
-`publishers/anthropic/models/claude-…` and Bedrock ARNs count, with any
-prefix up to `anthropic.` dropped, so Bedrock's `anthropic.claude-…` and
-its regional profiles `us.anthropic.claude-…` count), since Anthropic's
-prompt cache keeps no message across a change to thinking settings;
-`false` otherwise. Settings → Providers shows it as **Prompt
-cache after an effort change** (Lost / Kept) on rows that have an effort
-control, with each row's default in
-`ProviderCapabilitiesResponse.effort_change_costs_cache[<key>]`.
-
-Settings → Providers shows **Default effort** on a model row only where
-`SettingsResponse.model_effort_choices[<key>].levels` is non-empty or the
-row has its own `default_effort`. The options are those levels
-(`served_effort(protocol).choices()`), with **On** beside `off` where
-`switch_on` is set (a switch, saved as `switch_on` or kept as the level
-already saved), a first option that clears the row's value (labelled
-`From listing (<level>)` when a listed default applies to the effective
-choices, with Off or On for a switch, else `No effort`), and the row's own value
-as a disabled `(unavailable)` option when it is not among the levels and
-the control is not a switch (on a switch, a saved level other than `off`
-is the **On** option). It sets the row's `default_effort`.
+`change_costs_cache` says whether a request at another effort than the one
+before loses the provider's prompt cache. It is the row's
+`capabilities.effort_change_costs_cache`, else the listing's, else the
+protocol's default: `true` for `anthropic` and for a Claude model id on any
+other protocol (`claude-…` after the last `/`, with any prefix up to
+`anthropic.` dropped, so OpenRouter's `anthropic/claude-…`, Vertex's
+`publishers/anthropic/models/claude-…` and Bedrock's `us.anthropic.claude-…`
+count), `false` otherwise. The routes apply a change at once and ask nothing;
+the web composer asks the person first where the change costs the cache.
 
 A listing's switch that names no field for it (one that says only that
 the model reasons: `listed.effort` is `Switch`, the row has no
@@ -1544,46 +1468,42 @@ In the install's `config.toml` either key needs a gateway restart; a topic's or 
 agent's `config.toml` (the overlay's `PartialExperimentationConfig`) applies
 from the next turn under that scope.
 
-Location ids are application-defined strings. The shipped locations are
-`context.assembly`, `context.working_norms`,
-`context.material_quoting` (how much reference material a turn quotes whole), `task.prompt`,
-`prompts.memory_curator`, `prompts.succession_summary` (the instruction a
-conversation summary is written under, selected when a session first needs a
-summary), `prompts.request_judge` (the request judge's instruction),
-`turn.closing_account_request` (the request for a final account when the last
-round after tool rounds returns none; sets
-`AgentConfig::closing_account_request`), `turn.reasoning_replay_default`
-(the earlier-reasoning reach for a model with no `reasoning_replay` of its
-own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
-`turn.short_replies_default` (the short-replies answer for a model with no
-`short_replies` of its own; see
-[Short replies](interfaces-and-tooling.md#short-replies)),
-`turn.recent_result_images` (how many of the newest tool-result images a
-model that reads images is sent as images; see
-[Images in tool results](interfaces-and-tooling.md#images-in-tool-results)),
-`browser.snapshot_priority` (which subtrees an over-limit browser snapshot
-elides last) and `prompts.delivered_material_frame`
-(the frame around material another conversation wrote — a delegated agent's
-result, a platform notice — drawn once per session). Constants:
-`LOCATION_*` in `swage-gateway/src/experimentation.rs`, and
-`SNAPSHOT_PRIORITY_LOCATION` in `swage-gateway/src/browser/lifecycle.rs`.
+The shipped locations:
+
+| Location | What it changes | Variants, the default first |
+|---|---|---|
+| `context.assembly` | How a turn's context is put together | The assembly `[context] assembly` names, then those in `[context] alternatives`: see [Alternatives](#alternatives) |
+| `context.working_norms` | The working-norms text a model is given | `authored-v1`, `family-fallback` |
+| `context.material_quoting` | How much reference material a turn quotes whole | `short-whole-v1` |
+| `task.prompt` | The prompt of a task definition, in a session that runs one | `definition` |
+| `prompts.memory_curator` | The memory curator's instructions | `default` |
+| `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
+| `prompts.request_judge` | The request judge's instruction | `default`, `reach-tiers` |
+| `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
+| `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
+| `turn.reasoning_replay_default` | How far earlier reasoning is sent back to a model with no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning) setting of its own | `provider_default` |
+| `turn.short_replies_default` | Whether a model with no [Short replies](interfaces-and-tooling.md#short-replies) setting of its own is asked for short replies | `model_default` |
+| `turn.recent_result_images` | How many of the newest [images in tool results](interfaces-and-tooling.md#images-in-tool-results) a model that reads images is sent as images, where `[tools] recent_result_images` is unset | `authored`, which sends three |
+| `browser.snapshot_priority` | What a browser snapshot too large for its limit keeps | `page-outline`, and `interactive` once the location has an entry of its own |
+
+A location with one variant always serves it, and forcing any other name is
+refused.
+
 Plugin packages add locations by their `variant_of` declarations:
 `slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`hooks.<point>.<function>` and `provider_wrappers.<name>`
-(`WRAPPER_LOCATION` in `swage-gateway/src/plugin/function.rs`), each
-controlled by the same `enabled` and `forced_variant` keys.
+`hooks.<point>.<function>` and `provider_wrappers.<name>`. Their variants are
+the names of the plugins that share the function and, for a slot, the filler
+the turn graph names, which is its default. The same `enabled` and
+`forced_variant` keys apply.
 
-The request judge is configured at install scope. Set
-`prompts.request_judge` in the install's experimentation settings. Topic
-and agent settings do not affect this location.
+`prompts.request_judge` is read from the install's settings alone; a topic's
+or an agent's entry for it has no effect.
 
 ### Alternatives
 
 What can be forced or drawn at a location depends on the alternatives
-registered there. On this tree, alternatives are defined in code — each
-location's choice point names its registered variants — except for
-`context.assembly`, where the operator authors alternatives as JavaScript
-files.
+registered there. Those of `context.assembly` are JavaScript files the
+operator writes; every other location's are the ones in the table above.
 
 A context assembly alternative is a `<name>.js` file placed in an
 `assemblies/` directory under the config hierarchy (global, topic, or
@@ -1645,32 +1565,19 @@ which stay out. If the final composition ends up genuinely empty (every
 baseline element was declared omitted and the script added nothing else),
 the assembly also falls back to the default.
 
-Outside `context.assembly`, use the choices registered by the gateway.
-`context.working_norms` offers `authored-v1` (default) and
-`family-fallback`. `task.prompt` offers only `definition`.
-`prompts.memory_curator` offers only `default`.
-`turn.reasoning_replay_default` offers only `provider_default`; selection
-runs at turn admission, so it binds when the session starts its first turn
-and later turns reuse the record. A model's own `reasoning_replay`
-overrides it.
-`turn.short_replies_default` offers only `model_default` and binds the same
-way. A drawn answer is written into the turn's configuration for each model
-with no `short_replies` of its own
-(`turn::configuration::with_drawn_short_replies`), so the turn's provider is
-built with it; a model's own `short_replies` overrides it.
-`turn.recent_result_images` offers only `authored`
-(`swage_core::AUTHORED_RECENT_RESULT_IMAGES`, 3) and binds the same way. It
-is drawn only where `turn::configuration::recent_result_images_drawn` holds:
-the session model reads images and `[tools] recent_result_images` is unset,
-which overrides it.
-`browser.snapshot_priority` offers `page-outline` (default: subtrees holding
-a heading or navigation are elided last) and `interactive` (no outline
-preference). `interactive` is registered only while the resolved
-`experimentation.locations` has a `"browser.snapshot_priority"` key;
-otherwise only `page-outline` is registered. Selection runs only when a
-snapshot with accessibility page content exceeds `max_snapshot_bytes` (the
-flat DOM fallback returns before it), and there an invalid pin fails the
-snapshot call with "the browser snapshot settings are invalid".
+When a location is selected:
+
+- The `turn.` locations are selected at the session's first turn, and later
+  turns reuse the record. A model's own `reasoning_replay` or
+  `short_replies`, and a count set in `[tools] recent_result_images`,
+  override what is selected.
+- `browser.snapshot_priority` is selected when a snapshot with accessibility
+  page content first exceeds `max_snapshot_bytes`; a flat DOM fallback selects
+  none. `page-outline` elides subtrees holding a heading or navigation last;
+  `interactive` has no outline preference. `interactive` can be drawn or
+  forced only while `experimentation.locations` has a
+  `"browser.snapshot_priority"` key. An invalid pin fails the snapshot call
+  with "the browser snapshot settings are invalid".
 
 ### Where selections are shown
 

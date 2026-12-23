@@ -136,25 +136,27 @@ trusting, has its next sandboxed command refused.
 
 ## Choose an agent
 
-Choose the installation default under **Settings → Agents**. To override it for General alone, open **Settings → Topics → General → Agents**. The agent picker in the composer lets you choose a different agent for this session. It lists **Assistant** and the authored
-definitions visible in the selected scope. In a session without a topic,
-general-scope definitions hide global definitions with the same id.
+Choose the installation default under **Settings → Agents**. To override it for
+General alone, open **Settings → Topics → General → Agents**. The agent picker
+in the composer lets you choose a different agent for this session. It lists
+**Assistant**, the agents you have set up for the whole installation, and the
+ones that belong to the chosen topic, or to General where you chose none. An
+agent of the topic's own, or General's, takes the place of an installation-wide
+one with the same id.
 
 Choose the agent before you send the first message, or before you attach
 files or a folder in the composer as material for the conversation (which
 is not the same as attaching a workspace folder in Settings). Either action
 creates the conversation with the selected agent and opens it. To use
-another agent once a conversation has started, open a new draft with
-**New session** at the top of the Sessions list and choose the agent
-there. The conversation shows which agent it runs under. Images stay in
+another agent once a conversation has started, choose **New session** at the
+top of the Sessions list, which opens a draft in the same topic, and choose the
+agent there. The conversation shows which agent it runs under. Images stay in
 the draft until you send. To start in a topic that does not exist yet,
 choose **New topic…** in the draft's topic menu.
 
 If only the shipped default is available (a fresh install with no
 operator-authored definitions), the picker has one entry and the choice is
 automatic.
-
-**New session** in the Sessions list opens a draft in the same scope.
 
 [Agents and permissions](agents-and-permissions.md#what-agents-are-available)
 covers what the registry contains and how topic-scoped definitions shadow
