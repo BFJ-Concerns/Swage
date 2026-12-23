@@ -841,10 +841,15 @@ sandbox child at the top of `main`, before the runtime starts a thread, since
 both hold only the calling thread and what it starts. The host fallback
 (`governed_command`) applies the same policy. A kernel that offers a
 restriction and then fails to take it fails the sandbox's start. One that
-does not offer it is a `HostSandboxGap`, found by `KernelRefusals::here()` at
-startup and reported in `HostSandboxResponse::cannot_refuse`, by `swage
-gateway start` and `status`, in the log, in the `host_sandbox_probed` event
-and by the web UI's notice, while the install's network is `open`.
+does not offer it is a `HostSandboxGap` (`KernelRefusals::here()`). Startup
+records every gap in the `host_sandbox_probed` event. `host_sandbox::limits`
+finds those some turn's settings leave open, reading the install's settings
+and each topic's and agent's file as a turn would: the gateway's port and
+abstract sockets where a sandboxed scope's network is `open`, sockets by path
+under any network, and all three where the sandbox cannot start, since the
+fallback shares the host's network and hides nothing. The answer, worded once
+in the gateway, is `HostSandboxResponse::limits`, shown by `swage gateway
+start` and `status`, the log at start and the web UI's notice.
 
 The driven browser runs outside the sandbox, so nothing it is driven through
 may listen where a command can reach: Chromium is started with

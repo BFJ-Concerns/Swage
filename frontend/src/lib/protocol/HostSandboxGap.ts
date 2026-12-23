@@ -3,6 +3,6 @@
 /**
  * Something outside the sandbox that a sandboxed command must be refused,
  * since it can act as the person through it, and that this machine's kernel
- * cannot refuse one sharing the host's network.
+ * cannot refuse.
  */
-export type HostSandboxGap = "gateway_api" | "abstract_sockets";
+export type HostSandboxGap = "gateway_api" | "abstract_sockets" | "local_sockets";

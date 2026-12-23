@@ -9,7 +9,9 @@
 //! an unchanged restart adds nothing.
 
 use axum::extract::State;
-use swage_protocol::client::host::{HostSandboxGap, HostSandboxProblem, HostSandboxResponse};
+use swage_protocol::client::host::{
+    HostSandboxGap, HostSandboxLimits, HostSandboxProblem, HostSandboxResponse,
+};
 use swage_protocol::client::settings::SandboxNetwork;
 
 use crate::{error::Json, state::AppState};
@@ -82,8 +84,8 @@ impl HostSandbox {
     }
 }
 
-/// What this machine's kernel cannot refuse a sandboxed command that shares
-/// the host's network, though the command could act as the person through it.
+/// What this machine's kernel cannot refuse a sandboxed command, though the
+/// command could act as the person through it.
 pub fn cannot_refuse() -> Vec<HostSandboxGap> {
     gaps(swage_sandbox::KernelRefusals::here())
 }
@@ -92,31 +94,143 @@ fn gaps(kernel: swage_sandbox::KernelRefusals) -> Vec<HostSandboxGap> {
     [
         (kernel.tcp_ports, HostSandboxGap::GatewayApi),
         (kernel.abstract_sockets, HostSandboxGap::AbstractSockets),
+        (kernel.socket_paths, HostSandboxGap::LocalSockets),
     ]
     .into_iter()
     .filter_map(|(refused, gap)| (!refused).then_some(gap))
     .collect()
 }
 
-/// What a sandboxed command can do as the person because of `gaps`, and what
-/// closes them; `None` where there are none.
-pub fn gaps_notice(gaps: &[HostSandboxGap]) -> Option<String> {
-    let newest_needed = gaps.last()?;
-    let mut notice = "This machine's kernel cannot fully keep sandboxed commands from acting as you while they share its network.".to_owned();
-    for gap in gaps {
-        notice.push_str(match gap {
-            HostSandboxGap::GatewayApi => " A command an agent runs can call this gateway as you do: read stored secrets, answer approvals and change settings.",
-            HostSandboxGap::AbstractSockets => " A command an agent runs can reach programs of yours that listen on a local socket with no file, such as an X display.",
+/// The sandbox settings a turn may run under: the install's, or those of a
+/// topic or agent with a file of its own.
+struct TurnSandbox {
+    /// Where the settings are, as a person is told it.
+    place: String,
+    settings: swage_config::SandboxConfig,
+}
+
+/// Every setting of the sandbox some turn here runs under. A file that does
+/// not load is left out: it fails its turns before they run anything.
+async fn turn_sandboxes(state: &AppState) -> Vec<TurnSandbox> {
+    let running = state.active_config();
+    let mut found = vec![TurnSandbox {
+        place: "this install".to_owned(),
+        settings: running.sandbox.clone(),
+    }];
+    for layers in crate::settings::scope_files::scope_layers(&state.config_root) {
+        let topic = match &layers.scope {
+            swage_core::ScopeLocation::General => "General".to_owned(),
+            swage_core::ScopeLocation::Topic(slug) => {
+                match state.topic_store.get_by_slug(slug).await {
+                    // Files left where a topic was.
+                    Ok(None) => continue,
+                    Ok(Some(topic)) => topic.display_name().to_owned(),
+                    Err(_) => slug.clone(),
+                }
+            }
+        };
+        let Ok(config) = swage_config::overlay_scope_configuration(
+            running.clone(),
+            &state.config_root,
+            &layers.scope,
+            layers.agent.as_deref(),
+        ) else {
+            continue;
+        };
+        found.push(TurnSandbox {
+            place: match layers.agent {
+                Some(agent) => format!("agent {agent} in the topic {topic}"),
+                None => format!("the topic {topic}"),
+            },
+            settings: config.sandbox,
         });
     }
-    let version = match newest_needed {
+    found
+}
+
+/// What this machine's kernel cannot refuse the sandboxed commands of some
+/// turn here, under the settings as they stand.
+pub(crate) async fn limits(state: &AppState) -> Option<HostSandboxLimits> {
+    let gaps = cannot_refuse();
+    if gaps.is_empty() {
+        return None;
+    }
+    limits_under(
+        gaps,
+        matches!(state.host_sandbox(), HostSandbox::Available),
+        &turn_sandboxes(state).await,
+    )
+}
+
+/// `isolates` is whether the sandbox starts here. Where it does not, a turn
+/// allowed to go on has the kernel's rules alone: it shares the host's
+/// network whatever `sandbox.network` says, and no socket is hidden from it.
+fn limits_under(
+    mut gaps: Vec<HostSandboxGap>,
+    isolates: bool,
+    turns: &[TurnSandbox],
+) -> Option<HostSandboxLimits> {
+    let sandboxed: Vec<_> = turns.iter().filter(|turn| turn.settings.enabled).collect();
+    if sandboxed.is_empty() {
+        return None;
+    }
+    let open: Vec<&str> = sandboxed
+        .iter()
+        .filter(|turn| turn.settings.network == SandboxNetwork::Open)
+        .map(|turn| turn.place.as_str())
+        .collect();
+    let shares_network = !isolates || !open.is_empty();
+    gaps.retain(|gap| shares_network || *gap == HostSandboxGap::LocalSockets);
+    let version = match gaps.last()? {
         HostSandboxGap::GatewayApi => "6.7",
         HostSandboxGap::AbstractSockets => "6.12",
+        HostSandboxGap::LocalSockets => "7.1",
     };
-    notice.push_str(&format!(
-        "\nTo close this, run Linux {version} or later with Landlock enabled and restart the gateway, or set the sandbox's network to none in Settings → Security."
-    ));
-    Some(notice)
+    let finding: Vec<&str> = gaps
+        .iter()
+        .map(|gap| match (gap, isolates) {
+            (HostSandboxGap::GatewayApi, true) => "Where the sandbox's network is open, a command an agent runs can call this gateway as you do: read stored secrets, answer approvals and change settings.",
+            (HostSandboxGap::GatewayApi, false) => "Run without isolation, a command can call this gateway as you do: read stored secrets, answer approvals and change settings.",
+            (HostSandboxGap::AbstractSockets, true) => "Where the network is open, it can reach programs of yours that listen on a local socket with no file, such as an X display.",
+            (HostSandboxGap::AbstractSockets, false) => "It can reach programs of yours that listen on a local socket with no file, such as an X display.",
+            (HostSandboxGap::LocalSockets, true) => "Whatever the network setting, the sandbox hides the local sockets it finds as it starts. A command can still reach one made later, such as Docker's when Docker restarts during a turn, and some made outside /run.",
+            (HostSandboxGap::LocalSockets, false) => "Run without isolation, a command can reach your local sockets, your session bus's and Docker's among them, and start programs through them.",
+        })
+        .collect();
+    let mut way_out = format!(
+        "To close this, run Linux {version} or later with Landlock and seccomp enabled and restart the gateway."
+    );
+    if isolates && gaps.iter().any(|gap| *gap != HostSandboxGap::LocalSockets) {
+        way_out.push_str(&format!(
+            " Setting the sandbox's network to none closes what an open network leaves. It is open for {}; change it in Settings → Security, or in the topic's or agent's own config.toml.",
+            named(&open)
+        ));
+    }
+    Some(HostSandboxLimits {
+        finding: finding.join(" "),
+        way_out,
+        gaps,
+    })
+}
+
+/// How many places a notice names before it counts the rest.
+const PLACES_NAMED: usize = 5;
+
+fn named(places: &[&str]) -> String {
+    match places.split_at_checked(PLACES_NAMED) {
+        Some((first, rest)) if !rest.is_empty() => {
+            format!("{} and {} more", first.join(", "), rest.len())
+        }
+        _ => places.join(", "),
+    }
+}
+
+/// `limits` as the command line and the log say it.
+pub(crate) fn limits_notice(limits: &HostSandboxLimits) -> String {
+    format!(
+        "This machine's kernel cannot fully keep sandboxed commands from acting as you. {}\n{}",
+        limits.finding, limits.way_out
+    )
 }
 
 /// What happens to a turn whose sandbox is on, on a machine that cannot
@@ -156,28 +270,31 @@ pub(crate) async fn ssh_agent_empty(host: &HostSandbox, enabled: bool) -> Option
 
 /// What a person starting or checking the gateway needs to act on.
 pub fn notice(response: &HostSandboxResponse) -> Option<String> {
-    if !response.sandbox_enabled {
-        return None;
-    }
-    let Some(problem) = response.problem else {
-        let gaps = (response.sandbox_network == SandboxNetwork::Open)
-            .then(|| gaps_notice(&response.cannot_refuse))
-            .flatten();
-        let empty_agent =
-            (response.ssh_agent_empty == Some(true)).then(|| EMPTY_AGENT_NOTICE.to_owned());
-        let notices: Vec<String> = gaps.into_iter().chain(empty_agent).collect();
-        return (!notices.is_empty()).then(|| notices.join("\n"));
-    };
-    let detail = response.detail.clone().unwrap_or_default();
-    let ways_out = HostSandbox::Unavailable {
-        problem,
-        detail: detail.clone(),
-    }
-    .ways_out()?;
-    let until_then = until_then(response.allow_degraded_execution);
-    Some(format!(
-        "This machine cannot run the sandbox: {detail}\n{ways_out}\n{until_then}"
-    ))
+    let problem = response
+        .problem
+        .filter(|_| response.sandbox_enabled)
+        .and_then(|problem| {
+            let detail = response.detail.clone().unwrap_or_default();
+            let ways_out = HostSandbox::Unavailable {
+                problem,
+                detail: detail.clone(),
+            }
+            .ways_out()?;
+            let until_then = until_then(response.allow_degraded_execution);
+            Some(format!(
+                "This machine cannot run the sandbox: {detail}\n{ways_out}\n{until_then}"
+            ))
+        });
+    let empty_agent = (response.sandbox_enabled
+        && response.problem.is_none()
+        && response.ssh_agent_empty == Some(true))
+    .then(|| EMPTY_AGENT_NOTICE.to_owned());
+    let notices: Vec<String> = problem
+        .into_iter()
+        .chain(response.limits.as_ref().map(limits_notice))
+        .chain(empty_agent)
+        .collect();
+    (!notices.is_empty()).then(|| notices.join("\n"))
 }
 
 fn sandbox_error_detail(error: swage_core::SandboxError) -> String {
@@ -195,8 +312,8 @@ const EVENT_KIND: &str = "host_sandbox_probed";
 /// A first start on a machine that can sandbox records that too, so the
 /// trail says when the machine stopped being able to.
 ///
-/// `gaps` is what the kernel cannot refuse a sandboxed command, recorded
-/// whatever the network setting, since a topic or an agent may open it.
+/// `gaps` is all the kernel cannot refuse, recorded whatever the settings
+/// leave open, which change without a start.
 pub(crate) async fn record_probe(
     state: &AppState,
     found: &HostSandbox,
@@ -230,7 +347,7 @@ pub(crate) async fn record_probe(
             event_kind: EVENT_KIND.into(),
             summary: match found.unavailable_detail() {
                 None if gaps.is_empty() => "This machine can run the sandbox".into(),
-                None => "This machine can run the sandbox, but its kernel cannot fully keep sandboxed commands on the host's network from acting as the person".into(),
+                None => "This machine can run the sandbox, but its kernel cannot fully keep sandboxed commands from acting as the person".into(),
                 Some(detail) => format!("This machine cannot run the sandbox: {detail}"),
             },
             metadata,
@@ -253,8 +370,7 @@ pub async fn host_sandbox(State(state): State<AppState>) -> Json<HostSandboxResp
         detail,
         sandbox_enabled: config.sandbox.enabled,
         allow_degraded_execution: config.sandbox.allow_degraded_execution,
-        sandbox_network: config.sandbox.network,
-        cannot_refuse: cannot_refuse(),
+        limits: limits(&state).await,
         ssh_agent_empty: ssh_agent_empty(found, config.sandbox.enabled).await,
     })
 }
@@ -307,47 +423,172 @@ mod tests {
             == serde_json::json!(["gateway_api", "abstract_sockets"])));
     }
 
-    #[test]
-    fn a_kernel_that_leaves_the_gateway_open_is_told_of_while_the_network_is_open() {
-        let kernel = |tcp_ports, abstract_sockets| swage_sandbox::KernelRefusals {
+    fn kernel(tcp_ports: bool, abstract_sockets: bool) -> Vec<HostSandboxGap> {
+        gaps(swage_sandbox::KernelRefusals {
             tcp_ports,
             abstract_sockets,
             socket_paths: false,
-        };
-        assert!(gaps(kernel(true, true)).is_empty());
-        let mut response = HostSandboxResponse {
-            problem: None,
-            detail: None,
-            sandbox_enabled: true,
-            allow_degraded_execution: false,
-            sandbox_network: SandboxNetwork::Open,
-            cannot_refuse: gaps(kernel(false, false)),
-            ssh_agent_empty: Some(true),
-        };
-        let told = notice(&response).unwrap();
-        for said in [
-            "call this gateway as you do",
-            "an X display",
-            "Linux 6.12 or later",
-            "Settings → Security",
-            "ssh-add",
-        ] {
-            assert!(told.contains(said), "{said}: {told}");
+        })
+    }
+
+    fn turn(place: &str, enabled: bool, network: SandboxNetwork) -> TurnSandbox {
+        TurnSandbox {
+            place: place.into(),
+            settings: swage_config::SandboxConfig {
+                enabled,
+                network,
+                ..Default::default()
+            },
         }
-        response.ssh_agent_empty = None;
-        response.cannot_refuse = gaps(kernel(true, false));
+    }
+
+    #[test]
+    fn a_kernel_that_refuses_all_leaves_nothing_to_tell() {
         assert!(
-            !notice(&response)
-                .unwrap()
-                .contains("this gateway as you do")
+            gaps(swage_sandbox::KernelRefusals {
+                tcp_ports: true,
+                abstract_sockets: true,
+                socket_paths: true,
+            })
+            .is_empty()
         );
-        for closed in [SandboxNetwork::None, SandboxNetwork::Proxy] {
-            response.sandbox_network = closed;
-            assert!(notice(&response).is_none());
+        let open = [turn("this install", true, SandboxNetwork::Open)];
+        for isolates in [true, false] {
+            assert!(limits_under(Vec::new(), isolates, &open).is_none());
         }
-        response.sandbox_network = SandboxNetwork::Open;
-        response.sandbox_enabled = false;
-        assert!(notice(&response).is_none());
+    }
+
+    #[test]
+    fn local_sockets_a_kernel_cannot_refuse_are_told_of_under_every_network() {
+        for network in [
+            SandboxNetwork::Open,
+            SandboxNetwork::None,
+            SandboxNetwork::Proxy,
+        ] {
+            let limits = limits_under(
+                kernel(true, true),
+                true,
+                &[turn("this install", true, network)],
+            )
+            .unwrap();
+            assert_eq!(limits.gaps, [HostSandboxGap::LocalSockets]);
+            let told = limits_notice(&limits);
+            assert!(told.contains("when Docker restarts"), "{told}");
+            assert!(told.contains("Linux 7.1 or later"), "{told}");
+            assert!(!told.contains("this gateway as you do"), "{told}");
+            assert!(!told.contains("network to none"), "{told}");
+        }
+    }
+
+    #[test]
+    fn what_an_open_network_leaves_is_told_of_wherever_it_is_open() {
+        let install = |enabled, network| turn("this install", enabled, network);
+        let topic = turn("the topic Orchard", true, SandboxNetwork::Open);
+        for turns in [
+            [install(true, SandboxNetwork::None), topic],
+            [
+                install(false, SandboxNetwork::Open),
+                turn("the topic Orchard", true, SandboxNetwork::Open),
+            ],
+        ] {
+            let limits = limits_under(kernel(false, false), true, &turns).unwrap();
+            assert_eq!(limits.gaps, kernel(false, false));
+            let told = limits_notice(&limits);
+            for said in [
+                "call this gateway as you do",
+                "an X display",
+                "Settings → Security",
+                "It is open for the topic Orchard;",
+            ] {
+                assert!(told.contains(said), "{said}: {told}");
+            }
+        }
+        let closed = [install(true, SandboxNetwork::Proxy)];
+        assert_eq!(
+            limits_under(kernel(false, false), true, &closed)
+                .unwrap()
+                .gaps,
+            [HostSandboxGap::LocalSockets]
+        );
+        let off = [install(false, SandboxNetwork::Open)];
+        assert!(limits_under(kernel(false, false), true, &off).is_none());
+    }
+
+    #[test]
+    fn a_turn_without_isolation_has_no_network_or_socket_closed_to_it_by_a_setting() {
+        let turns = [turn("this install", true, SandboxNetwork::None)];
+        let limits = limits_under(kernel(false, false), false, &turns).unwrap();
+        assert_eq!(limits.gaps, kernel(false, false));
+        assert!(limits.finding.contains("your session bus's and Docker's"));
+        assert!(!limits.way_out.contains("network to none"));
+    }
+
+    #[test]
+    fn a_long_list_of_places_is_cut_short() {
+        assert_eq!(named(&["a", "b"]), "a, b");
+        assert_eq!(named(&["a", "b", "c", "d", "e"]), "a, b, c, d, e");
+        assert_eq!(
+            named(&["a", "b", "c", "d", "e", "f", "g"]),
+            "a, b, c, d, e and 2 more"
+        );
+    }
+
+    /// A turn under a topic or an agent takes its own file's settings, so
+    /// each file counts, and files no turn runs under do not.
+    #[tokio::test]
+    async fn the_settings_of_every_topic_and_agent_are_read() {
+        let state = crate::test_support::make_state_with_session(Vec::new())
+            .await
+            .0;
+        let topic = state
+            .topic_store
+            .create(swage_storage::NewTopic {
+                name: "Orchard".into(),
+                slug: swage_storage::TopicSlug::new("orchard").unwrap(),
+            })
+            .await
+            .unwrap();
+        let orchard = topic.location().data_dir(&state.config_root);
+        let write = |file: std::path::PathBuf, text: &str| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let open = "[sandbox]\nenabled = true\nnetwork = \"open\"\n";
+        state.runtime_config.write().unwrap().sandbox.network = SandboxNetwork::None;
+        write(orchard.join("config.toml"), open);
+        write(
+            orchard.join("agents/scribe/config.toml"),
+            "[sandbox]\nnetwork = \"proxy\"\n",
+        );
+        write(
+            state.config_root.join("general/agents/clerk/config.toml"),
+            open,
+        );
+        write(state.config_root.join("topics/gone/config.toml"), open);
+        write(
+            orchard.join("agents/broken/config.toml"),
+            "[sandbox]\nnetwork = 7\n",
+        );
+        let found: Vec<_> = turn_sandboxes(&state)
+            .await
+            .into_iter()
+            .map(|turn| (turn.place, turn.settings.network))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("this install".to_owned(), SandboxNetwork::None),
+                (
+                    "agent clerk in the topic General".to_owned(),
+                    SandboxNetwork::Open
+                ),
+                ("the topic Orchard".to_owned(), SandboxNetwork::Open),
+                (
+                    "agent scribe in the topic Orchard".to_owned(),
+                    SandboxNetwork::Proxy
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -357,8 +598,7 @@ mod tests {
             detail: problem.map(|_| "bwrap not found on PATH".to_owned()),
             sandbox_enabled,
             allow_degraded_execution,
-            sandbox_network: SandboxNetwork::Open,
-            cannot_refuse: Vec::new(),
+            limits: None,
             ssh_agent_empty: None,
         };
         let told = notice(&response(Some(HostSandboxProblem::Missing), true, false)).unwrap();
@@ -389,6 +629,18 @@ mod tests {
         }
         running.sandbox_enabled = false;
         assert!(notice(&running).is_none());
+        // The install's own switch does not speak for a topic that is on.
+        running.limits = Some(HostSandboxLimits {
+            gaps: vec![HostSandboxGap::LocalSockets],
+            finding: "A command can reach one made later.".into(),
+            way_out: "Run Linux 7.1.".into(),
+        });
+        let told = notice(&running).unwrap();
+        assert!(told.contains("made later") && told.contains("Linux 7.1"));
+        let mut both = response(Some(HostSandboxProblem::Missing), true, false);
+        both.limits = running.limits.clone();
+        let told = notice(&both).unwrap();
+        assert!(told.contains("Install bubblewrap") && told.contains("made later"));
     }
 
     #[test]

@@ -825,18 +825,22 @@ What listens on a socket runs outside the sandbox, with its own reach. Naming
 Docker's (`/run/docker.sock`) lets a command start a container that can read
 and change anything on the machine, the gateway's data included.
 
-These refusals need a recent kernel with Landlock enabled:
+These refusals need a recent kernel with Landlock and seccomp enabled:
 
 | Refusal | Linux | On an older kernel |
 |---|---|---|
 | The gateway's port, with the network `open` | 6.7 | Not refused, and you are told |
 | Local sockets with no file, such as an X display's, with the network `open` | 6.12 | Not refused, and you are told |
-| Local sockets made after the sandbox started, or outside `/run` by a server that named them relative to its own folder | 7.1 | Not refused; the rest are hidden from the sandbox as it starts |
+| Local sockets made after the sandbox started, or outside `/run` by a server that named them relative to its own folder | 7.1 | Not refused, and you are told; the rest are hidden from the sandbox as it starts |
 
-Where one of the first two is missing, `swage gateway start` and `status`, the
-gateway's log and a notice in the web UI say what a command can do because of
-it and how to close it: a newer kernel, or `sandbox.network` set to `none` or
-`proxy`.
+Where one is missing, `swage gateway start` and `status`, the gateway's log at
+start and a notice in the web UI say what a command can do because of it and
+how to close it: a newer kernel or, for the first two, `sandbox.network` set
+to `none` or `proxy`. A topic or an agent can open the network, or turn the
+sandbox on, where the install does not, so the notice goes by every scope's
+settings and names those whose network is open. Where the sandbox cannot start
+and a turn runs without isolation, none of these depends on the network
+setting and no socket is hidden, and the notice says so.
 
 The sandbox does not keep a command from everything:
 

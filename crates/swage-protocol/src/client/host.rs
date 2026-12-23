@@ -3,8 +3,6 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::settings::SandboxNetwork;
-
 /// Why this machine cannot run the per-turn sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
@@ -18,16 +16,36 @@ pub enum HostSandboxProblem {
 
 /// Something outside the sandbox that a sandboxed command must be refused,
 /// since it can act as the person through it, and that this machine's kernel
-/// cannot refuse one sharing the host's network.
+/// cannot refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum HostSandboxGap {
     /// The gateway's own API, which takes a request from its own machine as
-    /// the person's. Refusing it needs Linux 6.7 with Landlock enabled.
+    /// the person's. A command reaches it where it shares the host's
+    /// network. Refusing it needs Linux 6.7.
     GatewayApi,
-    /// Local sockets that have no file, such as an X display's. Refusing
-    /// them needs Linux 6.12 with Landlock enabled.
+    /// Local sockets that have no file, such as an X display's. A command
+    /// reaches them where it shares the host's network. Refusing them needs
+    /// Linux 6.12.
     AbstractSockets,
+    /// Local sockets by their path, whatever the network. The sandbox hides
+    /// those it finds as it starts, and a command run without isolation has
+    /// none hidden. Refusing them all needs Linux 7.1.
+    LocalSockets,
+}
+
+/// What keeps this machine's kernel from holding sandboxed commands to the
+/// sandbox, under the settings of the install and of every topic and agent
+/// as they stand: a gap that no turn's settings leave open is not told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
+pub struct HostSandboxLimits {
+    /// What a command can reach, the gateway's API first.
+    pub gaps: Vec<HostSandboxGap>,
+    /// What a command can do through each, for the person to read.
+    pub finding: String,
+    /// What closes them, and where the settings that can are, for the
+    /// person to read.
+    pub way_out: String,
 }
 
 /// Whether turns on this install can run in the sandbox, as the gateway
@@ -56,15 +74,10 @@ pub struct HostSandboxResponse {
     /// start run without it, without asking anyone
     /// (`sandbox.allow_degraded_execution`).
     pub allow_degraded_execution: bool,
-    /// What the install's own settings let a sandboxed command reach on the
-    /// network. A topic or an agent may set it otherwise for itself.
-    pub sandbox_network: SandboxNetwork,
-    /// What this machine's kernel cannot refuse a sandboxed command while
-    /// it shares the host's network (`sandbox_network` is `open`). Any other
-    /// network setting closes these. Absent where the kernel refuses all.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[ts(as = "Option<Vec<HostSandboxGap>>", optional)]
-    pub cannot_refuse: Vec<HostSandboxGap>,
+    /// What this machine's kernel cannot refuse the sandboxed commands of
+    /// some turn here. Absent where it refuses all it must.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<HostSandboxLimits>,
     /// Whether the SSH agent offered to sandboxed commands currently lists
     /// no identities. Absent when no agent answered or sandboxing is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]

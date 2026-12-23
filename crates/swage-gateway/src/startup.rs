@@ -375,20 +375,21 @@ async fn run_admitted(
             );
         }
     }
-    let gaps = crate::host_sandbox::cannot_refuse();
-    if config.sandbox.enabled
-        && host_sandbox.unavailable_detail().is_none()
-        && config.sandbox.network == swage_config::SandboxNetwork::Open
-        && let Some(notice) = crate::host_sandbox::gaps_notice(&gaps)
-    {
-        warn!("{notice}");
+    if let Some(limits) = crate::host_sandbox::limits(&state).await {
+        warn!("{}", crate::host_sandbox::limits_notice(&limits));
     }
     if crate::host_sandbox::ssh_agent_empty(&host_sandbox, config.sandbox.enabled).await
         == Some(true)
     {
         warn!("{}", crate::host_sandbox::EMPTY_AGENT_NOTICE);
     }
-    if let Err(error) = crate::host_sandbox::record_probe(&state, &host_sandbox, &gaps).await {
+    if let Err(error) = crate::host_sandbox::record_probe(
+        &state,
+        &host_sandbox,
+        &crate::host_sandbox::cannot_refuse(),
+    )
+    .await
+    {
         return Err(format!(
             "Failed to record whether this machine can run the sandbox: {error}"
         ));

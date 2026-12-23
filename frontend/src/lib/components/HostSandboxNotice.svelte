@@ -11,16 +11,19 @@
   without asking — or runs them so without asking where the configuration
   permits that — and what running without isolation still confines.
 
-  Where the sandbox runs but the machine's kernel cannot keep commands from
-  acting as the person while they share its network, it says what they can
-  reach and what closes it. Put aside, that stays put aside in this browser
-  until the kernel's gaps differ.
+  Where the machine's kernel cannot keep some turn's commands from acting as
+  the person, it says what they can reach and what closes it, in the
+  gateway's own words: which gaps are open turns on the settings of every
+  topic and agent, so the gateway is asked again after each save of them
+  here. Put aside, that stays put aside in this browser until the gaps
+  differ.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
   import { hostSandbox } from "../protocol/client";
   import { saveInstallSecuritySettings } from "../api/settings";
-  import { savedInstallSecurity, securityRequestOrder, type SavedInstallSecurity } from "../stores/install-security";
+  import { savedInstallSecurity, securityRequestOrder, topicSecuritySaves, type SavedInstallSecurity } from "../stores/install-security";
+  import type { HostSandboxLimits } from "../protocol/HostSandboxLimits";
   import type { HostSandboxResponse } from "../protocol/HostSandboxResponse";
 
   let finding = $state<HostSandboxResponse | null>(null);
@@ -33,14 +36,12 @@
   const shown = $derived(
     !dismissed && finding !== null && finding.problem != null && finding.sandbox_enabled,
   );
-  const gaps = $derived(finding?.cannot_refuse ?? []);
-  const gapsShown = $derived(
-    finding !== null &&
-      finding.problem == null &&
-      finding.sandbox_enabled &&
-      finding.sandbox_network === "open" &&
-      gaps.length > 0 &&
-      gapsSeen !== gaps.join(),
+  let limits = $state<HostSandboxLimits | null>(null);
+  // The notice of a sandbox that cannot run carries the limits itself.
+  const limitsShown = $derived(
+    limits !== null &&
+      !(finding?.problem != null && finding.sandbox_enabled) &&
+      gapsSeen !== limits.gaps.join(),
   );
   const firstWayOut = $derived(
     finding?.problem === "cannot_start"
@@ -57,13 +58,29 @@
     }
   }
 
-  function putGapsAside(): void {
-    gapsSeen = gaps.join();
+  function putLimitsAside(): void {
+    if (!limits) return;
+    gapsSeen = limits.gaps.join();
     try {
       localStorage.setItem(GAPS_SEEN_KEY, gapsSeen);
     } catch {
       // As above: put aside for this page alone.
     }
+  }
+
+  // The latest reading sent settles the limits; one it overtook does not.
+  let limitsAsked = 0;
+  function read(): Promise<HostSandboxResponse> {
+    const asked = ++limitsAsked;
+    const reading = hostSandbox();
+    void reading.then(
+      (found) => {
+        if (asked === limitsAsked) limits = found.limits ?? null;
+      },
+      // What was last known stands until a later reading answers.
+      () => {},
+    );
+    return reading;
   }
 
   onMount(() => {
@@ -82,10 +99,14 @@
       saved = value;
       shownAsked = value.asked;
       if (finding) finding = withSaved(finding, value);
+      void read().catch(() => {});
+    });
+    const unsubscribeTopics = topicSecuritySaves.subscribe(() => {
+      if (subscribed) void read().catch(() => {});
     });
     subscribed = true;
     const asked = securityRequestOrder();
-    void hostSandbox().then(
+    void read().then(
       (found) => {
         if (asked > shownAsked) {
           shownAsked = asked;
@@ -98,12 +119,14 @@
       // only speaks to what it was told.
       () => (finding = null),
     );
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      unsubscribeTopics();
+    };
   });
 
   function withSaved(found: HostSandboxResponse, saved: SavedInstallSecurity): HostSandboxResponse {
-    const { sandbox_enabled, sandbox_network } = saved.value.effective;
-    return { ...found, sandbox_enabled, sandbox_network };
+    return { ...found, sandbox_enabled: saved.value.effective.sandbox_enabled };
   }
 
   async function runWithoutSandbox(): Promise<void> {
@@ -143,6 +166,7 @@
       session's local sockets, as far as this machine's kernel supports it; a
       kernel without Landlock confines neither.
     </p>
+    {#if limits}<p>{limits.finding} {limits.way_out}</p>{/if}
     <div class="actions">
       <button type="button" class="btn small" disabled={busy} onclick={runWithoutSandbox}>
         Run without the sandbox
@@ -152,27 +176,15 @@
     </div>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   </div>
-{:else if gapsShown}
+{:else if limitsShown && limits}
   <div class="host-sandbox" role="status" aria-label="Sandbox limited by this machine's kernel">
     <p class="finding">
-      <strong>This machine's kernel cannot fully keep sandboxed commands from acting as you</strong>
-      while they share its network.
-      {#if gaps.includes("gateway_api")}
-        A command an agent runs can call this gateway as you do: read stored
-        secrets, answer approvals and change settings.
-      {/if}
-      {#if gaps.includes("abstract_sockets")}
-        A command an agent runs can reach programs of yours that listen on a
-        local socket with no file, such as an X display.
-      {/if}
+      <strong>This machine's kernel cannot fully keep sandboxed commands from acting as you.</strong>
+      {limits.finding}
     </p>
-    <p>
-      To close this, run Linux {gaps.includes("abstract_sockets") ? "6.12" : "6.7"}
-      or later with Landlock enabled and restart the gateway, or set the
-      sandbox's network to none in Settings → Security.
-    </p>
+    <p>{limits.way_out}</p>
     <div class="actions">
-      <button type="button" class="btn small quiet" onclick={putGapsAside}>Put aside</button>
+      <button type="button" class="btn small quiet" onclick={putLimitsAside}>Put aside</button>
     </div>
   </div>
 {/if}

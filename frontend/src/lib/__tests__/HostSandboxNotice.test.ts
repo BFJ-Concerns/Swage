@@ -6,7 +6,7 @@ import * as client from "../protocol/client";
 import * as settings from "../api/settings";
 import type { HostSandboxResponse } from "../protocol/HostSandboxResponse";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
-import { savedInstallSecurity, securityRequestOrder } from "../stores/install-security";
+import { savedInstallSecurity, securityRequestOrder, topicSecuritySaves } from "../stores/install-security";
 
 // An install save published as the API layer does.
 function publish(value: SecuritySettingsResponse): void {
@@ -30,7 +30,6 @@ const missing: HostSandboxResponse = {
   detail: "bwrap not found on PATH",
   sandbox_enabled: true,
   allow_degraded_execution: false,
-  sandbox_network: "open",
 };
 
 it("names what stops the sandbox and both ways out", async () => {
@@ -43,13 +42,13 @@ it("names what stops the sandbox and both ways out", async () => {
 });
 
 it("names the start failure's own way out", async () => {
-  show({ problem: "cannot_start", detail: "No permissions to create new namespace", sandbox_enabled: true, allow_degraded_execution: false, sandbox_network: "open" as const });
+  show({ problem: "cannot_start", detail: "No permissions to create new namespace", sandbox_enabled: true, allow_degraded_execution: false });
   await settle();
   expect(document.body.textContent).toContain("Let bubblewrap start a sandbox on this machine");
 });
 
 it.each([
-  { problem: undefined, sandbox_enabled: true, allow_degraded_execution: false, sandbox_network: "open" as const },
+  { problem: undefined, sandbox_enabled: true, allow_degraded_execution: false },
   { ...missing, sandbox_enabled: false },
 ])("says nothing where the sandbox runs or the install has turned it off (%o)", async (finding) => {
   show(finding);
@@ -134,33 +133,60 @@ it("keeps a save made while its own reading was still on its way", async () => {
 const limited: HostSandboxResponse = {
   sandbox_enabled: true,
   allow_degraded_execution: false,
-  sandbox_network: "open",
-  cannot_refuse: ["gateway_api", "abstract_sockets"],
+  limits: {
+    gaps: ["gateway_api", "local_sockets"],
+    finding: "A command can call this gateway as you do.",
+    way_out: "Run Linux 7.1 or later. It is open for the topic Orchard.",
+  },
 };
 const limits = () => document.querySelector('[aria-label="Sandbox limited by this machine\'s kernel"]');
 
-it("says what a sandboxed command can reach where the kernel cannot refuse it, and what closes that", async () => {
-  show(limited);
+it.each([true, false])("says what the kernel cannot refuse some turn's commands, the install's sandbox on or off (%s)", async (sandbox_enabled) => {
+  show({ ...limited, sandbox_enabled });
   await settle();
   const text = (limits()?.textContent ?? "").replace(/\s+/g, " ");
-  expect(text).toContain("call this gateway as you do");
-  expect(text).toContain("an X display");
-  expect(text).toContain("Linux 6.12 or later");
-  expect(text).toContain("Settings → Security");
+  expect(text).toContain("cannot fully keep sandboxed commands from acting as you");
+  expect(text).toContain("A command can call this gateway as you do.");
+  expect(text).toContain("open for the topic Orchard");
 });
 
-it("says nothing of the kernel's limits once the network is closed or the sandbox off", async () => {
-  show(limited);
+it("says it within the notice of a sandbox that cannot run", async () => {
+  show({ ...missing, limits: limited.limits });
   await settle();
-  publish({ effective: { sandbox_enabled: true, sandbox_network: "none" } } as SecuritySettingsResponse);
+  expect(document.querySelector('[aria-label="Sandbox unavailable"]')?.textContent).toContain("A command can call this gateway as you do.");
+  expect(limits()).toBeNull();
+});
+
+it.each([
+  ["the install's", () => publish({ effective: { sandbox_enabled: true } } as SecuritySettingsResponse)],
+  ["a topic's", () => topicSecuritySaves.update((count) => count + 1)],
+])("asks the gateway again once %s checks are saved", async (_whose, save) => {
+  show({ ...limited, limits: undefined });
   await settle();
   expect(limits()).toBeNull();
-  publish({ effective: { sandbox_enabled: true, sandbox_network: "open" } } as SecuritySettingsResponse);
+  vi.mocked(client.hostSandbox).mockResolvedValue(limited);
+  save();
+  await settle();
+  expect(limits()).not.toBeNull();
+  vi.mocked(client.hostSandbox).mockResolvedValue({ ...limited, limits: undefined });
+  save();
+  await settle();
+  expect(limits()).toBeNull();
+});
+
+it("keeps the latest reading when an earlier one answers after it", async () => {
+  let answer!: (finding: HostSandboxResponse) => void;
+  vi.mocked(client.hostSandbox).mockReturnValueOnce(new Promise(resolve => { answer = resolve; })).mockResolvedValue(limited);
+  component = mount(HostSandboxNotice, { target: document.body });
+  await settle();
+  topicSecuritySaves.update((count) => count + 1);
+  await settle();
+  answer({ ...limited, limits: undefined });
   await settle();
   expect(limits()).not.toBeNull();
 });
 
-it("stays put aside in this browser until the limits differ", async () => {
+it("stays put aside in this browser until the gaps differ", async () => {
   show(limited);
   await settle();
   limits()!.querySelector("button")!.click();
@@ -171,8 +197,7 @@ it("stays put aside in this browser until the limits differ", async () => {
   await settle();
   expect(limits()).toBeNull();
   unmount(component);
-  show({ ...limited, cannot_refuse: ["abstract_sockets"] });
+  show({ ...limited, limits: { ...limited.limits!, gaps: ["local_sockets"] } });
   await settle();
   expect(limits()).not.toBeNull();
-  expect(limits()!.textContent).not.toContain("this gateway as you do");
 });

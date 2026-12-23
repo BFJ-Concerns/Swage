@@ -3559,19 +3559,50 @@
         ]
       },
       "HostSandboxGap": {
-        "description": "Something outside the sandbox that a sandboxed command must be refused,\nsince it can act as the person through it, and that this machine's kernel\ncannot refuse one sharing the host's network.",
+        "description": "Something outside the sandbox that a sandboxed command must be refused,\nsince it can act as the person through it, and that this machine's kernel\ncannot refuse.",
         "oneOf": [
           {
             "const": "gateway_api",
-            "description": "The gateway's own API, which takes a request from its own machine as\nthe person's. Refusing it needs Linux 6.7 with Landlock enabled.",
+            "description": "The gateway's own API, which takes a request from its own machine as\nthe person's. A command reaches it where it shares the host's\nnetwork. Refusing it needs Linux 6.7.",
             "type": "string"
           },
           {
             "const": "abstract_sockets",
-            "description": "Local sockets that have no file, such as an X display's. Refusing\nthem needs Linux 6.12 with Landlock enabled.",
+            "description": "Local sockets that have no file, such as an X display's. A command\nreaches them where it shares the host's network. Refusing them needs\nLinux 6.12.",
+            "type": "string"
+          },
+          {
+            "const": "local_sockets",
+            "description": "Local sockets by their path, whatever the network. The sandbox hides\nthose it finds as it starts, and a command run without isolation has\nnone hidden. Refusing them all needs Linux 7.1.",
             "type": "string"
           }
         ]
+      },
+      "HostSandboxLimits": {
+        "description": "What keeps this machine's kernel from holding sandboxed commands to the\nsandbox, under the settings of the install and of every topic and agent\nas they stand: a gap that no turn's settings leave open is not told.",
+        "properties": {
+          "finding": {
+            "description": "What a command can do through each, for the person to read.",
+            "type": "string"
+          },
+          "gaps": {
+            "description": "What a command can reach, the gateway's API first.",
+            "items": {
+              "$ref": "#/components/schemas/HostSandboxGap"
+            },
+            "type": "array"
+          },
+          "way_out": {
+            "description": "What closes them, and where the settings that can are, for the\nperson to read.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "gaps",
+          "finding",
+          "way_out"
+        ],
+        "type": "object"
       },
       "HostSandboxProblem": {
         "description": "Why this machine cannot run the per-turn sandbox.",
@@ -3595,19 +3626,23 @@
             "description": "Whether the install's configuration lets a turn whose sandbox cannot\nstart run without it, without asking anyone\n(`sandbox.allow_degraded_execution`).",
             "type": "boolean"
           },
-          "cannot_refuse": {
-            "description": "What this machine's kernel cannot refuse a sandboxed command while\nit shares the host's network (`sandbox_network` is `open`). Any other\nnetwork setting closes these. Absent where the kernel refuses all.",
-            "items": {
-              "$ref": "#/components/schemas/HostSandboxGap"
-            },
-            "type": "array"
-          },
           "detail": {
             "description": "Bubblewrap's or the system's own account of the problem.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "limits": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostSandboxLimits"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What this machine's kernel cannot refuse the sandboxed commands of\nsome turn here. Absent where it refuses all it must."
           },
           "problem": {
             "anyOf": [
@@ -3624,10 +3659,6 @@
             "description": "Whether the install's own settings run turns in the sandbox. A topic\nor an agent may still turn it off for itself.",
             "type": "boolean"
           },
-          "sandbox_network": {
-            "$ref": "#/components/schemas/SandboxNetwork",
-            "description": "What the install's own settings let a sandboxed command reach on the\nnetwork. A topic or an agent may set it otherwise for itself."
-          },
           "ssh_agent_empty": {
             "description": "Whether the SSH agent offered to sandboxed commands currently lists\nno identities. Absent when no agent answered or sandboxing is off.",
             "type": [
@@ -3638,8 +3669,7 @@
         },
         "required": [
           "sandbox_enabled",
-          "allow_degraded_execution",
-          "sandbox_network"
+          "allow_degraded_execution"
         ],
         "type": "object"
       },
