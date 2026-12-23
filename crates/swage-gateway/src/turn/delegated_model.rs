@@ -175,10 +175,9 @@ pub(crate) struct ChildModelRequest {
     pub(crate) light: bool,
 }
 
-/// The model `session` is on, as its next turn would run: a delegated
-/// child's own creation selection, else the session's chosen model, else
-/// its agent's configured one, with what the configuration it came from
-/// says of it now. A model that configuration has since switched off or
+/// The model `session` is on: the one chosen for it, else the one a
+/// delegated child was created on, else its agent's configured one, with
+/// what the configuration it came from says of it now. A model that configuration has since switched off or
 /// lost is still the conversation's, so work the conversation sets going
 /// is refused by its name rather than moved to another model. `None` where
 /// the session's configuration names no model at all.
@@ -187,10 +186,17 @@ pub(crate) async fn conversation_model(
     session: &Session,
 ) -> Result<Option<ConversationModel>, GatewayError> {
     let chosen_effort = crate::conversation_effort::chosen_effort(session);
+    // Delegation leaves a child's own selection empty; only a turn a person
+    // starts there fills it, and the child is on that model from then on.
+    let has_own_choice = session.unmatched_model_choice.is_some()
+        || session
+            .selected_model_id
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty());
     if let Some(selection) = session
         .delegated_selection
         .as_ref()
-        .filter(|selection| !selection.model_key.is_empty())
+        .filter(|selection| !has_own_choice && !selection.model_key.is_empty())
         && let Some(entry) = selection.model.as_deref()
     {
         let provider_scope = selection

@@ -1063,6 +1063,26 @@ async fn a_held_workers_first_send_is_refused_once_its_key_names_another_model()
     catalogues.assert_nothing_served("a reassigned held worker");
 }
 
+/// A person who opens a delegated child and chooses another model moves the
+/// child to it: the work it then sets going runs on that model, in the
+/// child's own catalogue, and no longer on the one it was handed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_a_person_chooses_in_a_delegated_child_serves_the_childs_work() {
+    let catalogues = SharedKeyCatalogues::answering().await;
+    catalogues
+        .storage
+        .set_session_selected_model(catalogues.child.id, Some("shared".into()))
+        .await
+        .expect("choose the child's model");
+
+    catalogues
+        .run_for_child("return await agent('x');")
+        .await
+        .expect("run");
+
+    catalogues.assert_only_the_childs_catalogue_served("the person's choice");
+}
+
 /// The bare workflow worker reads no agent configuration, so a file at the
 /// place its configuration would have names no model for it.
 #[tokio::test(flavor = "multi_thread")]
