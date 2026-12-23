@@ -2769,15 +2769,16 @@ async fn wait_for_devtools(
         Ok(Ok(())) => Ok(()),
         // The browser closed its end of the pipe: it is exiting.
         Ok(Err(pipe_error)) => {
-            let status = match tokio::time::timeout(START_TIMEOUT, child.wait_for_exit()).await {
-                Ok(Ok(status)) => status.to_string(),
-                Ok(Err(error)) => error.to_string(),
-                Err(_) => format!("still running, its pipe closed: {pipe_error}"),
-            };
-            failed(with_browser_words(
-                format!("Chromium exited ({status}) before it could be driven"),
-                &error_output.last_words().await,
-            ))
+            match tokio::time::timeout(START_TIMEOUT, child.wait_for_exit()).await {
+                Ok(Ok(status)) => failed(with_browser_words(
+                    format!("Chromium exited ({status}) before it could be driven"),
+                    &error_output.last_words().await,
+                )),
+                _ => failed(with_browser_words(
+                    format!("Chromium stopped answering before it could be driven ({pipe_error})"),
+                    &error_output.so_far(),
+                )),
+            }
         }
         Err(_) => failed(with_browser_words(
             format!(

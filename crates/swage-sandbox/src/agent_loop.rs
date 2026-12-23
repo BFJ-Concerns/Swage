@@ -60,8 +60,9 @@ pub fn confine_process() -> Result<(), SandboxError> {
 #[cfg(target_os = "linux")]
 fn confine_to(config: &crate::config::SandboxConfig) -> Result<(), SandboxError> {
     let status = crate::landlock::LandlockRuleset::new(config).apply()?;
-    // The filter closes ways round a refused port, so it goes with the
-    // refusal: a kernel that can give only one of them gives neither.
+    // The filter closes the ways round a port Landlock refuses. Where the
+    // kernel lacks either, `tcp_ports` is false: the port is reported as
+    // reachable, though Landlock may still refuse a plain connection to it.
     if !config.refused_ports.is_empty() && crate::landlock::KernelRefusals::here().tcp_ports {
         crate::socket_filter::apply()?;
     }

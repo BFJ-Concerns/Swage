@@ -864,7 +864,7 @@ These refusals need a recent kernel with Landlock and seccomp enabled:
 |---|---|---|
 | The gateway's port, with the network `open` | 6.7 | Not refused, and you are told |
 | Local sockets with no file, such as an X display's, with the network `open` | 6.12 | Not refused, and you are told |
-| Local sockets made after the sandbox started, or outside `/run` by a server that named them relative to its own folder | 7.1 | Not refused, and you are told; the rest are hidden from the sandbox as it starts |
+| Local sockets made after the sandbox started, or outside `/run` by a server that named them relative to its own folder | 7.1 | Not refused, and you are told; the others the gateway finds are hidden from the sandbox as it starts |
 
 Where one is missing, `swage gateway start` and `status`, the gateway's log at
 start and a notice in the web UI say what a command can do because of it and

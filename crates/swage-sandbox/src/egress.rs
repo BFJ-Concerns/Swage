@@ -665,10 +665,30 @@ mod tests {
                 assert!(answer.contains("403"), "{method} {host}: {answer}");
             }
         }
-        assert!(recorded.0.lock().unwrap().iter().all(|connection| matches!(
-            &connection.verdict,
-            EgressVerdict::Refused { reason } if reason.contains("Swage gateway")
-        )));
+        let refusals: Vec<_> = recorded
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|connection| {
+                matches!(
+                    &connection.verdict,
+                    EgressVerdict::Refused { reason } if reason.contains("Swage gateway")
+                )
+            })
+            .map(|connection| connection.host.clone())
+            .collect();
+        assert_eq!(
+            refusals,
+            [
+                "127.0.0.1",
+                "127.0.0.1",
+                "localhost",
+                "localhost",
+                "0.0.0.0",
+                "0.0.0.0"
+            ]
+        );
 
         // Another port of this machine's is the policy's to decide.
         setup.gateway_port = Some(address.port() ^ 1);
