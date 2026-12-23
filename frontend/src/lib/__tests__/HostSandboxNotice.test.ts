@@ -6,7 +6,7 @@ import * as client from "../protocol/client";
 import * as settings from "../api/settings";
 import type { HostSandboxResponse } from "../protocol/HostSandboxResponse";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
-import { savedInstallSecurity, securityRequestOrder } from "../stores/install-security";
+import { savedInstallSecurity, securityRequestOrder, topicSecuritySaves } from "../stores/install-security";
 
 // An install save published as the API layer does.
 function publish(value: SecuritySettingsResponse): void {
@@ -17,7 +17,7 @@ vi.mock("../protocol/client", () => ({ hostSandbox: vi.fn() }));
 vi.mock("../api/settings", () => ({ saveInstallSecuritySettings: vi.fn() }));
 
 let component: ReturnType<typeof mount>;
-afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllMocks(); savedInstallSecurity.set(null); });
+afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllMocks(); savedInstallSecurity.set(null); localStorage.clear(); });
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise(resolve => setTimeout(resolve, 0));
 }
@@ -128,4 +128,76 @@ it("keeps a save made while its own reading was still on its way", async () => {
   answer(missing);
   await settle();
   expect(document.querySelector('[aria-label="Sandbox unavailable"]')).toBeNull();
+});
+
+const limited: HostSandboxResponse = {
+  sandbox_enabled: true,
+  allow_degraded_execution: false,
+  limits: {
+    gaps: ["gateway_api", "local_sockets"],
+    finding: "A command can call this gateway as you do.",
+    way_out: "Run Linux 7.1 or later. It is open for the topic Orchard.",
+  },
+};
+const limits = () => document.querySelector('[aria-label="Sandbox limited by this machine\'s kernel"]');
+
+it.each([true, false])("says what the kernel cannot refuse some turn's commands, the install's sandbox on or off (%s)", async (sandbox_enabled) => {
+  show({ ...limited, sandbox_enabled });
+  await settle();
+  const text = (limits()?.textContent ?? "").replace(/\s+/g, " ");
+  expect(text).toContain("cannot fully keep sandboxed commands from acting as you");
+  expect(text).toContain("A command can call this gateway as you do.");
+  expect(text).toContain("open for the topic Orchard");
+});
+
+it("says it within the notice of a sandbox that cannot run", async () => {
+  show({ ...missing, limits: limited.limits });
+  await settle();
+  expect(document.querySelector('[aria-label="Sandbox unavailable"]')?.textContent).toContain("A command can call this gateway as you do.");
+  expect(limits()).toBeNull();
+});
+
+it.each([
+  ["the install's", () => publish({ effective: { sandbox_enabled: true } } as SecuritySettingsResponse)],
+  ["a topic's", () => topicSecuritySaves.update((count) => count + 1)],
+])("asks the gateway again once %s checks are saved", async (_whose, save) => {
+  show({ ...limited, limits: undefined });
+  await settle();
+  expect(limits()).toBeNull();
+  vi.mocked(client.hostSandbox).mockResolvedValue(limited);
+  save();
+  await settle();
+  expect(limits()).not.toBeNull();
+  vi.mocked(client.hostSandbox).mockResolvedValue({ ...limited, limits: undefined });
+  save();
+  await settle();
+  expect(limits()).toBeNull();
+});
+
+it("keeps the latest reading when an earlier one answers after it", async () => {
+  let answer!: (finding: HostSandboxResponse) => void;
+  vi.mocked(client.hostSandbox).mockReturnValueOnce(new Promise(resolve => { answer = resolve; })).mockResolvedValue(limited);
+  component = mount(HostSandboxNotice, { target: document.body });
+  await settle();
+  topicSecuritySaves.update((count) => count + 1);
+  await settle();
+  answer({ ...limited, limits: undefined });
+  await settle();
+  expect(limits()).not.toBeNull();
+});
+
+it("stays put aside in this browser until the gaps differ", async () => {
+  show(limited);
+  await settle();
+  limits()!.querySelector("button")!.click();
+  await settle();
+  expect(limits()).toBeNull();
+  unmount(component);
+  show(limited);
+  await settle();
+  expect(limits()).toBeNull();
+  unmount(component);
+  show({ ...limited, limits: { ...limited.limits!, gaps: ["local_sockets"] } });
+  await settle();
+  expect(limits()).not.toBeNull();
 });

@@ -957,11 +957,12 @@ sandbox (`swage-sandbox`):
 2. **Landlock** — kernel-enforced per-path filesystem access control,
    applied inside the child process with the same write set; everything
    else is readable and executable. Supports ABI 1 (Linux 5.13+), ABI 2
-   (5.19+, adds `REFER`), ABI 3 (6.2+, adds `TRUNCATE`), ABI 5 (6.12+,
-   handles `ACCESS_FS_IOCTL_DEV`, never granted on writable paths; ABI 3
-   and 4 use the ABI 3 flags, and below ABI 5 the device-ioctl restriction
-   is reported missing). Degrades gracefully on older kernels. Restrictions are irrevocable within the
-   process.
+   (5.19+, adds `REFER`), ABI 3 (6.2+, adds `TRUNCATE`), ABI 4 (6.7+, TCP
+   ports), ABI 5 (handles `ACCESS_FS_IOCTL_DEV`, never granted on writable
+   paths; below it the device-ioctl restriction is reported missing), ABI 6
+   (6.12+, scopes abstract sockets) and ABI 9 (7.1+, Unix sockets by path).
+   Applies what the kernel offers on older ones. Restrictions are
+   irrevocable within the process.
 
 The policy is built per turn in `build_sandbox_config`
 (`crates/swage-gateway/src/turn/dispatcher.rs`) and carried to the child as
@@ -977,6 +978,60 @@ the policy. Attaching or detaching a topic's folder, relinking it and
 changing its trust are such changes. A turn keeps the isolation it started
 at: a policy the sandbox cannot be started under again, or that cannot be
 recorded, fails the call.
+
+#### Refusing what acts as the person
+
+A sandboxed process is kept from the gateway's API and from Unix sockets
+served outside the sandbox, under every `sandbox.network` value:
+
+- **Gateway port.** `AppState::gateway_port` is read from the bound listener
+  and put in `SandboxPolicy::refused_ports`. On the host's network, Landlock
+  handles TCP connect and grants every other port
+  (`landlock.rs`, `allow_other_ports`), and a seccomp filter
+  (`socket_filter.rs`) refuses what Landlock's port rule does not see: MPTCP
+  and SMC sockets, `MSG_FASTOPEN`, `TCP_ULP`, `io_uring_setup`, i386
+  `socketcall`, and system calls of an architecture the filter does not
+  know. Under `proxy`, `EgressSetup::gateway_port` makes the proxy refuse any
+  address of this machine at that port after resolving the name, whatever
+  `egress_hosts` or the judge says, and connect to the address it checked.
+- **Unix sockets.** `SandboxPolicy::reachable_sockets` lists what a turn may
+  connect to: its workspace and attachments, the SSH agent (`SSH_AUTH_SOCK`
+  and each `IdentityAgent` ssh's configuration names), the sandbox's own
+  channels to the gateway, and `sandbox.local_sockets`. One hidden by a mask
+  or by the sandbox's own `/tmp` or `/dev` is mounted read-only where it was
+  (`policy_mounts`); `/tmp` itself never is. `local_sockets.rs` adds the
+  system's name lookups. Landlock refuses the rest where it can
+  (ABI 9 by path, ABI 6 for abstract sockets). On a kernel below ABI 9
+  bubblewrap binds `/dev/null` over each refused socket found as the sandbox
+  starts, and the command sandbox starts once more if one goes in between. `/run/user/<uid>` is masked
+  whether or not the gateway has `XDG_RUNTIME_DIR`.
+
+`swage_sandbox::confine_process` applies the filter and the ruleset to a
+sandbox child at the top of `main`, before the runtime starts a thread, since
+both hold only the calling thread and what it starts. The host fallback
+(`governed_command`) applies the same policy. A kernel that offers a
+restriction and then fails to take it fails the sandbox's start. One that
+does not offer it is a `HostSandboxGap` (`KernelRefusals::here()`). Startup
+records every gap in the `host_sandbox_probed` event. `host_sandbox::limits`
+finds those some turn's settings leave open, reading the install's settings
+and each topic's and agent's file as a turn would: the gateway's port and
+abstract sockets where a sandboxed scope's network is `open`, sockets by path
+under any network, and all three where the sandbox cannot start, since the
+fallback shares the host's network and hides nothing. The answer, worded once
+in the gateway, is `HostSandboxResponse::limits`, shown by `swage gateway
+start` and `status`, the log at start and the web UI's notice.
+
+The driven browser runs outside the sandbox, so nothing it is driven through
+may listen where a command can reach: Chromium is started with
+`--remote-debugging-pipe` and no debugging port. `browser/devtools_pipe.rs`
+joins the pipe to a loopback WebSocket that takes one connection, at a random
+path, for the client library that needs an address.
+
+A new way for a sandboxed process to reach the host, such as another socket
+the gateway serves it, goes in `reachable_sockets`; one the gateway opens for
+its own use must need a secret a command cannot read.
+
+#### Git, credentials and signing
 
 Git in the sandbox runs on the operator's own system and global
 configuration; command-scope configuration and repository selectors in
@@ -1019,6 +1074,7 @@ sandbox calls a model: the child serves tool calls only.
 | `sandbox.allow_degraded_execution` | bool | `false` |
 | `sandbox.network` | `"open"`, `"none"` or `"proxy"` | `"open"` |
 | `sandbox.egress_hosts` | list of hosts (`*.suffix` allowed) | `[]` |
+| `sandbox.local_sockets` | list of sockets or directories of them, absolute or from `~/` | `[]` |
 | `sandbox.environment_passthrough` | list of variable names; read from the install's `config.toml` only, when the gateway starts | `[]` |
 
 `network = "open"` shares the host's network, with the operator's proxy
@@ -1144,7 +1200,7 @@ that the shell and plugin processes also start under; and plainly on the
 host only where the turn's sandbox is switched off. The governor applies the
 policy's writable paths as Landlock rules, restricting the access rights
 the running kernel's Landlock ABI supports (`swage_sandbox::landlock`); on a kernel without it, `LandlockRuleset::apply` returns
-`Unavailable` and the command runs with no file confinement, which an
+`Unavailable` and the command runs with no confinement, which an
 approval to run without the sandbox accepts. The fallback has no mount
 layer, so masked paths stay readable (the degraded record's `unmasked:`
 list). Where no Python runtime resolves or the worker pool cannot start,

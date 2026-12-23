@@ -138,6 +138,8 @@ impl PolicySource {
                 policy.read_only_paths.push(path);
             }
         }
+        // The gateway takes a request from its own machine as the person's.
+        policy.refused_ports.extend(self.state.gateway_port);
         Ok(policy)
     }
 

@@ -270,6 +270,7 @@ pub fn turn_egress_setup(
     session_id: Option<Uuid>,
     turn_id: Option<Uuid>,
     agent_id: &str,
+    gateway_port: Option<u16>,
 ) -> EgressSetup {
     EgressSetup {
         policy: Arc::new(SessionEgressPolicy::new(
@@ -281,6 +282,7 @@ pub fn turn_egress_setup(
             agent_id,
         )),
         recorder: Arc::new(AuditEgressRecorder::new(storage, session_id, turn_id)),
+        gateway_port,
     }
 }
 

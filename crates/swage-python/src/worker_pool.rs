@@ -495,6 +495,7 @@ raise SystemExit(1)
                 Some(EgressSetup {
                     policy: Arc::new(LocalOnly),
                     recorder: recorded.clone(),
+                    gateway_port: None,
                 }),
             )
             .await
@@ -696,6 +697,7 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
                 Some(swage_sandbox::EgressSetup {
                     policy: Arc::new(NoEgress),
                     recorder: Arc::new(NoRecord),
+                    gateway_port: None,
                 }),
             ),
         )
@@ -846,6 +848,7 @@ print(urllib.request.urlopen('http://{address}/recorded', timeout=3).read().deco
                 Some(EgressSetup {
                     policy: Arc::new(Closed),
                     recorder: Arc::new(Discard),
+                    gateway_port: None,
                 }),
             )
             .await

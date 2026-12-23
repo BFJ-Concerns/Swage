@@ -49,6 +49,7 @@ export function emptySettings(): SettingsResponse {
       network: "open",
       egress_hosts: [],
       environment_passthrough: [],
+      local_sockets: [],
     },
     context: {
       assembly: "default",

@@ -4,6 +4,7 @@
 //! only stable refs from the accessibility snapshot; CDP ids stay inside this
 //! module as implementation detail.
 
+mod devtools_pipe;
 pub(crate) mod lifecycle;
 mod render;
 mod session_pages;
@@ -2566,30 +2567,36 @@ async fn spawn_browser(
             ),
         })?;
     tighten_profile_permissions(&profile).await?;
-    let active_port_file = profile.join("DevToolsActivePort");
-    let _ = tokio::fs::remove_file(&active_port_file).await;
 
-    let mut command = chromium_command(&binary, &profile, 0, no_sandbox);
+    let mut command = chromium_command(&binary, &profile, no_sandbox);
     command.stderr(Stdio::piped());
+    let pipe_failed = |error: std::io::Error| ToolError::ExecutionFailed {
+        name: "browser".to_string(),
+        message: format!("failed to make the pipe that drives Chromium: {error}"),
+    };
+    let mut devtools = devtools_pipe::DevToolsPipe::attach(&mut command).map_err(pipe_failed)?;
     let mut child =
         ChildProcessManager::spawn(command).map_err(|error| ToolError::ExecutionFailed {
             name: "browser".to_string(),
             message: format!("failed to start Chromium: {error}"),
         })?;
     let mut error_output = BrowserErrorOutput::drain(child.take_stderr());
-    let endpoint =
-        match wait_for_devtools_endpoint(&active_port_file, &mut child, &mut error_output).await {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                cleanup_failed_startup_process(
-                    child,
-                    Duration::from_secs(2),
-                    "failed to clean up Chromium after DevTools startup failure",
-                )
-                .await;
-                return Err(error);
-            }
-        };
+    let endpoint = match wait_for_devtools(&mut devtools, &mut child, &mut error_output).await {
+        Ok(()) => devtools.into_address().await.map_err(pipe_failed),
+        Err(error) => Err(error),
+    };
+    let endpoint = match endpoint {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            cleanup_failed_startup_process(
+                child,
+                Duration::from_secs(2),
+                "failed to clean up Chromium after DevTools startup failure",
+            )
+            .await;
+            return Err(error);
+        }
+    };
     let (browser, mut handler) = match Browser::connect(endpoint).await.map_err(browser_error(
         "browser",
         "failed to connect to Chromium DevTools",
@@ -2627,7 +2634,6 @@ async fn spawn_browser(
 pub fn chromium_command(
     binary: &std::path::Path,
     profile: &std::path::Path,
-    remote_debugging_port: u16,
     no_sandbox: bool,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(binary);
@@ -2642,8 +2648,6 @@ pub fn chromium_command(
         .arg("--force-renderer-accessibility")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
-        .arg("--remote-debugging-address=127.0.0.1")
-        .arg(format!("--remote-debugging-port={remote_debugging_port}"))
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2748,59 +2752,41 @@ fn with_browser_words(message: String, words: &str) -> String {
     }
 }
 
-async fn wait_for_devtools_endpoint(
-    active_port_file: &std::path::Path,
+/// Wait for the browser to speak over its pipe, or say why it did not.
+async fn wait_for_devtools(
+    devtools: &mut devtools_pipe::DevToolsPipe,
     child: &mut ChildProcessManager,
     error_output: &mut BrowserErrorOutput,
-) -> Result<String, ToolError> {
-    let client = swage_provider::http::build_client_for("http://127.0.0.1", std::convert::identity)
-        .map_err(|message| ToolError::ExecutionFailed {
-            name: "browser".into(),
-            message: format!("Could not create the Chromium DevTools client ({message})"),
-        })?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if !child.is_running() {
-            let status = match child.wait_for_exit().await {
-                Ok(status) => status.to_string(),
-                Err(error) => error.to_string(),
-            };
-            return Err(ToolError::ExecutionFailed {
-                name: "browser".to_string(),
-                message: with_browser_words(
-                    format!("Chromium exited ({status}) before it opened its DevTools endpoint"),
+) -> Result<(), ToolError> {
+    const START_TIMEOUT: Duration = Duration::from_secs(10);
+    let failed = |message| {
+        Err(ToolError::ExecutionFailed {
+            name: "browser".to_string(),
+            message,
+        })
+    };
+    match tokio::time::timeout(START_TIMEOUT, devtools.ready()).await {
+        Ok(Ok(())) => Ok(()),
+        // The browser closed its end of the pipe: it is exiting.
+        Ok(Err(pipe_error)) => {
+            match tokio::time::timeout(START_TIMEOUT, child.wait_for_exit()).await {
+                Ok(Ok(status)) => failed(with_browser_words(
+                    format!("Chromium exited ({status}) before it could be driven"),
                     &error_output.last_words().await,
-                ),
-            });
-        }
-        if let Ok(contents) = tokio::fs::read_to_string(active_port_file).await {
-            let mut lines = contents.lines();
-            let port = lines
-                .next()
-                .and_then(|port| port.trim().parse::<u16>().ok());
-            let socket_path = lines.next().map(str::trim);
-            if let (Some(port), Some(socket_path)) = (port, socket_path)
-                && socket_path.starts_with("/devtools/browser/")
-            {
-                let version_url = format!("http://127.0.0.1:{port}/json/version");
-                if let Ok(response) = client.get(&version_url).send().await
-                    && response.status().is_success()
-                {
-                    // A WebSocket URL lets chromiumoxide skip its own HTTP discovery.
-                    return Ok(format!("ws://127.0.0.1:{port}{socket_path}"));
-                }
+                )),
+                _ => failed(with_browser_words(
+                    format!("Chromium stopped answering before it could be driven ({pipe_error})"),
+                    &error_output.so_far(),
+                )),
             }
         }
-        if Instant::now() >= deadline {
-            return Err(ToolError::ExecutionFailed {
-                name: "browser".to_string(),
-                message: with_browser_words(
-                    "Chromium did not open its DevTools endpoint within 10s".to_string(),
-                    &error_output.so_far(),
-                ),
-            });
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        Err(_) => failed(with_browser_words(
+            format!(
+                "Chromium did not answer the gateway within {}s",
+                START_TIMEOUT.as_secs()
+            ),
+            &error_output.so_far(),
+        )),
     }
 }
 
@@ -3886,7 +3872,7 @@ pub(crate) mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let browser = browser_fixture("print-environment.sh");
-        let output = chromium_command(&browser, dir.path(), 0, false)
+        let output = chromium_command(&browser, dir.path(), false)
             .stdout(std::process::Stdio::piped())
             .output()
             .await
@@ -3904,11 +3890,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn chromium_launch_does_not_depend_on_a_desktop_keyring() {
+    fn chromium_is_started_with_no_desktop_keyring_and_no_debugging_port() {
         let command = chromium_command(
             std::path::Path::new("/usr/bin/chromium"),
             std::path::Path::new("/test/profile"),
-            0,
             false,
         );
         let arguments = command
@@ -3921,6 +3906,13 @@ pub(crate) mod tests {
             arguments
                 .iter()
                 .any(|argument| argument == "--password-store=basic")
+        );
+        // A port would let any program on the machine drive the browser.
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument.starts_with("--remote-debugging-port")),
+            "{arguments:?}"
         );
     }
 }

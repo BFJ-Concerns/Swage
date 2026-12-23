@@ -3855,6 +3855,52 @@
         }
       ]
     },
+    "HostSandboxGap": {
+      "description": "Something outside the sandbox that a sandboxed command must be refused,\nsince it can act as the person through it, and that this machine's kernel\ncannot refuse.",
+      "oneOf": [
+        {
+          "const": "gateway_api",
+          "description": "The gateway's own API, which takes a request from its own machine as\nthe person's. A command reaches it where it shares the host's\nnetwork. Refusing it needs Linux 6.7.",
+          "type": "string"
+        },
+        {
+          "const": "abstract_sockets",
+          "description": "Local sockets that have no file, such as an X display's. A command\nreaches them where it shares the host's network. Refusing them needs\nLinux 6.12.",
+          "type": "string"
+        },
+        {
+          "const": "local_sockets",
+          "description": "Local sockets by their path, whatever the network. The sandbox hides\nthose it finds as it starts, and a command run without isolation has\nnone hidden. Refusing them all needs Linux 7.1.",
+          "type": "string"
+        }
+      ]
+    },
+    "HostSandboxLimits": {
+      "description": "What keeps this machine's kernel from holding sandboxed commands to the\nsandbox, under the settings of the install and of every topic and agent\nas they stand: a gap that no turn's settings leave open is not told.",
+      "properties": {
+        "finding": {
+          "description": "What a command can do through each, for the person to read.",
+          "type": "string"
+        },
+        "gaps": {
+          "description": "What a command can reach, the gateway's API first.",
+          "items": {
+            "$ref": "#/$defs/HostSandboxGap"
+          },
+          "type": "array"
+        },
+        "way_out": {
+          "description": "What closes them, and where the settings that can are, for the\nperson to read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "gaps",
+        "finding",
+        "way_out"
+      ],
+      "type": "object"
+    },
     "HostSandboxProblem": {
       "description": "Why this machine cannot run the per-turn sandbox.",
       "oneOf": [
@@ -3883,6 +3929,17 @@
             "string",
             "null"
           ]
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostSandboxLimits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What this machine's kernel cannot refuse the sandboxed commands of\nsome turn here. Absent where it refuses all it must."
         },
         "problem": {
           "anyOf": [
@@ -8242,6 +8299,13 @@
           },
           "type": "array"
         },
+        "local_sockets": {
+          "description": "Local (Unix) sockets a sandboxed command may also connect to, each a\nsocket or a directory of them, by absolute path or from `~/`. A\ncommand reaches its own servers, those in the folders its turn was\ngiven, the operator's SSH agent and the system's name lookups without\nbeing listed here, and no other. What listens on a socket runs\noutside the sandbox: listing Docker's lets a command do anything\nDocker can.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "network": {
           "$ref": "#/$defs/SandboxNetwork",
           "description": "What a sandboxed command can reach on the network."
@@ -8252,7 +8316,8 @@
         "allow_degraded_execution",
         "network",
         "egress_hosts",
-        "environment_passthrough"
+        "environment_passthrough",
+        "local_sockets"
       ],
       "type": "object"
     },

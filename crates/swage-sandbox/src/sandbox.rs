@@ -151,6 +151,7 @@ mod tests {
         let proxy = EgressProxy::start(EgressSetup {
             policy: Arc::new(UnusedEgress),
             recorder: Arc::new(UnusedEgress),
+            gateway_port: None,
         })
         .unwrap();
         let socket_path = socket.path().to_owned();

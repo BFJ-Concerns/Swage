@@ -100,16 +100,16 @@ fn files_refused_after(
 }
 
 /// A scope and agent whose layers include a file of their own.
-struct ScopeLayers {
-    scope: ScopeLocation,
-    agent: Option<String>,
+pub(crate) struct ScopeLayers {
+    pub(crate) scope: ScopeLocation,
+    pub(crate) agent: Option<String>,
 }
 
 /// Every scope and agent the loader finds whose layers include a file of
 /// their own (`swage_config::discover`): a topic's file alone (under the
 /// reserved workflow identity, which has no agent layer), then each agent's
 /// beneath it or the general scope.
-fn scope_layers(root: &Path) -> Vec<ScopeLayers> {
+pub(crate) fn scope_layers(root: &Path) -> Vec<ScopeLayers> {
     let has_file = |directory: PathBuf| directory.join("config.toml").try_exists().unwrap_or(true);
     let general = ScopeLocation::General;
     let mut scopes = vec![(
