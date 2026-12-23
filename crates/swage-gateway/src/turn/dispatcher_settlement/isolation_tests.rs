@@ -21,11 +21,31 @@ async fn fresh_codex_turn_completes_without_degraded_execution_opt_in_or_audit()
     let _guard = SwageHomeGuard::isolate();
     let mut config = codex_turn_config();
     config.sandbox.enabled = true;
-    // A read-only session keeps Codex's own sandbox read-only, whatever the
-    // grants would otherwise open.
+    // A read-only session gives Codex no commands and keeps its sandbox
+    // read-only, the folder attached for writing included.
     config.permission_preset = swage_protocol::client::permission::PermissionPreset::ReadOnly;
     assert!(!config.sandbox.allow_degraded_execution);
     let (mut state, session_id) = make_state_with_config(Vec::new(), config).await;
+    let folder = tempfile::tempdir().unwrap();
+    let working_directory = folder.path().canonicalize().unwrap();
+    let working_directory = working_directory.to_str().unwrap();
+    let topic_id = state.topic_store.general_scope().await.unwrap().id;
+    let attachment = state
+        .storage
+        .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+            topic_id,
+            label: "folder".to_owned(),
+            path: working_directory.to_owned(),
+            permissions: vec!["read".to_owned(), "write".to_owned()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    state
+        .storage
+        .set_topic_default_workspace(topic_id, Some(attachment.id))
+        .await
+        .unwrap();
 
     let (client_side, server_side) = tokio::io::duplex(64 * 1024);
     let (client_read, client_write) = tokio::io::split(client_side);
@@ -41,11 +61,17 @@ async fn fresh_codex_turn_completes_without_degraded_execution_opt_in_or_audit()
     );
     let scenario = serde_json::json!({"keepOpen":true,"steps":[
         {
-            "receive":{"method":"thread/start"},
+            "receive":{"method":"thread/start","params":{"permissions":"session","config":{
+                "features":{"shell_tool":false},
+                "permissions":{"session":{
+                    "filesystem":{":root":"read",working_directory:"read"},
+                    "network":{"enabled":false}
+                }}
+            }}},
             "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
         },
         {
-            "receive":{"method":"turn/start","params":{"sandboxPolicy":{"type":"readOnly","networkAccess":false}}},
+            "receive":{"method":"turn/start"},
             "send":[
                 {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
                 {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"done"}},

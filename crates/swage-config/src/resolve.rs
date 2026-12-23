@@ -1095,9 +1095,9 @@ model_id = "extra"
         fs::write(instruction_dir.join("01-rules.md"), "TOPIC_RULES").unwrap();
         let mut running = ResolvedConfig::default();
         running.providers.entries.insert(
-            "codex".into(),
+            "adapter".into(),
             crate::ProviderEndpointConfig {
-                protocol: crate::Protocol::Codex,
+                protocol: crate::Protocol::Plugin,
                 ..Default::default()
             },
         );
@@ -1105,12 +1105,11 @@ model_id = "extra"
         // deliberately refuses. An instruction overlay does not load one.
         fs::write(
             tmp.path().join("config.toml"),
-            "[providers.entries.codex]\nprotocol = \"codex\"\n",
+            "[providers.entries.adapter]\nprotocol = \"plugin\"\n",
         )
         .unwrap();
-        let error = load_running_config_from(tmp.path())
-            .expect_err("file loading still refuses the built-in Codex protocol");
-        assert!(error.to_string().contains("temporarily disabled"));
+        load_running_config_from(tmp.path())
+            .expect_err("file loading refuses a plugin provider that names no adapter");
         let session = overlay_scope_layers(running.clone(), tmp.path(), &scope, "bot")
             .expect("an unchanged running catalogue is taken as given");
         assert_eq!(session.providers, running.providers);

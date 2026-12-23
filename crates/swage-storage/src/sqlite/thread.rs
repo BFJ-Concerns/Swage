@@ -469,10 +469,10 @@ impl ThreadStore for SqliteStorage {
         .await
     }
 
-    async fn get_codex_tools_json(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+    async fn get_codex_thread_setup_json(&self, id: Uuid) -> Result<Option<String>, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT codex_tools_json FROM threads WHERE id = ?1",
+                "SELECT codex_thread_setup_json FROM threads WHERE id = ?1",
                 params![id.to_string()],
                 |row| row.get(0),
             )
@@ -482,16 +482,16 @@ impl ThreadStore for SqliteStorage {
         .await
     }
 
-    async fn set_codex_tools_json(
+    async fn set_codex_thread_setup_json(
         &self,
         id: Uuid,
-        tools_json: Option<&str>,
+        setup_json: Option<&str>,
     ) -> Result<(), StorageError> {
-        let tools_json = tools_json.map(ToString::to_string);
+        let setup_json = setup_json.map(ToString::to_string);
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE threads SET codex_tools_json = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id.to_string(), tools_json, Utc::now().to_rfc3339()],
+                "UPDATE threads SET codex_thread_setup_json = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id.to_string(), setup_json, Utc::now().to_rfc3339()],
             )?;
             Ok(())
         })

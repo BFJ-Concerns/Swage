@@ -29,9 +29,9 @@
 //! fails: the call is refused, never run under a policy the record no longer
 //! gives.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission,
@@ -46,7 +46,7 @@ use super::{
 /// count serves the whole gateway: a change names no session, and a turn it
 /// does not touch derives the policy it already has.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SandboxGrants(Arc<AtomicU64>);
+pub(crate) struct SandboxGrants(Arc<watch::Sender<u64>>);
 
 impl SandboxGrants {
     /// Say that the record now holds something a sandbox policy is derived
@@ -55,11 +55,17 @@ impl SandboxGrants {
     /// waits on it goes on: that turn's next tool call then runs under the
     /// policy the record gives.
     pub(crate) fn changed(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.send_modify(|revision| *revision += 1);
+    }
+
+    /// Hears of every change from now on, for a turn whose model runs in a
+    /// program that acts between tool calls.
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+        self.0.subscribe()
     }
 
     fn revision(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        *self.0.borrow()
     }
 }
 
@@ -201,6 +207,25 @@ impl TurnPolicy {
     /// The policy a command is started under.
     pub(crate) fn sandbox(&self) -> &swage_sandbox::SandboxConfig {
         &self.sandbox
+    }
+}
+
+/// What a turn's commands may reach as the record stands when it is asked,
+/// for a program that carries out actions of its own in the turn: what
+/// confines it is a projection of this one derivation, never a second
+/// account of the session's grants.
+#[async_trait::async_trait]
+pub(crate) trait GrantedReach: Send + Sync {
+    async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError>;
+}
+
+#[async_trait::async_trait]
+impl GrantedReach for TurnSandbox {
+    /// Derived afresh, not read from the turn's own sandbox: a program that
+    /// confines itself is told where that sandbox is switched off too, and
+    /// without waiting for a call that is running in it.
+    async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
+        self.source.reach().await
     }
 }
 

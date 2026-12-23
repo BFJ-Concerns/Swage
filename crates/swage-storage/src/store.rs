@@ -1397,14 +1397,16 @@ pub trait ThreadStore: Send + Sync {
         ))
     }
 
-    async fn get_codex_tools_json(&self, _id: Uuid) -> Result<Option<String>, StorageError> {
+    /// What the Codex thread of `set_codex_thread_id` was started with: the
+    /// session's tools it was offered and the settings it was opened under.
+    async fn get_codex_thread_setup_json(&self, _id: Uuid) -> Result<Option<String>, StorageError> {
         Ok(None)
     }
 
-    async fn set_codex_tools_json(
+    async fn set_codex_thread_setup_json(
         &self,
         _id: Uuid,
-        _tools_json: Option<&str>,
+        _setup_json: Option<&str>,
     ) -> Result<(), StorageError> {
         Ok(())
     }

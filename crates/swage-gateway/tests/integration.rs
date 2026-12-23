@@ -27,6 +27,8 @@ mod integration;
 mod inter_agent_messaging_integration;
 #[path = "integration/material_management_integration.rs"]
 mod material_management_integration;
+#[path = "integration/memory_curation_start_integration.rs"]
+mod memory_curation_start_integration;
 #[path = "integration/message_origin_integration.rs"]
 mod message_origin_integration;
 #[path = "integration/onboarding_recovery_integration.rs"]

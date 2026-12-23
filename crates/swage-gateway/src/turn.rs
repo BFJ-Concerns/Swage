@@ -105,7 +105,7 @@ use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
     request_sandbox_degradation_approval,
 };
-pub(crate) use sandbox_policy::{SandboxGrants, TurnSandbox};
+pub(crate) use sandbox_policy::{GrantedReach, SandboxGrants, TurnSandbox};
 pub use turn_input::TurnInput;
 pub(crate) use turn_input::*;
 use turn_release::{
@@ -281,6 +281,14 @@ pub(super) async fn process_turn_with_composition_and_focus(
     result
 }
 
+/// Leave the model `session` holds out of this reading of it, so that what
+/// is resolved for it runs on the model its agent's configuration names. The
+/// stored session keeps its own.
+fn without_own_model(session: &mut swage_storage::Session) {
+    session.selected_model_id = None;
+    session.unmatched_model_choice = None;
+}
+
 /// The hooks at `turn_end` a turn holds until it has ended.
 type TurnEndHooks = Vec<(
     swage_protocol::client::turn_graph::HookMode,
@@ -306,7 +314,9 @@ impl HeldTurnEnd {
     /// Tell the hooks at `turn_end` that `turn_id` ended, in the state its
     /// row records: the hooks the turn resolved, under the model and
     /// configuration it ran with, or, where it ended before resolving them,
-    /// the hooks [`tell_turn_end`] resolves for it under `graph`.
+    /// the hooks [`tell_turn_end`] would resolve for it under `graph`, on the
+    /// configured model as the pass's turn runs
+    /// ([`TurnInput::on_configured_model`]).
     pub(crate) async fn tell(
         self,
         state: &AppState,
@@ -325,7 +335,10 @@ impl HeldTurnEnd {
                     observe_turn_end(&hooks, session_id, turn_id, final_state).await;
                 }
             }
-            None => tell_turn_end(state, session_id, turn_id, Some(graph), None).await,
+            None => {
+                resolve_and_tell_turn_end(state, session_id, turn_id, Some(graph), None, true)
+                    .await;
+            }
         }
     }
 }
@@ -416,8 +429,28 @@ pub(crate) async fn tell_turn_end(
     graph: Option<Arc<crate::turn_graph::ActiveGraph>>,
     workflow_run_id: Option<Uuid>,
 ) {
+    resolve_and_tell_turn_end(state, session_id, turn_id, graph, workflow_run_id, false).await;
+}
+
+/// [`tell_turn_end`], for a turn that ran on its agent's configured model
+/// where `on_configured_model`, and otherwise on its conversation's.
+async fn resolve_and_tell_turn_end(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    graph: Option<Arc<crate::turn_graph::ActiveGraph>>,
+    workflow_run_id: Option<Uuid>,
+    on_configured_model: bool,
+) {
     match heap_future::build(|| {
-        resolve_turn_end(state, session_id, turn_id, graph, workflow_run_id)
+        resolve_turn_end(
+            state,
+            session_id,
+            turn_id,
+            graph,
+            workflow_run_id,
+            on_configured_model,
+        )
     })
     .await
     {
@@ -437,6 +470,7 @@ async fn resolve_turn_end(
     turn_id: Uuid,
     graph: Option<Arc<crate::turn_graph::ActiveGraph>>,
     workflow_run_id: Option<Uuid>,
+    on_configured_model: bool,
 ) -> Result<Option<(TurnEndHooks, TurnState)>, GatewayError> {
     let Some(turn) = state.storage.get_turn(turn_id).await? else {
         return Ok(None);
@@ -444,11 +478,14 @@ async fn resolve_turn_end(
     if !turn.state.is_terminal() {
         return Ok(None);
     }
-    let session = state
+    let mut session = state
         .storage
         .get_session(session_id)
         .await?
         .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    if on_configured_model {
+        without_own_model(&mut session);
+    }
     let topic =
         state
             .topic_store
@@ -631,6 +668,7 @@ async fn coordinate_turn(
         step_failure_plan,
         held_turn_end,
         model_choice,
+        on_configured_model,
         skill_names,
     } = input;
 
@@ -737,6 +775,9 @@ async fn coordinate_turn(
         pin_default_model,
     ) = match Box::pin(async {
         let _settings = state.config_updates.lock().await;
+        if on_configured_model {
+            without_own_model(&mut session);
+        }
         let (mut config, output_retries) =
             resolve_turn_admission_config(state, &scope, &session, instructions.as_deref()).await?;
         // The person's choice of model, sent with this message, becomes the
@@ -752,7 +793,8 @@ async fn coordinate_turn(
             )
             .await?;
         }
-        let pin_default_model = session.unmatched_model_choice.is_none()
+        let pin_default_model = !on_configured_model
+            && session.unmatched_model_choice.is_none()
             && requested_model.is_none()
             && session
                 .selected_model_id
@@ -1667,6 +1709,7 @@ async fn coordinate_turn(
         SettledDispatcher::Ended => return Ok(()),
     };
     let sandbox_guard = dispatcher_build.sandbox_guard;
+    let reach = dispatcher_build.reach;
     let mut environment =
         build_session_environment(&topic, &tool_root, &session, &workspace_policy);
     environment.sandboxed_ssh =
@@ -1885,12 +1928,12 @@ async fn coordinate_turn(
                 thread_id,
                 prepared_turn_id,
                 topic_id,
-                agent_id: &session.agent_id,
                 model_name: &model_name,
                 failure_wording: &failure_wording,
                 requested_effort,
                 agent_call_scope,
                 sandbox_guard: &sandbox_guard,
+                reach,
                 report_json: &mut report_json,
                 ws_tx: &ws_tx,
                 user_message: before_inbound.canonical_content.clone(),

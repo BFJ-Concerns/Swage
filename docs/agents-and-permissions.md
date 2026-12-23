@@ -202,6 +202,7 @@ one. It cannot:
   stored secret, to a provider. It can give a provider a key you give it;
 - change where or how a provider that holds a key sends it: its address, its
   protocol, or whether the key may travel unencrypted;
+- sign a provider in or out, such as Codex;
 - choose a program the gateway runs on its own machine, such as the Python
   interpreter or the browser, or add hosts the browser may reach beyond its
   defaults;

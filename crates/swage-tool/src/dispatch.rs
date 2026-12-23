@@ -650,6 +650,108 @@ impl ToolDispatcher {
             .await
     }
 
+    /// The review an action meets that another program proposes and would
+    /// carry out itself, judged as the call of `tool_name` it amounts to:
+    /// `Ok` where it may go ahead, `ToolError::RequiresApproval` where a
+    /// person is asked first, and any other error where it is refused.
+    ///
+    /// The call hook sees it before the gates, as it sees every call. The
+    /// program can only carry the action out as it proposed it, so one the
+    /// hook would change is refused. The gates are
+    /// [`Self::standing_of_action`]'s.
+    pub async fn review_action(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        confined: bool,
+        ctx: &dyn ToolContext,
+    ) -> Result<(), ToolError> {
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.check_admission(tool_name)?;
+        }
+        if let Some(hook) = &self.call_hook {
+            let reason = match hook
+                .before_dispatch(tool_name, arguments.clone(), ctx)
+                .await
+            {
+                CallHookDecision::Continue(params) if params == *arguments => None,
+                CallHookDecision::Continue(_) | CallHookDecision::Rewrite { .. } => Some(Some(
+                    "it may only go ahead changed, and the program that proposed it cannot change it"
+                        .to_owned(),
+                )),
+                CallHookDecision::Veto(reason) => Some(reason),
+            };
+            if let Some(reason) = reason {
+                return Err(ToolError::Refused {
+                    name: tool_name.to_owned(),
+                    reason,
+                });
+            }
+        }
+        self.standing_of_action(tool_name, arguments, confined)
+    }
+
+    /// How the gates alone stand on an action another program would carry
+    /// out itself, with the outcomes of [`Self::review_action`]: what the
+    /// program can be told of its limits before it proposes anything.
+    ///
+    /// `confined` says whether the program keeps the action inside its own
+    /// sandbox, which is what this turn's sandbox is to a call it runs. Where
+    /// the session asks for a sandbox, an action outside one is the person's
+    /// to allow, so an unattended turn is refused it, as it is refused any
+    /// reach nobody has answered for.
+    pub fn standing_of_action(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        confined: bool,
+    ) -> Result<(), ToolError> {
+        use crate::session_policy::{Reach, TurnAttendance};
+        if let Some(strategy) = &self.execution_strategy {
+            strategy.check_admission(tool_name)?;
+        }
+        let tool = self
+            .registry
+            .get(tool_name)
+            .ok_or_else(|| ToolError::NotFound {
+                name: tool_name.to_owned(),
+            })?;
+        let policy = self.call_policy.map(|policy| TurnCallPolicy {
+            sandboxed: confined,
+            ..policy
+        });
+        let review = review_call(&self.permissions, policy.as_ref(), tool.as_ref(), arguments)?;
+        let subject = crate::approval_subject::approval_subject(tool.as_ref(), arguments);
+        if let PermissionCheckResult::RequiresApproval {
+            timeout_secs,
+            timeout_policy,
+        } = review
+        {
+            return Err(ToolError::from(swage_core::PausedCall {
+                name: tool_name.to_owned(),
+                subject,
+                arguments: arguments.clone(),
+                timeout_secs,
+                timeout_policy,
+            }));
+        }
+        if let Some(policy) = policy
+            && !confined
+            && policy.session.requests_sandbox()
+            && policy.attendance == TurnAttendance::Unattended
+            && let Reach::Refuse(reason) =
+                policy
+                    .session
+                    .unanswered((), subject, TurnAttendance::Unattended)
+        {
+            return Err(ToolError::Refused {
+                name: tool_name.to_owned(),
+                reason: Some(reason),
+            });
+        }
+        Ok(())
+    }
+
     /// Execute a call whose review is done: one a person approved after
     /// `dispatch` paused it with `ToolError::RequiresApproval`, or one
     /// handed to execution once already that is run again with a location
@@ -879,6 +981,142 @@ mod tests {
 
     fn ctx() -> MockToolContext {
         MockToolContext::new("agent-test", "sess-test")
+    }
+
+    /// The call hook's word on an action another program proposes binds it:
+    /// a veto refuses it, and so does a change the program could not make.
+    #[tokio::test]
+    async fn a_proposed_action_answers_to_the_call_hook() {
+        struct Decides(CallHookDecision);
+        #[async_trait]
+        impl ToolCallHook for Decides {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> CallHookDecision {
+                self.0.clone()
+            }
+        }
+        let proposed = json!({"text": "hi"});
+        for (decision, refused) in [
+            (CallHookDecision::Continue(proposed.clone()), None),
+            (
+                CallHookDecision::Continue(json!({"text": "bye"})),
+                Some("cannot change it"),
+            ),
+            (
+                CallHookDecision::Rewrite {
+                    name: "other".into(),
+                    params: proposed.clone(),
+                },
+                Some("cannot change it"),
+            ),
+            (
+                CallHookDecision::Veto(Some("not on a Friday".into())),
+                Some("not on a Friday"),
+            ),
+        ] {
+            let review = make_dispatcher("echo", true, false)
+                .with_call_hook(Arc::new(Decides(decision.clone())))
+                .review_action("echo", &proposed, true, &ctx())
+                .await;
+            match (&review, refused) {
+                (Ok(()), None) => {}
+                (
+                    Err(ToolError::Refused {
+                        reason: Some(reason),
+                        ..
+                    }),
+                    Some(expected),
+                ) if reason.contains(expected) => {}
+                _ => panic!("{decision:?} gave {review:?}"),
+            }
+        }
+    }
+
+    /// An action another program would carry out is judged as the call it
+    /// amounts to. Outside a sandbox the session asks for, it goes ahead only
+    /// where a person could be asked or the session waives the asking.
+    #[test]
+    fn a_proposed_action_meets_the_review_of_its_call() {
+        use crate::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
+        use swage_protocol::client::permission::PermissionPreset;
+
+        #[derive(Debug, PartialEq)]
+        enum Review {
+            Goes,
+            Asks,
+            Refused,
+        }
+        use PermissionPreset::{ReadOnly, Unrestricted, Workspace};
+        use Review::{Asks, Goes, Refused};
+        use TurnAttendance::{Attended, Unattended};
+
+        let review = |granted, preset, attendance, skip, confined| {
+            let mut dispatcher = make_dispatcher("echo", granted, false);
+            dispatcher
+                .permissions
+                .require_approval
+                .push(RequireApprovalEntry {
+                    tool_name: "echo".into(),
+                    timeout_secs: None,
+                    timeout_policy: None,
+                });
+            let dispatcher = dispatcher.with_call_policy(TurnCallPolicy {
+                session: SessionPolicy {
+                    preset,
+                    sandbox_enabled: true,
+                    skip_questions: skip,
+                    allow_unanswered_unattended: skip,
+                },
+                attendance,
+                sandboxed: true,
+            });
+            match dispatcher.standing_of_action("echo", &json!({"text": "hi"}), confined) {
+                Ok(()) => Goes,
+                Err(ToolError::RequiresApproval { .. }) => Asks,
+                Err(_) => Refused,
+            }
+        };
+
+        for (granted, preset, attendance, skip, confined, expected) in [
+            (true, Workspace, Attended, false, true, Asks),
+            (true, Workspace, Attended, false, false, Asks),
+            (true, Workspace, Attended, true, false, Goes),
+            (true, Workspace, Unattended, false, true, Goes),
+            (true, Workspace, Unattended, false, false, Refused),
+            (true, Workspace, Unattended, true, false, Goes),
+            (true, Unrestricted, Unattended, false, false, Goes),
+            (true, ReadOnly, Attended, false, true, Refused),
+            (false, Workspace, Attended, false, true, Refused),
+            (false, Unrestricted, Attended, false, true, Refused),
+        ] {
+            assert_eq!(
+                review(granted, preset, attendance, skip, confined),
+                expected,
+                "granted {granted}, {preset:?}, {attendance:?}, skip {skip}, confined {confined}"
+            );
+        }
+
+        // With nothing on the approval list, only leaving the sandbox asks.
+        let unlisted = make_dispatcher("echo", true, false).with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                preset: Workspace,
+                sandbox_enabled: true,
+                skip_questions: false,
+                allow_unanswered_unattended: false,
+            },
+            attendance: Attended,
+            sandboxed: true,
+        });
+        let standing = |confined| unlisted.standing_of_action("echo", &json!({}), confined);
+        assert!(standing(true).is_ok());
+        assert!(matches!(
+            standing(false),
+            Err(ToolError::RequiresApproval { .. })
+        ));
     }
 
     #[test]

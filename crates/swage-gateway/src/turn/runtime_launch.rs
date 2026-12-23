@@ -16,10 +16,9 @@ use tokio::task::JoinHandle;
 use super::{
     AgentBuilder, AgentConfig, AgentError, AgentEvent, AppState, Arc, CancellationToken,
     ChatMessage, GatewayDelegationHandler, GatewayError, SandboxGuard, ServerEvent, ToolDispatcher,
-    TurnRequest, Uuid, WorkflowAttemptResolution, build_approval_registrar,
-    build_permission_config, mpsc, record_agent_call_attempt_before_execution,
-    record_effort_snapshot, record_failed_state, record_output_limit_snapshot,
-    resolve_model_catalogue_entry, shutdown_sandbox_guard,
+    TurnRequest, Uuid, WorkflowAttemptResolution, build_approval_registrar, mpsc,
+    record_agent_call_attempt_before_execution, record_effort_snapshot, record_failed_state,
+    record_output_limit_snapshot, resolve_model_catalogue_entry, shutdown_sandbox_guard,
 };
 use swage_agent::OutboundMessage;
 
@@ -224,12 +223,14 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) thread_id: Uuid,
     pub(super) prepared_turn_id: Uuid,
     pub(super) topic_id: Uuid,
-    pub(super) agent_id: &'a str,
     pub(super) model_name: &'a str,
     pub(super) failure_wording: &'a super::projection::TurnFailureWording,
     pub(super) requested_effort: Option<swage_core::Effort>,
     pub(super) agent_call_scope: Option<Uuid>,
     pub(super) sandbox_guard: &'a Option<SandboxGuard>,
+    /// What the session's commands may reach on this machine, or none where
+    /// a remote device runs them.
+    pub(super) reach: Option<Arc<dyn super::GrantedReach>>,
     pub(super) report_json: &'a mut serde_json::Value,
     pub(super) ws_tx: &'a mpsc::UnboundedSender<ServerEvent>,
     pub(super) user_message: String,
@@ -267,12 +268,12 @@ pub(super) async fn launch_turn_runtime(
         thread_id,
         prepared_turn_id,
         topic_id,
-        agent_id,
         model_name,
         failure_wording,
         requested_effort,
         agent_call_scope,
         sandbox_guard,
+        reach,
         report_json,
         ws_tx,
         user_message,
@@ -289,43 +290,120 @@ pub(super) async fn launch_turn_runtime(
         admission,
     } = launch;
     let dispatcher = tools_offered(config, dispatcher, report_json);
-    let handle = if is_codex_turn {
-        let effort = requested_effort
-            .map(|requested| resolve_turn_effort(config, &config.models.default, None, requested));
-        if let Some(resolved) = effort.as_ref() {
-            record_effort_snapshot(report_json, resolved);
+    let provider = crate::startup::conversation_completion_provider(state, config).await;
+    let mut agent_config = agent_config;
+    if !is_codex_turn {
+        // The output limit is resolved once, here, against the effective
+        // model, and its source is written into the turn's audit snapshot.
+        // Codex sets its own.
+        if let Some(resolved) = settle_output_limit(config, provider.as_ref(), &mut agent_config) {
+            record_output_limit_snapshot(report_json, resolved);
         }
-        let resolution = WorkflowAttemptResolution {
-            model: Some(model_name.to_owned()),
-            effort: effort
-                .as_ref()
-                .and_then(swage_core::ResolvedEffort::served_level),
-            session_id: Some(session_id),
-            thread_id: Some(thread_id),
-            turn_id: Some(prepared_turn_id),
-        };
-        record_agent_call_attempt_before_execution(
-            state,
-            session_id,
-            prepared_turn_id,
-            agent_call_scope,
-            &resolution,
-            sandbox_guard,
-        )
-        .await?;
-        let remembered_answers =
-            crate::question::SessionAnswers::load(state, Some(session_id), None).await;
-        let permissions = build_permission_config(
+    }
+    let mut agent_builder = AgentBuilder::new()
+        .config(agent_config)
+        .provider(Arc::clone(&provider))
+        .storage(state.storage.clone())
+        .tool_dispatcher(dispatcher)
+        .approval_registrar(build_approval_registrar(state.approval_channels.clone()))
+        .request_judge(Arc::new(crate::request_judge::GatewayRequestJudge::new(
+            state.clone(),
+        )))
+        .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
+        .failure_explanation(Arc::new(failure_wording.clone()))
+        .interruption(Arc::clone(&state.turn_interruption))
+        .context_transfer_config(config.runtime.communication.context_transfer.clone());
+    if let Some(hook_registry) = state.hook_registry.clone() {
+        agent_builder = agent_builder.hook_registry(hook_registry);
+    }
+    if let Some(summariser) = compaction_summariser {
+        agent_builder = agent_builder.compaction_summariser(summariser);
+    }
+    if let Some(steps) = model_call_steps.clone() {
+        agent_builder = agent_builder.model_call_steps(steps);
+    }
+    if let Some(policy) = &step_failures {
+        agent_builder = agent_builder.required_step_failure(policy.stop_reason());
+    }
+    let agent = match agent_builder.build() {
+        Ok(agent) => agent,
+        Err(error) => {
+            tracing::error!(%error, "failed to build agent for turn");
+            let message = error.to_string();
+
+            shutdown_sandbox_guard(
+                sandbox_guard,
+                "failed to shut down turn sandbox after agent construction error",
+            )
+            .await;
+            if record_failed_state(state, session_id, prepared_turn_id, &message).await?
+                == TurnState::Failed
+            {
+                let _ = ws_tx.send(ServerEvent::Error {
+                    code: "agent_construction_error".into(),
+                    message: message.clone(),
+                });
+            }
+            return Err(GatewayError::WebSocketError(format!(
+                "agent construction failed: {error}"
+            )));
+        }
+    };
+    // The intent is resolved once, here, against the effective model's
+    // declared capability; adapters express the resolved control. The
+    // outcome is written into the turn's audit snapshot so a clamp or an
+    // unsupported `off` is reconstructable from the record.
+    let effort = requested_effort.map(|requested| {
+        resolve_turn_effort(
             config,
-            &state.active_config(),
-            &remembered_answers,
-            dispatcher.registry(),
-        );
+            &config.models.default,
+            (!is_codex_turn).then_some(provider.as_ref()),
+            requested,
+        )
+    });
+    if let Some(resolved) = effort.as_ref() {
+        record_effort_snapshot(report_json, resolved);
+    }
+    // The dispatch record names what the call *asked* for; what the
+    // turn actually resolved is only known here, so it is written over
+    // the attempt the run opened for this turn rather than into the
+    // dispatch record. Each turn resolves its own attempt, so a call
+    // replay re-dispatched keeps the interrupted attempt beside the one
+    // that follows it.
+    let resolution = WorkflowAttemptResolution {
+        model: Some(model_name.to_owned()),
+        effort: effort
+            .as_ref()
+            .and_then(swage_core::ResolvedEffort::served_level),
+        session_id: Some(session_id),
+        thread_id: Some(thread_id),
+        turn_id: Some(prepared_turn_id),
+    };
+    record_agent_call_attempt_before_execution(
+        state,
+        session_id,
+        prepared_turn_id,
+        agent_call_scope,
+        &resolution,
+        sandbox_guard,
+    )
+    .await?;
+    let execution = swage_agent::context::TurnExecutionContext {
+        session_id,
+        thread_id,
+        turn_id: prepared_turn_id,
+        topic_id: Some(topic_id),
+    };
+    let handle = if is_codex_turn {
         let codex_request = crate::codex::CodexTurnRequest {
-            session_id,
-            thread_id,
-            turn_id: prepared_turn_id,
-            agent_id: agent_id.to_owned(),
+            turn: swage_agent::HostedTurn::new(
+                agent,
+                execution,
+                assembled_messages,
+                event_tx,
+                cancel_token,
+            ),
+            reach,
             model: model_name.to_owned(),
             provider_id: config
                 .models
@@ -333,12 +411,6 @@ pub(super) async fn launch_turn_runtime(
                 .map(|model| model.provider_id.clone()),
             effort,
             user_message,
-            assembled_context: assembled_messages,
-            agent_config,
-            permissions,
-            dispatcher: Arc::new(dispatcher),
-            event_tx,
-            cancellation: cancel_token,
             model_call_steps,
             step_failures,
             failure_wording: failure_wording.clone(),
@@ -346,111 +418,11 @@ pub(super) async fn launch_turn_runtime(
         let codex_state = state.clone();
         tokio::spawn(async move {
             let _admission = admission;
-            crate::codex::run_turn(codex_state, codex_request).await
+            Box::pin(crate::codex::run_turn(codex_state, codex_request)).await
         })
     } else {
-        let provider = crate::startup::selected_model_provider(state, config).await;
-        // The output limit is resolved once, here, against the effective
-        // model, and its source is written into the turn's audit snapshot.
-        let mut agent_config = agent_config;
-        if let Some(resolved) = settle_output_limit(config, provider.as_ref(), &mut agent_config) {
-            record_output_limit_snapshot(report_json, resolved);
-        }
-        let mut agent_builder = AgentBuilder::new()
-            .config(agent_config)
-            .provider(Arc::clone(&provider))
-            .storage(state.storage.clone())
-            .tool_dispatcher(dispatcher)
-            .approval_registrar(build_approval_registrar(state.approval_channels.clone()))
-            .request_judge(Arc::new(crate::request_judge::GatewayRequestJudge::new(
-                state.clone(),
-            )))
-            .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
-            .failure_explanation(Arc::new(failure_wording.clone()))
-            .interruption(Arc::clone(&state.turn_interruption))
-            .context_transfer_config(config.runtime.communication.context_transfer.clone());
-        if let Some(hook_registry) = state.hook_registry.clone() {
-            agent_builder = agent_builder.hook_registry(hook_registry);
-        }
-        if let Some(summariser) = compaction_summariser {
-            agent_builder = agent_builder.compaction_summariser(summariser);
-        }
-        if let Some(steps) = model_call_steps.clone() {
-            agent_builder = agent_builder.model_call_steps(steps);
-        }
-        if let Some(policy) = step_failures {
-            agent_builder = agent_builder.required_step_failure(policy.stop_reason());
-        }
-        let agent = match agent_builder.build() {
-            Ok(agent) => agent,
-            Err(error) => {
-                tracing::error!(%error, "failed to build agent for turn");
-                let message = error.to_string();
-
-                shutdown_sandbox_guard(
-                    sandbox_guard,
-                    "failed to shut down turn sandbox after agent construction error",
-                )
-                .await;
-                if record_failed_state(state, session_id, prepared_turn_id, &message).await?
-                    == TurnState::Failed
-                {
-                    let _ = ws_tx.send(ServerEvent::Error {
-                        code: "agent_construction_error".into(),
-                        message: message.clone(),
-                    });
-                }
-                return Err(GatewayError::WebSocketError(format!(
-                    "agent construction failed: {error}"
-                )));
-            }
-        };
-        // The intent is resolved once, here, against the effective model's
-        // declared capability; adapters express the resolved control. The
-        // outcome is written into the turn's audit snapshot so a clamp or an
-        // unsupported `off` is reconstructable from the record.
-        let effort = requested_effort.map(|requested| {
-            resolve_turn_effort(
-                config,
-                &config.models.default,
-                Some(provider.as_ref()),
-                requested,
-            )
-        });
-        if let Some(resolved) = effort.as_ref() {
-            record_effort_snapshot(report_json, resolved);
-        }
-        // The dispatch record names what the call *asked* for; what the
-        // turn actually resolved is only known here, so it is written over
-        // the attempt the run opened for this turn rather than into the
-        // dispatch record. Each turn resolves its own attempt, so a call
-        // replay re-dispatched keeps the interrupted attempt beside the one
-        // that follows it.
-        let resolution = WorkflowAttemptResolution {
-            model: Some(model_name.to_owned()),
-            effort: effort
-                .as_ref()
-                .and_then(swage_core::ResolvedEffort::served_level),
-            session_id: Some(session_id),
-            thread_id: Some(thread_id),
-            turn_id: Some(prepared_turn_id),
-        };
-        record_agent_call_attempt_before_execution(
-            state,
-            session_id,
-            prepared_turn_id,
-            agent_call_scope,
-            &resolution,
-            sandbox_guard,
-        )
-        .await?;
         let turn_request = TurnRequest {
-            execution: swage_agent::context::TurnExecutionContext {
-                session_id,
-                thread_id,
-                turn_id: prepared_turn_id,
-                topic_id: Some(topic_id),
-            },
+            execution,
             user_message,
             assembled_context: assembled_messages,
             compaction_focus,

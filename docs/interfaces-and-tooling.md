@@ -313,6 +313,17 @@ handed it over finishes. Beside the switch,
 **Memory curation** sets how many minutes a conversation must be quiet
 before a pass.
 
+Swage looks for quiet conversations as it starts, and again a minute after
+it finishes each time, and begins at most three passes each time, one after
+another. A gateway started over many conversations with something unread works
+through them a few at a time, the ones you spoke in last first. Each pass runs
+on the model the curator is configured to use at that moment. That is your
+default model unless the topic or the curator's own agent configuration names
+another, so changing the default changes it wherever neither does. A pass that
+fails is not tried again for at least five minutes, and that wait doubles with
+each further failure, up to six hours. An archived conversation gets no pass.
+When a new turn brings it back, the next pass reads whatever was left unread.
+
 ## The record
 
 **Activity → Record** shows the local audit record under **Events**, with
@@ -1248,16 +1259,76 @@ route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
 carries none. The voice provider follows
 the setting of the provider that serves voice.
 
-The built-in Codex app server (`protocol = "codex"`) is temporarily
-disabled: a configuration naming it does not load, until Swage can ask you
-to approve the commands and file changes it makes. Settings offers no Codex
-provider kind. Codex models stay
-reachable through a supported API provider: use `openai-responses` for a
-GPT/Codex-family model served over Responses, or `openai` for an endpoint
-that serves it over Chat Completions. Add the upstream model ID to that
-provider and choose **Make default** on its row. An existing CLI sign-in does not enable the
-disabled app-server route or automatically supply an API credential for
-these routes.
+A Codex provider (`protocol = "codex"`) runs the Codex program installed on
+the computer Swage runs on, on a ChatGPT sign-in, so it takes no address and
+no key. Add it in Settings → Providers, sign in there, then add a model.
+Codex runs the model and its own commands and file edits; Swage supplies the
+conversation and the session's tools. The session's permissions cover both:
+
+- Codex works inside its own sandbox, which reaches what the session's own
+  commands may reach: it writes in the workspace, but not in a folder you
+  attached for reading only, and does not see the private files Swage hides
+  from commands. Its commands have no network and are not given Swage's own
+  environment variables. When it asks to run a command outside that sandbox,
+  an approval card is raised and the turn goes on by your answer, unless the
+  session asks nothing: its preset is unrestricted or its questions are
+  skipped.
+- Codex's commands need the `shell` tool, its edits to existing files
+  `file_edit`, and its creating, deleting or moving a file `file_write`. Each
+  is granted for itself. Without `shell`, Codex has no commands. With `shell`
+  but not both of the others, a file change is made only where its own tool is
+  granted, and the sandbox is read-only unless each command is checked with
+  you first (see the next point), so a command that has to write asks to leave
+  it. Codex makes a change to several files whole or not at all, so one that
+  edits a file and also creates, deletes or moves one needs both tools, and
+  may raise a card for each.
+- With `shell`, `file_write` or `file_edit` on the session's
+  `require_approval` list, every command and file change Codex wants to make
+  is checked against the list first, and one that needs a review raises a
+  card. While any of the three is listed, each command raises one too,
+  because Codex may run a command it was allowed outside its sandbox. A
+  session that asks nothing raises no card for any of these.
+- An answer you chose to have remembered covers later requests, and Codex's
+  requests are put to you one at a time.
+- A plugin or hook that checks the session's tool calls also checks what
+  Codex asks to do, and one that would change a request declines it. It does
+  not see the commands and edits Codex makes inside its sandbox without
+  asking.
+- A file change that reaches outside the workspace, or into a folder attached
+  for reading only, is declined without asking, and so is a request for
+  network access or a wider sandbox.
+- Under the read-only preset, Codex runs no commands and changes no files.
+- A turn with nobody to ask, such as a scheduled one, runs commands and edits
+  inside Codex's sandbox as its grants allow. A request to run a command
+  outside that sandbox is declined unless the session's preset is
+  unrestricted, its questions are skipped, or its sandbox is turned off.
+- Codex's own web search, and the apps and plugins of its account, are
+  switched off. It searches with the session's `web_search` where that is
+  granted.
+- In a session on a paired remote device, Codex runs no commands and changes
+  no files itself, because it could only do so on the computer Swage runs on.
+  The session's tools work on the device as usual.
+
+When a turn ends or you stop it, the commands and agents Codex still has
+running for it are stopped too. If you take away access that Codex's commands
+could use while it is working, its turn is stopped, and the next one works
+within the access that is left. Access you add reaches Codex's sandbox at its
+next turn; a file change it asks to make is checked against the grants as they
+stand at that moment. If Swage says the installed Codex did not take the
+session's permissions, update Codex.
+
+Swage runs one Codex, on one sign-in. A second Codex provider that names
+another program or sign-in folder in the configuration file is refused.
+
+A Codex model serves conversations only. Work that asks a model for one
+completion, and an agent a conversation delegates to, is refused on it, so
+give those a model on another provider.
+
+Codex models can also be reached with an API key through another provider:
+use `openai-responses` for a GPT/Codex-family model served over Responses, or
+`openai` for an endpoint that serves it over Chat Completions. Add the
+upstream model ID to that provider and choose **Make default** on its row. A
+Codex sign-in supplies no credential for these routes.
 
 ### Secret manager and backends
 
@@ -1373,15 +1444,17 @@ entered. Each use and each refusal is in the audit trail with the site.
 
 ### Codex auth store
 
-The file backend is how the gateway governs credentials that a companion
-tool manages itself. The Codex CLI keeps its ChatGPT OAuth tokens in an
-`auth.json` file. Swage's retained integration uses
-`~/.swage/codex/auth.json`, or `$SWAGE_HOME/codex/auth.json` when that data
-root is set; it does not read `~/.codex/auth.json`. At startup, the gateway
-registers file-backed access-token and refresh-token records pointing into
-that document, even while the integration is disabled. Registration enables
-neither sign-in nor Codex turns. These OAuth-token records cannot be used as
-`provider_key` secrets for API providers.
+The file backend is how the gateway governs credentials that a companion tool
+manages itself. The Codex CLI keeps its ChatGPT OAuth tokens in an `auth.json`
+file. Swage runs Codex with `~/.swage/codex/auth.json`, or
+`$SWAGE_HOME/codex/auth.json` when that data root is set. A sign-in made with
+the Codex CLI outside Swage is in `~/.codex/auth.json` and is not used. To
+keep the sign-in in another folder, name the folder as the Codex provider's
+`state_dir` in the configuration file. At startup, the gateway registers
+file-backed access-token and refresh-token records pointing into that
+document, whether or not a Codex provider is configured. Signing in is a
+separate step, in Settings → Providers. These OAuth-token records cannot be
+used as `provider_key` secrets for API providers.
 
 ## Surfaces
 

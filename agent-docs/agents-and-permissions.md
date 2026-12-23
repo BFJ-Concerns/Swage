@@ -259,8 +259,8 @@ secret for them, and a call it reports a secret on is stopped.
 `agent_set_addresses` in the settings answer lists these addresses. The
 person's **Trust this address** in Settings makes one theirs and lifts both.
 
-No tool lists the models of a provider not yet saved, or signs a provider in
-or out.
+No tool lists the models of a provider not yet saved, reads a provider's
+sign-in, or signs a provider in or out.
 
 ### Model settings
 
@@ -684,12 +684,15 @@ plugin and nested Python dispatchers:
   unattended workspace turn, and allowed and recorded as
   `reach_allowed_unanswered` under unrestricted or when questions are
   skipped.
-- The Codex harness (`codex/mod.rs`) follows the preset within the grants:
-  read-only runs its sandbox read-only and declines every command and file
-  change it asks to make; workspace and unrestricted both run it
-  `workspace-write`, writing only within the workspace, where `shell`,
-  `file_write` or `file_edit` is granted without asking, and read-only
-  otherwise (`sandbox_mode`). No preset runs it without its sandbox.
+- The Codex harness (`codex/`) follows the preset within the grants. What
+  Codex does by itself is confined to the reach of the session's own commands
+  and to the actions whose tools (`shell`, `file_edit`, `file_write`) are
+  granted, each for itself (`codex/confinement.rs`; the table is under the
+  Codex provider in `interfaces-and-tooling.md`). Read-only gives it no
+  commands and declines every file change. No preset starts it without its
+  sandbox, but a command it was given leave to run may run outside it. The
+  commands and file changes it asks to make are judged as calls of those tools
+  (`ToolDispatcher::review_action`), and raise the same questions.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 The switch is the person's alone: no tool offers the `PUT`, and an agent
