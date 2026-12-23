@@ -160,9 +160,9 @@ change made on the Settings page is, against the conversation that made it.
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
-| `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, and choose the saved surfaces each new session in the topic opens with. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder widens what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before either, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. |
+| `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder, and choosing the starting agent, widen what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before any of these, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. |
 | `security_settings` | The installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, and the settings for tools, memory, context and sessions, such as web search and when a session is archived, and how your browsers draw Swage under Appearance and Accessibility, such as the theme, text size, movement and contrast. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway. It reads an address, such as a provider's or the search backend's, by its origin alone, and a provider's key only as whether it has one. It cannot attach a key the installation already holds (an environment variable, a stored secret or a sign-in) to a provider, or change where or how a provider that holds one sends it, its address or whether the key may travel unencrypted: those stay on the Providers page. Nor can it choose a program the gateway runs on its own machine, such as the Python interpreter or the browser, or add hosts the browser may reach beyond its defaults. It can point a provider or web search only at a public address, or at a host and port you have already given a provider or web search. It can never reach any other address this machine holds, a global IPv6 address included, or a private, link-local or metadata address such as those a home or office network uses. Another machine on your network that holds a global address is reached as any public address is. Swage keeps to that on every later call, even if the address comes to lead somewhere else. No plugin that builds the requests to an address an agent set, or stands around them, is handed a secret you granted it, and Settings marks such an address until you choose **Trust this address**. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, and the settings for tools, memory, context and sessions, such as web search and when a session is archived, and how your browsers draw Swage under Appearance and Accessibility, such as the theme, text size, movement and contrast. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway. It reads an address, such as a provider's or the search backend's, by its origin alone, and a provider's key only as whether it has one. It cannot attach a key the installation already holds (an environment variable or a stored secret) to a provider, or change where or how a provider that holds one sends it, its address or whether the key may travel unencrypted: those stay on the Providers page. Nor can it choose a program the gateway runs on its own machine, such as the Python interpreter or the browser, or add hosts the browser may reach beyond its defaults. It can point a provider or web search only at a public address, or at a host and port you have already given a provider or web search. It can never reach any other address this machine holds, a global IPv6 address included, or a private, link-local or metadata address such as those a home or office network uses. Another machine on your network that holds a global address is reached as any public address is. Swage keeps to that on every later call, even if the address comes to lead somewhere else. No plugin that builds the requests to an address an agent set, or stands around them, is handed a secret you granted it, and Settings marks such an address until you choose **Trust this address**. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and the link codes not yet used. It can issue a link code, which sends the linked chat's replies back to that chat and nowhere else. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
 | `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. Grant this tool by name or through a named bundle: a wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
@@ -170,9 +170,9 @@ change made on the Settings page is, against the conversation that made it.
 `conversation`, outside the bundle, lists and reads conversations, starts
 an empty one in a topic or in the general scope, branches one from a
 message, sets a branch aside, stops a running conversation as Stop does,
-deletes one, switches one to another model, and attaches reference
-material to one or removes it. It changes no conversation's agent, effort
-or permissions, and sends no message. An agent cannot stop or delete the
+deletes one, switches one to another model or another effort, and
+attaches reference material to one or removes it. It changes no
+conversation's agent or permissions, and sends no message. An agent cannot stop or delete the
 conversation it is running in.
 
 Three tools let an agent act in your place in another conversation or in a
@@ -233,8 +233,8 @@ for every session; one that fails is recorded with the reason, and the
 revision before it goes on serving. No revision is edited or removed. See [The turn graph](interfaces-and-tooling.md#the-turn-graph).
 
 Each of `topic`, `conversation`, `conversation_turn`, `pending_question`,
-`surface`, `workflow`, `workflow_question`, `settings`, `skill`, `channel`
-and `turn_graph` makes its changes through the routes the screens call, so a
+`surface`, `workflow`, `workflow_question`, `settings`, `skill`, `channel`,
+`turn_graph`, `secret`, `remembered_answer` and `recovery_export` makes its changes through the routes the screens call, so a
 change made by an agent is checked, applied and recorded as the same change
 made on the screen is, and the screen opened afterwards shows it.
 
@@ -245,16 +245,48 @@ session with this grant can list and read sections. Saving requires a session th
 See [Reply controls and settings sections](interfaces-and-tooling.md#reply-controls-and-settings-sections).
 
 `plugin_package`, also outside the bundle, lists the installed plugins,
-installs a package from a path on the gateway host and enables or disables
-a plugin, by default where the conversation is. A plugin runs code outside
+installs a package from a path on the gateway host, enables or disables
+a plugin, by default where the conversation is, and removes one. It also
+grants a plugin a secret the plugin asks for, or takes the grant away. It
+grants only a secret an agent stored with `secret`, whose value the agent
+gave or had generated; a secret you stored, one you have since given a value
+of your own, or one read from the gateway's environment or a file, is
+yours to grant on the Plugins page, because a
+plugin's code reads what it is granted and an agent can install the plugin
+it grants to. A plugin runs code outside
 the sandbox in every turn where it is enabled, so in a session that reviews
-actions the person is asked before each install or enablement, even in a
-sandboxed turn, with how the plugin runs, its grants, tools, hooks,
-placements and secrets in the question. A disablement is reviewed like any
-other action. Its changes are
+actions the person is asked before each install, enablement or secret
+grant, even in a sandboxed turn. The question for an install or enablement
+says how the plugin runs, its grants, tools, hooks, placements and secrets.
+A disablement, a removal or taking a grant away is reviewed like any other
+action. Its changes are
 recorded as plugin events against the session rather than in configuration
 history. See
 [Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+
+`secret`, outside the bundle, lists the secrets the gateway keeps, never
+with their values, and stores, rotates, revokes, restores and checks them.
+The secrets an agent stores are managed ones whose value it gives or has
+generated, owned by `agent`. No reading shows a value, to the agent or to
+you, so a generated value is used only through the secret: by a plugin
+granted it, or by a tool given its `secret://` reference. Registering a
+secret read from the gateway's environment or a file on its host, or
+changing where one is read from, stays yours. It can rotate a managed secret you stored by giving its new
+value, so it can put a new key you give it in place. A secret an agent
+stored becomes yours once you give it a new value. Grant this tool by
+name: a wildcard grant excludes it, because a rotated or restored secret
+changes whose account a service is used on.
+
+`remembered_answer`, outside the bundle, lists the answers the
+installation remembers, as Settings → Security shows them, and forgets
+one, so that what it allowed is asked about again. A forgotten answer is
+recorded as forgotten by you or by the agent, in the conversation it
+worked in.
+
+`recovery_export`, outside the bundle, captures a recovery export and
+lists those captured, as Settings → Recovery does, each by what it
+counts. An export carries the value of every stored secret, so no agent
+reads one: you download it from Settings → Recovery.
 
 None of these tools changes the permission preset of a conversation, the
 agent's own or any other. You switch it from the **Permissions** menu in
@@ -578,8 +610,8 @@ still refuses changes.
 ### Default grants
 
 A fresh configuration allows all tools (`allow: ["*"]`) but
-`security_settings`, `settings`, `channel`, `turn_graph`,
-`conversation_turn` and `pending_question`, which a wildcard never grants:
+`security_settings`, `settings`, `channel`, `turn_graph`, `secret`,
+`conversation_turn`, `pending_question` and `workflow_question`, which a wildcard never grants:
 grant each by name or through a bundle that lists it. It denies none and
 requires approval for none: inside the workspace, the sandbox and the preset
 decide what runs. A `require_approval` list adds a review to a granted tool

@@ -56,10 +56,18 @@ pub const MODEL_PROVIDER: ConfigurationResource = resource("model_provider");
 pub const PENDING_QUESTION: ConfigurationResource = resource("pending_question");
 /// The settings sections installed plugins declare.
 pub const PLUGIN_SETTINGS: ConfigurationResource = resource("plugin_settings");
+/// The installation's recovery exports, as Settings → Recovery captures
+/// and lists them.
+pub const RECOVERY_EXPORT: ConfigurationResource = resource("recovery_export");
+/// The answers to questions the installation remembers, as Settings →
+/// Security lists and forgets them.
+pub const REMEMBERED_ANSWER: ConfigurationResource = resource("remembered_answer");
 /// Standing schedules.
 pub const SCHEDULE: ConfigurationResource = resource("schedule");
 /// Surfaces in any session, and the shared library of saved ones.
 pub const SURFACE: ConfigurationResource = resource("surface");
+/// The governed secrets the gateway resolves by reference.
+pub const SECRET: ConfigurationResource = resource("secret");
 /// The security checks of the install and of each topic.
 pub const SECURITY_SETTINGS: ConfigurationResource = resource("security_settings");
 /// The reasoning effort a session's turns ask for.
@@ -91,7 +99,10 @@ pub const RESOURCES: &[ConfigurationResource] = &[
     MODEL_PROVIDER,
     PENDING_QUESTION,
     PLUGIN_SETTINGS,
+    RECOVERY_EXPORT,
+    REMEMBERED_ANSWER,
     SCHEDULE,
+    SECRET,
     SECURITY_SETTINGS,
     SESSION_EFFORT,
     SESSION_VALUES,

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { downloadRecoveryExport, exportRecoveryBundle, listRecoveryExports } from "../../api/workflows";
+  import { captureRecoveryExport, downloadRecoveryExport, listRecoveryExports } from "../../api/workflows";
   import type { RecoveryExportSummary } from "../../types";
 
   let recoveryExports = $state<RecoveryExportSummary[]>([]);
@@ -26,7 +26,7 @@
   async function createExport(): Promise<void> {
     activeExportId = "new";
     try {
-      await exportRecoveryBundle();
+      await captureRecoveryExport();
       await loadExports();
       status = "Recovery export captured.";
       error = null;

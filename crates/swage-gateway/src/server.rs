@@ -448,7 +448,8 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             "/api/recovery/exports",
-            get(handlers::recovery::list_gateway_recovery_exports),
+            get(handlers::recovery::list_gateway_recovery_exports)
+                .post(handlers::recovery::capture_gateway_recovery_export),
         )
         .route(
             "/api/recovery/exports/{id}",

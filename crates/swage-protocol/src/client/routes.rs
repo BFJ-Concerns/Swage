@@ -19,8 +19,8 @@ use schemars::JsonSchema;
 
 use crate::hosting::{
     ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery, ApprovalListResponse,
-    CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
-    SecretResponse, SecretValidationResponse,
+    CreateSecretRequest, EffectiveAgentDefinitionListResponse, GenerateSecretRequest,
+    RotateSecretRequest, SecretListResponse, SecretResponse, SecretValidationResponse,
 };
 
 use super::{
@@ -56,6 +56,7 @@ use super::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
     },
     question::RememberedAnswerListResponse,
+    recovery::{RecoveryExportListResponse, RecoveryExportSummary},
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
         ModelDiscoveryQuery, ModelDiscoveryResponse, ProviderCapabilitiesRequest,
@@ -455,6 +456,43 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 201,
                 body: schema::<TopicResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_general_agent_definitions",
+            method: Method::Get,
+            path: "/api/agent-definitions",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "List the agents of sessions started in no topic, saying which a new session can \
+                start as (`selectable`) and which it starts as where none is named \
+                (`is_default`), with the installation's choice of starting agent \
+                (`default_agent`).",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<EffectiveAgentDefinitionListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_topic_agent_definitions",
+            method: Method::Get,
+            path: "/api/topics/{topic_id}/agent-definitions",
+            path_parameters: vec![Parameter {
+                name: "topic_id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "List a topic's agents, saying which a new session can start as (`selectable`) \
+                and which it starts as where none is named (`is_default`), with the topic's own \
+                choice of starting agent (`default_agent`), absent where it follows the \
+                installation's.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<EffectiveAgentDefinitionListResponse>(),
             },
         },
         Route {
@@ -2013,6 +2051,34 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<SecretValidationResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_recovery_exports",
+            method: Method::Get,
+            path: "/api/recovery/exports",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "List the recovery exports this gateway process holds, newest first, each as a summary that counts what it holds.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<RecoveryExportListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "create_recovery_export",
+            method: Method::Post,
+            path: "/api/recovery/exports",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Capture a recovery export of this installation and return its summary, without the bundle, which is downloaded from Settings → Recovery.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 201,
+                body: schema::<RecoveryExportSummary>(),
             },
         },
         Route {

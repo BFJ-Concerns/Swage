@@ -843,9 +843,14 @@ impl PluginService {
         Ok(summary)
     }
 
-    /// Archive an operator-installed package and stop all its executions.
-    /// A shipped name may be part of the gateway's default turn graph.
-    pub async fn remove(&self, name: &str) -> Result<(), PluginServiceError> {
+    /// Archive an operator-installed package and stop all its executions,
+    /// recorded as `caller`'s change. A shipped name may be part of the
+    /// gateway's default turn graph.
+    pub async fn remove(
+        &self,
+        name: &str,
+        caller: crate::config_change::ConfigChangeCaller<'_>,
+    ) -> Result<(), PluginServiceError> {
         let _installing = self.install_lock.lock().await;
         let revision = {
             let installed = self.read();
@@ -872,7 +877,10 @@ impl PluginService {
         // after those settings were saved. Refresh the audit masking values.
         let manager = crate::secret::SecretManager::new(Arc::clone(&self.storage));
         crate::turn::registered_secret_values(&manager).await?;
-        self.storage.remove_plugin(name, revision).await?;
+        let (source, session_id) = caller.audit_fields();
+        self.storage
+            .remove_plugin(name, revision, source, session_id)
+            .await?;
         let removed = self.write().remove(name).expect("the install lock is held");
         if let Some(Ok(execution)) = removed.active.map(|active| active.execution) {
             execution.stop_for_removal().await;
@@ -1662,7 +1670,8 @@ mod tests {
                     swage_protocol::client::plugin::SetPluginSecretBinding::Revoke {
                         revision: 1,
                         name: "key".into(),
-                    }
+                    },
+                    crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
                 )
                 .await,
             Err(PluginServiceError::Stale(_))
@@ -2356,6 +2365,7 @@ for line in stream:
         );
         let removed = crate::handlers::plugins::remove_plugin(
             axum::extract::State(state.clone()),
+            crate::config_change::RouteCaller::default(),
             crate::error::Path("counter".into()),
         )
         .await

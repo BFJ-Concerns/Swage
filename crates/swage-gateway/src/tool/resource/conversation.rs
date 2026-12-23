@@ -10,19 +10,21 @@ use super::ResourceRoutes;
 pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
     resource: configuration::CONVERSATION,
     about: "Read, start, branch, stop or delete this installation's conversations, this one \
-        included, choose the model one runs on, and attach reference material to one or \
-        remove it. Each conversation is a session in a topic, \
+        included, choose the model one runs on and the reasoning effort it asks for, and \
+        attach reference material to one or remove it. Each conversation is a session in a \
+        topic, \
         or in the general scope where it was started in none, and runs on one or more \
         threads: the thread it began on, and each branch taken from an earlier message of \
         it.\n\n\
         It applies when the person asks what conversations they have or what was said in \
         one, or asks for a conversation to be started, branched from a message, a branch to \
-        be set aside, a running conversation to be stopped, a conversation to be deleted or \
-        moved to another model, or text to be attached to one or taken out of it. Starting a \
+        be set aside, a running conversation to be stopped, a conversation to be deleted, \
+        moved to another model or run with more or less reasoning, or text to be attached to \
+        one or taken out of it. Starting a \
         conversation here makes an empty one, on the agent, model and effort given or the \
         topic's defaults. Sending a message to one, and running a plugin's control on a \
-        reply, are `conversation_turn`'s. Its effort is `session_effort`'s. Its permission \
-        preset is the person's to change, from the Permissions menu in the conversation.\n\n\
+        reply, are `conversation_turn`'s. Its permission preset is the \
+        person's to change, from the Permissions menu in the conversation.\n\n\
         A branch copies its thread's messages up to the message it is taken from, or up to \
         the one before it where `before` is true, and continues separately from there; the \
         thread it came from is unchanged. Setting a branch aside keeps its messages and stops \
@@ -33,11 +35,28 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         reply.\n\n\
         A conversation's model applies from its next turn; a turn already running keeps its \
         own. The next request on another model cannot reuse what a provider cached for the \
-        last one, so it can cost more; say so where the person may not expect it. Reference \
-        material is text attached to a conversation or a topic that its turns read; attaching \
-        it takes the text itself, so read a file first to attach what it holds. Archiving \
-        material takes it out of the turns from then on; the file or folder it came from is \
-        left as it is.",
+        last one, so it can cost more; say so where the person may not expect it.\n\n\
+        A conversation's effort is how hard its model is asked to reason on each turn. \
+        `get_conversation_effort` returns the level chosen for it as `effort`, and leaves \
+        `effort` out where none is chosen and each turn takes its model's default. \
+        `set_conversation_effort` chooses a level, or with `effort` null clears the choice. \
+        A change applies from the conversation's next turn; a turn already running keeps its \
+        own. The levels a model is served at are in `model_list`. On some models a request at \
+        a different effort from the request before it loses the provider's prompt cache, and \
+        the conversation's next turn then pays for the whole conversation again where it \
+        would have read most of it from the cache. That is so where the conversation's model \
+        has `effort_change_costs_cache` true in `model_provider`, and where nothing describes \
+        the model, since the loss cannot then be ruled out. The person's Effort menu asks \
+        them before it makes a change that costs the cache, and `set_conversation_effort` \
+        makes the change as given. So where a change costs the cache and the person has \
+        asked for a different effort without showing that they know of the cost, say what it \
+        costs and make the change once they agree. For this conversation, `session_effort` \
+        reads the effort together with the levels on offer and whether a change costs the \
+        cache.\n\n\
+        Reference material is text attached to a conversation or a topic that its turns \
+        read; attaching it takes the text itself, so read a file first to attach what it \
+        holds. Archiving material takes it out of the turns from then on; the file or folder \
+        it came from is left as it is.",
     operations: &[
         "list_recent_sessions",
         "list_conversations",
@@ -52,6 +71,8 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         "cancel_conversation_turn",
         "delete_conversation",
         "set_conversation_model",
+        "get_conversation_effort",
+        "set_conversation_effort",
         "list_session_materials",
         "create_material",
         "archive_material",

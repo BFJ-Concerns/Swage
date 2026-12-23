@@ -4143,7 +4143,13 @@ impl PluginStore for MockStorage {
     async fn list_plugin_revisions(&self) -> Result<Vec<PluginRevisionRecord>, StorageError> {
         Ok(vec![])
     }
-    async fn remove_plugin(&self, _: &str, _: u32) -> Result<(), StorageError> {
+    async fn remove_plugin(
+        &self,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: Option<Uuid>,
+    ) -> Result<(), StorageError> {
         Err(StorageError::QueryFailed(
             "plugin removals require SQLite".into(),
         ))
@@ -4167,6 +4173,8 @@ impl PluginStore for MockStorage {
     async fn set_plugin_secret_grant(
         &self,
         _: &swage_storage::model::PluginSecretDeclaration,
+        _: Option<Uuid>,
+        _: &str,
         _: Option<Uuid>,
     ) -> Result<swage_storage::model::PluginSecretGrantChange, StorageError> {
         Err(StorageError::QueryFailed(
@@ -4571,7 +4579,12 @@ impl ApprovalStore for MockStorage {
         Ok(self.db.lock().await.remembered_answers.clone())
     }
 
-    async fn forget_answer(&self, id: Uuid) -> Result<Option<RememberedAnswer>, StorageError> {
+    async fn forget_answer(
+        &self,
+        id: Uuid,
+        _: &str,
+        _: Option<Uuid>,
+    ) -> Result<Option<RememberedAnswer>, StorageError> {
         let mut db = self.db.lock().await;
         let position = db
             .remembered_answers
@@ -5456,6 +5469,7 @@ impl swage_storage::store::SecretStore for MockStorage {
         value: Option<String>,
         external_reference: Option<String>,
         metadata: serde_json::Value,
+        owner_kind: &str,
     ) -> Result<swage_storage::SecretRecord, StorageError> {
         let mut db = self.db.lock().await;
         if let Some(value) = value {
@@ -5470,6 +5484,7 @@ impl swage_storage::store::SecretStore for MockStorage {
             })?;
         record.external_reference = external_reference;
         record.metadata = metadata;
+        owner_kind.clone_into(&mut record.owner_kind);
         record.updated_at = chrono::Utc::now();
         Ok(record.clone())
     }

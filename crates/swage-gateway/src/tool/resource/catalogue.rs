@@ -16,6 +16,9 @@ pub(super) const RESOURCES: &[ResourceRoutes] = &[
     super::conversation::CONVERSATION,
     super::conversation_turn::CONVERSATION_TURN,
     super::pending_question::PENDING_QUESTION,
+    super::recovery_export::RECOVERY_EXPORT,
+    super::remembered_answer::REMEMBERED_ANSWER,
+    super::secret::SECRET,
     super::settings::SETTINGS,
     super::skill::SKILL,
     super::surface::SURFACE,
@@ -55,34 +58,29 @@ const THE_PERSONS_ALONE: &[(&str, &str)] = &[(
 /// Changing routes no resource here calls. A person can make each of these
 /// changes, so each is owed a resource. Some are open to an agent through a
 /// tool written by hand over the route's service (`security_settings`,
-/// `plugin_settings`, `session_effort` and others); the rest no agent
-/// reaches.
+/// `plugin_package`, `plugin_settings`, `memory` and others); the rest no
+/// agent reaches.
 #[cfg(test)]
 const WITHOUT_A_RESOURCE: &[&str] = &[
-    "set_default_agent",
-    "set_conversation_effort",
     "apply_memory_instruction",
     "install_plugin",
     "remove_plugin",
     "set_plugin_enablement",
     "set_plugin_secret_binding",
     "save_plugin_settings_section",
-    "create_secret",
-    "generate_secret",
-    "rotate_secret",
-    "revoke_secret",
-    "restore_secret",
-    "validate_secret",
     "issue_pairing_code",
     "save_install_security_settings",
     "save_topic_security_settings",
-    "forget_remembered_answer",
-    "start_provider_sign_in",
-    "sign_out_provider",
     // A draft provider names its key by environment variable or stored
     // secret, and its endpoint by URL, so listing its models would send a
     // credential the agent was never given wherever it chose.
     "discover_draft_provider_models",
+    // Only a provider on the built-in Codex app server takes a sign-in, and
+    // `swage-config` refuses every such provider while that server is
+    // disabled, so neither a person nor an agent has a provider to sign in
+    // or out. These belong to `settings` once it is enabled again.
+    "start_provider_sign_in",
+    "sign_out_provider",
 ];
 
 #[cfg(test)]

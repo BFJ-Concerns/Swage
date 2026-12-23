@@ -2637,8 +2637,8 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 `model_provider`, `topic`, `conversation`, `conversation_turn`,
 `pending_question`, `surface`, `workflow`, `workflow_question`,
-`security_settings`, `plugin_settings`, `settings`, `skill`, `channel` and
-`turn_graph`: see
+`security_settings`, `plugin_settings`, `settings`, `skill`, `channel`,
+`turn_graph`, `secret`, `remembered_answer` and `recovery_export`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins

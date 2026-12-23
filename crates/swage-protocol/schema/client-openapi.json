@@ -1598,6 +1598,48 @@
         ],
         "type": "object"
       },
+      "ConversationModelCatalogue": {
+        "description": "The model choices and default available to a conversation in this scope.",
+        "properties": {
+          "configuration_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effort_choices": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/EffortChoices"
+            },
+            "description": "What each offered model offers someone choosing a conversation's\neffort on it, by catalogue key.",
+            "type": "object"
+          },
+          "offered": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Offered catalogue keys and their display names.",
+            "type": "object"
+          },
+          "switched_off": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "offered",
+          "switched_off"
+        ],
+        "type": "object"
+      },
       "ConversationModelResponse": {
         "description": "The model a conversation's next turn runs on, by its catalogue key.",
         "properties": {
@@ -2817,6 +2859,115 @@
           "nanos"
         ],
         "type": "object"
+      },
+      "EffectiveAgentDefinitionListResponse": {
+        "properties": {
+          "default_agent": {
+            "description": "The default explicitly set in this scope. Absent when it inherits.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "definitions": {
+            "items": {
+              "$ref": "#/components/schemas/EffectiveAgentDefinitionResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "definitions"
+        ],
+        "type": "object"
+      },
+      "EffectiveAgentDefinitionResponse": {
+        "description": "An agent definition available when creating a session in one topic.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "instructions": {
+            "type": "string"
+          },
+          "is_builtin": {
+            "type": "boolean"
+          },
+          "is_default": {
+            "description": "The agent chosen when a new conversation omits its agent selector.",
+            "type": "boolean"
+          },
+          "light_work": {
+            "description": "Whether the agent's work is light: a session another agent\ndelegates to it runs on the Light work model where one is chosen\nand no model is named for it.",
+            "type": "boolean"
+          },
+          "model_catalogue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConversationModelCatalogue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output_max_retries": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output_schema": true,
+          "selectable": {
+            "description": "Whether the picker offers it for a new session; a platform agent that\nruns only where the platform runs it is listed but not offered.",
+            "type": "boolean"
+          },
+          "skills": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source_scope": {
+            "$ref": "#/components/schemas/EffectiveAgentDefinitionSourceScope"
+          },
+          "tool_permissions": true
+        },
+        "required": [
+          "id",
+          "display_name",
+          "description",
+          "instructions",
+          "skills",
+          "light_work",
+          "is_builtin",
+          "selectable",
+          "source_scope"
+        ],
+        "type": "object"
+      },
+      "EffectiveAgentDefinitionSourceScope": {
+        "description": "Where an effective agent definition comes from.",
+        "enum": [
+          "built_in",
+          "global",
+          "topic"
+        ],
+        "type": "string"
       },
       "EffectiveModel": {
         "description": "The model selected for the turn. Each attempt records the route it took.",
@@ -17170,6 +17321,28 @@
         "summary": "Whether the gateway gates this connection and whether it is admitted."
       }
     },
+    "/api/agent-definitions": {
+      "get": {
+        "operationId": "list_general_agent_definitions",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectiveAgentDefinitionListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the agents of sessions started in no topic, saying which a new session can start as (`selectable`) and which it starts as where none is named (`is_default`), with the installation's choice of starting agent (`default_agent`)."
+      }
+    },
     "/api/agent-definitions/default": {
       "put": {
         "operationId": "set_default_agent",
@@ -18607,6 +18780,48 @@
           }
         },
         "summary": "Save section defaults or change a catalogue override against the named plugin revision."
+      }
+    },
+    "/api/recovery/exports": {
+      "get": {
+        "operationId": "list_recovery_exports",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryExportListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List the recovery exports this gateway process holds, newest first, each as a summary that counts what it holds."
+      },
+      "post": {
+        "operationId": "create_recovery_export",
+        "parameters": [],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryExportSummary"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Capture a recovery export of this installation and return its summary, without the bundle, which is downloaded from Settings → Recovery."
       }
     },
     "/api/remembered-answers": {
@@ -20478,6 +20693,38 @@
           }
         },
         "summary": "Attach a folder on the gateway's machine to a topic, so its sessions can work in it."
+      }
+    },
+    "/api/topics/{topic_id}/agent-definitions": {
+      "get": {
+        "operationId": "list_topic_agent_definitions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "topic_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectiveAgentDefinitionListResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List a topic's agents, saying which a new session can start as (`selectable`) and which it starts as where none is named (`is_default`), with the topic's own choice of starting agent (`default_agent`), absent where it follows the installation's."
       }
     },
     "/api/topics/{topic_id}/default-surfaces": {

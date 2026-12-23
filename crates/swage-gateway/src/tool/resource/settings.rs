@@ -28,8 +28,8 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         unset or `null` there leaves each browser to its own choice, which cannot be read \
         here. \
         A provider's key is given as `api_key` in that provider's entry; it is stored as a \
-        secret and never read back. A key the install already holds, in an environment variable, \
-        a stored secret or a sign-in, is the person's to attach on the Providers page, and a \
+        secret and never read back. A key the install already holds, in an environment variable \
+        or a stored secret, is the person's to attach on the Providers page, and a \
         provider holding one keeps its endpoint and its `plaintext_credentials` policy unless \
         they change them. The Python interpreter and the browser executable the gateway runs, \
         and the hosts its browser may reach beyond the defaults, are the person's to choose. An \
