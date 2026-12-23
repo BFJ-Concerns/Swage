@@ -476,8 +476,8 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/directories",
             path_parameters: vec![],
-            query_parameters: query_parameters::<DirectoryQuery>(),
-            summary: "Browse directories on the gateway host.",
+            query_parameters: ordered_query_parameters::<DirectoryQuery>(&["path", "nearest"]),
+            summary: "List the names of the folders inside the folder at `path` on the gateway's machine, or inside the home directory where `path` is left out. Files are never listed.",
             request: None,
             request_optional: false,
             response: Response {

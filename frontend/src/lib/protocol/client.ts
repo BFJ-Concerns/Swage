@@ -204,10 +204,11 @@ export async function setDefaultAgent(body: SetDefaultAgentRequest): Promise<voi
   return request<void>("PUT", `/api/agent-definitions/default`, body);
 }
 
-/** Browse directories on the gateway host. */
-export async function listDirectories(path?: string | null): Promise<DirectoryListing> {
+/** List the names of the folders inside the folder at `path` on the gateway's machine, or inside the home directory where `path` is left out. Files are never listed. */
+export async function listDirectories(path?: string | null, nearest?: boolean): Promise<DirectoryListing> {
   const query = new URLSearchParams();
   if (path != null) query.set("path", path);
+  if (nearest !== undefined) query.set("nearest", String(nearest));
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<DirectoryListing>("GET", `/api/directories${suffix}`);
 }
