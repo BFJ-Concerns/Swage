@@ -3440,8 +3440,8 @@ from the socket's first frame. This address asks for context, tools and retries.
 ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 ```
 
-- `context` adds context assembly reports, output schema retries and
-  available usage fields on `turn_complete`.
+- `context` adds context assembly reports and available usage fields on
+  `turn_complete`.
 - `tools` adds `skills_loaded` (the turn ID and the names of skills in its
   opening context), `tool_preparing`, `tool_preparation_ended`, `tool_start`
   and `tool_end`.
@@ -3621,7 +3621,7 @@ views the same conversation. The client contract defines
    directly is not requeued, and that Stop ends it `cancelled`. A submission
    discarded before execution receives no `started` frame; it ends with
    `ended` whose outcome has `state: "discarded"`.
-4. Read masked `token` frames, any `incomplete` reason, and
+4. Read `token` frames, any `incomplete` reason, and
    `approval_required` (`approval`: the `ApprovalSummary` that
    `GET /api/approvals` lists) and `approval_settled` (`approval_id`,
    `decision`, absent where nobody answered) for questions this turn
@@ -3629,6 +3629,12 @@ views the same conversation. The client contract defines
    and its settled `TurnPollResponse`, or `record_lost` and an audit
    error; a question still open at that point is first settled with no
    decision.
+
+   Unlike a conversation socket's, these tokens have registered secrets
+   masked, since what a command prints may go to a file or another program.
+   Where the turn has an output schema or a hook may rewrite its reply, the
+   recorded reply arrives as one `token` before `ended`, because printed
+   text cannot be taken back.
 
 After `submit`, send nothing but WebSocket ping and pong frames: any other
 frame from the client closes the stream. The stream also closes without a

@@ -451,6 +451,53 @@ async fn run_command_streams_response_from_argument_prompt() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "hello cli\n");
 }
 
+/// Printed text cannot be taken back, so a reply a hook may rewrite is printed
+/// once, as it was recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_command_prints_only_the_recorded_reply_where_a_hook_may_rewrite_it() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let mut hooks = swage_hook::HookRegistry::new();
+    hooks.register(swage_hook::HookRegistration::new(Arc::new(
+        crate::rewritten_reply_integration::RewriteReply,
+    )));
+    let state = AppState::for_test(
+        storage.clone(),
+        storage,
+        Arc::new(MockProvider::new(vec![
+            StreamChunk::Delta {
+                content: "Original ".into(),
+            },
+            StreamChunk::Delta {
+                content: "reply.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ])),
+        swage_config::ResolvedConfig::default(),
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        Some(Arc::new(hooks)),
+    );
+    let addr = start_live_server(build_router(state)).await.0;
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
+        .args(["run", "--url", &format!("http://{addr}"), "Reply"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "Rewritten reply.\n"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_command_reports_why_an_incomplete_reply_stopped() {
     let root = crate::support::scratch_tempdir();

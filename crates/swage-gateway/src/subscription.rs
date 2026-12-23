@@ -142,7 +142,7 @@ impl SubscriptionState {
     /// |   | report contains errors, always delivered (client must surface failures). |
     /// | Tool preparation and execution | Requires `Tools` subscription. |
     /// | `ToolArguments` | Requires `ToolArguments` subscription. |
-    /// | `OutputSchemaRetry` | Requires `Context` subscription (observability noise). |
+    /// | `OutputSchemaRetry` | Always delivered — the reply starts again after it. |
     /// | `TurnComplete` | Always delivered. Usage fields (input_tokens, etc.)
     /// |   | are visible with a `Context` subscription. |
     /// | `OutputSchemaFailed` | Always delivered — error condition the client must surface. |
@@ -188,10 +188,8 @@ impl SubscriptionState {
             | ServerEvent::SettingsChanged
             | ServerEvent::Lagged { .. } => true,
 
-            // Retry progress is observability noise — only deliver to subscribers.
-            ServerEvent::OutputSchemaRetry { .. } => {
-                self.is_subscribed(ObservabilityChannel::Context)
-            }
+            // Where the reply a view is drawing starts again.
+            ServerEvent::OutputSchemaRetry { .. } => true,
 
             ServerEvent::ProviderRetryStarted { .. } | ServerEvent::ProviderRetrySettled { .. } => {
                 self.is_subscribed(ObservabilityChannel::Retry)
@@ -602,32 +600,8 @@ mod tests {
     // OutputSchemaRetry / OutputSchemaFailed gating
 
     #[test]
-    fn output_schema_retry_gated_without_context_subscription() {
+    fn output_schema_retry_always_delivered() {
         let state = unsubscribed();
-        let event = ServerEvent::OutputSchemaRetry {
-            turn_id: Uuid::new_v4(),
-            attempt: 1,
-            max_retries: 3,
-            errors: vec![],
-        };
-        assert!(!state.should_deliver(&event));
-    }
-
-    #[test]
-    fn output_schema_retry_delivered_with_context_subscription() {
-        let state = subscribed_to(&["context"]);
-        let event = ServerEvent::OutputSchemaRetry {
-            turn_id: Uuid::new_v4(),
-            attempt: 1,
-            max_retries: 3,
-            errors: vec![],
-        };
-        assert!(state.should_deliver(&event));
-    }
-
-    #[test]
-    fn output_schema_retry_delivered_with_force_on() {
-        let state = SubscriptionState::new(true);
         let event = ServerEvent::OutputSchemaRetry {
             turn_id: Uuid::new_v4(),
             attempt: 1,

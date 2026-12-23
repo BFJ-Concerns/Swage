@@ -39,8 +39,20 @@ struct Follower {
     overflow: CancellationToken,
 }
 
+/// Whether the text a followed turn's model writes is the reply it records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FollowedReply {
+    /// It is, and a follower is sent it as it is written.
+    AsWritten,
+    /// An output schema may refuse an attempt, or a hook rewrite the reply.
+    /// A view puts the recorded reply in place of what it drew. A follower
+    /// has often printed what it was sent, so it is sent the recorded reply
+    /// alone.
+    MayBeReplaced,
+}
+
 enum FollowNotice {
-    Started,
+    Started(FollowedReply),
     Requeued,
     Event(Box<ServerEvent>),
     Finished,
@@ -65,8 +77,8 @@ impl TurnFollowers {
         self.notify(turn_id, FollowNotice::Event(Box::new(event.clone())));
     }
 
-    pub(crate) fn started(&self, turn_id: Uuid) {
-        self.notify(turn_id, FollowNotice::Started);
+    pub(crate) fn started(&self, turn_id: Uuid, reply: FollowedReply) {
+        self.notify(turn_id, FollowNotice::Started(reply));
     }
 
     pub(crate) fn requeued(&self, turn_id: Uuid) {
@@ -215,6 +227,7 @@ async fn serve(
     let secrets = state.storage.registered_secret_values();
     let mut approvals = HashSet::new();
     let mut started = false;
+    let mut reply = FollowedReply::AsWritten;
     let mut queue_poll = tokio::time::interval(std::time::Duration::from_millis(500));
     loop {
         let event = tokio::select! {
@@ -227,16 +240,22 @@ async fn serve(
                 return;
             }
             notice = notices.recv() => match notice {
-                Some(FollowNotice::Started) => TurnFollowEvent::Started,
+                Some(FollowNotice::Started(followed)) => {
+                    reply = followed;
+                    TurnFollowEvent::Started
+                }
                 Some(FollowNotice::Requeued) => TurnFollowEvent::Requeued,
                 Some(FollowNotice::Event(event)) => {
                     match *event {
+                        ServerEvent::Token { .. } if reply == FollowedReply::MayBeReplaced => {
+                            continue;
+                        }
                         ServerEvent::Token { content } => {
                             let content = streamed.push(&content, &secrets.current());
                             if content.is_empty() {
                                 continue;
                             }
-                            masked_token(state.storage.as_ref(), content).await
+                            masked_token(content, &secrets.current())
                         }
                         event => match project(mask_server_event(state.storage.as_ref(), event).await) {
                             Some(event) => event,
@@ -290,8 +309,7 @@ async fn serve(
         }
         if !matches!(event, TurnFollowEvent::Token { .. }) {
             let content = streamed.finish(&secrets.current());
-            if !content.is_empty()
-                && !send(socket, masked_token(state.storage.as_ref(), content).await).await
+            if !content.is_empty() && !send(socket, masked_token(content, &secrets.current())).await
             {
                 return;
             }
@@ -314,6 +332,13 @@ async fn serve(
         let mut event = event;
         if let TurnFollowEvent::Ended { outcome } = &mut event {
             mask_turn_poll(outcome, &secrets.current());
+            if reply == FollowedReply::MayBeReplaced
+                && let Some(content) = outcome.assistant_response.clone()
+                && !content.is_empty()
+                && !send(socket, TurnFollowEvent::Token { content }).await
+            {
+                return;
+            }
         }
         if !send(socket, event).await || terminal {
             return;
@@ -321,12 +346,10 @@ async fn serve(
     }
 }
 
-async fn masked_token(store: &dyn swage_storage::SecretStore, content: String) -> TurnFollowEvent {
-    let ServerEvent::Token { content } =
-        mask_server_event(store, ServerEvent::Token { content }).await
-    else {
-        unreachable!("masking preserves the event kind");
-    };
+/// A piece of the reply for a follower, which may be a script or a file: a
+/// registered value in it is masked, as it is in the recorded reply.
+fn masked_token(mut content: String, secrets: &[String]) -> TurnFollowEvent {
+    mask_record_text(&mut content, secrets);
     TurnFollowEvent::Token { content }
 }
 
@@ -402,15 +425,11 @@ async fn send(socket: &mut WebSocket, event: TurnFollowEvent) -> bool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn streamed_tokens_mask_json_values_with_different_spacing() {
-        use swage_storage::{SecretStore, SqliteStorage};
-
-        let storage = SqliteStorage::in_memory().unwrap();
-        let values = storage.registered_secret_values();
-        values.replace(vec![r#"{"key":"value"}"#.into()]);
-        let content = StreamMasking::default().push(r#"{ "key": "value" }"#, &values.current());
-        let TurnFollowEvent::Token { content } = masked_token(&storage, content).await else {
+    #[test]
+    fn streamed_tokens_mask_json_values_with_different_spacing() {
+        let values = [r#"{"key":"value"}"#.to_owned()];
+        let content = StreamMasking::default().push(r#"{ "key": "value" }"#, &values);
+        let TurnFollowEvent::Token { content } = masked_token(content, &values) else {
             panic!("expected masked token");
         };
         assert_eq!(
@@ -426,7 +445,7 @@ mod tests {
         let overflow = CancellationToken::new();
         let (_registration, _notices) = Registration::open(&followers, id, overflow.clone());
         for _ in 0..256 {
-            followers.started(id);
+            followers.started(id, FollowedReply::AsWritten);
         }
         assert!(!overflow.is_cancelled());
         followers.finish(id);

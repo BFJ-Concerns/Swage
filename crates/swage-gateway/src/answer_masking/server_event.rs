@@ -17,6 +17,12 @@ pub(crate) async fn server_event_text(
     serde_json::to_string(&mask_server_event(store, event).await)
 }
 
+/// `event` as a conversation's views are sent it, registered secret values
+/// masked. The model's words as it writes them, its reply (`token`) and its
+/// `reasoning`, are the exception: they go to the person watching the turn as
+/// they are, and are masked where the record keeps them. A sender whose reader
+/// is not that person masks them itself, as
+/// [`turn_follow`](crate::websocket::turn_follow) does.
 pub(crate) async fn mask_server_event(
     store: &dyn SecretStore,
     mut event: ServerEvent,
@@ -77,9 +83,7 @@ async fn mask_event_references(
 
 fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
     match event {
-        ServerEvent::Token { content }
-        | ServerEvent::Reasoning { content }
-        | ServerEvent::ToolPreparing { tool: content, .. }
+        ServerEvent::ToolPreparing { tool: content, .. }
         | ServerEvent::ToolArguments { content, .. } => {
             mask_record_text(content, secrets);
         }
@@ -196,7 +200,9 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                 mask_queued_message(queued, secrets);
             }
         }
-        ServerEvent::Attached { .. }
+        ServerEvent::Token { .. }
+        | ServerEvent::Reasoning { .. }
+        | ServerEvent::Attached { .. }
         | ServerEvent::TurnReplayStarted { .. }
         | ServerEvent::TurnReplayEnded { .. }
         | ServerEvent::Heartbeat
