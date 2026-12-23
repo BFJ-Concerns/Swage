@@ -2074,6 +2074,14 @@ pub struct ActiveSkillRecord {
     pub activated_at: DateTime<Utc>,
 }
 
+/// A person's choice to switch a skill on or off for the install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSwitchRecord {
+    pub skill_name: String,
+    pub switched_on: bool,
+    pub changed_at: DateTime<Utc>,
+}
+
 /// One installed revision of a plugin: the package as it was copied into the
 /// install root, and whether it is the revision serving now. Revisions are
 /// immutable; a reinstall records the next one and makes it active.

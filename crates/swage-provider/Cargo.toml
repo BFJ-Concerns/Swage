@@ -26,7 +26,9 @@ futures = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
-hyper-util = { workspace = true }
+# `client-legacy` names what a connection a client's connector made says of
+# its peer, which `endpoint_reach` judges before the client is handed it.
+hyper-util = { workspace = true, features = ["client-legacy"] }
 http-body-util = { workspace = true }
 swage-outbound-tls = { path = "../swage-outbound-tls" }
 # A wrapped call's TLS session is opened here, so that its wrapper can be told

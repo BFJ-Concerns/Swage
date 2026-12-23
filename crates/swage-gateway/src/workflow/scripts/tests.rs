@@ -134,6 +134,7 @@ async fn listed_shipped_carried_workflow_can_start_but_not_update() {
     );
     let topic = storage.general_scope().await.expect("topic");
     let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
+    state.skill_switches.switch_on_unrecorded(&["assembly"]);
     let Json(list) = list_scripts(State(state.clone()), Path(topic.id))
         .await
         .expect("workflow list");

@@ -2,6 +2,12 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+
+// The gateway holds each choice; these tests are about how the page draws it.
+vi.mock("../protocol/client", () => ({
+  changeSettings: vi.fn(async ({ change }) => ({ display: change.display, revision: { gateway_run: "run", number: 1 } })),
+}));
+import * as client from "../protocol/client";
 import AccessibilitySettingsPanel from "../components/settings/AccessibilitySettingsPanel.svelte";
 import {
   applyDisplayPreferences,
@@ -151,6 +157,11 @@ describe("Accessibility settings", () => {
     flushSync();
 
     expect(storedPreferences()).toEqual({ ...DEFAULT_DISPLAY_PREFERENCES, ...otherPreferences });
+    // The gateway is sent the accessibility choices alone.
+    const sent = vi.mocked(client.changeSettings).mock.lastCall![0].change.display;
+    expect(Object.keys(sent!).sort()).toEqual(
+      ["background_field", "contrast", "link_underlines", "motion", "text_size", "text_spacing"],
+    );
     for (const { group, key, options } of choices) {
       const selected = options.find(([, value]) => value === DEFAULT_DISPLAY_PREFERENCES[key]);
       expectSelected(group, selected![0]);

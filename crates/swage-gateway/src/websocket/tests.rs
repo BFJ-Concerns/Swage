@@ -461,6 +461,7 @@ async fn sqlite_session(root: &std::path::Path) -> (AppState, Uuid) {
 async fn inline_skills_load_once_in_message_order_and_preserve_the_request() {
     let root = tempfile::tempdir().unwrap();
     let (state, session) = sqlite_session(root.path()).await;
+    state.skill_switches.switch_on_unrecorded(&["commission"]);
     let request = "Use /unknown and /research, then /commission. Repeat /research";
     let names = message_skill_names(&state, session, request).await.unwrap();
     assert_eq!(names, ["research", "commission"]);

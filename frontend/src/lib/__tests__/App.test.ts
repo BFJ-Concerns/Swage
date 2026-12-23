@@ -31,6 +31,12 @@ import { emptySettings } from "./fixtures/settings";
 import { MockWebSocket, installMockWebSocket, latestWs } from "./fixtures/websocket";
 
 vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
+// These journeys count the requests the page makes; following the display
+// choices the gateway holds is proven in gateway-display-preferences.test.ts.
+vi.mock("../gateway-display-preferences", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../gateway-display-preferences")>()),
+  followGatewayDisplayPreferences: () => () => {},
+}));
 
 const topic = {
   id: "topic-1",

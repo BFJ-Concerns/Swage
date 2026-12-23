@@ -484,6 +484,16 @@ CREATE TABLE active_skills (
     PRIMARY KEY (session_id, skill_name)
 );
 
+-- A person's choice to switch a skill on or off for the install. A skill
+-- with no row is as it is declared: a shipped skill as Swage ships it, an
+-- authored skill on. A row's write shares a transaction with the audit event
+-- recording it.
+CREATE TABLE skill_switches (
+    skill_name  TEXT    NOT NULL PRIMARY KEY,
+    switched_on INTEGER NOT NULL CHECK (switched_on IN (0, 1)),
+    changed_at  TEXT    NOT NULL
+);
+
 CREATE TABLE approval_requests (
     id              TEXT NOT NULL PRIMARY KEY,
     -- QuestionOwner in its protocol representation. Each parent key follows
