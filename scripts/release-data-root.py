@@ -77,6 +77,10 @@ class Failed(Exception):
     pass
 
 
+class Unanswered(Failed):
+    """A request the gateway gave no answer to."""
+
+
 class StubModel(BaseHTTPRequestHandler):
     """An OpenAI-compatible model that calls the first tool of `CALLS` it is
     offered, the plugin's only where asked for, then answers."""
@@ -192,7 +196,7 @@ class Gateway:
         try:
             self.call("GET", "/api/health", read=False)
             return True
-        except urllib.error.URLError:
+        except Unanswered:
             return False
 
     def status_beyond_loopback(self, path, headers):
@@ -203,6 +207,8 @@ class Gateway:
         try:
             connection.request("GET", path, headers=headers)
             return connection.getresponse().status
+        except (OSError, http.client.HTTPException) as error:
+            raise Unanswered(f"GET {path} got no answer: {error!r}") from None
         finally:
             connection.close()
 
@@ -217,6 +223,8 @@ class Gateway:
         except urllib.error.HTTPError as error:
             raise Failed(f"{method} {path} answered {error.code}: "
                          f"{error.read().decode(errors='replace')}") from None
+        except (OSError, http.client.HTTPException) as error:
+            raise Unanswered(f"{method} {path} got no answer: {error!r}") from None
         return json.loads(text) if read and text else None
 
 
@@ -304,6 +312,13 @@ def take_turn(gateway, conversation, question=QUESTION):
         raise Failed(f"a turn did not end with the model's answer: {ended}")
 
 
+def messages(gateway, conversation):
+    """What was said in the conversation, in order: one turn of several alike
+    going missing shows."""
+    read = gateway.call("GET", f"/api/conversations/{conversation}")
+    return [(message["role"], message["content"]) for message in read["messages"]]
+
+
 def pair(gateway):
     code = gateway.call("POST", "/api/pair/codes")["pairing_code"]
     return gateway.call("POST", "/api/pair", {"pairing_code": code})["token"]
@@ -328,7 +343,7 @@ def use(gateway, work):
     # The install keeps a copy of its own.
     shutil.rmtree(package)
     return {"topic": topic, "conversation": conversation, "secret": secret,
-            "token": pair(gateway)}
+            "messages": messages(gateway, conversation), "token": pair(gateway)}
 
 
 def found(gateway, kept):
@@ -340,10 +355,11 @@ def found(gateway, kept):
         return call("GET", f"/api/topics/{kept['topic']}")["name"] == "Kept across an upgrade"
 
     def conversation():
-        read = call("GET", f"/api/conversations/{kept['conversation']}")
-        said = [(message["role"], message["content"]) for message in read["messages"]]
+        said = messages(gateway, kept["conversation"])
+        whole = call("GET", f"/api/conversations/{kept['conversation']}")
         return (("user", QUESTION) in said and ("assistant", ANSWER) in said
-                and "file_list" in json.dumps(read["messages"]))
+                and said[:len(kept["messages"])] == kept["messages"]
+                and "file_list" in json.dumps(whole["messages"]))
 
     def settings():
         shown = call("GET", "/api/settings")
@@ -400,7 +416,7 @@ def found(gateway, kept):
         "the conversation, its tool call included": conversation,
         "the settings saved": settings,
         "the memory entry": memory,
-        "the stored secret's value": secret,
+        "the stored secret, which still opens": secret,
         "the installed plugin, by running it": plugin,
         "the paired client, served without pairing again": paired_client,
         "a new turn in the same conversation": another_turn,
@@ -416,9 +432,11 @@ def upgrade(work, old, new):
         configure(work, base_url)
         with Gateway(old, work, "0.0.0.0") as gateway:
             kept = use(gateway, work)
-            absent = [name for name, there, _ in found(gateway, kept) if not there]
+            absent = [name + why for name, there, why in found(gateway, kept) if not there]
             if absent:
-                raise Failed(f"the earlier release itself lacks {', '.join(absent)}")
+                raise Failed(f"the earlier release itself lacks {'; '.join(absent)}")
+            # The turns taken in looking are history to be kept too.
+            kept["messages"] = messages(gateway, kept["conversation"])
         with Gateway(new, work, "0.0.0.0") as gateway:
             lost = False
             for name, there, why in found(gateway, kept):

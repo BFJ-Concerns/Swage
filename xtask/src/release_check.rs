@@ -40,7 +40,7 @@ const HOSTED_POLL: Duration = Duration::from_secs(20);
 /// Above the workflow's own 90-minute limit, leaving time for a runner.
 const HOSTED_LIMIT: Duration = Duration::from_secs(100 * 60);
 
-/// `check-release [--quick] [--hosted] [commit]`: build, upgrade and test the
+/// `check-release [--quick | --hosted] [commit]`: build, upgrade and test the
 /// commit or tag named, or, with none, the commit that what is staged would
 /// be. `--quick` leaves out the full gate. Only the full check of a commit
 /// with its hosted one is a pass `assert-release-checked` takes.
@@ -334,9 +334,10 @@ impl Checkout {
         let mut command = command(program, args);
         command
             .current_dir(self.directory.path())
-            // Another checkout's artefacts, or its version of the recipes,
-            // would answer for this commit.
-            .env_remove("CARGO_TARGET_DIR")
+            // Set over whatever a person's Cargo configuration names: in a
+            // directory two checkouts share, the gateway built last would
+            // answer for both.
+            .env("CARGO_TARGET_DIR", self.directory.path().join("target"))
             .env_remove("SWAGE_HOME")
             // Set by the cargo running this; the commit names its own.
             .env_remove("RUSTUP_TOOLCHAIN");
@@ -412,7 +413,8 @@ struct HostedCheck {
 
 impl HostedCheck {
     fn start(repository: &Path, commit: &str, version: &str) -> Result<Self> {
-        let earlier = run_ids(&hosted_runs(repository, commit)?)?;
+        let branch = hosted_branch(version);
+        let earlier = run_ids(&hosted_runs(repository, commit, &branch)?)?;
         Self::push(repository, commit, version, earlier)
     }
 
@@ -421,14 +423,23 @@ impl HostedCheck {
             repository: repository.to_owned(),
             commit: commit.to_owned(),
             earlier,
-            branch: format!("refs/heads/{HOSTED_BRANCH_PREFIX}{version}"),
+            branch: hosted_branch(version),
         };
         // An interrupted check may have left its branch, and pushing the
         // commit it already holds would start no run.
-        if !git(repository, &["ls-remote", "origin", &check.branch])?.is_empty() {
-            push_only(repository, &format!(":{}", check.branch))?;
+        if !git(
+            repository,
+            &[
+                "ls-remote",
+                "origin",
+                &format!("refs/heads/{}", check.branch),
+            ],
+        )?
+        .is_empty()
+        {
+            push_only(repository, &format!(":refs/heads/{}", check.branch))?;
         }
-        push_only(repository, &format!("{commit}:{}", check.branch))?;
+        push_only(repository, &format!("{commit}:refs/heads/{}", check.branch))?;
         println!("==> Pushed {} for the hosted check", check.branch);
         Ok(check)
     }
@@ -438,7 +449,7 @@ impl HostedCheck {
         let started = Instant::now();
         loop {
             // One failed read of the forge is not the check's answer.
-            match hosted_runs(&self.repository, &self.commit)
+            match hosted_runs(&self.repository, &self.commit, &self.branch)
                 .and_then(|runs| hosted_outcome(&runs, &self.earlier))
             {
                 Ok(Some((true, url))) => {
@@ -461,7 +472,7 @@ impl HostedCheck {
 
 impl Drop for HostedCheck {
     fn drop(&mut self) {
-        if let Err(error) = push_only(&self.repository, &format!(":{}", self.branch)) {
+        if let Err(error) = push_only(&self.repository, &format!(":refs/heads/{}", self.branch)) {
             eprintln!("could not delete {}: {error}", self.branch);
         }
     }
@@ -476,10 +487,15 @@ fn push_only(repository: &Path, refspec: &str) -> Result<String> {
     )
 }
 
-/// What the forge says of the workflow's runs on `commit`, newest first.
-fn hosted_runs(repository: &Path, commit: &str) -> Result<Vec<Value>> {
+fn hosted_branch(version: &str) -> String {
+    format!("{HOSTED_BRANCH_PREFIX}{version}")
+}
+
+/// What the forge says of the workflow's runs on `commit` as `branch` held
+/// it, newest first. The same commit on another branch has runs of its own.
+fn hosted_runs(repository: &Path, commit: &str, branch: &str) -> Result<Vec<Value>> {
     let mut list = command("gh", ["run", "list", "--workflow", HOSTED_WORKFLOW]);
-    list.args(["--event", "push", "--commit", commit])
+    list.args(["--event", "push", "--commit", commit, "--branch", branch])
         .args(["--json", "databaseId,status,conclusion,url"])
         .current_dir(repository);
     Ok(serde_json::from_str(&output_of(list)?)?)
@@ -552,6 +568,7 @@ mod tests {
         git(&root, &["config", "user.name", "Test"]).unwrap();
         git(&root, &["config", "user.email", "test@example.invalid"]).unwrap();
         git(&root, &["config", "commit.gpgsign", "false"]).unwrap();
+        git(&root, &["config", "tag.gpgsign", "false"]).unwrap();
         write(&root, "registry", "0.0.1");
         commit_all(&root);
         (above, root)
@@ -614,7 +631,6 @@ mod tests {
     #[test]
     fn a_tag_is_answered_for_only_where_its_own_commit_was_checked() {
         let (_above, root) = repository();
-        git(&root, &["config", "tag.gpgsign", "false"]).unwrap();
         write(&root, "registry", "0.0.2");
         git(&root, &["add", "registry"]).unwrap();
         let candidate = candidate_commit(&root).unwrap();
@@ -695,6 +711,14 @@ mod tests {
         write(&root, "untracked", "left out");
         let checkout = Checkout::of(&root, "HEAD").unwrap();
         let path = checkout.directory.path().to_owned();
+        let build = checkout.command("cargo", ["build"]);
+        assert!(
+            build
+                .get_envs()
+                .any(|(name, value)| name == "CARGO_TARGET_DIR"
+                    && value == Some(path.join("target").as_os_str())),
+            "a target directory a person configured is not used"
+        );
         assert_eq!(path.parent(), Some(above.path()));
         assert!(path.join("registry").is_file());
         assert!(!path.join("untracked").exists());
@@ -722,7 +746,6 @@ mod tests {
         .unwrap();
         let commit = git(&root, &["rev-parse", "HEAD"]).unwrap();
         // The release's tag is there already, and Git is set to push such tags.
-        git(&root, &["config", "tag.gpgsign", "false"]).unwrap();
         git(&root, &["tag", "-a", "v0.0.2", "-m", "release: 0.0.2"]).unwrap();
         git(&root, &["config", "push.followTags", "true"]).unwrap();
 
