@@ -199,9 +199,10 @@ export async function setDefaultAgent(body: SetDefaultAgentRequest): Promise<voi
 }
 
 /** Browse directories on the gateway host. */
-export async function listDirectories(path?: string | null): Promise<DirectoryListing> {
+export async function listDirectories(path?: string | null, nearest?: boolean): Promise<DirectoryListing> {
   const query = new URLSearchParams();
   if (path != null) query.set("path", path);
+  if (nearest !== undefined) query.set("nearest", String(nearest));
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<DirectoryListing>("GET", `/api/directories${suffix}`);
 }

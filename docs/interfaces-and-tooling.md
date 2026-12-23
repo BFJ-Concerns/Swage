@@ -1327,9 +1327,10 @@ screen refetches when an entry is saved or removed anywhere.
 
 ## Workspace relinking
 
-In the topic's settings, open the **Folders** tab. On a row marked **Missing
-folder**, enter the replacement path on the gateway host and click
-**Relink**. Relinking updates the
+In the topic's settings, open the **Folders** tab. On the row of a folder
+that is no longer at its path, click **Browse folders…**, which opens at the
+nearest folder above the old path that is still there, or type the new path
+on the gateway host. Then click **Use this path**. Relinking updates the
 path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
 

@@ -420,7 +420,7 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/directories",
             path_parameters: vec![],
-            query_parameters: query_parameters::<DirectoryQuery>(),
+            query_parameters: ordered_query_parameters::<DirectoryQuery>(&["path", "nearest"]),
             summary: "Browse directories on the gateway host.",
             request: None,
             request_optional: false,

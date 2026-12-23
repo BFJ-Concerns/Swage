@@ -478,6 +478,7 @@
                       <DirectoryPicker
                         id={`relink-${workspace.id}`}
                         bind:value={() => relinkDrafts[workspace.id] ?? "", (path) => setRelinkDraft(workspace.id, path)}
+                        startAt={workspace.path}
                         placeholder="/new/path/to/folder"
                         label={`Replacement path for ${workspace.label}`}
                         disabled={relinkingWorkspaceId === workspace.id}
@@ -516,7 +517,7 @@
         <div class="setting">
           <label class="setting-text" for="workspace-path">
             Folder
-            <small>The full path to the folder on the machine the gateway runs on.</small>
+            <small>Browse for it on the machine the gateway runs on, or type its full path there.</small>
           </label>
           <div class="setting-control">
             <DirectoryPicker id="workspace-path" bind:value={workspacePath} placeholder="/path/to/folder" disabled={isMutating} />

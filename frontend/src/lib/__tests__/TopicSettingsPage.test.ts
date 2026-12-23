@@ -79,7 +79,7 @@ function overviewValue(term: string): string | undefined {
     ?.nextElementSibling?.textContent?.trim();
 }
 
-const folderLabel = "Folder The full path to the folder on the machine the gateway runs on.";
+const folderLabel = "Folder Browse for it on the machine the gateway runs on, or type its full path there.";
 const writeAccessLabel = "Agents may change files in it";
 
 const topic: Topic = {

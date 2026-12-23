@@ -2417,7 +2417,7 @@
     "DirectoryListing": {
       "properties": {
         "directories": {
-          "description": "Names of the child directories, relative to path.",
+          "description": "Names of the child directories, relative to path, in alphabetical\norder whatever their case. Hidden ones are included.",
           "items": {
             "type": "string"
           },
@@ -2442,6 +2442,11 @@
     "DirectoryQuery": {
       "description": "Browse folders on the gateway host. An omitted path opens its home directory.",
       "properties": {
+        "nearest": {
+          "default": false,
+          "description": "Where `path` cannot be opened, list the nearest folder above it that\ncan be, or the home directory where none can. The listing's own\n`path` says which folder it is of.",
+          "type": "boolean"
+        },
         "path": {
           "type": [
             "string",
