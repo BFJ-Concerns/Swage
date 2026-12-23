@@ -793,7 +793,7 @@ async fn recover_worktrees_after_crash(state: &crate::state::AppState) -> Result
     state.worktree_host.recover(&claims).await
 }
 
-/// Builds the voice provider from the default provider's endpoint and
+/// Builds the voice provider from its configured provider's endpoint and
 /// credentials plus the `[voice]` model routes. Every unavailable case carries
 /// a reason naming what to configure.
 pub(crate) async fn create_voice_provider(
@@ -802,19 +802,28 @@ pub(crate) async fn create_voice_provider(
     storage: &dyn swage_storage::store::Storage,
     call_wrapper: Option<Arc<dyn swage_provider::CallWrapper>>,
 ) -> Arc<dyn swage_provider::VoiceProvider> {
-    let Some((provider_endpoint, model_endpoint)) = default_provider_model(config) else {
-        return Arc::new(swage_provider::UnsupportedVoiceProvider::new(
-            "voice needs an OpenAI-protocol default provider; no default provider/model pair is configured",
-        ));
+    let (provider_id, provider_endpoint) = match voice_provider(config) {
+        Ok(found) => found,
+        Err(reason) => return Arc::new(swage_provider::UnsupportedVoiceProvider::new(reason)),
     };
-    let provider_config = match keys
-        .voice_key(&model_endpoint.provider_id, provider_endpoint)
-        .await
-    {
-        Ok(api_key) => model_provider_config(provider_endpoint, model_endpoint, api_key),
+    // The audio requests name their own models; the provider is built
+    // around the transcription model, or the speech model, for its id.
+    let model_endpoint = swage_config::ModelEndpointConfig {
+        provider_id: provider_id.to_owned(),
+        model_id: config
+            .runtime
+            .voice
+            .transcription_model
+            .clone()
+            .or_else(|| config.runtime.voice.speech_model.clone())
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    let provider_config = match keys.voice_key(provider_id, provider_endpoint).await {
+        Ok(api_key) => model_provider_config(provider_endpoint, &model_endpoint, api_key),
         Err(error) => {
             return Arc::new(swage_provider::UnsupportedVoiceProvider::new(format!(
-                "voice is unavailable because the default provider's key cannot be read: {error}"
+                "voice is unavailable because the voice provider's key cannot be read: {error}"
             )));
         }
     };
@@ -851,7 +860,7 @@ pub(crate) async fn create_voice_provider(
         | swage_config::Protocol::Codex
         | swage_config::Protocol::Plugin => {
             Arc::new(swage_provider::UnsupportedVoiceProvider::new(format!(
-                "voice needs an OpenAI-protocol default provider; provider protocol {:?} serves no audio API",
+                "voice needs a provider that speaks OpenAI's audio API; provider protocol {:?} serves none",
                 provider_endpoint.protocol
             )))
         }
@@ -1001,10 +1010,9 @@ async fn resolve_telegram_token(
 }
 
 /// What [`create_voice_provider`] builds the voice route from: the voice
-/// settings, and the endpoint of the default model's provider, whose
-/// address and credential the audio requests use. The chat model itself is
-/// not part of it, so two configurations alike in these serve the same
-/// route whichever model is the default.
+/// settings, and the endpoint of the voice provider, whose address and
+/// credential the audio requests use. Which model is the Default is no part
+/// of it: voice is work that belongs to no conversation's model.
 pub(crate) fn voice_route(
     config: &swage_config::ResolvedConfig,
 ) -> (
@@ -1013,9 +1021,67 @@ pub(crate) fn voice_route(
 ) {
     (
         &config.runtime.voice,
-        default_provider_model(config)
-            .map(|(provider, model)| (provider, model.provider_id.as_str())),
+        voice_provider(config)
+            .ok()
+            .map(|(provider_id, provider)| (provider, provider_id)),
     )
+}
+
+/// Whether `protocol` speaks OpenAI's audio API.
+fn serves_audio(protocol: &swage_config::Protocol) -> bool {
+    matches!(
+        protocol,
+        swage_config::Protocol::OpenAi
+            | swage_config::Protocol::OpenAiResponses
+            | swage_config::Protocol::OpenRouter
+    )
+}
+
+/// The provider that serves voice, by id with its endpoint: the one the
+/// voice settings name, else the one configured provider that serves
+/// audio. With none, or with several and none named, there is none, and
+/// the reason says what to do.
+pub(crate) fn voice_provider(
+    config: &swage_config::ResolvedConfig,
+) -> Result<(&str, &swage_config::ProviderEndpointConfig), String> {
+    if let Some(named) = config.runtime.voice.provider.as_deref() {
+        return config
+            .providers
+            .entries
+            .get_key_value(named)
+            .map(|(id, provider)| (id.as_str(), provider))
+            .ok_or_else(|| {
+                format!(
+                    "voice is unavailable: the voice provider '{named}' is not configured; \
+                     choose another voice provider in Settings"
+                )
+            });
+    }
+    let mut audio: Vec<_> = config
+        .providers
+        .entries
+        .iter()
+        .filter(|(_, provider)| serves_audio(&provider.protocol))
+        .collect();
+    audio.sort_by_key(|(id, _)| id.as_str());
+    match audio.as_slice() {
+        [(id, provider)] => Ok((id.as_str(), provider)),
+        [] => Err(
+            "voice needs a provider that speaks OpenAI's audio API, such as OpenAI or \
+             OpenRouter; none is configured"
+                .into(),
+        ),
+        several => Err(format!(
+            "voice is unavailable: {} providers serve audio ({}); choose one as the voice \
+             provider in Settings",
+            several.len(),
+            several
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// Say in the log which default model the start settled, and on whose word.
@@ -3061,11 +3127,10 @@ mod tests {
         assert_eq!(line_of("dev"), None);
     }
 
-    /// The voice route is the voice settings and the default's provider
-    /// endpoint: another default model on the same provider serves the same
-    /// route, a default on another provider does not.
+    /// The voice route is the voice settings and the voice provider's
+    /// endpoint: which model is the Default does not move it.
     #[test]
-    fn the_voice_route_follows_the_default_provider_not_its_model() {
+    fn the_voice_route_follows_the_voice_provider_not_the_default() {
         let mut config = swage_config::ResolvedConfig::default();
         for (id, url) in [("speech", "http://a/v1"), ("other", "http://b/v1")] {
             config.providers.entries.insert(
@@ -3079,7 +3144,6 @@ mod tests {
         }
         for (key, provider, model) in [
             ("speech/first", "speech", "first"),
-            ("speech/added", "speech", "added"),
             ("other/model", "other", "model"),
         ] {
             config.models.entries.insert(
@@ -3091,20 +3155,34 @@ mod tests {
                 },
             );
         }
-        let with_default = |key: &str| {
+        let with_default = |config: &swage_config::ResolvedConfig, key: &str| {
             let mut config = config.clone();
             config.models.default = key.into();
             config
         };
-        let first = with_default("speech/first");
-        assert_eq!(
-            voice_route(&first),
-            voice_route(&with_default("speech/added"))
+
+        // Two providers serve audio and none is named: voice has none.
+        let unnamed = with_default(&config, "speech/first");
+        let reason = voice_provider(&unnamed).expect_err("two audio providers");
+        assert!(
+            reason.contains("choose one as the voice provider"),
+            "{reason}"
         );
-        assert_ne!(
-            voice_route(&first),
-            voice_route(&with_default("other/model"))
-        );
+        assert_eq!(voice_route(&unnamed).1, None);
+
+        // Named, it stays on its provider whichever model is the Default.
+        config.runtime.voice.provider = Some("speech".into());
+        let first = with_default(&config, "speech/first");
+        let elsewhere = with_default(&config, "other/model");
+        assert_eq!(voice_route(&first), voice_route(&elsewhere));
+        assert_eq!(voice_route(&elsewhere).1.map(|(_, id)| id), Some("speech"));
+
+        // The one provider that serves audio serves voice unnamed.
+        config.runtime.voice.provider = None;
+        config.providers.entries.get_mut("other").unwrap().protocol =
+            swage_config::Protocol::Anthropic;
+        let only = with_default(&config, "other/model");
+        assert_eq!(voice_route(&only).1.map(|(_, id)| id), Some("speech"));
     }
 
     #[test]
@@ -4263,6 +4341,7 @@ mod tests {
             },
             ..Default::default()
         };
+        config.runtime.voice.provider = Some("agent".into());
         config.runtime.voice.speech_model = Some("served-model".into());
         config
             .agent_set_endpoints

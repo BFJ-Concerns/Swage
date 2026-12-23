@@ -339,6 +339,7 @@ async fn workflow_refusals_settle_the_interrupted_position_if_its_agent_is_delet
         let topic = storage.general_scope().await.expect("topic").id;
         storage
             .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                light_work: false,
                 id: "removable".into(),
                 topic_id: Some(topic),
                 display_name: "Removable".into(),

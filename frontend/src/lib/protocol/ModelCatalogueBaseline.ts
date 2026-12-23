@@ -7,4 +7,8 @@ import type { SaveProviderSettings } from "./SaveProviderSettings";
  * Providers, models, generation presets and defaults the Settings page
  * read before editing.
  */
-export type ModelCatalogueBaseline = { default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string, default_model_automatic?: boolean, models: { [key in string]: ModelSettings }, generation_presets: { [key in string]: GenerationPresetConfig }, };
+export type ModelCatalogueBaseline = { default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string, default_model_automatic?: boolean,
+/**
+ * The Light work model the page read; absent, the page did not read one.
+ */
+light_model?: string | null, models: { [key in string]: ModelSettings }, generation_presets: { [key in string]: GenerationPresetConfig }, };

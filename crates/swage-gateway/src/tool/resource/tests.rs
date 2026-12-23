@@ -1001,6 +1001,7 @@ async fn a_skill_only_one_agent_has_can_be_switched_off() {
             skills: vec![],
             output_schema: None,
             output_max_retries: None,
+            light_work: false,
         })
         .await
         .expect("an agent definition");

@@ -2422,7 +2422,7 @@ local device, the tool executes in the gateway process
 | `supported_voices` | string[] | Available synthesis voices |
 | `unavailable_reason` | optional string | A configuration gap or recorded failure; omitted when no reason is available |
 
-`unavailable_reason` can identify missing default provider configuration,
+`unavailable_reason` can identify a missing or undecided voice provider,
 unavailable credentials, an incompatible provider protocol, or an unset
 `[voice]` model id. For a configured speech model, an unchecked status gives
 a reason directing the operator to check the model in Voice settings. A
@@ -2432,7 +2432,7 @@ the configured speech model's status is `Available`. See
 for the configuration keys.
 
 The voice routes (`POST /api/voice/transcriptions`, `POST /api/voice/speech`)
-use the configured model ids against the default provider's OpenAI-protocol
+use the configured model ids against the voice provider's OpenAI-protocol
 audio endpoints. The transcription route checks the advertised capability
 first and returns 422 `validation_error` when transcription is unavailable.
 The speech route does not: it refuses only empty `text` (422) and otherwise
@@ -2625,7 +2625,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). Its model comes from `settle_child_model` (`turn/delegated_model.rs`): a model named for the work, else the Light work model where `light_work` is set on the call or the agent's definition and one is offered, else the conversation's model with the effort it chose. A continued named child keeps its first selection and does not read `light_work`. |
 
 ### External
 

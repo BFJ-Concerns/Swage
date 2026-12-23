@@ -423,6 +423,7 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
 
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "child".into(),
             topic_id: Some(topic.id),
             display_name: "Child".into(),
@@ -690,6 +691,7 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
 
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: "child".into(),
             topic_id: Some(topic.id),
             display_name: "Child".into(),

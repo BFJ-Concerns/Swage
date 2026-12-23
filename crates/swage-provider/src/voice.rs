@@ -170,7 +170,7 @@ impl OpenAiVoiceProvider {
             return None;
         }
         Some(format!(
-            "set {} in the [voice] settings to a model the default provider serves",
+            "set {} in the [voice] settings to a model the voice provider serves",
             unset
                 .iter()
                 .map(|key| format!("`{key}`"))

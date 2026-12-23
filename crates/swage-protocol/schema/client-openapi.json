@@ -4971,6 +4971,13 @@
             },
             "type": "object"
           },
+          "light_model": {
+            "description": "The Light work model the page read; absent, the page did not read one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "models": {
             "additionalProperties": {
               "$ref": "#/components/schemas/ModelSettings"
@@ -8355,6 +8362,13 @@
             ],
             "default": null
           },
+          "light_model": {
+            "description": "The Light work model by catalogue key, or empty for none. Absent,\nthe save leaves the Light work model as it stands.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "memory": {
             "anyOf": [
               {
@@ -11017,6 +11031,11 @@
           },
           "judge": {
             "$ref": "#/components/schemas/JudgeConfig"
+          },
+          "light_model": {
+            "default": "",
+            "description": "The installation's Light work model, by catalogue key: what work\nmarked light runs on. Empty where none is chosen, and light work\nthen runs on the model the same work would run on unmarked.",
+            "type": "string"
           },
           "listed_model_counts": {
             "additionalProperties": {
@@ -13741,8 +13760,21 @@
       },
       "VoiceConfig": {
         "additionalProperties": false,
-        "description": "Model routes for voice, served by the default provider's endpoint. An\nunset id leaves that capability unavailable; voice never falls back to\nthe default chat model.",
+        "description": "Model routes for voice, served by the voice provider's endpoint. An\nunset id leaves that capability unavailable; voice never falls back to\nthe default chat model.",
         "properties": {
+          "provider": {
+            "default": null,
+            "description": "The provider, by id, whose audio API serves speech-to-text and\ntext-to-speech. Unset, the one provider that serves audio does,\nand with several none does until one is chosen.",
+            "title": "Voice provider",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-input-label": "Voice provider",
+            "x-settings-levels": [
+              "Global"
+            ]
+          },
           "speech_model": {
             "default": null,
             "description": "Model id sent with text-to-speech requests, such as tts-1.",

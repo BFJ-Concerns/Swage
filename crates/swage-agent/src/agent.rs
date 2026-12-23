@@ -1131,6 +1131,7 @@ mod approval_tests {
             _: Uuid,
             _: tokio_util::sync::CancellationToken,
             _: swage_core::DelegateCompletionMode,
+            _: bool,
         ) -> Result<crate::delegation::DelegationOutcome, AgentError> {
             Ok(crate::delegation::DelegationOutcome::Completed(
                 serde_json::json!({ "error": self.0 }),
@@ -5054,6 +5055,7 @@ impl Agent {
             child,
             composition,
             completion_mode,
+            light_work,
         } = request;
         let handler = match &self.delegation_handler {
             Some(h) => h.clone(),
@@ -5136,6 +5138,7 @@ impl Agent {
                 topic_id,
                 cancel_token.clone(),
                 completion_mode,
+                light_work,
             )
             .await;
 

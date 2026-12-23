@@ -601,6 +601,12 @@ pub struct CreateAgentDefinitionRequest {
     pub output_schema: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub output_max_retries: Option<u32>,
+    /// Whether the agent's work is light: a session another agent
+    /// delegates to it runs on the Light work model where one is chosen
+    /// and no model is named for it. Absent, false.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub light_work: bool,
 }
 
 /// Whole replacement supplied when updating a durable agent definition.
@@ -621,6 +627,12 @@ pub struct UpdateAgentDefinitionRequest {
     pub output_schema: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub output_max_retries: Option<u32>,
+    /// Whether the agent's work is light: a session another agent
+    /// delegates to it runs on the Light work model where one is chosen
+    /// and no model is named for it. Absent, false.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub light_work: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -639,6 +651,10 @@ pub struct AgentDefinitionResponse {
     pub output_schema: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub output_max_retries: Option<u32>,
+    /// Whether the agent's work is light: a session another agent
+    /// delegates to it runs on the Light work model where one is chosen
+    /// and no model is named for it.
+    pub light_work: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -691,6 +707,10 @@ pub struct EffectiveAgentDefinitionResponse {
     pub output_schema: Option<serde_json::Value>,
     #[ts(optional, type = "number | null")]
     pub output_max_retries: Option<u32>,
+    /// Whether the agent's work is light: a session another agent
+    /// delegates to it runs on the Light work model where one is chosen
+    /// and no model is named for it.
+    pub light_work: bool,
     pub is_builtin: bool,
     /// Whether the picker offers it for a new session; a platform agent that
     /// runs only where the platform runs it is listed but not offered.

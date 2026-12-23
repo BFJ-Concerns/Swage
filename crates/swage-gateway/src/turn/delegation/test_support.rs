@@ -116,6 +116,7 @@ pub(super) async fn delegation_bounds_state(
         "a", "b", "child-1", "child-2", "child-3", "child-4", "child-5",
     ] {
         storage.upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
             id: id.into(), topic_id: Some(topic.id), display_name: id.into(), description: String::new(),
             instructions: String::new(), model_id: None,
             tool_permissions: Some(serde_json::json!({"allow": ["delegate"], "deny": [], "bundles": {}, "require_approval": []})),

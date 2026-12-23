@@ -1084,7 +1084,7 @@ mod tests {
         F: FnOnce(Arc<SqliteStorage>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        fixture_with_package(
+        Box::pin(fixture_with_package(
             agent_id,
             config,
             Package {
@@ -1094,7 +1094,7 @@ mod tests {
                 tools: Vec::new(),
             },
             |storage| prepare(Arc::clone(storage)),
-        )
+        ))
         .await
     }
 
@@ -1935,6 +1935,7 @@ mod permission_tests {
         let fixture = fixture_for_agent("reader", |storage| async move {
             storage
                 .upsert_agent_definition(NewAgentDefinition {
+                    light_work: false,
                     id: "reader".into(),
                     topic_id: None,
                     display_name: "Reader".into(),

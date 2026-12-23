@@ -58,7 +58,14 @@ enum Request {
         supports_tools: Given<bool>,
         #[serde(default)]
         make_default: bool,
+        #[serde(default)]
+        make_light_work: Option<bool>,
     },
+}
+
+/// The Light work model as the tool reports it: null where none is chosen.
+fn light_model(settings: &swage_protocol::client::settings::SettingsResponse) -> Option<&str> {
+    (!settings.light_model.is_empty()).then_some(settings.light_model.as_str())
 }
 
 #[derive(Serialize)]
@@ -319,6 +326,7 @@ impl super::Tool for ModelProviderTool {
                 Ok(json!({
                     "providers": providers,
                     "default_model": settings.default_model,
+                    "light_model": light_model(&settings),
                 }))
             }
             Request::Update {
@@ -332,8 +340,10 @@ impl super::Tool for ModelProviderTool {
                 reads_images,
                 supports_tools,
                 make_default,
+                make_light_work,
             } => {
                 if !make_default
+                    && make_light_work.is_none()
                     && default_effort == Given::Absent
                     && reasoning_replay == Given::Absent
                     && accepts_supplied_reasoning == Given::Absent
@@ -383,6 +393,11 @@ impl super::Tool for ModelProviderTool {
                                     "provider '{provider}' serves no model '{model}'; list returns each provider's models"
                                 ))
                             })?;
+                        if make_light_work == Some(true) && !entry.offered {
+                            return Err(ApiError::validation(format!(
+                                "Model '{model}' is switched off, so it cannot be the Light work model; only the person switches it back on, in Settings."
+                            )));
+                        }
                         if default_effort != Given::Absent {
                             let effort = default_effort.into_option();
                             entry.default_effort = effort;
@@ -464,6 +479,24 @@ impl super::Tool for ModelProviderTool {
                             document.default_provider.clone_from(&provider);
                             actions.push("set_default_model");
                         }
+                        let is_light = document.light_model.as_deref() == Some(model.as_str());
+                        match make_light_work {
+                            Some(true) => {
+                                if !is_light {
+                                    summary.push(format!("Light work model set to {model}"));
+                                }
+                                document.light_model = Some(model.clone());
+                                actions.push("set_light_work_model");
+                            }
+                            // False clears the Light work model only where
+                            // this model is it, and is otherwise no change.
+                            Some(false) if is_light => {
+                                summary.push(format!("Light work model {model} cleared"));
+                                document.light_model = Some(String::new());
+                                actions.push("clear_light_work_model");
+                            }
+                            Some(false) | None => {}
+                        }
                         let action = match actions.as_slice() {
                             [action] => action,
                             _ => "update_model_settings",
@@ -487,6 +520,7 @@ impl super::Tool for ModelProviderTool {
                     "provider": provider,
                     "model": model,
                     "default_model": settings.default_model,
+                    "light_model": light_model(&settings),
                 });
                 let in_force = serde_json::to_value(in_force).map_err(|error| {
                     super::configuration_call_error(NAME, ApiError::internal(error.to_string()))
@@ -697,6 +731,95 @@ mod tests {
         assert_eq!(changed["supports_tools"], false);
         assert_eq!(plain().capabilities.supports_tools, Some(false));
         assert_eq!(provider_changes(&state).await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_light_work_model_is_set_listed_and_cleared_only_for_itself() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let light = || state.active_config().models.light.clone();
+        let update = |model: &str, make_light_work: bool| {
+            json!({
+                "action": "update", "provider": "local", "model": model,
+                "make_light_work": make_light_work
+            })
+        };
+
+        let listed = ModelProviderTool
+            .execute(json!({"action": "list"}), &context)
+            .await
+            .unwrap();
+        assert!(listed["light_model"].is_null(), "{listed}");
+
+        let set = ModelProviderTool
+            .execute(update("local:plain", true), &context)
+            .await
+            .unwrap();
+        assert_eq!(set["light_model"], "local:plain");
+        assert_eq!(light(), "local:plain");
+        let changes = provider_changes(&state).await;
+        assert_eq!(
+            changes.len(),
+            1,
+            "one record, against the provider serving the model"
+        );
+        assert_eq!(changes[0].metadata["action"], "set_light_work_model");
+
+        // False given for another model changes nothing.
+        let other = ModelProviderTool
+            .execute(update("local:fast", false), &context)
+            .await
+            .unwrap();
+        assert_eq!(other["light_model"], "local:plain");
+        assert_eq!(light(), "local:plain");
+        assert_eq!(provider_changes(&state).await.len(), 1);
+
+        let cleared = ModelProviderTool
+            .execute(update("local:plain", false), &context)
+            .await
+            .unwrap();
+        assert!(cleared["light_model"].is_null(), "{cleared}");
+        assert!(light().is_empty());
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.metadata["action"] == "clear_light_work_model")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switched_off_model_cannot_become_the_light_work_model() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        crate::settings::change_settings(
+            &state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::SettingsEntity::Document,
+            |document| {
+                document.models.get_mut("local:plain").unwrap().offered = false;
+                Ok(crate::settings::SettingsEdit {
+                    action: "update_model",
+                    summary: "switched off".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        let error = ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain",
+                    "make_light_work": true
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("switched off"), "{error}");
+        assert!(state.active_config().models.light.is_empty());
+        assert!(provider_changes(&state).await.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1132,8 +1132,8 @@ separator, as a generated key is written. (Which parts of an address are
 masked where it is recorded or shown to a wrapper is a separate, broader
 rule.) A
 route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
-carries none. The voice provider shares
-the default provider's route and follows the same setting.
+carries none. The voice provider follows
+the setting of the provider that serves voice.
 
 The built-in Codex app server (`protocol = "codex"`) is temporarily
 disabled: a configuration naming it does not load, until Swage can ask you
@@ -1898,7 +1898,7 @@ audio. `GET /api/voice/capabilities` returns:
 - **`transcription`** and **`synthesis`** — booleans for whether speech-to-text
   and text-to-speech are available.
 - **`unavailable_reason`** — why either capability is unavailable. It can
-  identify a missing default provider, unavailable credentials, an
+  identify a missing or undecided voice provider, unavailable credentials, an
   incompatible provider protocol, an unset `[voice]` model id or a speech
   model that has yet to be checked. After a speech request fails, it reports
   the provider error. The field is absent when both capabilities are available.
@@ -1907,7 +1907,7 @@ audio. `GET /api/voice/capabilities` returns:
   regardless of whether synthesis is configured.
 
 The two audio routes — `POST /api/voice/transcriptions` and
-`POST /api/voice/speech` — send requests to the default provider's
+`POST /api/voice/speech` — send requests to the voice provider's
 OpenAI-protocol audio endpoints using the model ids configured in `[voice]`.
 The transcription route returns a 422 validation error when transcription
 is unavailable. The speech route accepts requests before synthesis is
@@ -2064,7 +2064,9 @@ granted (see [Settings memory view](#settings-memory-view)).
 **Delegation** — `delegate` dispatches a child turn to a named agent:
 **Assistant** or a selectable definition visible in the session's
 scope. The child also runs under that agent's configuration files, where
-it has any.
+it has any. It runs on the conversation's model unless its agent names one.
+The call or the agent's definition can mark the work light, so that it runs
+on the Light work model chosen in **Settings → Providers**.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that

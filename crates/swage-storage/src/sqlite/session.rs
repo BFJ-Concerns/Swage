@@ -1563,6 +1563,8 @@ mod tests {
                 },
                 SessionRuntime {
                     delegated_selection: Some(DelegatedSelection {
+                        provider_scope: None,
+                        model_source: None,
                         model_key: "model".into(),
                         model_id: "fixture".into(),
                         model: Some(Box::new(swage_config::ModelEndpointConfig {

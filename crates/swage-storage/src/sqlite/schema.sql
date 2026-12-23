@@ -1070,6 +1070,9 @@ CREATE TABLE agent_definitions (
     output_max_retries    INTEGER,
     created_at            TEXT NOT NULL,
     updated_at            TEXT NOT NULL,
+    -- 1 where the agent's work is light: a session delegated to it runs on
+    -- the Light work model where one is chosen and no model is named.
+    light_work            INTEGER NOT NULL DEFAULT 0 CHECK (light_work IN (0, 1)),
     PRIMARY KEY (id, topic_id)
 );
 

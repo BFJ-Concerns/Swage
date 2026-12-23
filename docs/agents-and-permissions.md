@@ -1110,28 +1110,29 @@ being saved is rejected.
 
 ## Voice configuration
 
-Speech transcription and synthesis are optional capabilities that use the
-default provider's OpenAI-protocol audio endpoints — they never route through
-the chat model.
+Speech transcription and synthesis are optional capabilities that use one
+provider's OpenAI-protocol audio endpoints — they never route through the
+chat model, and changing the default model does not move them.
 
-Two keys in the `[voice]` section control which models are requested:
+The `[voice]` section names the provider and the models requested:
 
 ```toml
 [voice]
+provider = "openai"                 # optional where one provider can serve voice
 transcription_model = "whisper-1"   # sent to /audio/transcriptions
 speech_model = "tts-1"              # sent to /audio/speech
 ```
 
 Each key names a model id the provider serves for that audio task. When a
-capability is unavailable — because the default provider is absent, its
-credentials are unavailable, its protocol has no audio API, or a model id is
+capability is unavailable — because several providers could serve voice and
+none is named, the named provider is absent, its credentials are unavailable, its protocol has no audio API, or a model id is
 unset — `GET /api/voice/capabilities` reports it with an `unavailable_reason`
 naming what to address (see
 [Interfaces and tooling — Voice capabilities](interfaces-and-tooling.md#voice-capabilities)).
 
-Both ids can be edited in the web UI under **Settings → Voice**, which also
-states the prerequisite (an OpenAI-protocol default provider plus the two
-model ids). A save applies without restarting the gateway.
+The provider and both ids can be edited in the web UI under
+**Settings → Voice**, which also states the prerequisite (a provider with
+OpenAI's audio API plus the two model ids). A save applies without restarting the gateway.
 
 ## Experimentation controls
 
