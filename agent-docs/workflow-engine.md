@@ -254,11 +254,13 @@ lowest level.
 
 A script's author reads the catalogue with the `model_list` tool
 (`crates/swage-gateway/src/tool/model_list.rs`). It returns each model's `id`,
-`aliases`, provider `model` name and vendor `family`, with `effort_levels`,
-the levels the model serves as asked, lowest first and including `off` where
-the model can switch reasoning off. Its `default` is the scope's configured
-Default: the id a call that gives no `model`, `agent` or `task`, in itself or
-in the `defaults` header, runs on in a run no conversation started. In a run a
+provider `model` name, `aliases` where it has any and vendor `family`
+(`claude`, `gpt` or `gemini`) where the name matches one, with
+`effort_levels`, the levels the model serves as asked, lowest first and
+including `off` where the model can switch reasoning off. Its `default`, left
+out where the catalogue does not offer it, is the scope's configured Default:
+the id a call that gives no `model`, `agent` or `task`, in itself or in the
+`defaults` header, runs on in a run no conversation started. In a run a
 conversation started, such a call runs on that conversation's model. The ids
 it lists are the ones `model` and `fallbackModel` accept.
 
@@ -751,12 +753,12 @@ while the run is parking lowers `wake_at` to the earlier of the two.
 
 ### Resumption
 
-The gateway looks for runs to resume every 5 seconds. Each pass first ends
-every `parked` run owed an ending, due or not, then every `interrupted` run and
-every `parked` run whose `wake_at` has come is ended if it is owed an ending,
-or set to `running` and continued by replaying its journal. A run whose engine
-cannot be started returns to `interrupted` for the next pass and gets no
-account.
+The gateway looks for runs to resume every 5 seconds. Each pass first ends the
+`parked` runs not yet due that are owed an ending. It then takes every
+`interrupted` run, and after them every `parked` run whose `wake_at` has come:
+each is ended if it is owed an ending, or set to `running` and continued by
+replaying its journal. A run whose engine cannot be started returns to
+`interrupted` for the next pass and gets no account.
 
 Only a run that cannot be resumed at all (its source is gone or no longer
 matches) gets an `interrupted_without_resume` account; a pass that fails

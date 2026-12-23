@@ -134,9 +134,9 @@ creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
-`allow`, `deny`, and `bundles`. Supply `"bundles": {}`. Custom bundles belong
-in the configuration cascade, which supplies the bundle definitions used
-to check tool permissions.
+`allow`, `deny`, and `bundles`. `bundles` defines what a bundle name in this
+`allow` list stands for: the configuration's bundles are not read here, so
+with `"bundles": {}` name each tool.
 
 Fields not shown
 above (`model_id`, `skills`, `output_schema`, `output_max_retries`,
@@ -206,25 +206,25 @@ call record keeps the arguments as raised; a call that discarded arguments and
 was not refused also records the arguments it ran with under `admitted_as`
 (`Admission::admitted_as` is absent when they equal the raised ones).
 
-An applied change is recorded with `source` the tool's name and `session_id`
-the calling session, unless the table says otherwise. The call itself is in
-the tool-call record either way.
+The fields that name the caller differ by record. The call itself is in the
+tool-call record either way.
 
-| Change | Record |
-|---|---|
-| By `agent_definition`, `model_provider`, `session_effort`, `security_settings`, `plugin_settings` or `settings`; `update_topic`; `set_default_agent`; a topic's folders; `switch_skill`; `set_conversation_model`; `set_conversation_effort` | `configuration_change` |
-| `create_channel_link_code` | `configuration_change`, `entity_kind` `channel_link_code`, with the code left out |
-| By `turn_graph` | `turn_graph_revision_activated` or `turn_graph_revision_failed` |
-| By `plugin_package` | `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` or `secret_revoked` |
-| By `secret` | `created`, `generated`, `rotated`, `revoked` or `restored` |
-| `forget_remembered_answer` | `answer_forgotten` |
-| By a stand-in | `agent_stood_in` |
-| By `surface`; `add_topic_default_surface`, `remove_topic_default_surface` | The surface's own events; `default_surface_designated`, `default_surface_withdrawn` |
-| `cancel_workflow_run` | The run's cancellation, `source` `agent request` |
-| `create_conversation_branch`, `abandon_thread` | `thread_branched`, `thread_abandoned`; neither names the caller |
-| `cancel_conversation_turn` | The turn's `state_transition`, which does not name the caller |
-| `resume_workflow_run` | `started` on the run, which does not name the caller |
-| Creating or deleting a topic; creating or deleting a conversation; creating or archiving material; `create_recovery_export`; `restart_gateway` | None of its own beyond the tool call. Deleting a topic records `plugin_enablement_cleared` for each plugin the topic had an enablement answer for |
+| Change | Record | Names the caller in |
+|---|---|---|
+| By `agent_definition`, `model_provider`, `session_effort`, `security_settings`, `plugin_settings` or `settings`; `update_topic`; `set_default_agent`; a topic's folders; `switch_skill`; `set_conversation_model`; `set_conversation_effort` | `configuration_change` | `source` (the tool), `session_id` |
+| `create_channel_link_code` | `configuration_change`, `entity_kind` `channel_link_code`, with the code left out | `source`, `session_id` |
+| By `turn_graph` | `turn_graph_revision_activated` or `turn_graph_revision_failed` | `session_id` |
+| By `plugin_package` | `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` or `secret_revoked` | `session_id`; `source` too on the last three |
+| By `secret` | `created`, `generated`, `rotated`, `revoked` or `restored` | `source`, `session_id` |
+| `forget_remembered_answer` | `answer_forgotten` | `source`, `made_in_session`; `session_id` is the session the answer was remembered for, if any |
+| By a stand-in | `agent_stood_in` | `source`, `agent_id`, `agent_session_id`; `session_id` is the conversation acted in, where there is one |
+| By `surface` | The surface's own events | `author` (the agent's id), except `surface_created`; `session_id` is the surface's session, where there is one |
+| `add_topic_default_surface`, `remove_topic_default_surface` | `default_surface_designated`, `default_surface_withdrawn` | Nothing |
+| `cancel_workflow_run` | The run's cancellation | `actor` (the tool) and `session_id` in the event's metadata; `source` is `agent request` |
+| `create_conversation_branch`, `abandon_thread` | `thread_branched`, `thread_abandoned` | Nothing |
+| `cancel_conversation_turn` | The turn's `state_transition` | Nothing |
+| `resume_workflow_run` | `started` on the run | Nothing |
+| Creating or deleting a topic; creating or deleting a conversation; creating or archiving material; `create_recovery_export`; `restart_gateway` | None of its own beyond the tool call. Deleting a topic records `plugin_enablement_cleared` for each plugin the topic had an enablement answer for | Nothing |
 
 Changes apply to turns that start after them; a session keeps a model or
 effort chosen for it.
@@ -254,10 +254,11 @@ Refused from an agent:
 
 Later calls to an address an agent set are held to the same rule by the peer
 each connection reaches, redirects included, and stop where it is refused. A
-plugin wrapped around calls to such an address is refused every granted
-secret for them, and a call it reports a secret on is stopped.
-`agent_set_addresses` in the settings answer lists these addresses. The
-person's **Trust this address** in Settings makes one theirs and lifts both.
+plugin wrapped around calls to such an address is refused every granted secret
+for them, and a call it reports a secret on is stopped. `agent_set_addresses`
+in the settings answer names the settings that hold such an address, by dotted
+path (`providers.<id>.base_url`). The person's **Trust this address** in
+Settings makes one theirs and lifts both.
 
 No tool lists the models of a provider not yet saved, reads a provider's
 sign-in, or signs a provider in or out.
@@ -377,10 +378,11 @@ Effort resolves through a three-step fallback:
    before and after. If the record cannot be written the call fails, though
    the change stands. `ConversationDetail.effort` and
    `ConversationResponse.effort` carry the chosen effort, and are absent
-   without one. When a person's message moves the session to another model
-   that does not take the chosen effort, the effort is cleared, recorded with
-   source `model_choice`. An effort the model does not list is otherwise kept,
-   and clamped when a turn runs.
+   without one. When the session is moved to another model that does not take
+   the chosen effort, the effort is cleared: by a person's message, recorded
+   with source `model_choice`, or by `set_conversation_model`, recorded with
+   its caller. An effort the model does not list is otherwise kept, and clamped
+   when a turn runs.
 3. **Model default** — the row's own `default_effort`, else the listing's,
    unless the model's effort control excludes that level.
 

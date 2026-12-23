@@ -615,12 +615,12 @@ attachment](#image-attachments). A text file, and each text file of a chosen
 folder, is registered at once as the session's reference material through
 `POST /api/materials`, titled by its name or, for a folder, by its path within
 the folder. When attaching a folder, the composer skips files with any path
-segment starting with a dot. Images in the folder are not sent: choose them
-with **Attach files** instead. It rejects the whole folder if more than 500
-files remain, before checking their size or content. For an accepted folder it
-skips empty files, files over 1 MiB and decoded files containing a NUL
-character. The list under the message field shows the session's active
-material, and **Remove** archives one.
+segment starting with a dot. It does not send a folder's images as image
+attachments: choose those with **Attach files** instead. It rejects the whole
+folder if more than 500 files remain, before checking their size or content.
+For an accepted folder it skips empty files, files over 1 MiB and decoded
+files containing a NUL character. The list under the message field shows the
+session's active material, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
@@ -1008,17 +1008,17 @@ hundreds of models can be cut down to a few by switching all off, searching
 for the ones wanted and switching those on.
 
 A model the listing alone supplies is not written to `config.toml` until you
-set something on it, make it the default, or name it as a diagnosis model
-under `[context]`; switching it off, giving it an alias or choosing an effort
-writes its row. A model with a row is yours: it stays when the listing drops
-it, marked **Not in the provider's listing** (`missing_from_listing`), with
-what was last listed. A model with no row leaves the catalogue when its
-listing drops it and comes back when the listing names it again. A model
-explicitly named as the default in `config.toml` stays offered even without a
-row. An automatic default recorded only in `model-listings.json` can be
-replaced. **Remove** on a row deletes what you set on it. A model the listing
-still names is then offered from the listing again. Removing the default model
-there leaves the choice of default to Swage.
+set something on it, make it the default or the Light work model, or name it
+as a diagnosis model under `[context]`; switching it off, giving it an alias
+or choosing an effort writes its row. A model with a row is yours: it stays
+when the listing drops it, marked **Not in the provider's listing**
+(`missing_from_listing`), with what was last listed. A model with no row
+leaves the catalogue when its listing drops it and comes back when the listing
+names it again. A model explicitly named as the default in `config.toml` stays
+offered even without a row. An automatic default recorded only in
+`model-listings.json` can be replaced. **Remove** on a row deletes what you
+set on it. A model the listing still names is then offered from the listing
+again. Removing the default model there leaves the choice of default to Swage.
 
 A listing describes the endpoint it was read from. Pointing a provider at
 another address, adapter or credential sets its last listing aside until
@@ -2582,7 +2582,7 @@ An agent installs, enables, removes and grants secrets to plugins through the
 | `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 | `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
-| `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, managed, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin; any other is yours to grant on the Plugins page |
+| `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, managed, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin. On the Plugins page you can also grant an active secret in either scope that is not managed or not an agent's |
 | `revoke_secret` | `plugin`, `revision`, `secret_name` | Takes that grant away |
 
 `revision` is the plugin's revision as `list` gives it, and a call naming any

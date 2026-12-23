@@ -65,11 +65,14 @@ its agents run stay sandboxed there. It assumes you have a `swage` binary; the
    something open. If it does, go back to step 4, or see [Where the sandbox
    cannot run](#where-the-sandbox-cannot-run). A notice that your SSH agent has
    no identities is a separate matter: the sandbox works, but Git over SSH has
-   no key to use in it.
+   no key to use in it. The missing-sandbox warning is given only while Swage's
+   own setting for the sandbox is on, so its absence says nothing on an
+   installation where you have switched the sandbox off.
 
    Where there is no warning, the gateway can still give you an explicit
    answer. Ask it from inside the container, where no pairing is needed. The
-   answer has no `problem` where the sandbox can run:
+   answer has no `problem` where the sandbox can run, and `sandbox_enabled` is
+   `true` where the installation uses it:
 
    ```sh
    curl http://127.0.0.1:3000/api/host/sandbox

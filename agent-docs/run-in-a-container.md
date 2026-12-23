@@ -15,11 +15,13 @@ description: Running a gateway in a container — data volume, bind address and 
 - Run `swage gateway start --foreground` as the container's main process;
   without the flag the command detaches and exits.
 - `swage gateway status` and the log at start warn where the machine cannot
-  sandbox or the kernel leaves a gap. Where the sandbox works but the SSH
-  agent offered to commands holds no key, they say so in a separate notice:
-  load a key with `ssh-add` if commands need Git over SSH, else ignore it.
+  sandbox while the install's `[sandbox] enabled` is true, or where the kernel
+  leaves a gap for some turn that is sandboxed. Where the sandbox works but
+  the SSH agent offered to commands holds no key, they say so in a separate
+  notice: load a key with `ssh-add` if commands need Git over SSH, else ignore it.
   They say nothing otherwise. `GET /api/host/sandbox` answers either way: `problem` is
-  absent where the sandbox can run, and `limits` lists the gaps.
+  absent where the sandbox can run, `sandbox_enabled` is the install's setting,
+  and `limits` lists the gaps.
 - Every client pairs, a browser on the host included: bound to `0.0.0.0` the
   access gate exempts loopback only, and a request through the published port
   arrives from the container's network. Issue a code with

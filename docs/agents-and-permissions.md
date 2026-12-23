@@ -158,14 +158,14 @@ A complete creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic; omit
 it for a global definition. The `tool_permissions` object carries `allow`,
-`deny`, and `bundles`. Supply `"bundles": {}`. Custom bundles belong in the
-configuration cascade, which supplies the bundle definitions used to check
-tool permissions. An explicit `require_approval` field is refused before
-saving, including an empty list. Set approval requirements in the config
-files. Optional fields not shown above are `model_id`, `skills`,
-`output_schema`, `output_max_retries` and `light_work`. Set `light_work` to
-`true` for an agent whose delegated work needs no strong model: work another
-agent hands it then runs on the [Light work
+`deny`, and `bundles`. `bundles` says which tools a bundle name in this
+`allow` list stands for. The bundles in **Settings → Tools** are not read
+here, so with `"bundles": {}` name each tool. An explicit `require_approval`
+field is refused before saving, including an empty list. Set approval
+requirements in the config files. Optional fields not shown above are
+`model_id`, `skills`, `output_schema`, `output_max_retries` and `light_work`.
+Set `light_work` to `true` for an agent whose delegated work needs no strong
+model: work another agent hands it then runs on the [Light work
 model](interfaces-and-tooling.md#the-light-work-model), where one is chosen
 and neither the definition nor the task names a model. A conversation you open
 on the agent is not affected.
@@ -175,7 +175,7 @@ on the agent is not affected.
 The shipped `configuration` bundle groups the tools in this table. They can
 also be granted one by one in **Settings → Tools**. Whatever an agent changes
 with one of them is checked and applied as the same change made on the
-Settings page is, and recorded against the conversation that made it.
+Settings page is, and recorded (see [What is recorded](#what-is-recorded)).
 
 The default `*` does not grant `security_settings`, `settings`, `channel` or
 `turn_graph`. To give an agent one of them, read [Tools a wildcard leaves
@@ -208,9 +208,10 @@ one. It cannot:
   defaults;
 - point a provider or web search at a private, link-local or metadata address,
   such as those a home or office network uses, or at any address this machine
-  holds. The exception is a host and port you have already given a provider or
-  web search. Another machine on your network that holds a public address is
-  reached as any public address is.
+  holds. The exception is an address whose scheme (`http` or `https`), host
+  and port are those of one you have already given a provider or web search.
+  Another machine on your network that holds a public address is reached as any
+  public address is.
 
 Swage keeps to the last of these on every later call, even if the address
 comes to lead somewhere else. No plugin that builds the requests to an address
@@ -343,8 +344,9 @@ that made them. Changes to the turn graph, secrets, plugins, surfaces and
 remembered answers, and what an agent does in your place, have records of
 their own kinds in the same audit trail.
 
-Branching a conversation, setting a branch aside, stopping a turn and resuming
-a workflow run are in the audit trail too, but the record does not say whether
+Branching a conversation, setting a branch aside, stopping a turn, resuming a
+workflow run, creating a surface and choosing the surfaces new sessions in a
+topic open with are in the audit trail too, but the record does not say whether
 you or an agent asked for them. Some changes have no record of their own,
 whether an agent or you make them: creating or deleting a topic, starting or
 deleting a conversation, attaching or archiving reference material, capturing a
@@ -696,10 +698,10 @@ where both of them grant it:
    A `*` in it does not count as naming the tool, and neither does a
    definition that only denies tools.
 
-For example, to give an agent called Steward every tool and `settings` as
-well, put `*` and `settings` in **Tool allow rules**, and give Steward's
-definition `"allow": ["*", "settings"]`. With `settings` missing from either
-list, Steward is not offered the tool at all.
+For example, to give an agent called Steward every tool `*` grants, and
+`settings` as well, put `*` and `settings` in **Tool allow rules**, and give
+Steward's definition `"allow": ["*", "settings"]`. With `settings` missing
+from either list, Steward is not offered the tool at all.
 
 A name in **Tool allow rules** also gives the tool to every agent whose
 definition sets no tool permissions of its own, the shipped **Assistant**

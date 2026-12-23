@@ -135,9 +135,9 @@ creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
-`allow`, `deny`, and `bundles`. Supply `"bundles": {}`. Custom bundles belong
-in the configuration cascade, which supplies the bundle definitions used
-to check tool permissions.
+`allow`, `deny`, and `bundles`. `bundles` defines what a bundle name in this
+`allow` list stands for: the configuration's bundles are not read here, so
+with `"bundles": {}` name each tool.
 
 Fields not shown
 above (`model_id`, `skills`, `output_schema`, `output_max_retries`,
@@ -207,25 +207,25 @@ call record keeps the arguments as raised; a call that discarded arguments and
 was not refused also records the arguments it ran with under `admitted_as`
 (`Admission::admitted_as` is absent when they equal the raised ones).
 
-An applied change is recorded with `source` the tool's name and `session_id`
-the calling session, unless the table says otherwise. The call itself is in
-the tool-call record either way.
+The fields that name the caller differ by record. The call itself is in the
+tool-call record either way.
 
-| Change | Record |
-|---|---|
-| By `agent_definition`, `model_provider`, `session_effort`, `security_settings`, `plugin_settings` or `settings`; `update_topic`; `set_default_agent`; a topic's folders; `switch_skill`; `set_conversation_model`; `set_conversation_effort` | `configuration_change` |
-| `create_channel_link_code` | `configuration_change`, `entity_kind` `channel_link_code`, with the code left out |
-| By `turn_graph` | `turn_graph_revision_activated` or `turn_graph_revision_failed` |
-| By `plugin_package` | `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` or `secret_revoked` |
-| By `secret` | `created`, `generated`, `rotated`, `revoked` or `restored` |
-| `forget_remembered_answer` | `answer_forgotten` |
-| By a stand-in | `agent_stood_in` |
-| By `surface`; `add_topic_default_surface`, `remove_topic_default_surface` | The surface's own events; `default_surface_designated`, `default_surface_withdrawn` |
-| `cancel_workflow_run` | The run's cancellation, `source` `agent request` |
-| `create_conversation_branch`, `abandon_thread` | `thread_branched`, `thread_abandoned`; neither names the caller |
-| `cancel_conversation_turn` | The turn's `state_transition`, which does not name the caller |
-| `resume_workflow_run` | `started` on the run, which does not name the caller |
-| Creating or deleting a topic; creating or deleting a conversation; creating or archiving material; `create_recovery_export`; `restart_gateway` | None of its own beyond the tool call. Deleting a topic records `plugin_enablement_cleared` for each plugin the topic had an enablement answer for |
+| Change | Record | Names the caller in |
+|---|---|---|
+| By `agent_definition`, `model_provider`, `session_effort`, `security_settings`, `plugin_settings` or `settings`; `update_topic`; `set_default_agent`; a topic's folders; `switch_skill`; `set_conversation_model`; `set_conversation_effort` | `configuration_change` | `source` (the tool), `session_id` |
+| `create_channel_link_code` | `configuration_change`, `entity_kind` `channel_link_code`, with the code left out | `source`, `session_id` |
+| By `turn_graph` | `turn_graph_revision_activated` or `turn_graph_revision_failed` | `session_id` |
+| By `plugin_package` | `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` or `secret_revoked` | `session_id`; `source` too on the last three |
+| By `secret` | `created`, `generated`, `rotated`, `revoked` or `restored` | `source`, `session_id` |
+| `forget_remembered_answer` | `answer_forgotten` | `source`, `made_in_session`; `session_id` is the session the answer was remembered for, if any |
+| By a stand-in | `agent_stood_in` | `source`, `agent_id`, `agent_session_id`; `session_id` is the conversation acted in, where there is one |
+| By `surface` | The surface's own events | `author` (the agent's id), except `surface_created`; `session_id` is the surface's session, where there is one |
+| `add_topic_default_surface`, `remove_topic_default_surface` | `default_surface_designated`, `default_surface_withdrawn` | Nothing |
+| `cancel_workflow_run` | The run's cancellation | `actor` (the tool) and `session_id` in the event's metadata; `source` is `agent request` |
+| `create_conversation_branch`, `abandon_thread` | `thread_branched`, `thread_abandoned` | Nothing |
+| `cancel_conversation_turn` | The turn's `state_transition` | Nothing |
+| `resume_workflow_run` | `started` on the run | Nothing |
+| Creating or deleting a topic; creating or deleting a conversation; creating or archiving material; `create_recovery_export`; `restart_gateway` | None of its own beyond the tool call. Deleting a topic records `plugin_enablement_cleared` for each plugin the topic had an enablement answer for | Nothing |
 
 Changes apply to turns that start after them; a session keeps a model or
 effort chosen for it.
@@ -255,10 +255,11 @@ Refused from an agent:
 
 Later calls to an address an agent set are held to the same rule by the peer
 each connection reaches, redirects included, and stop where it is refused. A
-plugin wrapped around calls to such an address is refused every granted
-secret for them, and a call it reports a secret on is stopped.
-`agent_set_addresses` in the settings answer lists these addresses. The
-person's **Trust this address** in Settings makes one theirs and lifts both.
+plugin wrapped around calls to such an address is refused every granted secret
+for them, and a call it reports a secret on is stopped. `agent_set_addresses`
+in the settings answer names the settings that hold such an address, by dotted
+path (`providers.<id>.base_url`). The person's **Trust this address** in
+Settings makes one theirs and lifts both.
 
 No tool lists the models of a provider not yet saved, reads a provider's
 sign-in, or signs a provider in or out.
@@ -378,10 +379,11 @@ Effort resolves through a three-step fallback:
    before and after. If the record cannot be written the call fails, though
    the change stands. `ConversationDetail.effort` and
    `ConversationResponse.effort` carry the chosen effort, and are absent
-   without one. When a person's message moves the session to another model
-   that does not take the chosen effort, the effort is cleared, recorded with
-   source `model_choice`. An effort the model does not list is otherwise kept,
-   and clamped when a turn runs.
+   without one. When the session is moved to another model that does not take
+   the chosen effort, the effort is cleared: by a person's message, recorded
+   with source `model_choice`, or by `set_conversation_model`, recorded with
+   its caller. An effort the model does not list is otherwise kept, and clamped
+   when a turn runs.
 3. **Model default** — the row's own `default_effort`, else the listing's,
    unless the model's effort control excludes that level.
 
@@ -2366,8 +2368,11 @@ A plugin adapter's `models()` returns the same fields beside each `id`
 
 **Precedence.** Each value a model is served with is the row's own setting,
 else the listing's, else the protocol's default. `model_provider` and Settings
-report which as `model`, `listing` or `protocol_default`. A listing's default
-effort applies only where the model's effort control serves that level.
+report which as `model`, `listing` or `protocol_default`. One exception:
+effort levels Swage documents for the model's ID win over a listing's on/off
+switch for which neither the row nor the listing names a request field. A
+listing's default effort applies only where the model's effort control serves
+that level.
 
 **Formats read.** For each entry the first format that gives a value wins; a
 field in the wrong shape is left unset and the rest still count.
@@ -2509,9 +2514,9 @@ another session or topic, is left out of the context and refused by
 The composer's **Attach files** and **Attach folder** register text files as
 session material. A folder of more than 500 files, dot-paths aside, is
 rejected whole; empty files, files over 1 MiB and files holding a NUL
-character, images among them, are skipped. A PNG or JPEG chosen with **Attach
-files** goes with the next message as an [image
-attachment](#image-attachments) instead.
+character are skipped. That leaves out most images, but an SVG is text and is
+registered. A PNG or JPEG chosen with **Attach files** goes with the next
+message as an [image attachment](#image-attachments) instead.
 
 ## Provider setup
 
@@ -5344,11 +5349,13 @@ ends the action as `interrupted`.
 - Run `swage gateway start --foreground` as the container's main process;
   without the flag the command detaches and exits.
 - `swage gateway status` and the log at start warn where the machine cannot
-  sandbox or the kernel leaves a gap. Where the sandbox works but the SSH
-  agent offered to commands holds no key, they say so in a separate notice:
-  load a key with `ssh-add` if commands need Git over SSH, else ignore it.
+  sandbox while the install's `[sandbox] enabled` is true, or where the kernel
+  leaves a gap for some turn that is sandboxed. Where the sandbox works but
+  the SSH agent offered to commands holds no key, they say so in a separate
+  notice: load a key with `ssh-add` if commands need Git over SSH, else ignore it.
   They say nothing otherwise. `GET /api/host/sandbox` answers either way: `problem` is
-  absent where the sandbox can run, and `limits` lists the gaps.
+  absent where the sandbox can run, `sandbox_enabled` is the install's setting,
+  and `limits` lists the gaps.
 - Every client pairs, a browser on the host included: bound to `0.0.0.0` the
   access gate exempts loopback only, and a request through the published port
   arrives from the container's network. Issue a code with
@@ -5633,11 +5640,13 @@ lowest level.
 
 A script's author reads the catalogue with the `model_list` tool
 (`crates/swage-gateway/src/tool/model_list.rs`). It returns each model's `id`,
-`aliases`, provider `model` name and vendor `family`, with `effort_levels`,
-the levels the model serves as asked, lowest first and including `off` where
-the model can switch reasoning off. Its `default` is the scope's configured
-Default: the id a call that gives no `model`, `agent` or `task`, in itself or
-in the `defaults` header, runs on in a run no conversation started. In a run a
+provider `model` name, `aliases` where it has any and vendor `family`
+(`claude`, `gpt` or `gemini`) where the name matches one, with
+`effort_levels`, the levels the model serves as asked, lowest first and
+including `off` where the model can switch reasoning off. Its `default`, left
+out where the catalogue does not offer it, is the scope's configured Default:
+the id a call that gives no `model`, `agent` or `task`, in itself or in the
+`defaults` header, runs on in a run no conversation started. In a run a
 conversation started, such a call runs on that conversation's model. The ids
 it lists are the ones `model` and `fallbackModel` accept.
 
@@ -6130,12 +6139,12 @@ while the run is parking lowers `wake_at` to the earlier of the two.
 
 ### Resumption
 
-The gateway looks for runs to resume every 5 seconds. Each pass first ends
-every `parked` run owed an ending, due or not, then every `interrupted` run and
-every `parked` run whose `wake_at` has come is ended if it is owed an ending,
-or set to `running` and continued by replaying its journal. A run whose engine
-cannot be started returns to `interrupted` for the next pass and gets no
-account.
+The gateway looks for runs to resume every 5 seconds. Each pass first ends the
+`parked` runs not yet due that are owed an ending. It then takes every
+`interrupted` run, and after them every `parked` run whose `wake_at` has come:
+each is ended if it is owed an ending, or set to `running` and continued by
+replaying its journal. A run whose engine cannot be started returns to
+`interrupted` for the next pass and gets no account.
 
 Only a run that cannot be resumed at all (its source is gone or no longer
 matches) gets an `interrupted_without_resume` account; a pass that fails

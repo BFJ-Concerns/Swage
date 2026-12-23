@@ -537,8 +537,11 @@ A plugin adapter's `models()` returns the same fields beside each `id`
 
 **Precedence.** Each value a model is served with is the row's own setting,
 else the listing's, else the protocol's default. `model_provider` and Settings
-report which as `model`, `listing` or `protocol_default`. A listing's default
-effort applies only where the model's effort control serves that level.
+report which as `model`, `listing` or `protocol_default`. One exception:
+effort levels Swage documents for the model's ID win over a listing's on/off
+switch for which neither the row nor the listing names a request field. A
+listing's default effort applies only where the model's effort control serves
+that level.
 
 **Formats read.** For each entry the first format that gives a value wins; a
 field in the wrong shape is left unset and the rest still count.
@@ -680,9 +683,9 @@ another session or topic, is left out of the context and refused by
 The composer's **Attach files** and **Attach folder** register text files as
 session material. A folder of more than 500 files, dot-paths aside, is
 rejected whole; empty files, files over 1 MiB and files holding a NUL
-character, images among them, are skipped. A PNG or JPEG chosen with **Attach
-files** goes with the next message as an [image
-attachment](#image-attachments) instead.
+character are skipped. That leaves out most images, but an SVG is text and is
+registered. A PNG or JPEG chosen with **Attach files** goes with the next
+message as an [image attachment](#image-attachments) instead.
 
 ## Provider setup
 

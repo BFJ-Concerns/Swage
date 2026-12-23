@@ -453,9 +453,11 @@ Only a ledger with a closing reserve winds down. A ledger whose
 never winds down, never raises `BudgetWindDownError` and never reports
 `winding_down: true`. Once it is spent, each new agent call on it throws an
 error whose `name` is `BudgetExceededError`, so a script working without a
-reserve catches that error to wrap up. With a reserve, the first refusal is
-a `BudgetWindDownError`, and `BudgetExceededError` follows once what is left
-of the closing allowance cannot fund another call.
+reserve catches that error to wrap up. With a reserve, an agent call that
+starts wind-down is refused with `BudgetWindDownError`, and
+`BudgetExceededError` follows once what is left of the closing allowance
+cannot fund another call. Where a `budgetSnapshot()` starts wind-down instead,
+nothing is refused then, and `BudgetExceededError` is the first refusal.
 
 On the top-level ledger, each new working-partition agent call reserves one
 equal share of the working partition per declared `max_agent_calls`, or per
@@ -544,13 +546,13 @@ The run is then `parked`. Where it waits on a timer, the run detail's
 
 ### The wake loop
 
-A background loop ticks every five seconds. Each pass first ends every
-parked run owed an ending — one its engine reached, or a cancellation —
-whether or not it is due (see Cancellation). It then lists interrupted runs
-and parked runs whose `wake_at` has arrived, ends those owed an ending and
-relaunches the rest by replaying their journals. A relaunch that fails
-before the script starts returns the run to interrupted for the next pass,
-trying that write again until it succeeds. The first pass runs
+A background loop ticks every five seconds. Each pass first ends the parked
+runs that are not due but are owed an ending: one the engine reached, or a
+cancellation (see Cancellation). It then takes the interrupted runs, and after
+them the parked runs whose `wake_at` has arrived, and ends each one that is
+owed an ending or relaunches it by replaying its journal. A relaunch that
+fails before the script starts returns the run to interrupted for the next
+pass, trying that write again until it succeeds. The first pass runs
 immediately at gateway startup — the boot resume — picking up both stale
 interrupted runs and any parked runs that became due while the gateway was
 down.
@@ -638,13 +640,14 @@ curl -X POST http://127.0.0.1:3000/api/workflow-runs/<run-id>/holds \
   -d '{"hold_id": "<hold-id>", "verdict": "approve"}'
 ```
 
-An agent can answer in your place with one of two tools:
+An agent can answer with one of two tools:
 
 - `workflow_hold` lists the open holds in the agent's own topic
   (`action: "list"`) and answers one (`action: "answer"` with the `hold_id`
-  and a `verdict`).
-- `workflow_question` answers one in any topic, except on a run the agent's
-  own work started.
+  and a `verdict`). It answers as itself, not for you.
+- `workflow_question` answers one in your place, in any topic, except on a run
+  the agent's own work started. A wildcard never grants it: see [Tools a
+  wildcard leaves out](agents-and-permissions.md#tools-a-wildcard-leaves-out).
 
 The script does not choose who answers, and an agent's answer is recorded with
 the session it came from.
