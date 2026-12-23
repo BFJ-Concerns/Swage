@@ -1375,13 +1375,13 @@ audited as `accessed` and a refusal as `access_failed` with `reason`
 
 ### Codex auth store registration
 
-At startup the gateway registers `<data-root>/codex/auth.json` under the
-file backend as two records. The data root is `~/.swage` or `SWAGE_HOME`;
-the normal path is `~/.swage/codex/auth.json`, not `~/.codex/auth.json`.
-The app server runs with this directory as its `CODEX_HOME`. Registration
-occurs whether or not a Codex provider is configured, and does not sign in:
-sign-in is Settings → Providers, or
-`POST /api/settings/providers/{id}/sign-in`.
+At startup the gateway registers `<data-root>/codex/auth.json` under the file
+backend as two records. The data root is `~/.swage` or `SWAGE_HOME`; the
+normal path is `~/.swage/codex/auth.json`, not `~/.codex/auth.json`. A Codex
+provider's `state_dir` replaces `<data-root>/codex`. The app server runs with
+this directory as its `CODEX_HOME`. Registration occurs whether or not a Codex
+provider is configured, and does not sign in: sign-in is Settings → Providers,
+or `POST /api/settings/providers/{id}/sign-in`.
 
 The records select:
 

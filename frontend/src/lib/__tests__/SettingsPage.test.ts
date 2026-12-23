@@ -53,6 +53,7 @@ vi.mock("../api/settings", () => ({
   discoverModels: vi.fn(),
   fetchProviderSecrets: vi.fn(async () => ({ secrets: [] })),
   fetchProviderSignIn: vi.fn(async () => ({ status: "signed_out", account: null })),
+  startProviderSignIn: vi.fn(),
   fetchSettings: vi.fn(),
   restartGateway: vi.fn(),
   saveSettings: vi.fn(),
@@ -441,6 +442,31 @@ describe("SettingsPage", () => {
     const input = document.querySelector<HTMLInputElement>('input[aria-label="API key for Homelab proxy"]')!;
     expect(input.placeholder).toBe(source === "environment" ? "Read from PROXY_KEY" : source === "stored" ? "•••••••• stored" : "Paste the key");
     if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
+  });
+
+  it("keeps checking a ChatGPT sign-in until the account is there", async () => {
+    const settings = emptySettings();
+    settings.providers.codex = { protocol: "codex", display_name: "Codex", has_credential: false };
+    settings.default_provider = "codex";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue({ method: "browser", auth_url: "https://auth.example/", login_id: "login" });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    vi.useFakeTimers();
+    flushSync(() => buttonNamed("Sign in with browser").click());
+    await vi.advanceTimersByTimeAsync(10_000);
+    flushSync();
+    expect(document.body.textContent).toContain("Sign-in pending");
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { email: "person@example.com", plan: null } });
+    await vi.advanceTimersByTimeAsync(2_000);
+    flushSync();
+    expect(document.body.textContent).toContain("Signed in as person@example.com");
+    const checks = vi.mocked(settingsApi.fetchProviderSignIn).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(settingsApi.fetchProviderSignIn).toHaveBeenCalledTimes(checks);
+    open.mockRestore();
   });
 
   it("says which address an agent set and lets the person trust it", async () => {

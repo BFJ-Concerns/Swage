@@ -168,6 +168,7 @@
   onDestroy(() => {
     discoveryRequest += 1;
     for (const poll of signInPolls.values()) clearTimeout(poll);
+    signInPolls.clear();
   });
 
   let discoveryRequest = 0;
@@ -299,7 +300,11 @@
     if (!provider || !installedProgram(provider.protocol) || !savedProviders[id]) return;
     try {
       const state = await fetchProviderSignIn(id);
-      signInByProvider[id] = state;
+      // The gateway reports the account alone: until there is one, a sign-in
+      // begun here is still waiting on the person.
+      signInByProvider[id] = state.status !== "signed_in" && signInPolls.has(id)
+        ? { status: "signing_in", account: null }
+        : state;
       if (state.status === "signed_in" && selectedProvider === id) void loadModels();
     } catch (err) {
       // What an installed program said before may no longer hold.
@@ -308,17 +313,18 @@
     }
   }
 
-  function pollSignInState(id: string, remaining = 60): void {
-    const previous = signInPolls.get(id);
-    if (previous) clearTimeout(previous);
-    if (remaining <= 0 || signInByProvider[id]?.status !== "signing_in") {
-      signInPolls.delete(id);
-      return;
-    }
-    signInPolls.set(id, setTimeout(async () => {
+  // A device code can be used for a quarter of an hour, so that is how long a
+  // sign-in is waited for.
+  function pollSignInState(id: string, remaining = 450): void {
+    clearTimeout(signInPolls.get(id));
+    const poll = setTimeout(async () => {
+      if (remaining <= 1) signInPolls.delete(id);
       await loadSignInState(id);
-      pollSignInState(id, remaining - 1);
-    }, 2_000));
+      if (signInPolls.get(id) !== poll) return;
+      if (signInByProvider[id]?.status === "signing_in") pollSignInState(id, remaining - 1);
+      else signInPolls.delete(id);
+    }, 2_000);
+    signInPolls.set(id, poll);
   }
 
   function signedIn(id: string): boolean {
