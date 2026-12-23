@@ -5,6 +5,7 @@
 //! refused, and one inside settles the hold and wakes the run. The wire
 //! form of a hold, with its refused answers, is here.
 
+use axum::extract::State;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
     AnswerWorkflowRunHoldRequest, AnswerWorkflowRunHoldResponse, WorkflowRunEventSource,
@@ -19,9 +20,11 @@ use uuid::Uuid;
 use super::internal;
 use super::resumption::resume_owed_workflow_runs;
 use super::run_event::RunEventSource;
-use super::run_projection::run_wire;
+use super::run_projection::{dispatching_session, run_wire};
 
-use crate::error::ApiError;
+use crate::config_change::RouteCaller;
+use crate::error::{ApiError, Json, Path};
+use crate::stand_in;
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
 
@@ -190,10 +193,69 @@ pub(super) async fn run_hold_projections(
     Ok(projected)
 }
 
-/// The one answering service behind the granted tool. Attribution is the
-/// caller's own, never a parameter, and an answer outside the hold's set is
-/// recorded and refused with feedback rather than reaching the script.
-/// Settle a hold with a verdict, attributed to whoever offered it.
+/// `POST /api/workflow-runs/{id}/holds` — answer a decision a run in any
+/// topic is waiting on. An agent answering one stands in for the person
+/// ([`crate::stand_in`]): it is refused a run of its own work, and the hold
+/// and the record both name it.
+pub async fn answer_hold(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+    Json(request): Json<AnswerWorkflowRunHoldRequest>,
+) -> Result<Json<AnswerWorkflowRunHoldResponse>, ApiError> {
+    let run = state
+        .storage
+        .get_workflow_run(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow run", id))?;
+    stand_in::refuse_own_run(&state, &caller, &run).await?;
+    state
+        .storage
+        .get_workflow_run_hold(request.hold_id)
+        .await
+        .map_err(internal)?
+        .filter(|hold| hold.run_id == id)
+        .ok_or_else(|| ApiError::not_found("workflow run hold", request.hold_id))?;
+    let dispatching = dispatching_session(&state, &run).await.map_err(internal)?;
+    stand_in::to_its_end(async move {
+        let response = Box::pin(answer_run_hold(
+            &state,
+            request,
+            None,
+            RunEventSource::of(&caller),
+        ))
+        .await?;
+        let verdict = response.hold.verdict.as_deref().unwrap_or_default();
+        stand_in::record(
+            &state,
+            &caller,
+            stand_in::Act {
+                session_id: None,
+                entity_kind: "workflow_run",
+                entity_id: id.to_string(),
+                action: "answer_workflow_run_hold",
+                summary: format!(
+                    "{} answered a workflow run's decision with {verdict}",
+                    caller.author()
+                ),
+                detail: serde_json::json!({
+                    "dispatching_session_id": dispatching,
+                    "hold_id": response.hold.id,
+                    "content": response.hold.content,
+                    "verdict": verdict,
+                }),
+            },
+        )
+        .await?;
+        Ok(Json(response))
+    })
+    .await
+}
+
+/// Settle a hold with a verdict, attributed to whoever offered it. An
+/// answer outside the hold's set is recorded and refused with feedback
+/// rather than reaching the script.
 ///
 /// `caller_topic` is the topic the answerer is confined to; a hold on a run
 /// in any other topic is not theirs to settle and reads as absent, exactly

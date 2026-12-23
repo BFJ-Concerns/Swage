@@ -307,9 +307,10 @@ set.
 The script names no decider. A hold is answered by an agent: any agent in
 the run's topic that holds the `workflow_hold` tool lists the open holds
 (`action: "list"`) and answers one (`action: "answer"`, with the `hold_id`
-and a `verdict`). The run page shows an open hold with its question and
-verdicts and takes no answer, so a person who is to decide tells such an
-agent. An answer outside the set is refused and the hold keeps waiting. The raise, the answer and each refused answer are in the run
+and a `verdict`), and an agent in any topic that holds `workflow_question`
+answers one in the person's place. The run page shows an open hold with its
+question and verdicts and takes no answer, so a person who is to decide
+tells such an agent. An answer outside the set is refused and the hold keeps waiting. The raise, the answer and each refused answer are in the run
 record, and cancelling the run releases its holds.
 
 ```js

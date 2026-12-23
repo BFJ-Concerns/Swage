@@ -21,7 +21,7 @@ async fn fixture(mut config: ResolvedConfig) -> Fixture {
         .map(str::to_owned)
         .to_vec();
     config.runtime.tools.permissions.require_approval.clear();
-    fixture_with_package(
+    Box::pin(fixture_with_package(
         FIXTURE_AGENT_ID,
         config,
         Package {
@@ -62,7 +62,7 @@ async fn fixture(mut config: ResolvedConfig) -> Fixture {
             tools: Vec::new(),
         },
         |_| async {},
-    )
+    ))
     .await
 }
 
@@ -197,6 +197,7 @@ async fn reply_controls_and_installed_tools_resolve_catalogue_models() {
         .remove(0);
     let result = invoke_offered(
         state,
+        &RouteCaller::default(),
         fixture.session_id,
         fixture.reply_id,
         &offer.function,
@@ -363,6 +364,7 @@ async fn a_reply_control_reads_the_conversation_s_model() {
         .remove(0);
     let result = invoke_offered(
         state,
+        &RouteCaller::default(),
         fixture.session_id,
         fixture.reply_id,
         &offer.function,
@@ -424,6 +426,7 @@ async fn a_completion_on_a_gone_model_is_refused_not_redirected() {
         .remove(0);
     let error = invoke_offered(
         state,
+        &RouteCaller::default(),
         fixture.session_id,
         fixture.reply_id,
         &offer.function,
@@ -550,6 +553,7 @@ async fn a_control_failing_on_a_gone_model_is_refused_with_the_reason() {
             let function = offer.function.clone();
             let error = invoke_offered(
                 state,
+                &RouteCaller::default(),
                 fixture.session_id,
                 fixture.reply_id,
                 &offer.function,

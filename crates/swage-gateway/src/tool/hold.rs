@@ -35,7 +35,8 @@ impl Tool for WorkflowHoldTool {
     }
 
     fn description(&self) -> &str {
-        "Read and answer the decision holds workflow runs are waiting on. Use action=list to see \
+        "Read and answer the decision holds workflow runs in this session's topic are waiting on; \
+         `workflow_question` answers one in another topic in the person's place, when they ask. Use action=list to see \
          every open hold with its question and the verdicts it accepts, and action=answer with a \
          hold and one of that hold's verdicts to release the waiting run. An answer outside the \
          hold's accepted set is refused with feedback and the hold keeps waiting."

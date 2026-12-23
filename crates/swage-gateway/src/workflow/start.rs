@@ -148,10 +148,21 @@ pub(crate) async fn run_saved_workflow_for_slot(
         ),
         None => None,
     };
-    let catalogue_scope = catalogue_topic_id.map(|topic_id| WorkflowCatalogueScope {
-        topic_id,
-        agent_id: session.as_ref().map(|session| session.agent_id.clone()),
-    });
+    // A run for a conversation's turn works with that conversation's
+    // models, as a run the conversation starts itself does.
+    let run_models = match session.as_ref() {
+        Some(session) => super::launcher::conversation_run_models(&state, session, inherited_model)
+            .await
+            .map_err(host)?,
+        None => WorkflowRunModels {
+            catalogue_scope: catalogue_topic_id.map(|topic_id| WorkflowCatalogueScope {
+                topic_id,
+                agent_id: None,
+            }),
+            inherited: inherited_model,
+            ..Default::default()
+        },
+    };
     let (topic_id, bounds) = match session {
         Some(session) => (
             session.topic_id,
@@ -185,10 +196,8 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 bounds.workflow_call_tools,
                 bounds.worker_placement,
                 Some(WorkflowRunModels {
-                    catalogue_scope,
-                    inherited: inherited_model,
                     graph_step,
-                    ..Default::default()
+                    ..run_models
                 }),
                 Some(stop),
             )
@@ -363,6 +372,12 @@ pub(super) async fn start_run(
         return Err(ApiError::conflict("the turn was stopped".into()));
     }
     let budget = serde_json::to_value(budget).map_err(internal)?;
+    // Read before the start leaves its caller, while the turn or reply
+    // control that called is still running.
+    let behind = match dispatching_session_id {
+        Some(session_id) => crate::work_behind::of_session(&state, session_id).await?,
+        None => crate::work_behind::Behind::NOTHING,
+    };
     // Recording the run and launching it run apart from the caller, so a
     // caller that goes away between them cannot leave the run recorded as
     // running with nothing to run it.
@@ -395,6 +410,13 @@ pub(super) async fn start_run(
             })
             .await
             .map_err(internal)?;
+        // The run is recorded as running and is launched whatever comes of
+        // this: one with nothing kept is refused to every agent.
+        if let Err(error) =
+            crate::work_behind::keep(&state, None, "workflow_run", record.id, &behind).await
+        {
+            tracing::warn!(run_id = %record.id, %error, "cannot record whose work started the run; no agent can answer it for the person");
+        }
         launch_existing_run_for_start(state, record, source, delivery_grant, slot_stop).await
     })
     .await

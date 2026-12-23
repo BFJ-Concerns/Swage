@@ -19,7 +19,7 @@ use crate::state::AppState;
 use crate::websocket::ServerEvent;
 use crate::workflow::command_loop::PARK_TIMER_THRESHOLD_MS;
 use crate::workflow::engine_supervision::launch_existing_run;
-use crate::workflow::run_event::post_operator_run_event;
+use crate::workflow::run_event::post_run_event;
 use crate::workflow::run_projection::get_run;
 use crate::workflow::staged_pauses::{
     PAUSE_BEFORE_CANCELLATION_CLAIM, workflow_cleanup_test_hook, workflow_pause_test_hook,
@@ -279,8 +279,9 @@ async fn parked_cancellation_losing_to_a_wake_keeps_the_resumed_runs_account() {
         .expect("cancellation pause remains open")
         .forget();
 
-    let Json(posted) = Box::pin(post_operator_run_event(
+    let Json(posted) = Box::pin(post_run_event(
         State(state.clone()),
+        crate::config_change::RouteCaller::default(),
         Path(run.id),
         Json(PostWorkflowRunEventRequest {
             kind: "operator.continue".into(),
@@ -401,8 +402,9 @@ async fn parked_cancellation_losing_after_return_withdraws_its_retention_claim()
         .expect("cancellation start pause remains open")
         .forget();
 
-    let Json(posted) = Box::pin(post_operator_run_event(
+    let Json(posted) = Box::pin(post_run_event(
         State(state.clone()),
+        crate::config_change::RouteCaller::default(),
         Path(run.id),
         Json(PostWorkflowRunEventRequest {
             kind: "operator.continue".into(),
@@ -542,8 +544,9 @@ async fn stale_parked_cancellation_preserves_a_failed_winner_retention_claim() {
         .expect("cancellation start pause remains open")
         .forget();
 
-    let Json(posted) = Box::pin(post_operator_run_event(
+    let Json(posted) = Box::pin(post_run_event(
         State(state.clone()),
+        crate::config_change::RouteCaller::default(),
         Path(run.id),
         Json(PostWorkflowRunEventRequest {
             kind: "operator.continue".into(),

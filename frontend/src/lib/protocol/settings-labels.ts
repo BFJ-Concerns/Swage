@@ -18,6 +18,7 @@ export const settingsLabels = {
   "hitl.timeout": "Approval timeout",
   "hitl.timeout_policy": "Timeout policy",
   "judge.model": "Judge model",
+  "light_model": "Light work model",
   "memory.curator": "Memory curator",
   "memory.curator_idle_minutes": "Memory curation",
   "models.*.capabilities.accepts_supplied_reasoning": "Supplied reasoning",
@@ -51,6 +52,7 @@ export const settingsLabels = {
   "tools.search": "Web search",
   "tools.search.base_url": "Base URL (required)",
   "tools.search.provider_type": "Search provider",
+  "voice.provider": "Voice provider",
   "voice.speech_model": "Speech model",
   "voice.transcription_model": "Transcription model"
 } as const;

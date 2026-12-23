@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use swage_tool::normalisation::IgnoredArguments;
 
-pub(super) const DESCRIPTION: &str = "Read or change the current session’s permission preset or the security settings of the installation or a topic. \
+pub(super) const DESCRIPTION: &str = "Read or change the security settings of the installation or a topic, and read the permission preset this session runs under. \
      Installation and topic settings determine whether \
      commands run in the sandbox, whether sandboxed commands reach the network, which \
      granted tools wait for the person's approval, the preset new sessions start under, \
@@ -21,10 +21,10 @@ pub(super) const DESCRIPTION: &str = "Read or change the current session’s per
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation. \
      A topic's checks are read here, one topic at a time; `topic` lists the topics with \
-     their ids. With `scope: session`, read returns the current `permission_preset`. Save a named \
-     `permission_preset` to change this session. The result gives its previous preset, current preset and \
-     status (changed or unchanged). A stricter preset stops other work in the session and prevents further \
-     tool calls in this turn. A looser preset applies from the next turn. Which tools an agent may call is not a check and is not \
+     their ids. With `scope: session`, `read` returns this session's `permission_preset`, and \
+     `save` is refused: the preset of a session already open, this one or any other, is the \
+     person's to change, and no tool changes it. When they ask for that, tell them to choose it \
+     from the Permissions menu in that conversation. Which tools an agent may call is not a check and is not \
      set here: grants are narrowed per agent with `agent_definition`.\n\n\
      An installation or topic `save` is made as given, with no confirmation from the person. It applies to turns \
      that start after it in every session of the scope, this one included, and stays until \
@@ -49,12 +49,12 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["read", "save"],
-                "description": "Use read for one scope's checks as they stand. Use save to change that scope's own settings; it needs at least one setting."
+                "description": "Use read for one scope's checks as they stand. Use save to change the installation's or a topic's own settings; it needs at least one setting."
             },
             "scope": {
                 "type": "string",
                 "enum": ["install", "topic", "session"],
-                "description": "Whose settings: `install` for the whole installation, which every session starts from, `topic` for one topic, or `session` for the calling session’s live preset."
+                "description": "Whose settings: `install` for the whole installation, which every session starts from, `topic` for one topic, or `session`, for `read` only, for the preset this session runs under."
             },
             "topic_id": {
                 "type": "string",
@@ -97,18 +97,11 @@ pub(super) fn parameters() -> Value {
             "permission_preset": {
                 "type": ["string", "null"],
                 "enum": ["workspace", "read_only", "unrestricted", null],
-                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. With session scope this changes the running session’s preset. Choose a named preset there; null only clears an installation or topic override."
+                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
             }
         },
         "required": ["action", "scope"],
         "additionalProperties": false,
-        "allOf": [{
-            "if": { "properties": { "scope": { "const": "session" } } },
-            "then": {
-                "propertyNames": { "enum": ["scope", "action", "permission_preset"] },
-                "properties": { "permission_preset": { "type": "string" } }
-            }
-        }],
         "oneOf": [
             { "properties": { "action": { "const": "read" } }, "maxProperties": 3 },
             {

@@ -29,6 +29,7 @@ use swage_protocol::client::plugin::{
     InvokeOfferedReplyControlRequest, InvokeReplyControlRequest, OfferedReplyControl,
     ReplyControlOffers, ReplyControlOutcome,
 };
+use swage_protocol::client::question::ReplyActionRef;
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
 use swage_protocol::plugin::ReplyControlRequest;
 use swage_protocol::plugin::isolate::ReplyControlInput;
@@ -40,8 +41,13 @@ use super::{
     Execution, PluginService, PluginServiceError, ReplyControlTarget,
     function::{Function, FunctionBinding, FunctionKind},
 };
+use crate::config_change::RouteCaller;
 use crate::state::AppState;
 use crate::tool_executor::GatewayToolContext;
+
+/// The audit event that accounts for a control once it has ended, whose id is
+/// the invocation's.
+pub(crate) const INVOKED_EVENT_KIND: &str = "plugin_reply_control_invoked";
 
 /// Why a reply control was not run, or did not succeed.
 #[derive(Debug, thiserror::Error)]
@@ -183,10 +189,12 @@ pub async fn list_offered(
 /// Invoke a package-private control on a stored assistant reply.
 pub async fn invoke(
     state: &AppState,
+    caller: &RouteCaller,
     call: ReplyControlCall<'_>,
 ) -> Result<ReplyControlOutcome, ReplyControlError> {
     invoke_control(
         state,
+        caller,
         call.session_id,
         call.message_id,
         ControlAdmission::Private {
@@ -201,6 +209,7 @@ pub async fn invoke(
 
 pub async fn invoke_offered(
     state: &AppState,
+    caller: &RouteCaller,
     session_id: Uuid,
     message_id: Uuid,
     function: &str,
@@ -208,6 +217,7 @@ pub async fn invoke_offered(
 ) -> Result<ReplyControlOutcome, ReplyControlError> {
     invoke_control(
         state,
+        caller,
         session_id,
         message_id,
         ControlAdmission::Offered {
@@ -219,8 +229,14 @@ pub async fn invoke_offered(
     .await
 }
 
+/// Run a control on a reply. An agent's stands in for the person's
+/// ([`crate::stand_in`]): before the control can act, it is recorded as that
+/// agent's, and the agent's work is kept with it
+/// ([`crate::work_behind`]), so whatever the control starts is known for
+/// whose it is however the control ends and whoever is still waiting on it.
 async fn invoke_control(
     state: &AppState,
+    caller: &RouteCaller,
     session_id: Uuid,
     message_id: Uuid,
     admission: ControlAdmission<'_>,
@@ -331,6 +347,10 @@ async fn invoke_control(
         scope.config.runtime.hitl.clone(),
     ));
     let invocation_id = action.reference.invocation_id;
+    let caller = caller.clone();
+    let work = crate::work_behind::of_caller(state, &caller)
+        .await
+        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
     let context = InvocationContext {
         session_id: session.id.to_string(),
         agent_id: session.agent_id.clone(),
@@ -401,6 +421,16 @@ async fn invoke_control(
                     control
                 ))
             })?;
+        record_agents(
+            &state,
+            &caller,
+            &work,
+            &action.reference,
+            session_id,
+            &plugin,
+            &control,
+        )
+        .await?;
         let run = target.runtime.invoke_reply_control(
             &target.declaration,
             &input,
@@ -448,7 +478,7 @@ async fn invoke_control(
                         text: text.clone(),
                         data: asked.data.clone(),
                     };
-                    Some(fresh_reply::start(&state, &session, &reply, request, asked).await)
+                    Some(fresh_reply::start(&state, &session, &reply, request, asked, &work).await)
                 }
                 None => None,
             },
@@ -512,7 +542,7 @@ async fn invoke_control(
                 session_id: Some(session_id),
                 entity_kind: "plugin".to_owned(),
                 entity_id: plugin.clone(),
-                event_kind: "plugin_reply_control_invoked".to_owned(),
+                event_kind: INVOKED_EVENT_KIND.to_owned(),
                 summary: format!(
                     "Reply control {} of plugin {} {} on a reply",
                     control,
@@ -559,6 +589,54 @@ async fn invoke_control(
     })
     .await
     .map_err(|error| ReplyControlError::Internal(format!("the reply control stopped: {error}")))?
+}
+
+/// Record a control an agent is about to run as that agent's, with its work.
+/// Nothing is recorded for the person.
+async fn record_agents(
+    state: &AppState,
+    caller: &RouteCaller,
+    work: &crate::work_behind::Behind,
+    invocation: &ReplyActionRef,
+    session_id: Uuid,
+    plugin: &str,
+    control: &str,
+) -> Result<(), ReplyControlError> {
+    let not_run = |error: String| {
+        ReplyControlError::Internal(format!(
+            "reply control '{control}' was not run: whose work it is could not be recorded \
+             ({error})"
+        ))
+    };
+    crate::work_behind::keep(
+        state,
+        Some(session_id),
+        crate::work_behind::REPLY_CONTROL,
+        invocation.invocation_id,
+        work,
+    )
+    .await
+    .map_err(|error| not_run(error.to_string()))?;
+    crate::stand_in::record(
+        state,
+        caller,
+        crate::stand_in::Act {
+            session_id: Some(session_id),
+            entity_kind: "message",
+            entity_id: invocation.message_id.to_string(),
+            action: "invoke_reply_control",
+            summary: format!(
+                "{} ran the reply control {plugin}/{control}",
+                caller.author()
+            ),
+            detail: serde_json::json!({
+                "control": format!("{plugin}/{control}"),
+                "invocation_id": invocation.invocation_id,
+            }),
+        },
+    )
+    .await
+    .map_err(|error| not_run(error.message().to_owned()))
 }
 
 /// A control's recorded outcome as the audit summary and a failed record's
@@ -1084,7 +1162,7 @@ mod tests {
         F: FnOnce(Arc<SqliteStorage>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        fixture_with_package(
+        Box::pin(fixture_with_package(
             agent_id,
             config,
             Package {
@@ -1094,7 +1172,7 @@ mod tests {
                 tools: Vec::new(),
             },
             |storage| prepare(Arc::clone(storage)),
-        )
+        ))
         .await
     }
 
@@ -1528,6 +1606,7 @@ mod tests {
         let invocation = tokio::spawn(async move {
             invoke(
                 &state,
+                &RouteCaller::default(),
                 ReplyControlCall {
                     session_id,
                     message_id,
@@ -1599,6 +1678,7 @@ mod tests {
 
         let result = invoke(
             &fixture.state,
+            &RouteCaller::default(),
             call(
                 &fixture,
                 fixture.reply_id,
@@ -1689,7 +1769,8 @@ mod tests {
             .await;
         let state = fixture.state.clone();
         let call = call(&fixture, fixture.reply_id, "save_note", 1, None);
-        let pressed = tokio::spawn(async move { invoke(&state, call).await });
+        let pressed =
+            tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
         let (approval_id, _, _, _) = next_question(&mut listened).await;
         answer_question(
             &fixture,
@@ -1734,7 +1815,8 @@ mod tests {
             .await;
         let state = fixture.state.clone();
         let call = call(&fixture, fixture.reply_id, "save_note", 1, None);
-        let pressed = tokio::spawn(async move { invoke(&state, call).await });
+        let pressed =
+            tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
         let (approval_id, _, subject, _) = next_question(&mut listened).await;
         assert!(
             matches!(&subject, QuestionSubject::ToolCall { tool, .. } if tool == "file_write"),
@@ -1797,6 +1879,7 @@ mod tests {
             refused(
                 invoke(
                     &fixture.state,
+                    &RouteCaller::default(),
                     call(&fixture, fixture.request_id, "count", 1, None)
                 )
                 .await
@@ -1807,6 +1890,7 @@ mod tests {
             refused(
                 invoke(
                     &fixture.state,
+                    &RouteCaller::default(),
                     call(&fixture, fixture.reply_id, "count", 1, Some("x"))
                 )
                 .await
@@ -1817,6 +1901,7 @@ mod tests {
             refused(
                 invoke(
                     &fixture.state,
+                    &RouteCaller::default(),
                     call(&fixture, fixture.reply_id, "count", 2, None)
                 )
                 .await
@@ -1827,6 +1912,7 @@ mod tests {
             refused(
                 invoke(
                     &fixture.state,
+                    &RouteCaller::default(),
                     call(&fixture, fixture.reply_id, "missing", 1, None)
                 )
                 .await
@@ -1837,6 +1923,7 @@ mod tests {
             refused(
                 invoke(
                     &fixture.state,
+                    &RouteCaller::default(),
                     call(&fixture, Uuid::new_v4(), "count", 1, None)
                 )
                 .await
@@ -1854,6 +1941,7 @@ mod tests {
             refused(
                 invoke(
                     &fixture.state,
+                    &RouteCaller::default(),
                     call(&fixture, fixture.reply_id, "count", 1, None)
                 )
                 .await
@@ -1870,6 +1958,7 @@ mod tests {
             .unwrap();
         let counted = invoke(
             &fixture.state,
+            &RouteCaller::default(),
             call(&fixture, fixture.reply_id, "count", 1, None),
         )
         .await
@@ -1894,6 +1983,7 @@ mod tests {
         assert!(!offered.controls.is_empty());
         let counted = invoke(
             &fixture.state,
+            &RouteCaller::default(),
             call(&fixture, fixture.reply_id, "count", 1, None),
         )
         .await
@@ -1935,6 +2025,7 @@ mod permission_tests {
         let fixture = fixture_for_agent("reader", |storage| async move {
             storage
                 .upsert_agent_definition(NewAgentDefinition {
+                    light_work: false,
                     id: "reader".into(),
                     topic_id: None,
                     display_name: "Reader".into(),
@@ -1956,6 +2047,7 @@ mod permission_tests {
         .await;
         let error = invoke(
             &fixture.state,
+            &RouteCaller::default(),
             call_for(&fixture, fixture.reply_id, "save_note", 1, None),
         )
         .await
@@ -1987,7 +2079,7 @@ mod permission_tests {
             .listen_to_session(fixture.session_id, events)
             .await;
         let press = |state: AppState, fixture_call: ReplyControlCall<'static>| {
-            tokio::spawn(async move { invoke(&state, fixture_call).await })
+            tokio::spawn(async move { invoke(&state, &RouteCaller::default(), fixture_call).await })
         };
         let owned_call = |fixture: &Fixture| ReplyControlCall {
             session_id: fixture.session_id,
@@ -2044,9 +2136,13 @@ mod permission_tests {
         .await;
         pressed.await.unwrap().expect("the allowed write runs");
         assert!(fixture.workspace.join("reply-notes.md").exists());
-        invoke(&fixture.state, owned_call(&fixture))
-            .await
-            .expect("the remembered answer covers the next press");
+        invoke(
+            &fixture.state,
+            &RouteCaller::default(),
+            owned_call(&fixture),
+        )
+        .await
+        .expect("the remembered answer covers the next press");
         assert!(
             fixture.storage.list_all_pending().await.unwrap().is_empty(),
             "no further question was asked"

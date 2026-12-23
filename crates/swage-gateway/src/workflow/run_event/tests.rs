@@ -15,7 +15,7 @@ use swage_workflow::{AwaitEventRequest, EventDelivery, journal_args_hash};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::{complete_events_delivery, post_operator_run_event};
+use super::{complete_events_delivery, post_run_event};
 
 use crate::error::{Json, Path};
 use crate::state::AppState;
@@ -208,7 +208,7 @@ async fn shipped_holds_acknowledge_only_the_answered_request_across_replay() {
                 serde_json::json!({"nonce": "first-1", "verdict": "unknown"}),
                 serde_json::json!({"nonce": "first-1", "verdict": "accept", "note": 17}),
             ] {
-                Box::pin(post_operator_run_event(State(state.clone()), Path(started.id), Json(PostWorkflowRunEventRequest {
+                Box::pin(post_run_event(State(state.clone()),crate::config_change::RouteCaller::default(), Path(started.id), Json(PostWorkflowRunEventRequest {
                     kind: "decision.answer".into(), payload,
                 }))).await.expect("invalid answer");
                 wait_for_run_state(&storage, started.id, "parked").await;
@@ -216,7 +216,7 @@ async fn shipped_holds_acknowledge_only_the_answered_request_across_replay() {
                 assert_eq!(pending.len(), 3, "invalid answer must not resolve the request");
                 assert!(pending.iter().any(|event| event.payload["nonce"] == "first-1"));
             }
-            Box::pin(post_operator_run_event(State(state.clone()), Path(started.id), Json(PostWorkflowRunEventRequest {
+            Box::pin(post_run_event(State(state.clone()),crate::config_change::RouteCaller::default(), Path(started.id), Json(PostWorkflowRunEventRequest {
                 kind: "decision.answer".into(), payload: serde_json::json!({"nonce": "first-1", "verdict": "accept"}),
             }))).await.expect("first answer");
             wait_for_run_state(&storage, started.id, "parked").await;
@@ -232,7 +232,7 @@ async fn shipped_holds_acknowledge_only_the_answered_request_across_replay() {
             resume_workflow_run_record(state.clone(), storage.get_workflow_run(started.id).await.unwrap().unwrap())
                 .await.expect("resume on fresh gateway state");
             wait_for_run_state(&storage, started.id, "parked").await;
-            Box::pin(post_operator_run_event(State(state.clone()), Path(started.id), Json(PostWorkflowRunEventRequest {
+            Box::pin(post_run_event(State(state.clone()),crate::config_change::RouteCaller::default(), Path(started.id), Json(PostWorkflowRunEventRequest {
                 kind: "decision.answer".into(), payload: serde_json::json!({"nonce": "second-2", "verdict": "accept"}),
             }))).await.expect("second answer");
             let completed = wait_for_run_state(&storage, started.id, "completed").await;
@@ -336,8 +336,9 @@ async fn sequential_same_kind_awaits_each_receive_one_queued_event() {
     .expect("start awaiting run");
     wait_for_run_state(&storage, started.id, "parked").await;
 
-    let Json(_) = Box::pin(post_operator_run_event(
+    let Json(_) = Box::pin(post_run_event(
         State(state.clone()),
+        crate::config_change::RouteCaller::default(),
         Path(started.id),
         Json(PostWorkflowRunEventRequest {
             kind: "operator.decision".into(),
@@ -347,8 +348,9 @@ async fn sequential_same_kind_awaits_each_receive_one_queued_event() {
     .await
     .expect("queue first same-kind answer");
     wait_for_run_state(&storage, started.id, "parked").await;
-    let Json(_) = Box::pin(post_operator_run_event(
+    let Json(_) = Box::pin(post_run_event(
         State(state.clone()),
+        crate::config_change::RouteCaller::default(),
         Path(started.id),
         Json(PostWorkflowRunEventRequest {
             kind: "operator.decision".into(),
@@ -358,8 +360,9 @@ async fn sequential_same_kind_awaits_each_receive_one_queued_event() {
     .await
     .expect("queue second same-kind answer");
     wait_for_run_state(&storage, started.id, "parked").await;
-    let Json(_) = Box::pin(post_operator_run_event(
+    let Json(_) = Box::pin(post_run_event(
         State(state),
+        crate::config_change::RouteCaller::default(),
         Path(started.id),
         Json(PostWorkflowRunEventRequest {
             kind: "control.start".into(),

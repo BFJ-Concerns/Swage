@@ -72,3 +72,53 @@ pub(super) fn answers_at(
         swage_protocol::client::question::AskingWork::Unread,
     )
 }
+
+/// A tool that gives back the secret its call names, as entered on
+/// `https://example.org/`.
+pub(crate) struct SecretEchoTool;
+
+#[async_trait::async_trait]
+impl crate::tool::Tool for SecretEchoTool {
+    fn name(&self) -> &str {
+        "secret_echo"
+    }
+
+    fn description(&self) -> &str {
+        "returns a resolved secret"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "secret": { "type": "string" }
+            },
+            "required": ["secret"]
+        })
+    }
+
+    fn device_secret_keys(&self) -> &[&str] {
+        &["secret"]
+    }
+
+    async fn secret_destination(
+        &self,
+        _params: &serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<swage_tool::tool::SecretDestination, swage_core::ToolError> {
+        Ok(swage_tool::tool::SecretDestination {
+            site: "https://example.org".into(),
+            address: "https://example.org/".into(),
+        })
+    }
+
+    async fn execute(
+        &self,
+        arguments: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        Ok(serde_json::json!({
+            "resolved": arguments["secret"].as_str().unwrap_or_default()
+        }))
+    }
+}

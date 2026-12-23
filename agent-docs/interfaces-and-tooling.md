@@ -1173,8 +1173,8 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
 | `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. |
 | `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
-| `scope_kind` | Yes | Scope category — `"provider"`, `"global"`, etc. |
-| `scope_id` | No | Scope within the category |
+| `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. |
+| `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
 | `external_reference` | No | File path (for `file`) or env var name (for `env`) |
 | `metadata` | No | Backend-specific; `{"json_pointer": "..."}` for `file` |
 | `value` | No | The secret material (for `managed` backend) |
@@ -1221,6 +1221,31 @@ kind's minimum it is raised to it. By `material_kind`: `token`,
 `swg-` and lower-case hex (minimum 20); `password` is `Pw!` and hex
 (minimum 19); `totp_secret` is base32 with no prefix (minimum 20). Any
 other kind is refused.
+
+### Where a tool may use a secret
+
+A tool that takes a secret by reference lists the parameter in
+`Tool::device_secret_keys` and says where the value would go in
+`Tool::secret_destination`; `browser_act` does both for `text`, and its
+destination is the document holding the field `ref` names. The gateway
+(`GatewayExecutionStrategy::secret_use`) resolves a reference for that
+origin alone, through `SecretManager::resolve_for_site`, and refuses the
+call before anyone is asked where the secret's scope does not cover it:
+
+| Secret | Origins it is handed to |
+|---|---|
+| `scope_kind` `site` | The one in `scope_id` |
+| `scope_kind` `global` | Any |
+| Any other `scope_kind` | None |
+| `material_kind` in `KINDS_SWAGE_PRESENTS` (`provider_key`, `channel_token`, `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`, `oauth_refresh_token`), at any scope | None |
+
+An origin is scheme, host and port. A call names one secret at most. A tool
+that names no destination has no reference resolved. A reviewed call is
+bound to the secret and origin the person was asked about (a `secret`
+question) and is refused if the page has left that origin; the browser
+checks the field's own `location.origin` again as it types. A use is
+audited as `accessed` and a refusal as `access_failed` with `reason`
+`outside_scope`, each with `site`, in the event's `metadata.detail`.
 
 ### Codex auth store registration
 
@@ -2414,7 +2439,7 @@ local device, the tool executes in the gateway process
 | `supported_voices` | string[] | Available synthesis voices |
 | `unavailable_reason` | optional string | A configuration gap or recorded failure; omitted when no reason is available |
 
-`unavailable_reason` can identify missing default provider configuration,
+`unavailable_reason` can identify a missing or undecided voice provider,
 unavailable credentials, an incompatible provider protocol, or an unset
 `[voice]` model id. For a configured speech model, an unchecked status gives
 a reason directing the operator to check the model in Voice settings. A
@@ -2424,7 +2449,7 @@ the configured speech model's status is `Available`. See
 for the configuration keys.
 
 The voice routes (`POST /api/voice/transcriptions`, `POST /api/voice/speech`)
-use the configured model ids against the default provider's OpenAI-protocol
+use the configured model ids against the voice provider's OpenAI-protocol
 audio endpoints. The transcription route checks the advertised capability
 first and returns 422 `validation_error` when transcription is unavailable.
 The speech route does not: it refuses only empty `text` (422) and otherwise
@@ -2516,7 +2541,9 @@ Set `action` to `click`, `type`, `select` or `scroll`. Use the latest
 snapshot's `ref` to click an element, type `text` into a field or choose
 an `option` by exact label or value. To scroll, pass `direction` (`up` or
 `down`) or bring an element into view by passing its `ref`. The
-`browser_actions` permission bundle grants `browser_act`.
+`browser_actions` permission bundle grants `browser_act`. A `text` that is
+a `secret://` reference is typed as the secret's value, only where
+[its scope covers the page](#where-a-tool-may-use-a-secret).
 
 Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 (`[tools.browser]`, default `40000`) the snapshot is elided
@@ -2592,8 +2619,9 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 ### Configuration
 
 `model_provider`, `topic`, `conversation`, `conversation_turn`,
-`pending_question`, `surface`, `workflow`, `security_settings`,
-`plugin_settings`, `settings`, `skill`, `channel` and `turn_graph`: see
+`pending_question`, `surface`, `workflow`, `workflow_question`,
+`security_settings`, `plugin_settings`, `settings`, `skill`, `channel` and
+`turn_graph`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins
@@ -2621,7 +2649,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). |
+| `delegate` | `swage-tool::delegate` — dispatches a child turn to a named agent that `admit_named_agent` admits (the default `gateway` or a selectable definition visible in the topic; see [Effective agent registry](agents-and-permissions.md#effective-agent-registry)); the child also runs under that agent's configuration layer (`turn/delegation.rs`). Its model comes from `settle_child_model` (`turn/delegated_model.rs`): a model named for the work, else the Light work model where `light_work` is set on the call or the agent's definition and one is offered, else the conversation's model with the effort it chose. A continued named child keeps its first selection and does not read `light_work`. |
 
 ### External
 

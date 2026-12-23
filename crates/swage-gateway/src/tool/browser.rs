@@ -11,6 +11,7 @@ use swage_tool::context::ToolContext;
 use swage_tool::normalisation::without_ignored_arguments;
 use swage_tool::question::QuestionError;
 use swage_tool::session_policy::CallEffect;
+use swage_tool::tool::SecretDestination;
 
 use crate::browser::{
     BrowserActionKind, BrowserObservation, BrowserTurn, CapturedScreenshot, SiteDecisions,
@@ -408,6 +409,18 @@ impl Tool for BrowserActTool {
         TEXT_SECRET_KEYS
     }
 
+    async fn secret_destination(
+        &self,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<SecretDestination, ToolError> {
+        let field = string_param(params, "ref", self.name())?;
+        bound_browser(&self.browser)?
+            .for_call(ctx.session_id(), ctx.turn_id())
+            .field_destination(self.name(), field)
+            .await
+    }
+
     fn requires_device_execution(&self) -> bool {
         true
     }
@@ -446,14 +459,16 @@ impl Tool for BrowserActTool {
                         .get("submit")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let typed = if ctx
+                    let typed = match ctx
                         .as_any()
                         .downcast_ref::<GatewayToolContext>()
-                        .is_some_and(|gateway| gateway.is_resolved_secret(text))
+                        .and_then(|gateway| gateway.resolved_secret(text))
                     {
-                        TypedText::Secret(text)
-                    } else {
-                        TypedText::Plain(text)
+                        Some(secret) => TypedText::Secret {
+                            value: text,
+                            site: &secret.site,
+                        },
+                        None => TypedText::Plain(text),
                     };
                     browser
                         .type_text_with_sites(
