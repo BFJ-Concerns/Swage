@@ -12,9 +12,13 @@ description: Running a gateway in a container — data volume, bind address and 
 | Container permissions | Creating user namespaces, which bubblewrap needs and a runtime's default security profile commonly withholds |
 | Installed in the container | `bwrap`, and a CA certificate store, without which no HTTPS connection can be made |
 
-- `swage gateway start`, the log at start and `swage gateway status` say so
-  where the machine cannot sandbox, the kernel leaves a gap or the SSH agent
-  offered to commands holds no key, and nothing otherwise. `GET /api/host/sandbox` answers either way: `problem` is
+- Run `swage gateway start --foreground` as the container's main process;
+  without the flag the command detaches and exits.
+- `swage gateway status` and the log at start warn where the machine cannot
+  sandbox or the kernel leaves a gap. Where the sandbox works but the SSH
+  agent offered to commands holds no key, they say so in a separate notice:
+  load a key with `ssh-add` if commands need Git over SSH, else ignore it.
+  They say nothing otherwise. `GET /api/host/sandbox` answers either way: `problem` is
   absent where the sandbox can run, and `limits` lists the gaps.
 - Every client pairs, a browser on the host included: bound to `0.0.0.0` the
   access gate exempts loopback only, and a request through the published port
