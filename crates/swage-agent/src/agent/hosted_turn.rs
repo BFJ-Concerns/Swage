@@ -67,6 +67,15 @@ pub struct HostedToolResult {
     pub is_error: bool,
 }
 
+/// What stands between a proposed action and its going ahead: the session's
+/// review, a hook's, or both.
+struct OpenQuestion {
+    gate: Option<swage_core::PausedCall>,
+    hook_prompt: Option<String>,
+    hook_context: Option<Value>,
+    hook_timeout: Option<std::time::Duration>,
+}
+
 pub struct HostedTurn {
     agent: Agent,
     execution: TurnExecutionContext,
@@ -179,42 +188,114 @@ impl HostedTurn {
     /// the person where a call of the same tool would. An error ends the
     /// turn: a Stop, or a question nobody answered in time.
     pub async fn review(&self, action: ProposedAction) -> Result<ActionReview, AgentError> {
+        self.review_all(vec![action]).await
+    }
+
+    /// [`Self::review`] for what the program does whole or not at all, though
+    /// it amounts to calls of several tools: `parts`, one for each. It goes
+    /// ahead only where every part may. A part that is refused outright
+    /// refuses the whole before the person is asked about any other.
+    pub async fn review_all(&self, parts: Vec<ProposedAction>) -> Result<ActionReview, AgentError> {
         let progress = &mut *self.progress.lock().await;
         if self.cancel_token.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
-        let ProposedAction {
-            tool,
-            arguments,
-            confined,
-            note,
-        } = action;
         let Some(dispatcher) = &self.agent.tool_dispatcher else {
             return Ok(ActionReview::declined("the turn has no tools"));
         };
-        let gate = match dispatcher.review_action(&tool, &arguments, confined) {
+        if parts.is_empty() {
+            return Ok(ActionReview::declined("it amounts to no tool's call"));
+        }
+        let one_of_several = parts.len() > 1;
+        let named = |tool: &str, reason: String| match one_of_several {
+            true => format!("{tool}: {reason}"),
+            false => reason,
+        };
+        let mut weighed = Vec::with_capacity(parts.len());
+        for part in parts {
+            match self.weigh(dispatcher, &part).await {
+                Ok(question) => weighed.push((part, question)),
+                Err(reason) => return Ok(ActionReview::Declined(named(&part.tool, reason))),
+            }
+        }
+        let mut reasons = Vec::with_capacity(weighed.len());
+        for (part, question) in weighed {
+            let tool = part.tool.clone();
+            let review = match question {
+                Some(question) => self.ask(progress, dispatcher, part, question).await?,
+                None => ActionReview::Allowed("granted to the session without a question".into()),
+            };
+            match review {
+                ActionReview::Allowed(reason) => reasons.push(named(&tool, reason)),
+                ActionReview::Declined(reason) => {
+                    return Ok(ActionReview::Declined(named(&tool, reason)));
+                }
+            }
+        }
+        Ok(ActionReview::Allowed(reasons.join("; ")))
+    }
+
+    /// What is to be asked about `action`, where anything is, or why it is
+    /// refused.
+    async fn weigh(
+        &self,
+        dispatcher: &ToolDispatcher,
+        action: &ProposedAction,
+    ) -> Result<Option<OpenQuestion>, String> {
+        let ProposedAction {
+            tool, arguments, ..
+        } = action;
+        let gate = match dispatcher.review_action(tool, arguments, action.confined) {
             Ok(()) => None,
             Err(swage_core::ToolError::RequiresApproval { call }) => Some(*call),
-            Err(refused) => return Ok(ActionReview::declined(refused.to_string())),
+            Err(refused) => return Err(refused.to_string()),
         };
-        let (hook_question, hook_context, hook_timeout) =
-            match self.agent.dispatch_pre_tool_use(&tool, &arguments).await {
-                Ok(PreToolUseOutcome::Proceed) => (None, None, None),
-                Ok(PreToolUseOutcome::RequestApproval {
-                    prompt,
-                    context,
-                    timeout,
-                }) => (Some(prompt), context, timeout),
-                Err(AgentError::HookBlocked { reason, .. }) => {
-                    return Ok(ActionReview::Declined(reason));
-                }
-                Err(error) => return Ok(ActionReview::Declined(format!("hook error: {error}"))),
-            };
-        if gate.is_none() && hook_question.is_none() {
-            return Ok(ActionReview::Allowed(
-                "granted to the session without a question".into(),
-            ));
+        let hook = match self.agent.dispatch_pre_tool_use(tool, arguments).await {
+            Ok(PreToolUseOutcome::Proceed) => None,
+            Ok(PreToolUseOutcome::RequestApproval {
+                prompt,
+                context,
+                timeout,
+            }) => Some((prompt, context, timeout)),
+            Err(AgentError::HookBlocked { reason, .. }) => return Err(reason),
+            Err(error) => return Err(format!("hook error: {error}")),
+        };
+        if gate.is_none() && hook.is_none() {
+            return Ok(None);
         }
+        let (hook_prompt, hook_context, hook_timeout) = hook
+            .map_or((None, None, None), |(prompt, context, timeout)| {
+                (Some(prompt), context, timeout)
+            });
+        Ok(Some(OpenQuestion {
+            gate,
+            hook_prompt,
+            hook_context,
+            hook_timeout,
+        }))
+    }
+
+    /// Put `question` about `action` to the person, unless an answer they
+    /// gave already covers it.
+    async fn ask(
+        &self,
+        progress: &mut Progress,
+        dispatcher: &ToolDispatcher,
+        action: ProposedAction,
+        question: OpenQuestion,
+    ) -> Result<ActionReview, AgentError> {
+        let ProposedAction {
+            tool,
+            arguments,
+            note,
+            ..
+        } = action;
+        let OpenQuestion {
+            gate,
+            hook_prompt,
+            hook_context,
+            hook_timeout,
+        } = question;
         let subject = match &gate {
             Some(paused) => paused.subject.clone(),
             None => dispatcher.approval_subject(&tool, &arguments),
@@ -229,7 +310,7 @@ impl HostedTurn {
         )
         .with_turn_id(self.execution.turn_id)
         .with_thread_id(self.execution.thread_id);
-        let (mut prompt, tool_note) = match hook_question {
+        let (mut prompt, tool_note) = match hook_prompt {
             Some(prompt) => (
                 prompt,
                 dispatcher.approval_note(&tool, &arguments, &ctx).await,
@@ -581,6 +662,39 @@ mod tests {
         let review = hosted.turn.review(proposal("shell")).await.unwrap();
         assert!(matches!(review, ActionReview::Declined(_)), "{review:?}");
         assert!(hosted.events.try_recv().is_err(), "nobody is asked");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_action_of_several_parts_needs_leave_for_each() {
+        // One part would be asked about and the other is granted to nobody:
+        // the person is not troubled for an action that cannot go ahead.
+        for tools in [["leaky", "shell"], ["shell", "leaky"]] {
+            let mut hosted = hosted(true, ApprovalDecisionValue::Approved).await;
+            let review = hosted
+                .turn
+                .review_all(tools.map(proposal).into())
+                .await
+                .unwrap();
+            assert!(
+                matches!(&review, ActionReview::Declined(reason) if reason.starts_with("shell: ")),
+                "{review:?}"
+            );
+            assert!(hosted.events.try_recv().is_err(), "nobody is asked");
+        }
+
+        let hosted = hosted(true, ApprovalDecisionValue::Approved).await;
+        assert_eq!(
+            hosted
+                .turn
+                .review_all(["leaky", "leaky"].map(proposal).into())
+                .await
+                .unwrap(),
+            ActionReview::Allowed(
+                "leaky: allowed by the person; leaky: allowed by the person".into()
+            )
+        );
+        let nothing = hosted.turn.review_all(Vec::new()).await.unwrap();
+        assert!(matches!(nothing, ActionReview::Declined(_)), "{nothing:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

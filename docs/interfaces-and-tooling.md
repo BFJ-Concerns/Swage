@@ -1218,7 +1218,9 @@ conversation and the session's tools. The session's permissions cover both:
   is granted for itself. Without `shell`, Codex has no commands. With `shell`
   but not both of the others, its sandbox is read-only, so a command that has
   to write asks to leave it, and a file change is made only where its own tool
-  is granted.
+  is granted. Codex makes a change to several files whole or not at all, so
+  one that edits a file and also creates, deletes or moves one needs both
+  tools, and may raise a card for each.
 - With `shell`, `file_write` or `file_edit` on the session's
   `require_approval` list, every command and file change Codex wants to make
   is checked against the list first, and one that needs a review raises a

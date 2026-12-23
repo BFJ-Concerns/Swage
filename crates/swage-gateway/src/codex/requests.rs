@@ -96,8 +96,12 @@ async fn answer_approval(
 ) -> Result<(), AgentError> {
     let roots = &turn.config().allowed_paths;
     let proposed = match request.method.as_str() {
-        "item/commandExecution/requestApproval" => command(&request.params, roots),
-        "item/fileChange/requestApproval" => file_change(&request.params, item, roots, reach).await,
+        "item/commandExecution/requestApproval" => {
+            command(&request.params, roots).map(|command| vec![command])
+        }
+        "item/fileChange/requestApproval" => writable_changes(&request.params, item, roots, reach)
+            .await
+            .map(|changes| file_change(&request.params, changes)),
         "item/permissions/requestApproval" => Err("sandbox widening is never granted mid-turn"),
         _ => {
             let _ = record_answer(
@@ -118,9 +122,21 @@ async fn answer_approval(
         }
     };
     let (reviewed, review) = match proposed {
-        Ok(action) => {
-            let reviewed = json!({"tool": action.tool, "arguments": action.arguments});
-            (Some(reviewed), turn.review(action).await?)
+        Ok(parts) => {
+            let reviewed = parts
+                .iter()
+                .map(|part| json!({"tool": part.tool, "arguments": part.arguments}))
+                .collect();
+            let mut review = turn.review_all(parts).await?;
+            // The person may have taken their time, and the folder's access
+            // may have changed meanwhile.
+            if request.method == "item/fileChange/requestApproval"
+                && matches!(review, ActionReview::Allowed(_))
+                && let Err(reason) = writable_changes(&request.params, item, roots, reach).await
+            {
+                review = ActionReview::Declined(reason.to_owned());
+            }
+            (Some(reviewed), review)
         }
         Err(reason) => (None, ActionReview::Declined(reason.to_owned())),
     };
@@ -186,16 +202,85 @@ fn command(params: &Value, roots: &[PathBuf]) -> Result<ProposedAction, &'static
     })
 }
 
-/// A patch Codex asks to apply, as a call of the session's file tools: every
-/// path it touches lies in the workspace and somewhere the session may write
-/// as the record stands now, or it is declined. Codex applies a patch it is
-/// given leave for wherever it reaches, its own sandbox notwithstanding.
-async fn file_change(
+/// A patch Codex asks to apply, as the calls of the session's file tools it
+/// amounts to. Codex applies all of a patch or none, so one that edits a file
+/// and creates another is both tools' to allow.
+fn file_change(params: &Value, changes: &[Value]) -> Vec<ProposedAction> {
+    let shown = |changes: Vec<&Value>| {
+        let mut arguments = json!({ "changes": changes });
+        if let Some(reason) = params.get("reason").filter(|reason| !reason.is_null()) {
+            arguments["justification"] = reason.clone();
+        }
+        arguments
+    };
+    let mut parts: Vec<_> = [
+        (EDIT_TOOL, edits_a_file as fn(&Value) -> bool),
+        (WRITE_TOOL, writes_a_file),
+    ]
+    .into_iter()
+    .filter_map(|(tool, part)| {
+        let changes: Vec<_> = changes.iter().filter(|change| part(change)).collect();
+        (!changes.is_empty()).then(|| ProposedAction {
+            tool: tool.to_owned(),
+            arguments: shown(changes),
+            confined: true,
+            note: None,
+        })
+    })
+    .collect();
+    if let [edits, writes] = parts.as_mut_slice() {
+        let note = |rest: &str| {
+            Some(format!(
+                "This is one part of a change Codex makes whole or not at all. The change also {rest}."
+            ))
+        };
+        edits.note = note("creates, deletes or moves files");
+        writes.note = note("edits files");
+    }
+    parts
+}
+
+/// The path a change moves its file to.
+fn moved_to(change: &Value) -> Option<&Value> {
+    change
+        .pointer("/kind/move_path")
+        .filter(|path| !path.is_null())
+}
+
+fn updates_a_file(change: &Value) -> bool {
+    change.pointer("/kind/type").and_then(Value::as_str) == Some("update")
+}
+
+/// Whether a change alters the text of a file that exists. One that moves the
+/// file has a line saying so after its diff, and alters the text too unless
+/// that line is all there is.
+fn edits_a_file(change: &Value) -> bool {
+    let diff = change["diff"].as_str().unwrap_or("not given");
+    let only_moves = moved_to(change).is_some()
+        && diff
+            .rsplit_once("Moved to: ")
+            .map_or(diff, |(altered, _)| altered)
+            .trim()
+            .is_empty();
+    updates_a_file(change) && !only_moves
+}
+
+/// Whether a change creates, deletes or moves a file, or is of a kind not
+/// known here.
+fn writes_a_file(change: &Value) -> bool {
+    !updates_a_file(change) || moved_to(change).is_some()
+}
+
+/// The changes of the patch `params` asks about, where every path it touches
+/// lies in the workspace and somewhere the session may write as the record
+/// stands now. Codex applies a patch it is given leave for wherever it
+/// reaches, its own sandbox notwithstanding.
+async fn writable_changes<'a>(
     params: &Value,
-    item: Option<&Value>,
+    item: Option<&'a Value>,
     roots: &[PathBuf],
     reach: Option<&dyn GrantedReach>,
-) -> Result<ProposedAction, &'static str> {
+) -> Result<&'a [Value], &'static str> {
     let reach = reach.ok_or("the session's files are on another machine")?;
     let reach = reach.reach().await.map_err(|error| {
         tracing::warn!(%error, "cannot settle where a Codex patch may write");
@@ -203,15 +288,15 @@ async fn file_change(
     })?;
     let changes = item
         .and_then(|item| item["changes"].as_array())
-        .filter(|changes| !changes.is_empty())
+        .filter(|changes| {
+            !changes.is_empty() && changes.iter().all(|change| change["path"].is_string())
+        })
         .ok_or("the files the change would touch are not known")?;
-    let moved_to = |change: &Value| change.pointer("/kind/move_path").cloned();
     let touched = changes
         .iter()
-        .flat_map(|change| [change.get("path").cloned(), moved_to(change)])
-        .chain([params.get("grantRoot").cloned()])
-        .flatten()
-        .filter(|path| !path.is_null());
+        .flat_map(|change| [change.get("path"), moved_to(change)])
+        .chain([params.get("grantRoot").filter(|root| !root.is_null())])
+        .flatten();
     for path in touched {
         let path = path
             .as_str()
@@ -221,21 +306,7 @@ async fn file_change(
             return Err("the change reaches a place the session may only read");
         }
     }
-    let edits_only = changes.iter().all(|change| {
-        change.get("path").is_some_and(Value::is_string)
-            && change.pointer("/kind/type").and_then(Value::as_str) == Some("update")
-            && moved_to(change).is_none_or(|path| path.is_null())
-    });
-    let mut arguments = json!({ "changes": changes });
-    if let Some(reason) = params.get("reason").filter(|reason| !reason.is_null()) {
-        arguments["justification"] = reason.clone();
-    }
-    Ok(ProposedAction {
-        tool: if edits_only { EDIT_TOOL } else { WRITE_TOOL }.to_owned(),
-        arguments,
-        confined: true,
-        note: None,
-    })
+    Ok(changes)
 }
 
 /// `path` with its links resolved, where it lies in one of `roots`.

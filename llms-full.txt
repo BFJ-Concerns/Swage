@@ -2954,19 +2954,25 @@ take the paths of a native turn:
   questions included. Tools under `require_approval` are offered.
 - `item/commandExecution/requestApproval` is reviewed as a `shell` call that
   nothing confines, because Codex may run an accepted command outside its
-  sandbox. `item/fileChange/requestApproval` is reviewed as `file_edit` where
-  every change updates an existing file in place, otherwise as `file_write`.
-  The answer to Codex is always a plain `accept` or `decline`: remembered
-  answers are Swage's.
-- Declined without a question: a command whose `cwd` is outside the
-  workspace, a change with any path, move target or `grantRoot` outside it or
-  where the session may not write (`confinement::may_write`, over the turn's
-  reach derived at that moment), a change whose files are unknown, network
-  access, and `item/permissions/requestApproval`. Codex applies an accepted
-  patch whatever its sandbox says, so this check is the only one it meets.
+  sandbox. `item/fileChange/requestApproval` is reviewed as every file tool
+  the patch amounts to, because Codex applies a patch whole: `file_edit` with
+  the changes that alter an existing file's text, `file_write` with those that
+  create, delete or move a file, and both for a move that also alters the
+  text. `HostedTurn::review_all` allows it only where each part is allowed,
+  and declines it unasked where any part is refused; otherwise each part that
+  asks raises its own question. The answer to Codex is always a plain `accept`
+  or `decline`: remembered answers are Swage's.
+- Declined without a question: a command whose `cwd` is outside the workspace,
+  a change with any path, move target or `grantRoot` outside it or where the
+  session may not write (`confinement::may_write`, over the turn's reach
+  derived at that moment, and again once the person has allowed it), a change
+  whose files are unknown, network access, and
+  `item/permissions/requestApproval`. Codex applies an accepted patch whatever
+  its sandbox says, so this check is the only one it meets.
 - Requests are served one at a time in arrival order. Each answer is recorded
-  first as a `codex_approval` audit event (`reviewed_as` names the tool and
-  arguments); if the record cannot be written, the answer is `decline`.
+  first as a `codex_approval` audit event (`reviewed_as` lists the tools it
+  was reviewed as, with their arguments); if the record cannot be written, the
+  answer is `decline`.
 - Only this turn's requests are served (`codex/turns.rs`): those naming a
   Codex turn it started, or a turn whose `rootTurnId` is one of those, which
   is how the agents Codex spawns on threads of their own are known. Any other

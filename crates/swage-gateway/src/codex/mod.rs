@@ -1132,13 +1132,22 @@ mod tests {
             .unwrap()
     }
 
-    /// A record whose grants do not change.
-    struct Granted(swage_sandbox::SandboxConfig);
+    /// What the record grants, and what it grants once a change has been
+    /// asked about: the turn reads it when it starts and when it is asked.
+    struct Granted {
+        reach: swage_sandbox::SandboxConfig,
+        once_asked: Option<swage_sandbox::SandboxConfig>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
 
     #[async_trait::async_trait]
     impl crate::turn::GrantedReach for Granted {
         async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-            Ok(self.0.clone())
+            let reads = self
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let once_asked = self.once_asked.as_ref().filter(|_| reads >= 2);
+            Ok(once_asked.unwrap_or(&self.reach).clone())
         }
     }
 
@@ -1148,6 +1157,7 @@ mod tests {
         dispatcher: ToolDispatcher,
         config: AgentConfig,
         reach: swage_sandbox::SandboxConfig,
+        reach_once_asked: Option<swage_sandbox::SandboxConfig>,
         effort: Option<ResolvedEffort>,
         fail_audit_writes: bool,
         cancellation: CancellationToken,
@@ -1211,6 +1221,7 @@ mod tests {
                 dispatcher: ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
                 config: workspace_config(),
                 reach: workspace_reach(),
+                reach_once_asked: None,
                 effort: None,
                 fail_audit_writes: false,
                 cancellation: CancellationToken::new(),
@@ -1307,7 +1318,11 @@ mod tests {
                     event_tx,
                     self.cancellation.clone(),
                 ),
-                reach: Some(Arc::new(Granted(self.reach))),
+                reach: Some(Arc::new(Granted {
+                    reach: self.reach,
+                    once_asked: self.reach_once_asked,
+                    reads: Default::default(),
+                })),
                 model: "fake-codex".to_string(),
                 provider_id: Some("test-codex".into()),
                 effort: self.effort,
@@ -3340,6 +3355,187 @@ mod tests {
                 ]),
                 answered("unknown", "decline", successful_turn_notifications()),
             ]}))
+        }
+        .run()
+        .await;
+        assert!(ran.questions().is_empty());
+        assert_eq!(ran.result.expect("the turn completes").response, "done");
+    }
+
+    /// Codex asks leave for `changes` in one request, and is answered
+    /// `decision`.
+    fn patch_answered(changes: &Value, decision: &str) -> Value {
+        json!({"keepOpen":true,"steps":[
+            opening(),
+            turn_sending([
+                json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":changes}}}),
+                json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
+            ]),
+            answered("change", decision, successful_turn_notifications()),
+        ]})
+    }
+
+    /// Codex applies a patch whole, so one that edits a file and also
+    /// creates, deletes or moves one needs the leave of both file tools, and
+    /// each is asked about its own part.
+    #[tokio::test]
+    async fn a_patch_needs_leave_for_everything_in_it() {
+        const EDIT: &str = "file_edit";
+        const WRITE: &str = "file_write";
+        let edit = json!({"path":"/work/a","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"});
+        let add = json!({"path":"/work/n","kind":{"type":"add"},"diff":"hi\n"});
+        let delete = json!({"path":"/work/b","kind":{"type":"delete"},"diff":"old\n"});
+        let moved = json!({"path":"/work/b","kind":{"type":"update","move_path":"/work/c"},"diff":"\n\nMoved to: /work/c"});
+        let moved_and_edited = json!({"path":"/work/b","kind":{"type":"update","move_path":"/work/c"},"diff":"@@ -1 +1 @@\n-old\n+new\n\n\nMoved to: /work/c"});
+        let two_tools: Vec<(Value, Value, Value)> = [&add, &delete, &moved]
+            .into_iter()
+            .flat_map(|write| {
+                [json!([edit, write]), json!([write, edit])]
+                    .map(|patch| (patch, json!([edit]), json!([write])))
+            })
+            .chain([(
+                json!([moved_and_edited]),
+                json!([moved_and_edited]),
+                json!([moved_and_edited]),
+            )])
+            .collect();
+        let approved = ApprovalDecisionValue::Approved;
+        let rejected = ApprovalDecisionValue::Rejected;
+        for (patch, edits, writes) in two_tools {
+            for (granted, asked, answers, decision, questions) in [
+                // One tool refused refuses the patch, and nobody is asked
+                // about the other.
+                (&[WRITE][..], &[][..], vec![], "decline", vec![]),
+                (&[WRITE], &[WRITE], vec![], "decline", vec![]),
+                (&[EDIT], &[], vec![], "decline", vec![]),
+                (&[EDIT], &[EDIT], vec![], "decline", vec![]),
+                (&[EDIT, WRITE], &[], vec![], "accept", vec![]),
+                (
+                    &[EDIT, WRITE],
+                    &[EDIT],
+                    vec![approved],
+                    "accept",
+                    vec![(EDIT, &edits)],
+                ),
+                (
+                    &[EDIT, WRITE],
+                    &[EDIT],
+                    vec![rejected],
+                    "decline",
+                    vec![(EDIT, &edits)],
+                ),
+                (
+                    &[EDIT, WRITE],
+                    &[WRITE],
+                    vec![rejected],
+                    "decline",
+                    vec![(WRITE, &writes)],
+                ),
+                (
+                    &[EDIT, WRITE],
+                    &[EDIT, WRITE],
+                    vec![approved, approved],
+                    "accept",
+                    vec![(EDIT, &edits), (WRITE, &writes)],
+                ),
+                (
+                    &[EDIT, WRITE],
+                    &[EDIT, WRITE],
+                    vec![approved, rejected],
+                    "decline",
+                    vec![(EDIT, &edits), (WRITE, &writes)],
+                ),
+                (
+                    &[EDIT, WRITE],
+                    &[EDIT, WRITE],
+                    vec![rejected],
+                    "decline",
+                    vec![(EDIT, &edits)],
+                ),
+            ] {
+                let case =
+                    format!("{patch} with {granted:?} asking {asked:?}, answered {answers:?}");
+                let ran = Scripted {
+                    dispatcher: attended_workspace(permissions(granted, asked)),
+                    answers: answers
+                        .into_iter()
+                        .map(|answer| (answer, AnswerScope::Once))
+                        .collect(),
+                    ..Scripted::new(patch_answered(&patch, decision))
+                }
+                .run()
+                .await;
+                assert_eq!(ran.result.as_ref().expect(&case).response, "done", "{case}");
+                let questions: Vec<_> = questions
+                    .into_iter()
+                    .map(|(tool, changes)| (tool.to_owned(), json!({"changes":changes})))
+                    .collect();
+                assert_eq!(ran.questions(), questions, "{case}");
+                let recorded = ran.storage.list_audit_events().await.unwrap();
+                let answer = recorded
+                    .iter()
+                    .find(|event| event.event_kind == "codex_approval")
+                    .expect(&case);
+                assert_eq!(answer.metadata["decision"], decision, "{case}");
+                assert_eq!(
+                    answer.metadata["reviewed_as"],
+                    json!([
+                        {"tool":EDIT,"arguments":{"changes":edits}},
+                        {"tool":WRITE,"arguments":{"changes":writes}},
+                    ]),
+                    "{case}"
+                );
+            }
+        }
+        // A patch of one kind is one tool's.
+        for (patch, tool) in [
+            (json!([edit]), EDIT),
+            (json!([add]), WRITE),
+            (json!([delete]), WRITE),
+            (json!([moved]), WRITE),
+            (json!([add, delete, moved]), WRITE),
+        ] {
+            let other = if tool == EDIT { WRITE } else { EDIT };
+            for (granted, decision) in [(tool, "accept"), (other, "decline")] {
+                let ran = Scripted {
+                    dispatcher: attended_workspace(permissions(&[granted], &[])),
+                    ..Scripted::new(patch_answered(&patch, decision))
+                }
+                .run()
+                .await;
+                ran.result
+                    .unwrap_or_else(|error| panic!("{patch} with {granted}: {error}"));
+            }
+        }
+    }
+
+    /// Access to a folder that is withdrawn while the person considers a
+    /// change to it holds: their leave does not outlast it.
+    #[tokio::test]
+    async fn a_patch_allowed_after_its_folder_became_read_only_is_declined() {
+        let changes = json!([{"path":"/work/a","kind":{"type":"update"},"diff":"@@"}]);
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            answers: vec![(ApprovalDecisionValue::Approved, AnswerScope::Once)],
+            reach_once_asked: Some(swage_sandbox::SandboxConfig {
+                read_only_paths: vec!["/work".into()],
+                ..workspace_reach()
+            }),
+            ..Scripted::new(patch_answered(&changes, "decline"))
+        }
+        .run()
+        .await;
+        assert_eq!(ran.questions().len(), 1);
+        assert_eq!(ran.result.expect("the turn completes").response, "done");
+    }
+
+    /// A change that names no file is of files not known.
+    #[tokio::test]
+    async fn a_patch_with_a_change_that_names_no_file_is_declined_unasked() {
+        let changes = json!([{"path":"/work/a","kind":{"type":"update"},"diff":"@@"},{"kind":{"type":"add"},"diff":""}]);
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            ..Scripted::new(patch_answered(&changes, "decline"))
         }
         .run()
         .await;
