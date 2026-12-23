@@ -202,6 +202,7 @@ pub struct ClientSurface {
     workflow_run_list_query: workflow::WorkflowRunListQuery,
     workflow_run_list: workflow::WorkflowRunListResponse,
     workflow_run_ending_notice: workflow::WorkflowRunEndingNotice,
+    answer_workflow_run_hold_request: workflow::AnswerWorkflowRunHoldRequest,
     answer_workflow_run_hold_response: workflow::AnswerWorkflowRunHoldResponse,
     workflow_worker_activity: workflow::WorkflowWorkerActivity,
     workflow_run_status_request: workflow::WorkflowRunStatusRequest,

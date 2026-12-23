@@ -1,9 +1,11 @@
 //! An agent standing in for the person in a session that is not its own.
 //!
 //! Some of what a person does by hand carries their authority into a
-//! session. A message they send starts a turn that runs with that
+//! session, or into a workflow run a session started. A message they send starts a turn that runs with that
 //! session's agent and grants. An answer they give to a question a session
-//! is waiting on lets through a call that session's own checks held back.
+//! is waiting on lets through a call that session's own checks held back,
+//! and one they give to a question a run is waiting on decides what the
+//! run's workers do next.
 //! An agent the person allows can do these things in their place, and what
 //! it does then runs on the other session's authority and not on its own.
 //! So every such act is held to four things, each kept in one place:
@@ -19,7 +21,9 @@
 //! - **Never the agent's own work.** The route's handler refuses an agent
 //!   whose session shares a lineage with the session acted on
 //!   ([`refuse_own_work`]): the agent's own session, one that started it,
-//!   one it started, or one started by the same work. An agent that could
+//!   one it started, or one started by the same work. A workflow run is
+//!   the work of the session that dispatched it, and of its own workers
+//!   ([`refuse_own_run`]). An agent that could
 //!   answer its own question, or its child's, would hold no question at
 //!   all.
 //! - **Recorded as the agent's.** The handler records the act against the
@@ -55,7 +59,8 @@
 //! `STAND_INS` and `EXPLICIT_GRANT_TOOLS`; every changing operation is
 //! named in its `admits`; and each changing route's handler takes
 //! [`RouteCaller`], refuses the agent's own work before it acts and records
-//! the act after. `pending_question` is the one to copy.
+//! the act after. `pending_question` is the one to copy, and
+//! `workflow_question` where what is acted on is a run.
 //!
 //! # An act that reaches beyond the one session
 //!
@@ -75,6 +80,7 @@
 //! lineage with whatever it stores and is read the same way.
 
 use serde_json::json;
+use swage_storage::{SessionOrigin, WorkflowRunRecord};
 use uuid::Uuid;
 
 use crate::{config_change::RouteCaller, error::ApiError, state::AppState};
@@ -102,6 +108,64 @@ pub(crate) async fn refuse_own_work(
     Ok(())
 }
 
+/// Refuse an agent an act on `run` where the run is its own work: one
+/// dispatched by a session sharing its lineage, whatever run composed it,
+/// or one the agent is itself working in. The person is never refused.
+///
+/// A run nothing dispatched is one the person started, and is the work of
+/// its workers alone. An agent is refused a run whose chain, or the session
+/// that dispatched it, is no longer stored, since nothing shows whose work
+/// it was.
+pub(crate) async fn refuse_own_run(
+    state: &AppState,
+    caller: &RouteCaller,
+    run: &WorkflowRunRecord,
+) -> Result<(), ApiError> {
+    if caller.agent().is_none() {
+        return Ok(());
+    }
+    let origin = crate::workflow::originating_run(state, run)
+        .await
+        .map_err(storage)?
+        .ok_or_else(not_for_own_work)?;
+    if let Some(dispatching) = origin.dispatching_session_id {
+        let stored = state
+            .storage
+            .get_session(dispatching)
+            .await
+            .map_err(storage)?
+            .map(|session| session.id);
+        return refuse_own_work(state, caller, stored).await;
+    }
+    for session in work_left_out(state, caller).await? {
+        let Some(session) = state.storage.get_session(session).await.map_err(storage)? else {
+            continue;
+        };
+        let SessionOrigin::WorkflowWorker { run_id } = session.origin else {
+            continue;
+        };
+        let worked_in = match state
+            .storage
+            .get_workflow_run(run_id)
+            .await
+            .map_err(storage)?
+        {
+            Some(run) => crate::workflow::originating_run(state, &run)
+                .await
+                .map_err(storage)?,
+            None => None,
+        };
+        if worked_in.is_none_or(|worked_in| worked_in.id == origin.id) {
+            return Err(not_for_own_work());
+        }
+    }
+    Ok(())
+}
+
+fn storage(error: swage_core::StorageError) -> ApiError {
+    ApiError::internal(error.to_string())
+}
+
 /// The work an act of `caller`'s leaves out where it reaches beyond the
 /// session it was done in: nothing for the person, and for an agent its own
 /// lineage, its session first, as it stands now.
@@ -126,7 +190,7 @@ pub(crate) async fn work_left_out(
 pub(crate) fn not_for_own_work() -> ApiError {
     ApiError::conflict(
         "This belongs to your own work: the conversation you are running in, one that started \
-         it, or one it started. You can act in the person's place only in work that is not \
+         it, one it started, or a workflow run any of them started. You can act in the person's place only in work that is not \
          yours, so leave this for the person and tell them it is waiting."
             .into(),
     )
@@ -134,11 +198,12 @@ pub(crate) fn not_for_own_work() -> ApiError {
 
 /// One thing an agent did in the person's place.
 pub(crate) struct Act<'a> {
-    /// The session it was done in.
+    /// The session it was done in, or whose work it was done to. `None` for
+    /// a workflow run no session started.
     pub session_id: Option<Uuid>,
     /// What was acted on, by the kind and id its other audit events carry
-    /// (`approval` and the question's id, `turn` and the turn's), so that
-    /// this event reads beside them.
+    /// (`approval` and the question's id, `turn` and the turn's,
+    /// `workflow_run` and the run's), so that this event reads beside them.
     pub entity_kind: &'a str,
     pub entity_id: String,
     /// The operation, by its route's `operation_id`.
@@ -203,7 +268,8 @@ mod tests {
     use std::sync::Arc;
 
     use swage_storage::{
-        AuditStore, NewSession, SessionOrigin, SessionStore, SqliteStorage, TopicStore,
+        AuditStore, NewSession, NewWorkflowRun, SessionStore, SqliteStorage, TopicStore,
+        WorkflowStore,
     };
 
     use super::*;
@@ -268,6 +334,68 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_is_the_work_of_the_session_that_dispatched_it_and_of_its_workers() {
+        let (state, storage, topic) = state().await;
+        let run = async |dispatching: Option<Uuid>, parent: Option<Uuid>| {
+            storage
+                .create_workflow_run(NewWorkflowRun {
+                    dispatching_session_id: dispatching,
+                    parent_run_id: parent,
+                    parent_seq: parent.map(|_| 1),
+                    ..swage_storage::fixtures::new_workflow_run(topic)
+                })
+                .await
+                .expect("run")
+        };
+        let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let stranger = open(&storage, topic, SessionOrigin::Direct).await;
+        let dispatched = run(Some(conversation), None).await;
+        let composed = run(None, Some(dispatched.id)).await;
+        let the_persons = run(None, None).await;
+        let composed_of_the_persons = run(None, Some(the_persons.id)).await;
+        let worker = open(
+            &storage,
+            topic,
+            SessionOrigin::WorkflowWorker {
+                run_id: composed_of_the_persons.id,
+            },
+        )
+        .await;
+        let helper = open(
+            &storage,
+            topic,
+            SessionOrigin::Delegation {
+                parent_session_id: worker,
+            },
+        )
+        .await;
+        let gone = run(Some(Uuid::new_v4()), None).await;
+
+        let refused = async |session: Uuid, run: &WorkflowRunRecord| {
+            refuse_own_run(&state, &agent_in(session), run)
+                .await
+                .is_err()
+        };
+        for run in [&dispatched, &composed] {
+            assert!(refused(conversation, run).await);
+            assert!(!refused(stranger, run).await);
+        }
+        for run in [&the_persons, &composed_of_the_persons] {
+            assert!(refused(worker, run).await);
+            assert!(refused(helper, run).await);
+            assert!(!refused(stranger, run).await);
+        }
+        assert!(refused(stranger, &gone).await);
+        for run in [&dispatched, &the_persons, &gone] {
+            assert!(
+                refuse_own_run(&state, &RouteCaller::default(), run)
+                    .await
+                    .is_ok()
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

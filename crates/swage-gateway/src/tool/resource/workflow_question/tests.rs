@@ -1,0 +1,187 @@
+//! A question a run in another topic is waiting on, answered by an agent
+//! standing in for the person.
+
+use serde_json::{Value, json};
+use swage_storage::{
+    NewTopic, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunHold, WorkflowRunRecord,
+};
+use uuid::Uuid;
+
+use super::super::tests::{
+    context, resource_tool, sqlite_state_with_session, started_conversation,
+};
+use crate::state::AppState;
+
+/// A run in a topic of its own, dispatched by `session` where one did.
+async fn run_elsewhere(state: &AppState, session: Option<Uuid>) -> WorkflowRunRecord {
+    let slug = format!("topic-{}", Uuid::new_v4());
+    let topic = state
+        .topic_store
+        .create(NewTopic {
+            name: slug.clone(),
+            slug: slug.parse().expect("a slug"),
+        })
+        .await
+        .expect("a topic");
+    state
+        .storage
+        .create_workflow_run(NewWorkflowRun {
+            dispatching_session_id: session,
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("a run")
+}
+
+/// A decision `run` is waiting on.
+async fn open_hold(state: &AppState, run: &WorkflowRunRecord) -> Uuid {
+    let request = json!({"content": "Ship it?"});
+    let entry = state
+        .storage
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq: 1,
+            kind: "hold".into(),
+            args_hash: swage_workflow::journal_args_hash(&request),
+            request,
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .expect("the hold's journal entry");
+    state
+        .storage
+        .create_workflow_run_hold(NewWorkflowRunHold {
+            run_id: run.id,
+            journal_entry_id: entry.id,
+            content: "Ship it?".into(),
+            verdicts: vec!["ship".into(), "wait".into()],
+        })
+        .await
+        .expect("an open hold")
+        .id
+}
+
+fn answer(run: &WorkflowRunRecord, hold: Uuid, verdict: &str) -> Value {
+    json!({"operation": "answer_workflow_run_hold", "path": {"id": run.id},
+           "body": {"hold_id": hold, "verdict": verdict}})
+}
+
+fn event(run: &WorkflowRunRecord) -> Value {
+    json!({"operation": "post_workflow_run_event", "path": {"id": run.id},
+           "body": {"kind": "decision.answer", "payload": {"verdict": "accept"}}})
+}
+
+/// The acts recorded against `run` as an agent's in the person's place.
+async fn stood_in(state: &AppState, run: &WorkflowRunRecord) -> Vec<swage_storage::AuditEvent> {
+    state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            entity_kind: Some("workflow_run".into()),
+            entity_id: Some(run.id.to_string()),
+            event_kind: Some(crate::stand_in::EVENT_KIND.into()),
+            ..Default::default()
+        })
+        .await
+        .expect("the run's record")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_answers_a_run_in_another_topic_and_it_is_recorded_as_the_agents() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let other = started_conversation(&state, session_id).await;
+    let run = run_elsewhere(&state, Some(other)).await;
+    let hold = open_hold(&state, &run).await;
+    let tool = resource_tool("workflow_question");
+    let context = context(&state, session_id);
+
+    tool.execute(event(&run), &context)
+        .await
+        .expect("the event is posted");
+    let events = state
+        .storage
+        .list_workflow_run_events(run.id)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].source_surface, "agent");
+    assert_eq!(events[0].source_agent_id.as_deref(), Some("gateway"));
+    assert_eq!(events[0].source_session_id, Some(session_id));
+
+    tool.execute(answer(&run, hold, "maybe"), &context)
+        .await
+        .expect_err("not one of the hold's verdicts");
+    let answered = tool
+        .execute(answer(&run, hold, "ship"), &context)
+        .await
+        .expect("the hold is answered");
+    assert_eq!(answered["hold"]["verdict"], "ship");
+    assert_eq!(answered["hold"]["answered_by"]["surface"], "agent");
+    assert_eq!(
+        answered["hold"]["answered_by"]["session_id"],
+        json!(session_id)
+    );
+
+    let acts = stood_in(&state, &run).await;
+    assert_eq!(acts.len(), 2, "{acts:?}");
+    for action in ["post_workflow_run_event", "answer_workflow_run_hold"] {
+        let act = acts
+            .iter()
+            .find(|act| act.metadata["action"] == action)
+            .expect("each answer is recorded");
+        assert_eq!(act.session_id, Some(other));
+        assert_eq!(act.metadata["agent_id"], "gateway");
+        assert_eq!(act.metadata["agent_session_id"], json!(session_id));
+        assert_eq!(act.metadata["source"], "workflow_question");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_answer_a_run_its_own_work_started() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let run = run_elsewhere(&state, Some(session_id)).await;
+    let hold = open_hold(&state, &run).await;
+    let tool = resource_tool("workflow_question");
+    let context = context(&state, session_id);
+
+    for call in [event(&run), answer(&run, hold, "ship")] {
+        let error = tool
+            .execute(call, &context)
+            .await
+            .expect_err("its own run's question is the person's");
+        assert!(
+            error.to_string().contains("belongs to your own work"),
+            "{error}"
+        );
+    }
+    assert!(
+        state
+            .storage
+            .list_workflow_run_events(run.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let held = state.storage.get_workflow_run_hold(hold).await.unwrap();
+    assert_eq!(held.expect("the hold").state, "open");
+    assert!(stood_in(&state, &run).await.is_empty());
+}
+
+/// The run a call names is the one weighed as the agent's own work or not,
+/// so a decision is answered only through the run that raised it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_is_not_answered_through_another_run() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let own = run_elsewhere(&state, Some(session_id)).await;
+    let hold = open_hold(&state, &own).await;
+    let other = run_elsewhere(&state, None).await;
+
+    let error = resource_tool("workflow_question")
+        .execute(answer(&other, hold, "ship"), &context(&state, session_id))
+        .await
+        .expect_err("the named run raised no such decision");
+    assert!(error.to_string().contains("not found"), "{error}");
+    let held = state.storage.get_workflow_run_hold(hold).await.unwrap();
+    assert_eq!(held.expect("the hold").state, "open");
+}

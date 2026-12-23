@@ -18,6 +18,7 @@ pub(super) const RESOURCES: &[ResourceRoutes] = &[
     super::topic::TOPIC,
     super::turn_graph::TURN_GRAPH,
     super::workflow::WORKFLOW,
+    super::workflow_question::WORKFLOW_QUESTION,
 ];
 
 /// Routes that change nothing a person changes by hand, each with why: a
@@ -50,7 +51,6 @@ const WITHOUT_A_RESOURCE: &[&str] = &[
     "create_channel_link_code",
     "set_default_agent",
     "set_conversation_effort",
-    "post_workflow_run_event",
     "apply_memory_instruction",
     "install_plugin",
     "remove_plugin",

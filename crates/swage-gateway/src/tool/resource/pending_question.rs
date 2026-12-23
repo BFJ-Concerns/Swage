@@ -23,7 +23,8 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         question their instructions do not cover is left waiting: tell them it is there. \
         A switch to unrestricted permissions is always the person's to allow, and an allowing \
         answer to one is refused. \
-        Which calls are asked about at all is `security_settings`'s to change.\n\n\
+        Which calls are asked about at all is `security_settings`'s to change, and a \
+        question a workflow run is waiting on is `workflow_question`'s to answer.\n\n\
         An allowing answer carries one of the scopes the question lists under `offered`. \
         `once` allows this one question. `session` is remembered by the conversation that \
         asked, which stops asking about the same thing. `topic` is remembered for every \

@@ -16,8 +16,11 @@ use uuid::Uuid;
 
 use super::internal;
 use super::resumption::resume_owed_workflow_runs;
+use super::run_projection::dispatching_session;
 
+use crate::config_change::RouteCaller;
 use crate::error::{ApiError, Json, Path};
+use crate::stand_in;
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
 
@@ -59,6 +62,27 @@ pub(crate) struct RunEventSource {
     pub agent_id: Option<String>,
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
+}
+
+impl RunEventSource {
+    /// The source of what `caller` sends through a route: the person, or the
+    /// agent whose granted tool called it.
+    pub(super) fn of(caller: &RouteCaller) -> Self {
+        match caller.agent() {
+            Some(agent) => Self {
+                surface: "agent",
+                agent_id: Some(agent.agent_id.to_string()),
+                session_id: Some(agent.session_id),
+                turn_id: None,
+            },
+            None => Self {
+                surface: "operator",
+                agent_id: None,
+                session_id: None,
+                turn_id: None,
+            },
+        }
+    }
 }
 
 /// The one external post service used by operator, agent, and future posters.
@@ -124,26 +148,47 @@ pub(crate) async fn post_external_run_event(
     })
 }
 
-pub async fn post_operator_run_event(
+/// `POST /api/workflow-runs/{id}/events` — post an event to a run in any
+/// topic. An agent posting one stands in for the person
+/// ([`crate::stand_in`]): it is refused a run of its own work, and the
+/// event and the record both name it.
+pub async fn post_run_event(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
     Json(request): Json<PostWorkflowRunEventRequest>,
 ) -> Result<Json<PostWorkflowRunEventResponse>, ApiError> {
-    Ok(Json(
-        post_external_run_event(
-            &state,
-            id,
-            request,
-            RunEventSource {
-                surface: "operator",
-                agent_id: None,
-                session_id: None,
-                turn_id: None,
-            },
-            None,
-        )
-        .await?,
-    ))
+    let run = state
+        .storage
+        .get_workflow_run(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow run", id))?;
+    stand_in::refuse_own_run(&state, &caller, &run).await?;
+    let response =
+        post_external_run_event(&state, id, request, RunEventSource::of(&caller), None).await?;
+    stand_in::record(
+        &state,
+        &caller,
+        stand_in::Act {
+            session_id: dispatching_session(&state, &run).await.map_err(internal)?,
+            entity_kind: "workflow_run",
+            entity_id: id.to_string(),
+            action: "post_workflow_run_event",
+            summary: format!(
+                "{} sent a workflow run the event {}",
+                caller.author(),
+                response.event.kind
+            ),
+            detail: serde_json::json!({
+                "seq": response.event.seq,
+                "kind": response.event.kind,
+                "payload": response.event.payload,
+            }),
+        },
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 pub(super) fn normalise_run_event_kind(kind: &str) -> Result<String, String> {
