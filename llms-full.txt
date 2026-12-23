@@ -2187,13 +2187,15 @@ call out of every count. Any other call's account is also kept in
 | `partly_served` | It served something, but less than that |
 | `missed` | It served nothing, within any lifetime the provider stated |
 | `lapsed` | It served nothing, past the stated lifetime |
-| `changed` | The request shares only its opening with an earlier one; `changed_at` is the first part that differs: `tools`, `system`, `settings` or `message <n>` from 0 |
+| `changed` | The request differs, before its own last part, from the closest earlier request the provider may hold; `changed_at` is the first part that differs: `tools`, `system`, `settings` or `message <n>` from 0. Decided before the verdicts above, so it stands even where the cache served a shorter earlier request whole |
 | `nothing_to_read` | It served nothing and no earlier request is known to have left anything to read |
 | `unreported` | The provider said nothing of its cache |
 
-`expected_tokens` is the most that any earlier request this one extends is
-known to have left in the cache or, where none is known to have left any, the
-largest input among them. It is null with no such request to compare.
+`expected_tokens` is the most that any earlier request this one extends whole
+is known to have left in the cache or, where none is known to have left any,
+the largest input among them. It is null with no such request to compare, and
+for `changed`. A request that differs only in its own last part, as a branch
+does, is not `changed`: it is judged against the longest request it extends.
 
 A call is judged against earlier requests of the same conversation, provider
 and model held in memory (`crates/swage-gateway/src/prompt_cache.rs`: the
@@ -2644,13 +2646,16 @@ quoted whole when it fits 4 KiB and what is left of the turn's 16 KiB quote
 budget. Read any other with `material_read`: `id`, optional `offset_bytes`
 (the last result's `next_offset_bytes`) and optional `max_output_bytes`,
 bounded by `[tools] max_output_bytes`. Archived material, and material of
-another session or topic, is neither listed nor readable.
+another session or topic, is left out of the context and refused by
+`material_read`. The requests above, and the `conversation` tool's
+`list_session_materials`, still return archived material with its text.
 
 The composer's **Attach files** and **Attach folder** register text files as
 session material. A folder of more than 500 files, dot-paths aside, is
 rejected whole; empty files, files over 1 MiB and files holding a NUL
-character are skipped. A PNG or JPEG goes with the next message as an
-[image attachment](#image-attachments) instead.
+character, images among them, are skipped. A PNG or JPEG chosen with **Attach
+files** goes with the next message as an [image
+attachment](#image-attachments) instead.
 
 ## Provider setup
 
@@ -2708,6 +2713,14 @@ the selected entry's provider and that provider's saved URL, protocol and
 credential, including when another entry shares the upstream model ID. `[providers] default` does not select the
 provider for a model's turn. A failed selected route surfaces an error naming
 the provider and endpoint instead of silently using another configured route.
+
+`models.light`, the **Light work model** in Settings → Providers, is the key
+of the model that work marked light runs on where nothing names a model for
+it: a `delegate` call or an agent definition with `light_work` set, and a
+wake gate. A topic's or an agent's configuration file overrides it. Empty, or
+in a catalogue that does not offer the key, the mark changes nothing. A key
+that is switched off or names no model is a configuration problem on
+`models.light`.
 
 A conversation's model is the catalogue key in `selected_model_id`
 (`ConversationSummary`, `ConversationDetail`). One created without a key
@@ -4552,7 +4565,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable` or `disable` with `plugin`. Optional on each change: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 
@@ -4791,31 +4804,32 @@ install of the same name activates a new revision using the saved enablement
 choices.
 
 `DELETE /api/plugins/{name}` (`handlers::plugins::remove_plugin` →
-`PluginService::remove`) answers 204; 404 for a name not installed; 422
-where any saved revision's provenance is `shipped`. One storage transaction
-(`remove_plugin`, `swage-storage/src/sqlite/plugin.rs`) deactivates the
-active revision, marks the newest revision `removed`, deletes the name's
-rows in `plugin_enablement`, `plugin_secret_grants` and `plugin_settings`,
-and writes a `plugin_removed` audit event (no session; metadata `revision`,
-`source: "operator_http"`, `enablement_changes` (each cleared decision with
-a null new one), `prior_state` `{settings, secret_bindings}` as they stood,
-`new_state` `{settings: [], secret_bindings: []}`; registered secret values
-masked, refreshed first so a file-backed secret's current value is
-masked). A `plugin_removed` event release 0.0.2 wrote, kept in a store
-carried from it, has no `enablement_changes`: its cleared decisions are
-`prior_state.enablement`, beside `new_state.enablement: []`. The gateway then drops the plugin from the
-installed set and stops its active and retired executions: an isolate is
-stopped, a process plugin's processes with reason `removed`. Revision
-history, the package copies under `<data root>/plugins/<name>/`, the
-secret inventory and earlier audit events stay. A name whose newest
-revision is `removed` is not loaded at start and is absent from
-`GET /api/plugins`, unlike one with only inactive revisions. A later
-install of the name takes the next revision number with no saved
-enablement, settings or bindings, so its request's `enable` alone decides
-where it serves. A running isolate tool call or reply control that the
-removal cuts off fails, its message carrying `the plugin was removed while this was
-running, so it was stopped before it finished; the plugin is no longer
-installed` (`call_interruption::REMOVED`).
+`PluginService::remove`) answers 204; 404 for a name not installed; 422 where
+any saved revision's provenance is `shipped`. One storage transaction
+(`remove_plugin`, `swage-storage/src/sqlite/plugin.rs`) deactivates the active
+revision, marks the newest revision `removed`, deletes the name's rows in
+`plugin_enablement`, `plugin_secret_grants` and `plugin_settings`, and writes
+a `plugin_removed` audit event (metadata `revision`, `source`: `operator_http`
+with no session, or `plugin_package` with the calling session where an agent
+removed it; `enablement_changes` (each cleared decision with a null new one),
+`prior_state` `{settings, secret_bindings}` as they stood, `new_state`
+`{settings: [], secret_bindings: []}`; registered secret values masked,
+refreshed first so a file-backed secret's current value is masked). A
+`plugin_removed` event release 0.0.2 wrote, kept in a store carried from it,
+has no `enablement_changes`: its cleared decisions are
+`prior_state.enablement`, beside `new_state.enablement: []`. The gateway then
+drops the plugin from the installed set and stops its active and retired
+executions: an isolate is stopped, a process plugin's processes with reason
+`removed`. Revision history, the package copies under `<data
+root>/plugins/<name>/`, the secret inventory and earlier audit events stay. A
+name whose newest revision is `removed` is not loaded at start and is absent
+from `GET /api/plugins`, unlike one with only inactive revisions. A later
+install of the name takes the next revision number with no saved enablement,
+settings or bindings, so its request's `enable` alone decides where it serves.
+A running isolate tool call or reply control that the removal cuts off fails,
+its message carrying `the plugin was removed while this was running, so it was
+stopped before it finished; the plugin is no longer installed`
+(`call_interruption::REMOVED`).
 
 Enablement (`InstalledPlugin::enabled_for`): a topic's own answer wins;
 with none, or with no topic ID, the install's answer applies.
@@ -4837,23 +4851,27 @@ graph's composition reached for it (`installation::with_placements` pairs
 them in order), or none while the plugin is enabled nowhere or does not
 load.
 
-`plugin_package` installs and enablements are `CallEffect::Admit`: they
-bring in code the turn's sandbox cannot confine, so a session that reviews
-calls holds them for approval even in a sandboxed turn. A disablement is
-`CallEffect::Act`, reviewed like any other change. Unattended turns and
-sessions that skip questions hold none of them. `source_path` resolves
-through `resolve_context_path`, or through the root a remembered read answer
-opens (`question::remembered_location_root`); any other place is refused
-with `InvalidParameters`, naming no more of the filesystem than the request
-did, and the note says the install will be refused. The tool raises no
-`RequiresLocationApproval`: a place granted after the install's question
-would let the install read a package the question never showed.
+`plugin_package` installs, enablements and secret grants are
+`CallEffect::Admit`: they bring in code the turn's sandbox cannot confine, or
+let that code read a credential, so a session that reviews calls holds them
+for approval even in a sandboxed turn. `disable`, `remove` and `revoke_secret`
+are `CallEffect::Act`, reviewed like any other change. `list` is
+`CallEffect::Observe`. Unattended turns and sessions that skip questions hold
+none of them. `source_path` resolves through `resolve_context_path`, or
+through the root a remembered read answer opens
+(`question::remembered_location_root`); any other place is refused with
+`InvalidParameters`, naming no more of the filesystem than the request did,
+and the note says the install will be refused. The tool raises no
+`RequiresLocationApproval`: a place granted after the install's question would
+let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
-without composing the turn graph) and puts its name, version, profile,
-grants, tools, hooks, placements, secrets and target scope beneath an
-install or enable question. `ToolDispatcher::approval_prompt` builds that question for the
-agent loop and the nested tool runtime alike, through the execution
-strategy, so a gateway tool's note reads `AppState`. The script's `swage.callTool` runs through the
+without composing the turn graph) and puts its name, version, profile, grants,
+tools, hooks, placements, secrets and target scope beneath an install or
+enable question. A removal's note names the plugin and what is cleared, a
+grant's the plugin and the secret; a revocation has none.
+`ToolDispatcher::approval_prompt` builds that question for the agent loop and
+the nested tool runtime alike, through the execution strategy, so a gateway
+tool's note reads `AppState`. The script's `swage.callTool` runs through the
 turn's own dispatcher as a nested call, so a plugin's effects meet the same
 permission, approval and audit gates as the model's. A package whose tool
 takes a built-in tool's name (`PROTECTED_NAMES`, or any tool the dispatcher

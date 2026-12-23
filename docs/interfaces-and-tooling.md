@@ -174,6 +174,10 @@ that address in the web UI to review and answer it. If the provider cuts a reply
 keeps the partial reply on stdout and reports the incomplete turn on stderr.
 Any ending but a completed reply exits non-zero.
 
+What the command prints has registered secrets masked, though an open
+conversation shows them as the model writes them. Where a hook or an output
+schema can still change the reply, the command prints it whole at the end.
+
 Programmatic clients can follow their own submission the same way, on a
 WebSocket at `/api/turns/follow`. Read the submission ID in `ready` before
 sending a `submit` frame, and send nothing after it: a further text or
@@ -370,13 +374,15 @@ before the provider reported any usage is left out.
 | `partly_served` | Was served some of that, well short of all |
 | `missed` | Was served none of it, though its cache had not outlived any lifetime the provider stated |
 | `lapsed` | Was served none of it, after the lifetime the provider stated had run out |
-| `changed` | Differs from the earlier request partway through; `changes` counts where: `tools`, `system`, `settings` or `message <n>`, counting from 0 |
+| `changed` | Differs from the closest earlier request before its own last part, so the conversation was sent again otherwise; `changes` counts where: `tools`, `system`, `settings` or `message <n>`, counting from 0. This comes before the verdicts above, even where the cache served an older, shorter request whole |
 | `nothing_to_read` | Was served nothing, and no earlier request is known to have left anything to read, as with a conversation's first call |
 | `unreported` | Came back with nothing said of the cache |
 
-Each call is compared with earlier calls of the same conversation, provider
-and model that the gateway still holds in memory; a restart forgets them.
-The web UI does not show this report.
+A request that differs only in its last part, as a branch from the same point
+does, is not `changed`: it is judged on the longest earlier request it repeats
+whole. Each call is compared with earlier calls of the same conversation,
+provider and model that the gateway still holds in memory; a restart forgets
+them. The web UI does not show this report.
 
 ## Turn context inspector
 
@@ -593,24 +599,28 @@ round-trips.
 
 The composer's **Attach files** and **Attach folder** controls give a session
 material to work from. A PNG or JPEG image (chosen, or pasted into the message
-field) goes with the next message as an [image attachment](#image-attachments).
-A text file, and each text file of a chosen folder, is registered at once as
-the session's reference material through `POST /api/materials`, titled by its
-name or, for a folder, by its path within the folder. When attaching a folder,
-the composer skips files with any path segment starting with a dot. It rejects the whole folder
-if more than 500 files remain, before checking their size or content. For
-an accepted folder it skips empty files, files over 1 MiB and decoded files
-containing a NUL character. The list under the message field shows the
-session's active material, and **Remove** archives one.
+field) goes with the next message as an [image
+attachment](#image-attachments). A text file, and each text file of a chosen
+folder, is registered at once as the session's reference material through
+`POST /api/materials`, titled by its name or, for a folder, by its path within
+the folder. When attaching a folder, the composer skips files with any path
+segment starting with a dot. Images in the folder are not sent: choose them
+with **Attach files** instead. It rejects the whole folder if more than 500
+files remain, before checking their size or content. For an accepted folder it
+skips empty files, files over 1 MiB and decoded files containing a NUL
+character. The list under the message field shows the session's active
+material, and **Remove** archives one.
 
 Each turn's context carries the active material of its session and, inside a
 topic, of that topic: one entry per material with its title, type, size and
-id. The context quotes materials with a `text/` MIME type whole when
-they fit the 4 KiB per-material limit and the space left in the turn's
-16 KiB quote budget. Other materials remain listed by ID. The agent reads
-material by ID with `material_read`, in parts when it exceeds the tool output limit
-(`[tools] max_output_bytes`). Archived material, and material of another
-session or topic, is neither listed nor readable.
+id. The context quotes materials with a `text/` MIME type whole when they fit
+the 4 KiB per-material limit and the space left in the turn's 16 KiB quote
+budget. Other materials remain listed by ID. The agent reads material by ID
+with `material_read`, in parts when it exceeds the tool output limit (`[tools]
+max_output_bytes`). A turn's context and `material_read` leave out archived
+material and material of another session or topic. Archived material is kept:
+`GET /api/sessions/{id}/materials` and an agent granted `conversation` still
+list it, with its text, and `POST /api/materials/{id}/restore` puts it back.
 
 ## Provider setup
 
@@ -1046,6 +1056,27 @@ A conversation carried over from release 0.0.2 or 0.0.3 keeps the model it
 had chosen there, under that model's key. Where the name it had chosen
 fitted no single model, the conversation asks for a model, naming its
 earlier choice, and runs nothing until you choose one.
+
+#### The Light work model
+
+**Settings → Providers** offers a second choice under the default: the
+**Light work model**, a cheaper or faster model for work that needs no strong
+one. In `config.toml` it is `light` under `[models]`, by the model's key, and
+a topic's or an agent's own file can name another. These run on it:
+
+- an agent whose definition is marked for light work, when another agent
+  delegates to it or a workflow runs it (see [Creating and editing
+  definitions](agents-and-permissions.md#creating-and-editing-definitions));
+- a task that the delegating agent marks light in its `delegate` call;
+- a workflow's [wake gate](workflow-engine.md#wake-gate-evaluation) that
+  names no model.
+
+A model named for the work itself wins over the mark: by the task, by the
+agent's definition or its own `config.toml`, or by the workflow's call. With
+no Light work model chosen, light work runs where it would without the mark:
+on the model of the conversation that set it going, or on the default for
+work no conversation started. A switched-off model cannot be chosen, and
+removing the chosen one from the provider's models leaves none chosen.
 
 #### When the listing is read again
 
@@ -1684,11 +1715,18 @@ cancelled.
 ## A reply while it runs
 
 The conversation draws a reply as it happens: each passage of text and each
-tool call where it came, in the order they came. Where the record holds that
-delivery order, the settled reply keeps it, so nothing moves when the turn
-ends or the page is reloaded; a reply whose order could not be recovered
-(such as one rewritten after its rounds, or carried from a release that did
-not record delivery order) shows its calls and then its text.
+tool call where it came, in the order they came. The text and the reasoning
+appear as the model writes them, so they can hold a registered secret the
+model repeats. When the turn ends, the saved reply takes their place, with
+registered secrets masked and with any change a hook made. Where an output
+schema refuses an answer, its text is cleared and the model answers again.
+
+The saved reply keeps the order in which things came, so nothing moves when
+the turn ends or the page is reloaded. Text that a hook rewrote, or that
+answered an output schema at a later attempt, has no place among the calls:
+the reasoning and the calls keep their order and the text follows them. A
+reply carried from a release that did not record the order shows its calls
+and then its text.
 
 A page refreshed, or one whose connection dropped, shows the running turn
 from its start and goes on receiving it. A connection that has gone quiet
@@ -2466,41 +2504,49 @@ visible where it is installed.
 
 #### Installing from a conversation
 
-An agent installs and enables plugins through the `plugin_package` tool,
-when the person asks it to. It has four actions:
+An agent installs, enables, removes and grants secrets to plugins through the
+`plugin_package` tool, when the person asks it to. It has seven actions:
 
 | Action | Arguments | Does |
 |---|---|---|
-| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
+| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, the secrets it asks for with the `id` of the stored secret granted to each, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
 | `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
+| `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
+| `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, managed, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin; any other is yours to grant on the Plugins page |
+| `revoke_secret` | `plugin`, `revision`, `secret_name` | Takes that grant away |
 
-`scope` is `topic`, `install`, or for `install` only `none`, which installs
-without enabling. `topic_id` names a topic other than the conversation's,
-and on its own means `scope` `topic` for that topic; it cannot be given
-with `install` or `none`. With neither `scope` nor `topic_id`, a change
-applies where the conversation is: its topic, or the whole install for a
-conversation outside any topic. Each change returns
-the plugin as `list` shows it, with a sentence saying what changed.
+`revision` is the plugin's revision as `list` gives it, and a call naming any
+other is refused: a grant belongs to one revision, and a new revision starts
+with none.
 
-The tool calls the service the HTTP routes call, so its installs meet the
-same checks and follow the same rules for `plugin_installed`,
-`plugin_enabled` and `plugin_disabled` events. Those events name the
-calling session. `list` is an observation. `install` and `enable` bring in
-code that runs outside
-the sandbox, so in a session that reviews actions the person is asked
-before each one runs, even in a sandboxed turn; `disable` is reviewed like
-any other action. An unattended turn, or a session that skips questions,
-asks nothing. The question names what the call would bring in, read from
-the package or the installed plugin at that moment: the plugin's name,
-version and description, whether it is new or replaces a serving
-revision, how it runs, its grants, tools and hooks, the steps and hooks it
-places in the turn, the secrets it asks for, and the scope it would be
-enabled for. A disable question names the scope, and says so where topics
-that enable the plugin themselves keep it. A
-person who rejects the call leaves nothing changed. The tool is outside
-the `configuration` bundle, so an agent granted that bundle does not
-receive it.
+For an install, an enablement or a disablement, `scope` is `topic`, `install`,
+or for `install` only `none`, which installs without enabling. `topic_id`
+names a topic other than the conversation's, and on its own means `scope`
+`topic` for that topic; it cannot be given with `install` or `none`. With
+neither `scope` nor `topic_id`, the change applies where the conversation is:
+its topic, or the whole install for a conversation outside any topic. Each
+change returns a sentence saying what changed and, but for a removal, the
+plugin as `list` shows it.
+
+The tool calls the service the HTTP routes call, so its changes meet the same
+checks and leave the same audit events: `plugin_installed`, `plugin_enabled`,
+`plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked`.
+Those events name the calling session. `list` is an observation. `install` and
+`enable` bring in code that runs outside the sandbox, and `grant_secret` lets
+that code read a credential, so in a session that reviews actions the person
+is asked before each one runs, even in a sandboxed turn; `disable`, `remove`
+and `revoke_secret` are reviewed like any other action. An unattended turn, or
+a session that skips questions, asks nothing. The question for an install or
+enablement names what the call would bring in, read from the package or the
+installed plugin at that moment: the plugin's name, version and description,
+whether it is new or replaces a serving revision, how it runs, its grants,
+tools and hooks, the steps and hooks it places in the turn, the secrets it
+asks for, and the scope it would be enabled for. A disable question names the
+scope, and says so where topics that enable the plugin themselves keep it. A
+question about a grant names the plugin and the secret. A person who rejects
+the call leaves nothing changed. The tool is outside the `configuration`
+bundle, so an agent granted that bundle does not receive it.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at
