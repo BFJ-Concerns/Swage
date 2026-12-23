@@ -64,10 +64,11 @@ sequences by hand:
   the tests the filter selects `<count>` times under the load a full gate
   makes, with the temporary directory on each of several kinds of filesystem,
   and reports failures over runs for each.
-- `just verify` before landing (`just ci` is an alias). It runs `check-gate`
-  and, once that passes, both of these stages whether or not the first fails:
-  1. **Test suite**
-  2. **Projection freshness**, that the committed protocol projections are not
+- `just verify` before landing (`just ci` is an alias). It runs these
+  stages in order; the last two both run once the first passes:
+  1. **Static gate**, which is `just check-gate`.
+  2. **Test suite**
+  3. **Projection freshness**, that the committed protocol projections are not
      stale.
 
   CI runs this same recipe, so a green run here means CI's checks passed — a

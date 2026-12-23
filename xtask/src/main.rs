@@ -1700,6 +1700,7 @@ mod tests {
             "check_frontend_types" => "Frontend type check",
             "check_frontend_design_tokens" => "Frontend design-token check",
             "clippy" => "Clippy",
+            "check_gate" => "Static gate",
             "run_test_suite" => "Test suite",
             "check_projections_are_current" => "Projection freshness",
             other => panic!("cannot identify documented gate stage for xtask call {other}"),
@@ -2037,8 +2038,7 @@ mod tests {
             "check-gate stages in AGENTS.md differ from xtask execution order"
         );
 
-        let mut delegated = 0;
-        let mut final_stages = Vec::new();
+        let mut verify_stages = Vec::new();
         // Only the current result-collection wrapper is non-stage scaffolding.
         // Keep exact lines: a new call inside a match arm or wrapper must fail.
         let verify_scaffolding = [
@@ -2058,19 +2058,15 @@ mod tests {
             if line.is_empty() || line.starts_with("//") {
                 continue;
             }
-            if line == "check_gate()?;" {
-                assert!(
-                    final_stages.is_empty(),
-                    "xtask function verify runs a stage before check_gate"
-                );
-                delegated += 1;
+            if let Some(call) = line.strip_suffix("()?;") {
+                verify_stages.push(gate_stage_name(call));
             } else if let Some(call) = line
                 .strip_prefix("let ")
                 .and_then(|line| line.split_once(" = "))
                 .and_then(|(_, value)| value.strip_suffix("();"))
             {
                 // These calls retain both results so neither final stage is skipped.
-                final_stages.push(gate_stage_name(call));
+                verify_stages.push(gate_stage_name(call));
             } else {
                 assert!(
                     verify_scaffolding.contains(&line),
@@ -2079,16 +2075,8 @@ mod tests {
             }
         }
         assert_eq!(
-            delegated, 1,
-            "cannot find exactly one check_gate delegation in xtask function verify"
-        );
-        assert!(
-            !final_stages.is_empty(),
-            "cannot find any final gate stages in xtask function verify"
-        );
-        assert_eq!(
             documented_stages(&guidance, "verify"),
-            final_stages,
+            verify_stages,
             "verify stages in AGENTS.md differ from xtask execution order"
         );
     }
