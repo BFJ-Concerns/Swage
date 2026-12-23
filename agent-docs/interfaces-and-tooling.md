@@ -571,20 +571,26 @@ credential it was read from.
 
 **The default model.** The owner's, else one Swage chose
 (`default_model_automatic` in the settings document): its earlier choice while
-that is offered, else the same upstream model under another key, else the
-first offered key in sort order. A save that names another `default_model`
-makes it the owner's.
+that is offered, else the same provider's same upstream model under another
+key, else the first offered key in sort order. A save that names another
+`default_model` makes it the owner's.
 
 **When a listing is read.** At start and hourly for every provider but a Codex
 one, when Settings opens a saved provider's models, on **Read listing**, and
-by `settings`' `discover_provider_models`. A read that changes something is
-recorded as `follow_model_listing` with source `model_listing`, and changes no
-owner setting and not `config.toml`. A failed read changes nothing and is
-logged.
+by `settings`' `discover_provider_models`. No read changes an owner setting or
+`config.toml`. One that changes the saved listing is recorded as a
+`configuration_change` with action `follow_model_listing`. Its source is
+`settings`, with the calling session, for `discover_provider_models`, and
+`model_listing`, with no session, for every other read. A failed read changes
+nothing: one asked for returns the error, and one at start or on the hour is
+logged. A read made with unsaved changes to the provider's endpoint, or with a
+key typed and not saved, returns the models and saves nothing.
 
 **What a save refuses.**
 
-- A default, Light work model or diagnosis model that is not offered.
+- A Light work model that is not offered, or a newly named default or
+  diagnosis model that is not. Switching off the default in force is not
+  refused: Swage chooses another.
 - Switching off, removing or making ambiguous a model that a diagnosis setting
   names. A diagnosis model that was already unavailable refuses no save that
   leaves it alone.

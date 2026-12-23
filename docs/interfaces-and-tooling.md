@@ -1094,25 +1094,31 @@ Swage follows each listing as it changes. It reads a provider's listing
 again:
 
 - when Settings opens a saved provider's models, and on **Read listing**;
+- when an agent asks for a provider's models with the `settings` tool;
 - when the gateway starts, in the background, and every hour after that,
-  for every provider.
+  for every provider but a Codex one.
 
 A Google provider reads the Gemini API's listing
 (`GET /v1beta/models`) and offers the models that serve `generateContent`,
 with their display name and input and output token limits.
 
-A listing that names a new model, or declares something new about one,
-changes the saved listing and nothing you set: what you set stays as it is,
-and goes on overriding it. A listing read writes `model-listings.json`
-alone and leaves `config.toml` as it is on disk, an edit you have made by
-hand and not yet restarted into included. Listings are followed in the
-order they were asked for: one answered after a later read of the same
-provider has been followed is dropped. A save that changes both files
-writes `config.toml` first. If writing is interrupted, the configuration
-on disk still has any listing it can use. Each change is written to the audit trail as a change to the
-provider's configuration by `model_listing`, with the provider's models
-before and after. A listing that cannot be read changes nothing; its models
-keep what was last listed, and the gateway logs a warning.
+A listing that names a new model, or declares something new about one, changes
+the saved listing and nothing you set: what you set stays as it is, and goes
+on overriding it. A listing read writes `model-listings.json` alone and leaves
+`config.toml` as it is on disk, an edit you have made by hand and not yet
+restarted into included. Listings are followed in the order they were asked
+for: one answered after a later read of the same provider has been followed is
+dropped. A save that changes both files writes `config.toml` first. If writing
+is interrupted, the configuration on disk still has any listing it can use.
+
+Each change is written to the audit trail as a change to the provider's
+configuration, with the provider's models before and after. It is recorded
+under `model_listing`, or, where an agent asked for the models, under
+`settings` with the agent's session.
+
+A listing that cannot be read changes nothing, and its models keep what was
+last listed. Settings or the agent is given the error; for a read at start or
+on the hour, the gateway logs a warning.
 
 ### Models that take no tools
 

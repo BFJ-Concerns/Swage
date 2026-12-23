@@ -1568,9 +1568,11 @@ the assembly also falls back to the default.
 When a location is selected:
 
 - The `turn.` locations are selected at the session's first turn, and later
-  turns reuse the record. A model's own `reasoning_replay` or
-  `short_replies`, and a count set in `[tools] recent_result_images`,
-  override what is selected.
+  turns reuse the record. `turn.recent_result_images` is the exception: it is
+  selected at the first turn that runs on a model that reads images while
+  `[tools] recent_result_images` is unset, which may be a later turn or none.
+  A model's own `reasoning_replay` or `short_replies`, and a count set in
+  `[tools] recent_result_images`, override what is selected.
 - `browser.snapshot_priority` is selected when a snapshot with accessibility
   page content first exceeds `max_snapshot_bytes`; a flat DOM fallback selects
   none. `page-outline` elides subtrees holding a heading or navigation last;
