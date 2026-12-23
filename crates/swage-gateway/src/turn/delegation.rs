@@ -1023,6 +1023,29 @@ pub(crate) async fn track_delegated_session(
     }
 }
 
+/// Deliver a detached child's Result to its parent's thread as it is written,
+/// attached to the first of the parent's replies that ended after the child
+/// did; a child that ended while the parent's running turn ran is left for
+/// that turn's end (turn/detached_delivery.rs).
+fn deliver_written_result(state: AppState) -> swage_agent::ObserveWrittenResult {
+    Arc::new(move |result| {
+        let state = state.clone();
+        let parent_thread = result
+            .payload
+            .get("parent_thread_id")
+            .and_then(|value| value.as_str())
+            .and_then(|value| Uuid::parse_str(value).ok());
+        Box::pin(async move {
+            if let Some(parent_thread) = parent_thread
+                && let Err(error) =
+                    super::detached_delivery::deliver_on_arrival(&state, parent_thread).await
+            {
+                tracing::warn!(%error, %parent_thread, "a detached result could not be delivered as it arrived; the parent's next turn delivers it");
+            }
+        })
+    })
+}
+
 /// Deliver, as a delegated child's turn ends, what its own detached
 /// children left waiting for it, attached to that turn as any turn's ending
 /// delivers them. A failed delivery leaves them waiting for the child's next
@@ -1901,6 +1924,9 @@ impl DelegationHandler for GatewayDelegationHandler {
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
             interruption: Some(Arc::clone(&self.state.turn_interruption)),
+            // A waiting parent has the Result as its tool call's answer.
+            result_written: matches!(completion_mode, DelegateCompletionMode::Detach)
+                .then(|| deliver_written_result(self.state.clone())),
         };
 
         let mut payload = delegate_message_payload(composition, task, task_definition.as_deref())?;
@@ -2127,26 +2153,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                         .await;
 
                         match result {
-                            // execute_delegation has persisted the Result as Pending.
-                            // It is delivered now, attached to the first of the
-                            // parent's replies that ended after the child did; one
-                            // that ended while the parent's running turn ran is left
-                            // for that turn's end (turn/detached_delivery.rs).
                             Ok(result_msg) => {
-                                if let Some(parent_thread) = result_msg
-                                    .payload
-                                    .get("parent_thread_id")
-                                    .and_then(|value| value.as_str())
-                                    .and_then(|value| Uuid::parse_str(value).ok())
-                                    && let Err(error) =
-                                        super::detached_delivery::deliver_on_arrival(
-                                            &tracking_state,
-                                            parent_thread,
-                                        )
-                                        .await
-                                {
-                                    tracing::warn!(%error, %parent_thread, "a detached result could not be delivered as it arrived; the parent's next turn delivers it");
-                                }
                                 if result_msg.payload.get("error").is_none()
                                     && !retain_worktree
                                     && let Some(owner_id) = worktree_owner_id

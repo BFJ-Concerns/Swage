@@ -141,7 +141,15 @@ pub struct DelegationExecutor {
     /// their tokens: a child the stop cuts off ends interrupted with this
     /// reason, as its parent does (`AgentBuilder::interruption`).
     pub interruption: Option<Arc<std::sync::OnceLock<String>>>,
+    /// Told that a child's Result is written, before the child's `turn_end`
+    /// hooks are: a caller that does not wait for the child tells the parent
+    /// here, however long those hooks take.
+    pub result_written: Option<ObserveWrittenResult>,
 }
+
+/// Runs once a child's Result is written.
+pub type ObserveWrittenResult =
+    Arc<dyn Fn(&AgentMessage) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// Opaque admission held for the child turn and available to its tool dispatcher.
 pub type DelegationAdmission = Arc<dyn std::any::Any + Send + Sync>;
@@ -683,9 +691,9 @@ impl DelegationExecutor {
             },
         };
 
-        // The Result is written before the child's `turn_end` hooks are told,
-        // so the child's ending reaches its parent as soon as its turn is
-        // recorded ended, however long those hooks take.
+        // The Result is written, and its observer told, before the child's
+        // `turn_end` hooks are, so the child's ending reaches its parent as
+        // soon as its turn is recorded ended, however long those hooks take.
         let settled = async {
         match result {
             Ok(outbound) => {
@@ -789,6 +797,9 @@ impl DelegationExecutor {
         }
         }
         .await;
+        if let (Ok(result), Some(result_written)) = (&settled, &self.result_written) {
+            result_written(result).await;
+        }
 
         if let Some(observe_end) = observe_end {
             match self.storage.get_turn(turn_id).await {
@@ -1156,6 +1167,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            result_written: None,
         };
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -1316,6 +1328,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            result_written: None,
         };
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
 
@@ -1408,6 +1421,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            result_written: None,
         };
         let result = Box::pin(executor.execute_delegation(
             &delegate_message,
@@ -1542,6 +1556,7 @@ mod tests {
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
             interruption: None,
+            result_written: None,
         };
 
         let parent_cancel = tokio_util::sync::CancellationToken::new();
