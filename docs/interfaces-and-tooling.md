@@ -653,26 +653,32 @@ including any prefix such as `/v1`; Swage appends `/responses` or
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
 
-Paste your key into **API key** and wait for the saved notice and stored
-credential indicator. Settings autosaves the key into an encrypted managed
-secret and puts its reference in `api_key_secret_ref`; no shell export is
-needed. Once the provider is saved, Swage reads its model listing and offers
-every chat model the listing names, with what the listing declares about each
-(see [Models a provider offers](#models-a-provider-offers) and
-[What a model listing declares](#what-a-model-listing-declares)); nobody adds
-them one by one. **Read listing** beside the provider's models reads it again
-now. A model the listing does not name can still be entered by its upstream ID
-beside **Add model**. Discovery reads the saved credential, but some
-endpoints list their models without one, so a listing does not prove your key
-works. Choose **Make default** on the row of the model you want, or
-**Keep as default** on the row of the default Swage chose to keep it (or
-select a model under **Default model**), then wait for autosave
-confirmation. These changes apply to new
-turns without restarting the gateway. A save that changes nothing leaves
-`config.toml` as it is on disk, comments included. A save that changes a
-provider's protocol, or removes a provider or a model, is refused if it
-would break a topic's or an agent's own `config.toml` that loads today; the
-refusal names each such file and setting, so you can correct them first.
+Then give the provider its key and choose a model:
+
+1. Paste your key into **API key** and wait for the saved notice and the stored
+   credential indicator.
+2. Let the provider's model listing load. Swage offers every chat model the
+   listing names, so you need not add them one by one. **Read listing** reads
+   it again now. For a model the listing does not name, enter its upstream ID
+   beside **Add model**.
+3. Choose **Make default** on the row of the model you want, or **Keep as
+   default** on the row of the default Swage chose. You can also select a model
+   under **Default model**.
+4. Wait for the save to be confirmed. New turns use the change without a
+   gateway restart.
+
+The key is stored as an encrypted managed secret, with its reference in
+`api_key_secret_ref`; no shell export is needed. Some endpoints list their
+models without a key, so a listing does not prove your key works. [Models a
+provider offers](#models-a-provider-offers) says which models are offered, and
+[What a model listing declares](#what-a-model-listing-declares) what Swage
+learns about each.
+
+Settings saves as you go. A save that changes nothing leaves `config.toml` as
+it is on disk, comments included. A save that changes a provider's protocol, or
+removes a provider or a model, is refused if it would break a topic's or an
+agent's own `config.toml` that loads today; the refusal names each such file
+and setting, so you can correct them first.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or
@@ -711,23 +717,12 @@ Handle any sandbox or tool approvals during its turns.
 
 ### Earlier reasoning
 
-A model that reasons before it answers returns that reasoning with its
-reply. Some servers leave it in the reply's text instead, as a block that
-opens the reply between `<think>` and `</think>`. On an **OpenAI**,
-**OpenAI compatible** or **OpenRouter** provider, Swage reads such a block
-out of the reply as the model's reasoning, so the reply is kept and shown
-without it. The block is kept as that reply's reasoning: where the reply's
-reasoning is sent back to the model (below), it goes back at the head of
-the reply, as the server sent it; otherwise the reply goes back without
-it. Only a block that opens the reply counts, leading whitespace aside; a
-later `<think>` in the text is part of what the model said. A server that
-gives the reasoning in a field of its own switches this off, unless some
-of the block has already streamed out as reasoning: then the block stays
-reasoning, and the field's reasoning is recorded beside it. Many such models work best when the reasoning is sent back to them on
-later requests of the same conversation. **Earlier reasoning** on the model's
-row in **Settings → Providers** controls how far back that goes. Swage omits
-the control for Codex and plugin providers because it cannot send earlier
-reasoning back through them.
+A model that reasons before it answers returns that reasoning with its reply,
+and many such models work best when it is sent back to them on later requests of
+the same conversation. **Earlier reasoning** on the model's row in **Settings →
+Providers** controls how far back that goes. Swage omits the control for Codex
+and plugin providers because it cannot send earlier reasoning back through
+them.
 
 | Choice | `reasoning_replay` | What is sent back |
 |---|---|---|
@@ -766,6 +761,21 @@ A change saved in Settings applies from the next turn of every session on
 that model; after hand-editing `config.toml`, restart the gateway. An agent
 granted `model_provider` can also read and change it (see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
+
+#### Reasoning written in the reply's text
+
+Some servers leave the reasoning in the reply's text, as a block that opens the
+reply between `<think>` and `</think>`. On an **OpenAI**, **OpenAI compatible**
+or **OpenRouter** provider, Swage takes such a block out of the reply and keeps
+it as the reply's reasoning. Where that reasoning is sent back to the model, it
+goes back at the head of the reply, as the server sent it; otherwise the reply
+goes back without it.
+
+Only a block that opens the reply counts, leading whitespace aside; a later
+`<think>` in the text is part of what the model said. A server that gives the
+reasoning in a field of its own switches this off, unless some of the block has
+already streamed out as reasoning: then the block stays reasoning, and the
+field's reasoning is recorded beside it.
 
 ### Reasoning a plugin supplies
 
@@ -1843,8 +1853,7 @@ such as `GET /api/sessions?archived=maybe` can return a plain-text 400.
 If the masking middleware fails to read a response body, it returns an
 empty 500.
 
-The code vocabulary is defined as an enum in the protocol crate. Each code
-names exactly one HTTP status:
+Each code names exactly one HTTP status:
 
 | Code | Status | Meaning |
 |---|---|---|
@@ -1865,15 +1874,9 @@ names exactly one HTTP status:
 | `delivery_failed` | 502 | The gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | The provider runtime could not be reached |
 
-This contract is exhaustive: every gateway error variant maps to a code, so a
-new kind of failure chooses its code at the point it is defined. Body-parsing
-rejections — malformed JSON, wrong content type, unrecognised fields — answer
-in the same shape, with the message naming the rejected field where
-applicable.
-
-The Rust client parses the body into a typed error variant; the frontend has
-an `ApiError` class that extracts the code. The generated TypeScript client
-raises `ApiError` on any non-ok response.
+A body the gateway cannot parse — malformed JSON, a wrong content type, an
+unrecognised field — is refused in the same shape, with the message naming the
+rejected field where applicable.
 
 ## API reference
 
@@ -1937,26 +1940,11 @@ run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. This asks the
 `v8` crate to compile V8 from source. The prebuilt archive is pinned for
 `x86_64-unknown-linux-gnu`.
 
-## Client-side route handling
+## Conversation links and the Back button
 
-The web UI keeps the active conversation stable across browser navigation
-between a new session, conversations and their surfaces, the surface
-library, workflow runs, Activity, Schedules and settings.
-
-When the browser navigates to a conversation URL that is already the active
-conversation — the common case for back/forward navigation — the router skips
-replacing the conversation in view. It fetches the conversation to check
-that it still exists and discards the result. If the conversation
-is missing, the router clears it and shows a "not found" notice. If the check fails
-transiently (a network error, a momentary 503), the router keeps the
-conversation in place rather than evicting working state.
-
-For a conversation URL that is not the currently active one, the router loads
-it normally. A missing conversation reached through a stale link opens
-a new session with a notice. If an in-page selection returns 404 while a
-conversation is open, the UI displays the error and restores the open
-conversation's URL. Other load errors also display a message and restore
-the open conversation's URL, or a new session if none was open.
+Going Back or Forward to the conversation that is already open keeps it as it
+is, even through a brief network failure. A link to a conversation that has
+been deleted opens a new session with a notice.
 
 ## Hosted documentation
 
