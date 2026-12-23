@@ -7,6 +7,27 @@ description: Provider setup and credentials, protocol selection, network access,
 Use this reference to configure gateway access and providers, operate
 sessions, workspaces and devices, or look up the API and plugin interfaces.
 
+- **Setting up:** [network binding and pairing](#network-binding),
+  [providers and models](#provider-setup), [keys and other
+  credentials](#provider-credentials), [voice](#voice-capabilities).
+- **Working in the web UI:** [sessions](#recent-sessions),
+  [branches](#conversation-branching), [commands and
+  skills](#commands-and-skills), [images](#image-attachments), [reference
+  material](#reference-material), [surfaces](#surfaces), [the memory
+  tab](#settings-memory-view).
+- **Seeing what happened:** [the record](#the-record), [a turn's
+  context](#turn-context-inspector), [how turns
+  end](#turn-completion-states).
+- **Running a gateway:** [lifecycle](#gateway-lifecycle),
+  [devices](#devices), [delivery targets](#delivery-targets), [outbound
+  connections](#outbound-connections).
+- **Building on Swage:** [running a prompt from the command
+  line](#run-a-prompt-from-the-command-line), [the
+  API](#api-reference) and [its errors](#api-error-contract), [building from
+  source](#build-and-test-commands).
+- **Writing a plugin:** [plugins](#plugins), [the turn
+  graph](#the-turn-graph), [the tools a gateway offers](#gateway-tools).
+
 For a source build, follow the [README quick start](../README.md#quick-start),
 including its `PATH` step, before running the CLI examples on this page.
 
@@ -198,14 +219,14 @@ Two kinds of connection keep their own TLS and are not covered:
   browser tools drive, and any other command an agent runs or plugin
   process Swage starts. Each uses the TLS it was built with.
 
-Build the `swage` binary first (`just build-dev`).
 To see which key exchange and certificate the gateway's HTTPS connections
 use against servers of each kind, `just secured-connection-peers` starts
 four local servers with OpenSSL — one offering only post-quantum
 cryptography, one offering post-quantum and classical together, one
 offering classical with P-384, one classical with neither P-384 nor
 P-521 — and has a gateway on a fresh data root read a model listing from
-each, printing what each server recorded of the handshake. It drives model
+each, printing what each server recorded of the handshake. It runs the
+`swage` binary already built, so run `just build-dev` first. It drives model
 listings only, not a secure WebSocket link. It fails unless every server
 the machine's OpenSSL can provide served its whole listing and, for the
 first three, recorded one handshake with the exchange and certificate that
@@ -217,7 +238,9 @@ and key Swage keeps in a data root that protects something, and fails on
 one other than SHA-384 or SHA-512 for a hash. A key or certificate of your
 own under the data root's `secrets` directory keeps the algorithm you chose:
 the check names each one, every key in a file that holds several, and fails
-on none. Anything it could not read, it lists as unread.
+on none. Anything it could not read, it lists as unread and counts in its
+last line. Unread entries do not fail the check, so read that count before
+taking a pass to cover everything in the data root.
 Swage creates no public keys or certificates of its own. The check
 writes nothing in the data root.
 
@@ -225,10 +248,11 @@ writes nothing in the data root.
 
 The **Memory** tab in Settings lists every memory page — general and
 per-topic — and lets you read any page in full. A chat box at the bottom of
-the tab changes memory by sending an instruction to the platform's curator.
-The curator processes the instruction and returns its reply alongside every
-page it changed, shown in the same view so you can see exactly what was
-updated.
+the tab changes memory by sending an instruction to the curator, the
+built-in agent that keeps memory pages and reads each conversation for
+things worth keeping once it falls quiet. The curator carries out the
+instruction, and its reply appears in the same view beside every page it
+changed.
 
 The curator's background notices link directly to the page they name:
 clicking a notice opens the Memory tab with that page selected. The link
@@ -245,9 +269,8 @@ instruction given in the Memory tab states is cited as
 `(settings instruction, <date>)`, the date the instruction was given; that
 citation is plain text, not a link.
 
-Memory is the only way the operator reads and edits pages from Settings; there
-is no direct page-editing interface — every change made there runs through
-the curator.
+The Memory tab is the only place in Settings to read memory pages. You
+cannot edit a page there by hand: every change goes through the curator.
 
 In a conversation, ask the assistant to remember, correct or forget
 something and it changes memory itself, then says in its reply which page it
@@ -259,7 +282,10 @@ messages at once, sent while an earlier reply was still running, it is cited
 to the conversation instead. The curator still reads the conversation once
 it falls quiet; most of what you say needs nothing from the assistant.
 
-Changes made at the same moment each keep the others. The curator rewrites a
+Additions and edits made to a page at the same moment each keep the others.
+A deletion removes whatever the page holds when it runs, an addition made
+just before it included. An addition made after it opens the page afresh,
+without the deleted text. The curator rewrites a
 page whole, so its write names the revision of the page it was built from and
 goes through only while the page still stands at that revision. A page
 changed, opened or deleted since then is left as it stands, and the curator
@@ -294,6 +320,14 @@ ran in. An entry with returned content shows it under **What it returned**.
 **Setting changes**, **Variants chosen** and **Turn context** are the
 record's other views.
 
+Each entry under **Setting changes** names the settings that changed, in the
+words Settings uses for them, with their prior and new values. A setting of
+one provider or model appears under it, as in "Models › local:fast › Default
+effort". The whole prior and new objects are collapsed beneath the entry.
+
+A completion's entry also holds what the provider's prompt cache did for
+the call; see [Prompt cache](#prompt-cache).
+
 The local audit store can keep a single copy of each base64 data URL
 payload of at least 4 KiB, measured before base64 encoding, across events
 and conversations. It does this for the events Swage's own services
@@ -308,12 +342,41 @@ audit record. Deleting a conversation removes its audit events and any payloads
 those events held exclusively. Archived conversations retain their audit
 records.
 
-Each configuration change entry names the settings that changed, in the
-words Settings uses for them, with their prior and new values. A setting
-of one provider or model appears under it — for example,
-"Models › local:fast › Default effort" — so you can see at a glance what
-moved. The whole prior and new objects are kept collapsed beneath each
-entry for the complete picture.
+### Prompt cache
+
+Many providers keep the opening of a request for a while and charge less
+for it when a later request starts the same way. Swage asks for this where
+the endpoint takes such a request:
+
+| Provider | What Swage sends |
+|---|---|
+| Anthropic | Marks on the system prompt, the message before the latest reply and the last message, each to be kept for an hour |
+| OpenRouter | The same marks for every model but Gemini, for an hour on Claude models and for the endpoint's own default on others; the session's ID as the cache key for all |
+| OpenAI Responses | The session's ID as the cache key |
+| OpenAI Chat Completions | The session's ID as the cache key, to `api.openai.com` only; any other compatible endpoint is asked nothing |
+| Google | Nothing |
+
+A call made outside a session carries no cache key.
+
+`GET /api/operator/prompt-cache` reports how it went for each provider and
+model over the last 30 days, or over the number of days given as `?days=`.
+It gives the calls judged, the input tokens sent and how many of those the
+cache served or stored, and counts the calls by verdict. A call that failed
+before the provider reported any usage is left out.
+
+| Verdict | The call |
+|---|---|
+| `served` | Was served all but a little of what the earlier request it extends should have left in the cache or, with nothing to compare it with, was served anything |
+| `partly_served` | Was served some of that, well short of all |
+| `missed` | Was served none of it, though its cache had not outlived any lifetime the provider stated |
+| `lapsed` | Was served none of it, after the lifetime the provider stated had run out |
+| `changed` | Differs from the earlier request partway through; `changes` counts where: `tools`, `system`, `settings` or `message <n>`, counting from 0 |
+| `nothing_to_read` | Was served nothing, and no earlier request is known to have left anything to read, as with a conversation's first call |
+| `unreported` | Came back with nothing said of the cache |
+
+Each call is compared with earlier calls of the same conversation, provider
+and model that the gateway still holds in memory; a restart forgets them.
+The web UI does not show this report.
 
 ## Turn context inspector
 
@@ -382,10 +445,11 @@ sessions are folded under their source until you open the group, or while
 one of them is running or waiting on you.
 
 Sessions nobody has spoken in for seven days leave the recent list. The
-delay is set under **Settings → Tools → Session archiving**. Only a
-session with a turn executing stays regardless of age; a new turn on an
-archived session brings it back, and archiving cancels nothing and blocks no
-scheduled continuation.
+delay is set under **Settings → Tools → Session archiving**. A session with
+a turn executing stays regardless of age, and an archived conversation still
+heads any automated session it started that has not been archived itself. A
+new turn on an archived session brings it back, and archiving cancels
+nothing and blocks no scheduled continuation.
 
 ### Session scratch
 
@@ -441,8 +505,9 @@ Click a suggestion or use the arrow keys and press Enter or Tab to insert
 it. Add your request if you have one, then send the message. Escape closes
 the list and keeps what you typed. You can use several skills in one message.
 For example, “Please use /research for the comparison” loads the research
-skill and sends the whole sentence. A name followed by a full stop, comma,
-question mark or closing bracket still loads its skill; one followed by a
+skill and sends the whole sentence. A name still loads its skill with an
+opening `(` or `[` before it, or with a full stop, comma, colon, semicolon,
+question mark, exclamation mark or closing `)` or `]` after it; one beside a
 quotation mark or an ellipsis character (…) loads nothing. Unknown names,
 paths, URLs and examples in inline code or a code block pass through as
 ordinary text. A message sent
@@ -738,6 +803,8 @@ In `config.toml` the two are `accepts_supplied_reasoning` and
 `drops_earlier_reasoning` under `[models.entries.<model>.capabilities]`. An
 agent granted `model_provider` can also read and change both.
 
+### Short replies
+
 A model on OpenAI's Responses API at OpenAI's own address is asked for
 short replies (OpenAI's low verbosity) when it is a GPT model from GPT-5
 on other than a chat-tuned one; no other model is. Set `short_replies =
@@ -840,9 +907,9 @@ formats say, with a [provider wrapper](#around-every-provider-call) placed
 around the install's provider calls: a model listing read for Settings
 passes through it, so its `reply` handler can hold the listing's body until
 `end` and hand on the listing with a `swage` object written on each entry,
-from whatever the endpoint gives. A listing read is a `GET`, where a turn's
-round is a `POST`, which is how the `request` handler tells which calls to
-follow. Hold the body as bytes: a part whose bytes end part-way through a
+from whatever the endpoint gives. The `request` handler tells which calls
+to follow by their `purpose`, which is `listing` for a listing read. Hold
+the body as bytes: a part whose bytes end part-way through a
 character arrives as `{ base64 }`, so a listing pieced together from the
 `text` of its parts alone can lose some of it. Where an entry already has a
 `swage` object, fill only the fields it leaves unset, so that what the
@@ -880,9 +947,8 @@ The models Swage offers are two things combined:
 
 - **What each provider's listing offers.** Every model a listing names is
   offered, under the key `<provider>/<model>` (for example
-  `openrouter/anthropic/claude-sonnet-4`), without anyone adding it, and is
-  marked **From the listing** in Settings. The exception is a model the
-  listing says cannot answer chat, such as an embedding or
+  `openrouter/anthropic/claude-sonnet-4`), without anyone adding it.
+  The exception is a model the listing says cannot answer chat, such as an embedding or
   speech-recognition model: it is offered only where you have added a row
   for it, or where it is the default.
 - **What you decided about a model.** A row under `[models.entries.<key>]`
@@ -1826,8 +1892,8 @@ to require Chromium for the Rust browser tool tests, as CI does.
 `just test-e2e` runs the browser journeys: it builds the gateway with the
 current frontend embedded, starts it with disposable data and drives the web
 UI in the headless Chromium the frontend's Playwright version pins, which it
-installs when the machine lacks it. Neither `just test` nor `just verify`
-runs them. Arguments go to Playwright, so
+installs when the machine lacks it. `just test` does not run
+them. Arguments go to Playwright, so
 `just test-e2e -g "<journey title>"` runs one journey. Run a journey this
 way rather than through Playwright directly: the recipe's launcher gives each
 run the gateway it built and the directories some journeys read.
@@ -1840,6 +1906,19 @@ directory directly.
 `just fetch-v8` downloads and checks the pinned archive. `just
 build-dev-embedded` builds the gateway with the web frontend embedded.
 
+### Install a build
+
+`just install` makes a release build with the web UI embedded and puts
+`swage` in `~/.local/bin`, or in the directory you name, as in
+`just install /opt/swage/bin`. It replaces the binary already there, and
+restarts the gateway if one is running and healthy.
+
+`just install-lan` does the same and saves the address the gateway listens
+on, as `swage gateway set-defaults` does. It takes the directory, host and
+port in that order. A host or port you leave out keeps the value saved
+before, or is `0.0.0.0` and `3000` where none was. Clients on other machines
+then need [pairing](#pairing-beyond-loopback).
+
 ### Building V8 from source
 
 The experimental source build uses Cargo directly. After installing the
@@ -1847,39 +1926,6 @@ The experimental source build uses Cargo directly. After installing the
 run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. This asks the
 `v8` crate to compile V8 from source. The prebuilt archive is pinned for
 `x86_64-unknown-linux-gnu`.
-
-## Verification gate
-
-Run `just check-gate` for the static checks or `just verify` for the full
-gate. `just ci` is an alias for `just verify`.
-
-The gate runs ten stages. The first eight stop at the first failure.
-The last two both run once the static checks pass.
-
-1. **Tracked-local-state check**
-2. **Tracker-tag check**
-3. **Changelog-entry check** refuses an entry under `changelog.d/` that
-   `just gather-changelog` could not gather.
-4. **Documentation-index check** compares the generated documentation
-   indexes, `llms-full.txt` among them, with their source pages.
-5. **Format check**
-6. **Frontend type check**
-7. **Frontend design-token check**
-8. **Clippy** lints every Rust target, tests included, and is the gate's
-   Rust type check.
-9. **Test suite**, which also parses every workflow the product ships.
-10. **Projection freshness** checks the protocol projections against the
-   artefacts regenerated by the tests.
-
-After the stages, whether or not one failed, `just verify` (and
-`just test`) caps Cargo's target directory at 50 GB with `cargo sweep`,
-skipped with a notice where cargo-sweep is not installed, and prints how
-big the build artefacts are and how much the run cleaned. A failure to
-measure the target directory, before or after, or of that cleanup fails
-the run, as a stage does. Where the run started more than one external
-command, it ends with how long each of those commands took and the total.
-
-See [Build and test commands](#build-and-test-commands) for prerequisites.
 
 ## Client-side route handling
 
@@ -1994,8 +2040,11 @@ explain why the program needs access.
 Open a failed Python call to see what the program printed before it
 stopped. An exception also gives the traceback. Python and shell calls
 mark output collected before Stop or a time limit as `partial`. A time
-limit also sets `timed_out`. Stop and a time limit end every process the
-program started. A program or command that cannot answer a Stop in the
+limit also sets `timed_out`. Stop and a time limit end every process a
+Python program started, and what a program leaves running ends with it when
+it finishes. A stopped shell command is ended with its process group: a
+process that left the group, as one started with `setsid` does, is not
+stopped. A program or command that cannot answer a Stop in the
 moment it is given returns no output. Either way, changes it made can
 still be on disk.
 
@@ -2061,10 +2110,12 @@ are cleared. See [Creating and editing
 definitions](agents-and-permissions.md#creating-and-editing-definitions) for
 the conversational route and its grant.
 
-**Configuration** — `model_provider`, `topic`, `security_settings`, `plugin_settings`, `settings`, `skill`, `channel` and `turn_graph` read and change the
-install's settings from a conversation, `conversation` and `workflow`
-the conversations and workflow runs, and `workflow_question` answers a run
-that is waiting; see
+**Configuration** — `model_provider`, `topic`, `security_settings`,
+`plugin_settings`, `settings`, `skill`, `channel` and `turn_graph` read and
+change the install's settings from a conversation. `conversation`, `surface`
+and `workflow` work on conversations, surfaces and workflow runs, and
+`conversation_turn`, `pending_question` and `workflow_question` act in your
+place in another conversation or a workflow run that is waiting; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 **Plugins** — `plugin_package` lists the installed plugins with where each
@@ -2700,7 +2751,7 @@ name = "sealed"
 
 | Handler | Receives | Answers |
 |---|---|---|
-| `request` | `call_id`, `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, the `session_id` and `turn_id` the call serves where it serves one, `connection` (the peer the request will reach), and `evidence` (what the endpoint published at each path the package declares) | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
+| `request` | `call_id`, `purpose` (`listing` for a page of the model listing, `count_tokens` for counting a prompt's input tokens, `round` for a model's response, `speech` for transcribing or synthesising speech), `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, the `session_id` and `turn_id` the call serves where it serves one, `connection` (the peer the request will reach), and `evidence` (what the endpoint published at each path the package declares) | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
 | `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then the `body` in parts, then `end`; a call that ends any other way is handed `unfinished` instead, where the wrapper is still reading it | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more; the answer to `unfinished` is not read |
 
 The endpoint origin is a URL that ends in `/`: the scheme, the host, and
@@ -2898,7 +2949,9 @@ acts on the placement it read until it restarts. A restart checks the
 entry again, and writes a missing one. Changing which file the path names takes effect at
 the next start. To place or remove a wrapper, edit the file at the machine
 and restart Swage. **Settings → Providers** shows where the file is and
-what it places, in order, or that it places nothing.
+what it places, in order, or that it places nothing. For a wrapper that
+reads what a provider publishes, it lists each path read and how long the
+answer is kept.
 
 Each entry names the plugin revision it places. Installing another
 revision, removing the plugin or the plugin failing to load does not take

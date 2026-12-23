@@ -40,6 +40,7 @@ pub(crate) const SHIPPED_DOCUMENTS: &[ShippedDocument] = &[
     shipped_document!("agents-and-permissions"),
     shipped_document!("interfaces-and-tooling"),
     shipped_document!("workflow-engine"),
+    shipped_document!("run-in-a-container"),
 ];
 
 pub(crate) fn find_by_name(name: &str) -> Option<&'static ShippedDocument> {

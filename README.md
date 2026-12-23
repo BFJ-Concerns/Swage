@@ -99,7 +99,9 @@ recipes run this step automatically. The manifest pins an archive only for
 
 The `PATH` change applies to this terminal only. In each new terminal,
 repeat the `export PATH` command from the repository root. Examples using
-`./target/debug/swage` also assume the repository root.
+`./target/debug/swage` also assume the repository root. To keep a release
+build with the web UI in it in `~/.local/bin`, run `just install`; see
+[Install a build](docs/interfaces-and-tooling.md#install-a-build).
 
 Testing the source build needs the [just command runner](https://just.systems/)
 and, for the default Rust runner, [cargo-nextest](https://nexte.st/docs/installation/).
@@ -172,6 +174,8 @@ and workspaces; neither is required for a first conversation.
 - [Agents and permissions](docs/agents-and-permissions.md) — agent
   definitions, `AGENTS.md` guidance, effort, tool permissions, approvals,
   sandboxing and experimentation controls.
+- [Run in a container](docs/run-in-a-container.md) — the data volume, the
+  published port, pairing and the sandbox.
 - [Workflow engine](docs/workflow-engine.md) — how scripts run, replay after a
   restart, spend their budgets, park, and account for how they ended.
 - [Interfaces and tooling](docs/interfaces-and-tooling.md) — the turn
@@ -339,78 +343,10 @@ they offer, and which connections keep their own TLS.
 
 ### Running in a container
 
-The per-turn sandbox is what keeps an agent's commands away from the files
-in the gateway's own data root, where its secret key, store and
-configuration live: inside the sandbox the data root is hidden, apart from
-what a turn is given there, such as its session's scratch folder, the
-shipped skills' files and the folders of the skills active in the turn,
-which it can read but not change. The sandbox hides
-files; it does not keep a command from the gateway itself, and with the
-sandbox's network open, as it is by default, a command can reach the
-gateway's API over loopback. A container does not take the sandbox's
-place. A container shields the host, but an agent's commands run as the
-gateway's user inside it, beside the mounted data root.
-
-At start the gateway tries bubblewrap with every namespace unshared, which
-a container commonly does not permit, and where that fails it reports that
-the machine cannot sandbox. Prefer giving the container what bubblewrap
-needs, chiefly permission to create user namespaces, which a container
-runtime's default security profile commonly withholds; the report at start
-says whether the sandbox can run.
-
-Where it cannot, `enabled = false` under `[sandbox]` switches it off, and
-each turn's record then says so (`sandbox_disabled`). Commands an agent runs
-can then read and change everything in the data root, and under the default
-grants nothing asks before they run, so content an agent reads, such as a
-web page or a repository, could steer those commands. Of the settings that
-bear on this, only a denial stops the commands:
-
-- Deny the code tools, `shell` and `python_execute`, under `[tools]`. The
-  install's `deny` list holds for every turn, whatever a topic or agent
-  sets.
-- A read-only default preset (`permission_preset = "read_only"` at the top
-  level of `config.toml`) refuses commands in a session that keeps it, but
-  the person in the conversation, or an agent allowed to change the
-  session's preset, can switch it to **Workspace** without a question, and
-  a topic's own `permission_preset` replaces it.
-- A review (`require_approval = ["shell", "python_execute"]`) pauses a call only
-  in a session someone attends. A turn nobody attends, such as a schedule's
-  or a channel's, or one that skips questions, runs the call without
-  asking.
-
-The rest of the setup:
-
-- **One data root on a volume.** Point `SWAGE_HOME` at a directory on a
-  mounted volume. The store, `config.toml`, the log and, with `SWAGE_HOME`
-  set, the runtime metadata under `run/` all live there.
-- **Bound inside, published to loopback.** Bind the gateway to every
-  address inside the container and publish its port to the host's loopback
-  alone, for example `-p 127.0.0.1:3000:3000`.
-- **Pairing through the published port.** The access gate exempts only a
-  request from loopback or from the one address the gateway is bound to,
-  and bound to `0.0.0.0` there is no such address. A request through a
-  published port arrives from the container network, typically its gateway
-  address, so the gate treats it as coming from another machine: pair each
-  client as for any network gateway. `access = "off"` under `[server]`
-  skips pairing instead, which admits every program on the host that can
-  reach the published port and anything on the container's network.
-
-```toml
-[server]
-host = "0.0.0.0"
-port = 3000
-```
-
-Only where the container cannot host the sandbox, switch it off and deny the
-code tools, so that no turn runs commands beside the data root:
-
-```toml
-[sandbox]
-enabled = false
-
-[tools]
-deny = ["shell", "python_execute"]
-```
+A container does not take the place of the per-turn sandbox, and commonly
+stops it from working until it is given what bubblewrap needs. [Run in a
+container](docs/run-in-a-container.md) covers the volume, the published
+port, pairing and the sandbox.
 
 ### A second, isolated instance
 
