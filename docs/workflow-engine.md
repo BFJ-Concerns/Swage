@@ -168,6 +168,7 @@ Every option may be left out:
 | `phase` | string | none | Groups calls in the journal and the run detail |
 | `identity` | boolean | `false` | Returns `{ label, phase, output, failure }` in place of the answer, so that a failed worker inside `parallel()` or `pipeline()` still says which call it was |
 | `session` | an earlier handle's `.session` | none | Continues that worker's conversation |
+| `worker` | held worker id | none | Names the [held worker](#held-workers) the turn belongs to. `send()` sets it for you, so a script has no need to |
 | `elements` | array of names | every element found | Loads only these context elements |
 | `variables` | object of strings | none | Template variables for this call |
 | `assembly` | string | the configured one | The context assembly to use, by name |
