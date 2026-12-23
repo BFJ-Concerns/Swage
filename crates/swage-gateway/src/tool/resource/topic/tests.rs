@@ -187,3 +187,107 @@ async fn an_agent_cannot_delete_the_topic_its_own_session_is_in() {
     assert!(error.to_string().contains("in that topic"), "{error}");
     assert!(state.topic_store.get(topic_id).await.unwrap().is_some());
 }
+
+#[test]
+fn choosing_the_agent_new_conversations_start_as_admits() {
+    assert_eq!(
+        resource_tool("topic").effect(&json!({"operation": "set_default_agent"})),
+        CallEffect::Admit
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_chooses_the_agent_new_conversations_start_as() {
+    let (state, session_id, _home) = super::super::tests::sqlite_state().await;
+    assert_eq!(state.active_config().default_agent, None);
+
+    resource_tool("topic")
+        .execute(
+            json!({
+                "operation": "set_default_agent",
+                "body": {"topic_id": null, "agent_id": "assistant"},
+            }),
+            &context(&state, session_id),
+        )
+        .await
+        .expect("the installation's starting agent is chosen");
+
+    assert!(state.active_config().default_agent.is_some());
+    let recorded = super::super::tests::changes_by(&state, "topic").await;
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].entity_kind, "agent_definition");
+    assert_eq!(recorded[0].session_id, Some(session_id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_chooses_another_topics_own_agent_by_its_name() {
+    let (state, session_id, _home) = super::super::tests::sqlite_state().await;
+    let tool = resource_tool("topic");
+    let context = context(&state, session_id);
+    let call = |call: Value| {
+        let tool = tool.clone();
+        let context = context.clone();
+        async move { tool.execute(call, &context).await }
+    };
+    let topic_id = call(json!({"operation": "create_topic", "body": {"name": "Garden"}}))
+        .await
+        .expect("a topic")["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    state
+        .storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "plot-keeper".into(),
+            topic_id: Some(topic_id.parse().unwrap()),
+            display_name: "Plot Keeper".into(),
+            description: String::new(),
+            instructions: "Keep the plots.".into(),
+            model_id: None,
+            tool_permissions: None,
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+
+    // The topic's own agent is found by the name the person gives it, from
+    // a conversation outside that topic.
+    let offered = call(json!({
+        "operation": "list_topic_agent_definitions",
+        "path": {"topic_id": topic_id},
+    }))
+    .await
+    .expect("the topic's agents");
+    let id = offered["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["display_name"] == "Plot Keeper")
+        .expect("the topic's own agent is listed")["id"]
+        .clone();
+
+    call(json!({
+        "operation": "set_default_agent",
+        "body": {"topic_id": topic_id, "agent_id": id},
+    }))
+    .await
+    .expect("the topic's starting agent is chosen");
+
+    let read = call(json!({
+        "operation": "list_topic_agent_definitions",
+        "path": {"topic_id": topic_id},
+    }))
+    .await
+    .expect("the topic's agents");
+    assert_eq!(read["default_agent"], id, "{read}");
+    assert!(
+        read["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|agent| agent["id"] == id && agent["is_default"] == true),
+        "{read}"
+    );
+}

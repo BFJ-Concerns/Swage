@@ -31,6 +31,8 @@ use swage_storage::{
 
 use swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
 
+use crate::config_change::{ConfigChangeCaller, HeldConfigChangeCaller};
+
 /// Backend identifiers as stored in `secrets.backend_kind`.
 pub const MANAGED_BACKEND: &str = "managed";
 pub const ENV_BACKEND: &str = "env";
@@ -48,7 +50,22 @@ pub use swage_protocol::hosting::{
 #[derive(Clone)]
 pub struct SecretManager {
     storage: Arc<dyn Storage>,
+    /// Whose management a change is: the person at a client unless
+    /// [`SecretManager::made_for`] names an agent's session. The record of
+    /// each creation, rotation, revocation and restoration names it, and an
+    /// agent's change is held to what an agent may do.
+    caller: HeldConfigChangeCaller,
 }
+
+/// The owner a secret an agent stores is recorded under. Such a secret
+/// holds a value the agent gave, or one generated for it and shown to no
+/// one, so it is not the person's credential and is the only kind an agent
+/// may hand on, as by granting it to a plugin.
+pub const AGENT_OWNER: &str = "agent";
+
+/// The owner a secret an agent stored is recorded under once someone other
+/// than an agent gives it a new value.
+pub const PERSON_OWNER: &str = "operator";
 
 #[derive(Debug, Clone)]
 pub struct ResolvedSecret {
@@ -129,14 +146,6 @@ impl<'a> From<&'a SecretRecord> for SecretAuditSubject<'a> {
     }
 }
 
-fn created_secret_event(subject: SecretAuditSubject<'_>) -> NewAuditEvent {
-    secret_event(subject, "created", "secret created", json!({}))
-}
-
-fn rotated_secret_event(subject: SecretAuditSubject<'_>) -> NewAuditEvent {
-    secret_event(subject, "rotated", "secret rotated", json!({}))
-}
-
 fn secret_event(
     record: SecretAuditSubject<'_>,
     event_kind: &str,
@@ -162,15 +171,74 @@ fn secret_event(
     }
 }
 
+/// Whether an agent may hand a secret's value on, as by granting it to a
+/// plugin: only a managed secret an agent stored, whose value the agent gave
+/// or had generated, and which no one else has since given a value
+/// (`rotate_secret` makes such a secret [`PERSON_OWNER`]'s). Anything else
+/// holds the person's credential, which the agent would be handing to a
+/// recipient of its own choosing.
+pub(crate) fn an_agent_may_hand_on(record: &SecretRecord) -> bool {
+    record.backend_kind == MANAGED_BACKEND && record.owner_kind == AGENT_OWNER
+}
+
+/// Refuse what an agent may not store: a secret read from the gateway's
+/// environment or a file on its host, which would give the agent a value it
+/// cannot read itself, and a secret it does not own as [`AGENT_OWNER`].
+fn refuse_an_agents_creation(backend_kind: &str, owner_kind: &str) -> Result<(), GatewayError> {
+    if backend_kind.trim() != MANAGED_BACKEND {
+        return Err(GatewayError::ValidationError(format!(
+            "An agent stores only a managed secret, whose value it gives: send `backend_kind` \
+             \"{MANAGED_BACKEND}\" with the `value`. A secret read from the gateway's \
+             environment or from a file on its host is the person's to register."
+        )));
+    }
+    if owner_kind.trim() != AGENT_OWNER {
+        return Err(GatewayError::ValidationError(format!(
+            "A secret an agent stores is marked as an agent's own, which is what lets an agent \
+             grant it to a plugin later: send `owner_kind` \"{AGENT_OWNER}\"."
+        )));
+    }
+    Ok(())
+}
+
 impl SecretManager {
     pub fn new(storage: Arc<dyn Storage>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            caller: ConfigChangeCaller::OPERATOR_HTTP.into(),
+        }
+    }
+
+    /// This manager making the changes `caller` asks for, recorded as theirs.
+    pub(crate) fn made_for(&self, caller: ConfigChangeCaller<'_>) -> Self {
+        Self {
+            storage: Arc::clone(&self.storage),
+            caller: caller.into(),
+        }
+    }
+
+    /// A record of this manager's change to `subject`, naming whose it is.
+    fn management_event(
+        &self,
+        subject: SecretAuditSubject<'_>,
+        event_kind: &str,
+        summary: &str,
+    ) -> NewAuditEvent {
+        let caller = self.caller.caller();
+        let (source, session_id) = caller.audit_fields();
+        let mut event = secret_event(subject, event_kind, summary, json!({}));
+        event.session_id = session_id;
+        event.metadata["source"] = json!(source);
+        event
     }
 
     pub async fn create_secret(
         &self,
         request: CreateSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
+        if self.caller.caller().made_by_an_agent() {
+            refuse_an_agents_creation(&request.backend_kind, &request.owner_kind)?;
+        }
         self.create_prepared(prepare_secret_creation(request)?)
             .await
     }
@@ -187,7 +255,11 @@ impl SecretManager {
             .await
             .map_err(GatewayError::Storage)?;
         self.storage
-            .create_audit_event(created_secret_event(SecretAuditSubject::from(&record)))
+            .create_audit_event(self.management_event(
+                SecretAuditSubject::from(&record),
+                "created",
+                "secret created",
+            ))
             .await
             .map_err(GatewayError::Storage)?;
         self.refresh_registered_values().await;
@@ -224,7 +296,7 @@ impl SecretManager {
                     id: id.to_string(),
                 })
             })?;
-        self.audit_secret_event(&record, "generated", "secret generated", json!({}))
+        self.audit_secret_event(&record, "generated", "secret generated")
             .await?;
         Ok(SecretResponse {
             revealed_value: Some(generated_value),
@@ -268,9 +340,30 @@ impl SecretManager {
         request: RotateSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
         let existing = self.required_secret(id).await?;
+        if self.caller.caller().made_by_an_agent()
+            && (existing.backend_kind != MANAGED_BACKEND || request.external_reference.is_some())
+        {
+            return Err(GatewayError::ValidationError(
+                "An agent rotates only a managed secret, and only by giving its new `value`. \
+                 Where an environment or file secret is read from is the person's to change."
+                    .into(),
+            ));
+        }
         let metadata = request
             .metadata
             .unwrap_or_else(|| existing.metadata.clone());
+        // A value someone other than an agent gives is the person's
+        // credential, which no agent may hand on (`an_agent_may_hand_on`):
+        // once anyone else gives an agent's secret a new value, the secret
+        // is the person's.
+        let owner_kind = if existing.owner_kind == AGENT_OWNER
+            && request.value.is_some()
+            && !self.caller.caller().made_by_an_agent()
+        {
+            PERSON_OWNER
+        } else {
+            existing.owner_kind.as_str()
+        };
         let rotated = self
             .storage
             .update_secret_value(
@@ -281,11 +374,16 @@ impl SecretManager {
                     .clone()
                     .or_else(|| existing.external_reference.clone()),
                 metadata,
+                owner_kind,
             )
             .await
             .map_err(GatewayError::Storage)?;
         self.storage
-            .create_audit_event(rotated_secret_event(SecretAuditSubject::from(&rotated)))
+            .create_audit_event(self.management_event(
+                SecretAuditSubject::from(&rotated),
+                "rotated",
+                "secret rotated",
+            ))
             .await
             .map_err(GatewayError::Storage)?;
         self.refresh_registered_values().await;
@@ -298,7 +396,7 @@ impl SecretManager {
             .revoke_secret(id)
             .await
             .map_err(GatewayError::Storage)?;
-        self.audit_secret_event(&record, "revoked", "secret revoked", json!({}))
+        self.audit_secret_event(&record, "revoked", "secret revoked")
             .await?;
         self.refresh_registered_values().await;
         Ok(secret_response(record, None))
@@ -310,7 +408,7 @@ impl SecretManager {
             .restore_secret(id)
             .await
             .map_err(GatewayError::Storage)?;
-        self.audit_secret_event(&record, "restored", "secret restored", json!({}))
+        self.audit_secret_event(&record, "restored", "secret restored")
             .await?;
         self.refresh_registered_values().await;
         Ok(secret_response(record, None))
@@ -587,15 +685,23 @@ impl SecretManager {
             })
     }
 
+    /// Record this manager's change to `record`, as [`Self::management_event`]
+    /// names it.
     async fn audit_secret_event(
         &self,
         record: &SecretRecord,
         event_kind: &str,
         summary: &str,
-        metadata: Value,
     ) -> Result<(), GatewayError> {
-        self.audit_secret_event_for_session(record, None, event_kind, summary, metadata)
+        self.storage
+            .create_audit_event(self.management_event(
+                SecretAuditSubject::from(record),
+                event_kind,
+                summary,
+            ))
             .await
+            .map_err(GatewayError::Storage)?;
+        Ok(())
     }
 
     /// A secret event with the session it happened in, where one did: the

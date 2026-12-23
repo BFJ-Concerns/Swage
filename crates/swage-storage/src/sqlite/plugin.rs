@@ -484,7 +484,13 @@ impl PluginStore for SqliteStorage {
         .await
     }
 
-    async fn remove_plugin(&self, name: &str, revision: u32) -> Result<(), StorageError> {
+    async fn remove_plugin(
+        &self,
+        name: &str,
+        revision: u32,
+        source: &str,
+        session_id: Option<Uuid>,
+    ) -> Result<(), StorageError> {
         self.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
             transaction.execute(
@@ -515,7 +521,7 @@ impl PluginStore for SqliteStorage {
             prior_state["settings"] = serde_json::json!(removed_settings(&transaction, name, revision)?);
             let mut metadata = serde_json::json!({
                 "revision": revision,
-                "source": "operator_http",
+                "source": source,
                 "enablement_changes": removed_enablement(&transaction, name)?,
                 "prior_state": prior_state,
                 "new_state": {"settings": [], "secret_bindings": []},
@@ -526,7 +532,7 @@ impl PluginStore for SqliteStorage {
             transaction.execute("DELETE FROM plugin_settings WHERE plugin_name = ?1", [name])?;
             super::audit::insert_audit_event(&transaction, NewAuditEvent {
                 id: Uuid::new_v4().to_string(),
-                session_id: None,
+                session_id,
                 entity_kind: "plugin".into(),
                 entity_id: name.into(),
                 event_kind: "plugin_removed".into(),
@@ -597,6 +603,8 @@ impl PluginStore for SqliteStorage {
         &self,
         declared: &PluginSecretDeclaration,
         secret_id: Option<Uuid>,
+        source: &str,
+        session_id: Option<Uuid>,
     ) -> Result<PluginSecretGrantChange, StorageError> {
         self.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
@@ -652,7 +660,7 @@ impl PluginStore for SqliteStorage {
             };
             super::audit::insert_audit_event(&transaction, NewAuditEvent {
                 id: Uuid::new_v4().to_string(),
-                session_id: None,
+                session_id,
                 entity_kind: "plugin".into(),
                 entity_id: declared.plugin_name.clone(),
                 event_kind: kind.into(),
@@ -662,7 +670,7 @@ impl PluginStore for SqliteStorage {
                     "declared_name": declared.name,
                     "previous_secret_id": previous,
                     "secret_id": secret_id,
-                    "source": "operator_http",
+                    "source": source,
                 }),
             })?;
             transaction.commit()?;
@@ -984,7 +992,10 @@ mod tests {
             .record_plugin_revision(second, PluginInstallEnablement::Unchanged, None)
             .await
             .unwrap();
-        storage.remove_plugin("notes", 2).await.unwrap();
+        storage
+            .remove_plugin("notes", 2, "operator_http", None)
+            .await
+            .unwrap();
         let audit = storage
             .list_audit_events()
             .await
