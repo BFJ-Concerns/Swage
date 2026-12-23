@@ -11,7 +11,7 @@
 //! | `invalid_output_retries_with_visible_event_then_succeeds` | Typed Agent Output — retry succeeds | extraction + validation + events + gateway |
 //! | `zero_retries_causes_immediate_failure` | Zero-retry failure proof | config + validation + events + gateway |
 //! | `no_schema_preserves_existing_behaviour` | No-schema preserved behaviour | config absence + gateway |
-//! | `only_validated_retry_text_reaches_the_client` | Accepted text after the retry event | validation + gateway |
+//! | `a_view_is_told_where_a_refused_attempt_ends_and_the_next_begins` | Each attempt shown, the retry event between them | validation + gateway |
 
 #![allow(clippy::unwrap_used)]
 

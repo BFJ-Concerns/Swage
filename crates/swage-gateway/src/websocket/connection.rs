@@ -589,6 +589,9 @@ mod tests {
             ServerEvent::Reasoning {
                 content: "Look for verifier-".into(),
             },
+            ServerEvent::Reasoning {
+                content: format!("canary-7F29, which is {value}."),
+            },
             ServerEvent::Token {
                 content: "[the key is verifier-canary-".into(),
             },

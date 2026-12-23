@@ -146,9 +146,11 @@ async fn assert_shown_then_recorded(
         })
         .await
         .unwrap();
-        ws_collect_through(&mut stream, "turn_complete").await;
-        let events =
-            ws_collect_until(&mut stream, "message_appended", Duration::from_secs(10)).await;
+        let mut events = ws_collect_through(&mut stream, "turn_complete").await;
+        events.extend(
+            ws_collect_until(&mut stream, "message_appended", Duration::from_secs(10)).await,
+        );
+        assert!(events.iter().all(|event| event["type"] != "token"));
         assert_eq!(events.last().unwrap()["message"]["content"], recorded);
 
         let (_, conversation) =

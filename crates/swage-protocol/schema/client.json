@@ -9982,7 +9982,7 @@
           "type": "object"
         },
         {
-          "description": "The reply did not meet the turn's output schema and the model is\nanswering again. The `token` frames before this one are no part of the\nreply the turn will record.",
+          "description": "The reply did not meet the turn's output schema and the model is\nanswering again. The `token` frames before this one are no part of the\nanswer now being written. Where every attempt is refused, the turn\nfails and records what each of them said.",
           "properties": {
             "attempt": {
               "description": "1-indexed attempt number (first retry = 1).",

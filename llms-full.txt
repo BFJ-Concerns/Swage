@@ -3652,6 +3652,14 @@ marks preparation of a shorter history. Draw the `content` of each
 `reasoning` frame as a separate passage from the `token` reply text,
 joining adjacent fragments of the same kind.
 
+These two frames carry the model's words as it writes them, registered
+secrets included. The recorded reply may differ: secrets are masked in it,
+and a hook may have rewritten it. It follows the turn's closing frame in a
+`message_appended` frame whose `message` has the turn's `turn_id`; draw it
+in place of the text drawn live. An `output_schema_retry` frame says the reply did not meet
+the turn's output schema and the model is answering again: drop the reply
+text drawn so far, and keep the reasoning and calls.
+
 Each `tool_preparing` frame names a proposed tool and gives its `index`
 within the provider attempt. To show arguments in an open preview, subscribe
 to `tool_arguments`. The gateway sends the text so far for each active index

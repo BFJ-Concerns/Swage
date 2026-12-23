@@ -451,51 +451,81 @@ async fn run_command_streams_response_from_argument_prompt() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "hello cli\n");
 }
 
-/// Printed text cannot be taken back, so a reply a hook may rewrite is printed
-/// once, as it was recorded.
+/// Printed text cannot be taken back, so a reply that a hook may rewrite or an
+/// output schema refuse is sent to a follower once, as it was recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn run_command_prints_only_the_recorded_reply_where_a_hook_may_rewrite_it() {
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+async fn a_follower_is_sent_a_reply_that_may_be_replaced_once_as_recorded() {
+    use swage_protocol::client::{turn::SubmitTurnRequest, turn_follow::TurnFollowEvent};
+    let schema = serde_json::json!({"type": "object"});
+    let mut configured = swage_config::ResolvedConfig::default();
+    configured.output.schema = Some(schema.clone());
     let mut hooks = swage_hook::HookRegistry::new();
     hooks.register(swage_hook::HookRegistration::new(Arc::new(
         crate::rewritten_reply_integration::RewriteReply,
     )));
-    let state = AppState::for_test(
-        storage.clone(),
-        storage,
-        Arc::new(MockProvider::new(vec![
-            StreamChunk::Delta {
-                content: "Original ".into(),
-            },
-            StreamChunk::Delta {
-                content: "reply.".into(),
-            },
-            StreamChunk::Done {
-                finish_reason: None,
-            },
-        ])),
-        swage_config::ResolvedConfig::default(),
-        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
-        Some(Arc::new(hooks)),
-    );
-    let addr = start_live_server(build_router(state)).await.0;
-
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
-        .args(["run", "--url", &format!("http://{addr}"), "Reply"])
-        .kill_on_drop(true)
-        .output()
+    let plain = swage_config::ResolvedConfig::default;
+    let written = r#"{"name": "Alice"}"#;
+    for (config, requested, hooks, recorded) in [
+        (plain(), None, Some(Arc::new(hooks)), "Rewritten reply."),
+        (configured, None, None, written),
+        (plain(), Some(schema), None, written),
+    ] {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(MockProvider::new(vec![
+                StreamChunk::Delta {
+                    content: written[..8].into(),
+                },
+                StreamChunk::Delta {
+                    content: written[8..].into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ])),
+            config,
+            swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+            hooks,
+        );
+        let addr = start_live_server(build_router(state)).await.0;
+        let url = format!("http://{addr}");
+        let conversation = GatewayClient::new(&url)
+            .create_conversation()
+            .await
+            .unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut follower = GatewayTurnFollower::submit(
+                &url,
+                None,
+                SubmitTurnRequest {
+                    conversation_id: conversation.id,
+                    thread_id: None,
+                    message: "Reply".into(),
+                    attachments: Vec::new(),
+                    output_schema: requested,
+                    compaction_focus: None,
+                    model: None,
+                    retry_of: None,
+                },
+            )
+            .await
+            .unwrap();
+            let mut sent = Vec::new();
+            loop {
+                match follower.next_event().await.unwrap() {
+                    Some(TurnFollowEvent::Token { content }) => sent.push(content),
+                    Some(TurnFollowEvent::Ended { .. }) => break sent,
+                    Some(_) => {}
+                    None => panic!("the stream closed before the turn ended"),
+                }
+            }
+        })
         .await
-        .unwrap();
-
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "Rewritten reply.\n"
-    );
+        .expect("the followed turn ends");
+        assert_eq!(sent, [recorded]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

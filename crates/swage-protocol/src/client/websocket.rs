@@ -52,9 +52,11 @@
 //! drew the turn as it ran and a view that reads it afterwards show the
 //! same thing.
 //!
-//! `token` and `reasoning` frames carry the model's words as it writes them.
-//! They wait for nothing that settles the whole reply, so the words may
-//! differ from those the turn records:
+//! `token` and `reasoning` frames carry the model's words as it writes them,
+//! but for a round that a plugin's step settles once the model has answered,
+//! whose text comes as one piece when the step returns. They wait for nothing
+//! that settles the whole reply, so the words may differ from those the turn
+//! records:
 //!
 //! - **A registered secret is shown, and recorded masked.** The view belongs
 //!   to the person whose secret it is. Every other frame is masked.
@@ -516,7 +518,8 @@ pub enum ServerEvent {
     },
     /// The reply did not meet the turn's output schema and the model is
     /// answering again. The `token` frames before this one are no part of the
-    /// reply the turn will record.
+    /// answer now being written. Where every attempt is refused, the turn
+    /// fails and records what each of them said.
     OutputSchemaRetry {
         turn_id: Uuid,
         /// 1-indexed attempt number (first retry = 1).

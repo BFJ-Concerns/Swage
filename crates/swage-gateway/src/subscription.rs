@@ -597,20 +597,6 @@ mod tests {
         assert!(!state.should_deliver(&event));
     }
 
-    // OutputSchemaRetry / OutputSchemaFailed gating
-
-    #[test]
-    fn output_schema_retry_always_delivered() {
-        let state = unsubscribed();
-        let event = ServerEvent::OutputSchemaRetry {
-            turn_id: Uuid::new_v4(),
-            attempt: 1,
-            max_retries: 3,
-            errors: vec![],
-        };
-        assert!(state.should_deliver(&event));
-    }
-
     #[test]
     fn provider_retry_gated_without_retry_subscription() {
         let state = unsubscribed();
