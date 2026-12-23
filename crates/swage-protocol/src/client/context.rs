@@ -50,10 +50,46 @@ pub struct AssemblyReport {
 
 /// The expanded tool settings in force for this turn.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 pub struct EffectiveToolPermissions {
+    /// The tools the turn's model was sent, by name. Absent from a record
+    /// that kept only the rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<Vec<String>>,
+    /// The tools the agent's definition names that its turns are not sent,
+    /// each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub without_effect: Vec<ToolWithoutEffect>,
+    /// What the rules allow: `*` for every tool a wildcard grants, or tools
+    /// by name. A tool `deny` withholds is not listed.
     pub allow: Vec<String>,
     pub deny: Vec<String>,
     pub require_approval: Vec<RequireApprovalEntry>,
+}
+
+/// A name in an agent definition's allow list that gives the agent nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ToolWithoutEffect {
+    pub name: String,
+    pub reason: ToolWithoutEffectReason,
+}
+
+/// Why a name in an agent definition's allow list gives the agent nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolWithoutEffectReason {
+    /// The installation's allow rules do not grant the tool. Some tools a
+    /// `*` rule leaves out, so a rule has to name them.
+    NotAllowed,
+    /// One of the installation's deny rules withholds the tool.
+    Denied,
+    /// The installation's rules grant the tool, and the configuration file
+    /// of the topic or of the agent does not.
+    WithheldByFile,
+    /// The name is a tool bundle of the installation's. A definition reads
+    /// only the bundles it defines itself.
+    InstallationBundle,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]

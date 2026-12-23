@@ -573,7 +573,9 @@ impl ConversationService {
         )
         .await?
         {
-            Some(definition) => crate::turn::apply_agent_definition(config, &definition.definition),
+            Some(definition) => {
+                crate::turn::apply_agent_definition(config, &definition.definition, active_config)
+            }
             None => config,
         };
         Ok(Some(config))

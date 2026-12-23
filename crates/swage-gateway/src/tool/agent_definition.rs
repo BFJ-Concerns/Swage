@@ -232,15 +232,46 @@ fn definition_json(definition: &AgentDefinition) -> Value {
     Value::Object(fields)
 }
 
+/// What a stored definition names to no effect where it is stored: in its
+/// topic, or in the general scope for one every topic sees.
+async fn without_effect_at_its_scope(
+    state: &AppState,
+    definition: AgentDefinition,
+) -> Result<Value, GatewayError> {
+    let topic = match definition.topic_id {
+        Some(id) => state
+            .topic_store
+            .get(id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound { id })?,
+        None => state.topic_store.general_scope().await?,
+    };
+    let definition = service::stored_definition(definition).definition;
+    Ok(json!(service::tools_without_effect(
+        state,
+        &topic.location(),
+        &definition
+    )?))
+}
+
 /// The change the service reports, with the definition as it now stands.
 async fn changed(
     state: &AppState,
     change: service::AgentDefinitionChange,
 ) -> Result<Value, ToolError> {
-    let definition = stored(state, &change.agent_id, change.topic_id)
+    let definition = match stored(state, &change.agent_id, change.topic_id)
         .await
         .map_err(ToolError::after_execution)?
-        .map(|definition| definition_json(&definition));
+    {
+        Some(definition) => {
+            let mut fields = definition_json(&definition);
+            fields["tools_without_effect"] = without_effect_at_its_scope(state, definition)
+                .await
+                .map_err(|error| failed(error).after_execution())?;
+            Some(fields)
+        }
+        None => None,
+    };
     Ok(json!({
         "id": change.agent_id,
         "scope": scope_word(change.topic_id),
@@ -450,6 +481,7 @@ impl Tool for AgentDefinitionTool {
                     .await
                     .map_err(map)?;
                 let default_id = choice.effective;
+                let location = topic.location();
                 let definitions = definitions
                     .into_iter()
                     .map(|effective| {
@@ -474,9 +506,18 @@ impl Tool for AgentDefinitionTool {
                         }
                         fields.insert("scope".into(), json!(scope));
                         fields.insert("selectable".into(), json!(effective.selectable));
-                        Value::Object(fields)
+                        fields.insert(
+                            "tools_without_effect".into(),
+                            json!(service::tools_without_effect(
+                                gateway,
+                                &location,
+                                &effective.definition
+                            )?),
+                        );
+                        Ok(Value::Object(fields))
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>, GatewayError>>()
+                    .map_err(map)?;
                 Ok(json!({"definitions": definitions}))
             }
             "set_default" | "clear_default" => {
@@ -715,6 +756,46 @@ mod tests {
                     && event.entity_kind == "agent_definition"
             })
             .collect()
+    }
+
+    /// Whoever saves or lists a definition is told which of its tools the
+    /// installation's rules leave without effect, until those rules name them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_definition_is_reported_with_the_tools_it_names_without_effect() {
+        let (ctx, state, _storage, _) = session_ctx().await;
+        let tool = AgentDefinitionTool;
+        let missing = json!([
+            {"name": "channel", "reason": "not_allowed"},
+            {"name": "settings", "reason": "not_allowed"},
+        ]);
+
+        for scope in ["global", "topic"] {
+            let mut call = heron(Some(scope));
+            call["tool_permissions"] =
+                json!({"allow": ["*", "settings", "channel"], "deny": [], "bundles": {}});
+            let created = tool.execute(call, &ctx).await.expect("create");
+            assert_eq!(created["definition"]["tools_without_effect"], missing);
+        }
+        let listed = |listing: Value| {
+            listing["definitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "heron")
+                .unwrap()["tools_without_effect"]
+                .clone()
+        };
+        let list = json!({"action": "list"});
+        assert_eq!(
+            listed(tool.execute(list.clone(), &ctx).await.unwrap()),
+            missing
+        );
+
+        let mut config = state.active_config();
+        config.runtime.tools.permissions.allow =
+            vec!["*".into(), "settings".into(), "channel".into()];
+        *state.runtime_config.write().unwrap() = config;
+        assert_eq!(listed(tool.execute(list, &ctx).await.unwrap()), json!([]));
     }
 
     /// The agent creates a definition, changes one field of it without

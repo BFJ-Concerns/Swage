@@ -677,7 +677,11 @@ impl GatewayDelegatedContextAssembler {
             branches: Vec::new(),
         });
         super::redact_report_texts(&self.state, &mut assembly_report).await;
-        assembly_report.effective_tool_permissions = Some(self.effective_tool_permissions.clone());
+        let mut effective_tool_permissions = self.effective_tool_permissions.clone();
+        if tools_withheld.is_some() {
+            effective_tool_permissions.sent = Some(Vec::new());
+        }
+        assembly_report.effective_tool_permissions = Some(effective_tool_permissions);
         assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
             effective_root: self.tool_root.path.clone(),
         });
@@ -1901,6 +1905,8 @@ impl DelegationHandler for GatewayDelegationHandler {
                 effective_tool_permissions_record(
                     target_dispatcher.permissions(),
                     &target_dispatcher.enforced_approvals(),
+                    &target_dispatcher.offered(),
+                    &target_resolved.tools_without_effect,
                 ),
                 composition.clone(),
                 target_dispatcher.offered(),

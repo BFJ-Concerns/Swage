@@ -1,0 +1,6 @@
+- Swage says when an agent's definition names a tool the agent does not get.
+  Some tools, `settings` and `channel` among them, reach an agent only where
+  both **Tool allow rules** under Settings → Tools and the agent's own list
+  name them. Settings → Agents and the `agent_definition` tool now list the
+  names that have no effect, each with why. A turn's context shows the tools
+  the model was sent, and no tool as both allowed and denied.

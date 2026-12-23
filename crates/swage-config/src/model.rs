@@ -1392,6 +1392,11 @@ pub struct ResolvedConfig {
     /// populated after durable-definition resolution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_skills: Vec<String>,
+    /// The tools the resolved durable agent definition names that this
+    /// configuration does not give the agent, each with why. Runtime-only,
+    /// as `declared_skills` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
     /// The declared runtime sections, such as `[judge]`, `[voice]` and

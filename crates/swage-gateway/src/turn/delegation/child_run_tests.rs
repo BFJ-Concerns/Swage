@@ -759,6 +759,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
     assert_eq!(
         child_snapshot["effective_tool_permissions"],
         serde_json::json!({
+            "sent": [],
             "allow": [],
             "deny": [],
             "require_approval": [],
@@ -1258,7 +1259,8 @@ async fn delegated_child_snapshot_records_exact_non_empty_effective_tool_grant()
     assert_eq!(
         snapshot["effective_tool_permissions"],
         serde_json::json!({
-            "allow": ["file_read"],
+            "sent": [],
+            "allow": [],
             "deny": ["file_read"],
             "require_approval": [],
         }),
@@ -1683,6 +1685,8 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         },
         context_event_tx,
         swage_protocol::client::context::EffectiveToolPermissions {
+            sent: None,
+            without_effect: vec![],
             allow: vec![],
             deny: vec![],
             require_approval: vec![],

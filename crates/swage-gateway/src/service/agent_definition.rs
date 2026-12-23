@@ -236,7 +236,23 @@ pub async fn effective_agent_definitions(
     Ok(effective.into_values().collect())
 }
 
-fn stored_definition(definition: swage_storage::AgentDefinition) -> EffectiveAgentDefinition {
+/// The tools `definition` names that an agent run under it in `scope` is not
+/// given, each with why.
+pub(crate) fn tools_without_effect(
+    state: &AppState,
+    scope: &swage_core::ScopeLocation,
+    definition: &NewAgentDefinition,
+) -> Result<Vec<swage_protocol::client::context::ToolWithoutEffect>, GatewayError> {
+    let config = crate::turn::load_session_config(state, scope, &definition.id)?;
+    Ok(
+        crate::turn::apply_agent_definition(config, definition, &state.active_config())
+            .tools_without_effect,
+    )
+}
+
+pub(crate) fn stored_definition(
+    definition: swage_storage::AgentDefinition,
+) -> EffectiveAgentDefinition {
     EffectiveAgentDefinition {
         definition: NewAgentDefinition {
             light_work: definition.light_work,

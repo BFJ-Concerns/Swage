@@ -44,6 +44,32 @@ describe("AgentDefinitionsPanel", () => {
     expect(document.querySelector('[role="status"]')).toBeNull();
   });
 
+  it("says which tools a definition names that the agent does not get, and why", async () => {
+    const definitions = [makeAgentDefinition("steward", "global", {
+      display_name: "Steward",
+      tool_permissions: { allow: ["*", "settings", "shell", "topic", "scheduling"] },
+      tools_without_effect: [
+        { name: "scheduling", reason: "installation_bundle" },
+        { name: "settings", reason: "not_allowed" },
+        { name: "shell", reason: "denied" },
+        { name: "topic", reason: "withheld_by_file" },
+      ],
+    })];
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ definitions }), { status: 200 }),
+    );
+    component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId: "topic-1" } });
+    await vi.waitFor(() => expect(document.querySelector("article li")).not.toBeNull());
+
+    const said = Array.from(document.querySelectorAll("article li"), (item) => item.textContent);
+    expect(said).toEqual([
+      "scheduling: one of the Tool bundles under Settings → Tools, which an agent's own list cannot use. The agent needs the tools named one by one.",
+      "settings: not allowed on this installation. To allow it, name it in Tool allow rules under Settings → Tools.",
+      "shell: withheld by Tool deny rules under Settings → Tools.",
+      "topic: allowed under Settings → Tools, but not by the configuration file of this topic or agent.",
+    ]);
+  });
+
   it("lists effective definitions with source labels and opens complete details", async () => {
     const topicWinner = makeAgentDefinition("shared", "topic", {
       display_name: "Primary researcher",

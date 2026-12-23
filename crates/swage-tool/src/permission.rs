@@ -125,6 +125,16 @@ pub fn allows_name(
     })
 }
 
+/// Whether a deny list withholds a tool, by its name or by a glob pattern
+/// that matches it.
+pub fn denies_name(deny: &[String], tool_name: &str) -> bool {
+    deny.iter().any(|entry| {
+        entry == tool_name
+            || (entry.contains(['*', '?', '['])
+                && glob::Pattern::new(entry).is_ok_and(|pattern| pattern.matches(tool_name)))
+    })
+}
+
 /// Check whether `tool_name` is permitted by `config`.
 ///
 /// Returns `Ok(PermissionCheckResult)` if the tool is allowed (with or without
@@ -145,11 +155,7 @@ pub fn check_permission(
     tool_name: &str,
 ) -> Result<PermissionCheckResult, ToolError> {
     // Rule 1: deny list is absolute — overrides both allow and require_approval.
-    if config.deny.iter().any(|deny| {
-        deny == tool_name
-            || (deny.contains(['*', '?', '['])
-                && glob::Pattern::new(deny).is_ok_and(|pattern| pattern.matches(tool_name)))
-    }) {
+    if denies_name(&config.deny, tool_name) {
         return Err(ToolError::PermissionDenied {
             name: tool_name.to_string(),
             reason: PermissionDeniedReason::ExplicitlyDenied,

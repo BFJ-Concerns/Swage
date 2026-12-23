@@ -22,6 +22,7 @@
     type TurnContextReport,
   } from "../api/turns";
   import Icon from "./Icon.svelte";
+  import ToolsWithoutEffect from "./ToolsWithoutEffect.svelte";
   import { formatElapsed } from "../run-times";
 
   interface Props {
@@ -348,6 +349,13 @@
       <h3>Tool settings</h3>
       <p>{sandboxStatement(isolation)}</p>
       {#if toolPermissions}
+        {#if toolPermissions.sent}
+          <p>Sent to the model: {toolPermissions.sent.length ? toolPermissions.sent.join(", ") : "No tools"}</p>
+        {/if}
+        {#if toolPermissions.without_effect?.length}
+          <p>Named by the agent but not given to it:</p>
+          <ToolsWithoutEffect tools={toolPermissions.without_effect} />
+        {/if}
         <p>Allowed: {names(toolPermissions.allow)}</p>
         <p>Denied: {names(toolPermissions.deny)}</p>
         <p>Need approval: {names(toolPermissions.require_approval)}</p>

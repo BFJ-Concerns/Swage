@@ -404,7 +404,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
         };
         let config = if extra_global {
             let config = crate::turn::configuration::apply_agent_definition(
-                config,
+                config.clone(),
                 &swage_storage::NewAgentDefinition {
                     light_work: false,
                     id: "test-agent".into(),
@@ -418,6 +418,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
                     output_schema: None,
                     output_max_retries: None,
                 },
+                &config,
             );
             expected.push_str("\n\nAgent file.\n\nTask file.");
             crate::turn::configuration::apply_task_definition(

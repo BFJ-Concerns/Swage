@@ -209,6 +209,19 @@ async fn assembly_report_persisted_as_context_snapshot() {
         serde_json::json!(expected),
         "turn diagnostics must record the root passed to tools"
     );
+    let provider_request = &parsed["provider_visible"]["requests"][0];
+    let sent: std::collections::BTreeSet<String> = provider_request["request"]["body"]["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            let named = tool.get("function").unwrap_or(tool);
+            named["name"]
+                .as_str()
+                .expect("a sent tool has a name")
+                .to_owned()
+        })
+        .collect();
     assert_eq!(
         parsed["effective_tool_permissions"],
         serde_json::to_value(crate::turn::effective_tool_permissions_record(
@@ -218,12 +231,16 @@ async fn assembly_report_persisted_as_context_snapshot() {
                 &crate::question::SessionAnswers::default(),
                 &swage_tool::registry::ToolRegistry::new(),
             ),
-            &[]
+            &[],
+            &swage_tool::registry::OfferedTools {
+                names: sent,
+                ..Default::default()
+            },
+            &[],
         ))
         .unwrap(),
-        "an ordinary turn's diagnostics must record what its tools may do"
+        "an ordinary turn's diagnostics record the tools its request carried and what they may do"
     );
-    let provider_request = &parsed["provider_visible"]["requests"][0];
     assert_eq!(provider_request["round"], serde_json::json!(1));
     assert_eq!(
         provider_request["request"]["stream"],

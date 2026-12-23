@@ -387,6 +387,8 @@ async fn execute_external_delegate_message(
             crate::turn::effective_tool_permissions_record(
                 dispatcher_build.dispatcher.permissions(),
                 &dispatcher_build.dispatcher.enforced_approvals(),
+                &dispatcher_build.dispatcher.offered(),
+                &target_resolved.tools_without_effect,
             ),
             composition,
             dispatcher_build.dispatcher.offered(),
