@@ -1403,8 +1403,7 @@ async fn curate_thread(
     };
     let brief = transcript_brief(attended, parted_at.map(|_| thread_id), &unread);
     let curator_session_id = curator_session_for(state, attended).await?;
-    sweep.passes_left -= 1;
-    let pass = run_curator_turn(state, curator_session_id, brief, None, async |pass| {
+    let ran = run_curator_turn(state, curator_session_id, brief, None, async |pass| {
         // The position advances only once the pass has run: a pass that fails
         // leaves the stretch unread for the next one. The positions are one key
         // the curator alone writes, so it is read fresh and written whole.
@@ -1423,6 +1422,14 @@ async fn curate_thread(
                 serde_json::Value::Object(positions),
             )
             .await?;
+        // This pass completed, so the wait after earlier failures is over
+        // whatever becomes of the threads after this one.
+        if metadata_retry(attended).is_some() {
+            *attended = state
+                .storage
+                .clear_session_metadata_key(attended.id, CURATION_RETRY_METADATA_KEY)
+                .await?;
+        }
         record_pass(
             state,
             Some(attended.id),
@@ -1449,8 +1456,12 @@ async fn curate_thread(
         }
         Ok(pass)
     })
-    .await?;
-    Ok(Some(pass))
+    .await;
+    // A curator session already in use refuses the pass before it begins.
+    if !matches!(ran, Err(GatewayError::TurnInProgress { .. })) {
+        sweep.passes_left -= 1;
+    }
+    ran.map(Some)
 }
 
 /// Run a pass for an operator's instruction over one scope's memory, in a
@@ -1566,9 +1577,6 @@ async fn curate_sessions(state: &AppState, due: Vec<Session>, mut sweep: Sweep) 
                     );
                 }
                 passes += done.len();
-                if !done.is_empty() {
-                    forget_failed_passes(state, &session).await;
-                }
             }
             // Its curator session is taken, by a person talking there or a
             // pass still settling: nothing was tried, so nothing failed.
@@ -1610,20 +1618,6 @@ async fn keep_failed_pass(state: &AppState, attended_id: Uuid) {
     .await;
     if let Err(error) = kept {
         tracing::warn!(session = %attended_id, %error, "the wait after a failed memory pass could not be kept; the next sweep tries again");
-    }
-}
-
-/// Drop the wait a completed pass ends.
-async fn forget_failed_passes(state: &AppState, session: &Session) {
-    if metadata_retry(session).is_none() {
-        return;
-    }
-    if let Err(error) = state
-        .storage
-        .clear_session_metadata_key(session.id, CURATION_RETRY_METADATA_KEY)
-        .await
-    {
-        tracing::warn!(session = %session.id, %error, "the wait after an earlier failed memory pass could not be cleared");
     }
 }
 
@@ -1705,7 +1699,7 @@ mod tests {
         attended_conversation_in(storage, topic.id, said).await
     }
 
-    async fn attended_conversation_in(
+    pub(super) async fn attended_conversation_in(
         storage: &SqliteStorage,
         topic_id: Uuid,
         said: &[(Role, &str)],

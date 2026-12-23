@@ -1994,7 +1994,7 @@ tab still runs. The curator slot's named plugin switched off for a scope
 stops both there (`curator_switched_off_in`); the built-in does not stand
 in. `memory.curator_idle_minutes` sets the quiet time before an idle pass.
 The sweep (`curate_due_sessions` in `memory_curation.rs`) runs at start and
-every 60 seconds and begins at most `PASSES_PER_SWEEP` (3) passes, in
+60 seconds after each sweep ends, and begins at most `PASSES_PER_SWEEP` (3) passes, in
 sequence, latest-spoken conversation first; a failed pass counts. Archived
 conversations are not swept. A pass's turn runs on the model the curator's
 configuration names as the turn starts (`TurnInput::on_configured_model`):
