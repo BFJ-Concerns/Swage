@@ -973,7 +973,7 @@ pub(crate) async fn track_delegated_session(
     state: &AppState,
     token: CancellationToken,
     withdrawal: CancellationToken,
-    mut started_rx: tokio::sync::oneshot::Receiver<swage_agent::DetachedDelegation>,
+    mut started_rx: tokio::sync::oneshot::Receiver<swage_agent::ChildStart>,
     forward_started: Option<tokio::sync::oneshot::Sender<swage_agent::DetachedDelegation>>,
     mut execution: std::pin::Pin<
         Box<impl std::future::Future<Output = Result<swage_storage::AgentMessage, AgentError>>>,
@@ -983,9 +983,9 @@ pub(crate) async fn track_delegated_session(
         biased;
         started = &mut started_rx => {
             match started {
-                Ok(started) => {
-                    let session_id = started.child_session_id;
-                    let turn_id = started.child_turn_id;
+                Ok(swage_agent::ChildStart { child, registered }) => {
+                    let session_id = child.child_session_id;
+                    let turn_id = child.child_turn_id;
                     let owner = match state.turn_ownership.session(session_id).claim().await {
                         Some(claim) => Some(claim.start_with_withdrawal(turn_id, token, withdrawal)),
                         None => {
@@ -996,7 +996,9 @@ pub(crate) async fn track_delegated_session(
                     state.child_turn_ends.watch(turn_id);
                     let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
-                    if let Some(sender) = forward_started { let _ = sender.send(started); }
+                    if let Some(sender) = forward_started { let _ = sender.send(child); }
+                    // From here a Stop reaches the child, which may begin.
+                    let _ = registered.send(());
                     let result = execution.await;
                     // The guard stays armed until the child has handed its
                     // session on: a stop can drop this future while it settles.
@@ -1015,19 +1017,9 @@ pub(crate) async fn track_delegated_session(
                 Err(_) => execution.await,
             }
         }
-        result = &mut execution => {
-            // Completion can win the same poll that published the address.
-            if let Ok(started) = started_rx.try_recv() {
-                let session_id = started.child_session_id;
-                let turn_id = started.child_turn_id;
-                deliver_after_delegated_turn(state, session_id, turn_id).await;
-                announce_delegated_outcome(state, session_id, turn_id, &result).await;
-                crate::service::announce_session_updated(&state.broadcast, session_id);
-                if let Some(sender) = forward_started { let _ = sender.send(started); }
-                drain_queue_after_delegated_turn(state, session_id, turn_id).await;
-            }
-            result
-        },
+        // A child waits to be registered before it runs, so one that ends here
+        // failed before it had a turn to track.
+        result = &mut execution => result,
     }
 }
 
@@ -2357,15 +2349,18 @@ mod settlement_tests {
         let (registered, registered_rx) = oneshot::channel();
         let delegate_message_id = Uuid::new_v4();
         started
-            .send(swage_agent::DetachedDelegation {
-                delegate_message_id,
-                child_session_id: session_id,
-                child_thread_id: thread_id,
-                target_agent_id: "gateway".into(),
-                child_turn_id: turn.id,
-                status: None,
-                status_as_of: None,
-                error_message: None,
+            .send(swage_agent::ChildStart {
+                child: swage_agent::DetachedDelegation {
+                    delegate_message_id,
+                    child_session_id: session_id,
+                    child_thread_id: thread_id,
+                    target_agent_id: "gateway".into(),
+                    child_turn_id: turn.id,
+                    status: None,
+                    status_as_of: None,
+                    error_message: None,
+                },
+                registered: tokio::sync::oneshot::channel().0,
             })
             .ok()
             .unwrap();
@@ -2735,15 +2730,18 @@ mod settlement_tests {
         state.listen_to_session(session_id, events).await;
         let (started, started_rx) = oneshot::channel();
         started
-            .send(swage_agent::DetachedDelegation {
-                delegate_message_id: Uuid::new_v4(),
-                child_session_id: session_id,
-                child_thread_id: thread_id,
-                target_agent_id: "gateway".into(),
-                child_turn_id: turn.id,
-                status: None,
-                status_as_of: None,
-                error_message: None,
+            .send(swage_agent::ChildStart {
+                child: swage_agent::DetachedDelegation {
+                    delegate_message_id: Uuid::new_v4(),
+                    child_session_id: session_id,
+                    child_thread_id: thread_id,
+                    target_agent_id: "gateway".into(),
+                    child_turn_id: turn.id,
+                    status: None,
+                    status_as_of: None,
+                    error_message: None,
+                },
+                registered: tokio::sync::oneshot::channel().0,
             })
             .ok()
             .unwrap();

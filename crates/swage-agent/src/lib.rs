@@ -37,7 +37,7 @@ pub use builder::AgentBuilder;
 pub use config::{AgentConfig, CompactionThreshold};
 pub use context_transfer::TransferredContext;
 pub use delegation::{
-    ActiveDelegation, ActiveDelegations, DelegatedAssembly, DelegatedAssemblyError,
+    ActiveDelegation, ActiveDelegations, ChildStart, DelegatedAssembly, DelegatedAssemblyError,
     DelegatedChildContinuation, DelegationContextAssembler, DelegationExecutor, DelegationHandler,
     DelegationOutcome, DelegationSnapshotRecorder, DetachedDelegation, ObserveDelegatedEnd,
     active_delegations,

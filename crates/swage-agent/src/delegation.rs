@@ -270,7 +270,7 @@ impl DelegationExecutor {
         session_metadata: serde_json::Value,
         session_runtime: swage_storage::SessionRuntime,
         cancel_token: tokio_util::sync::CancellationToken,
-        started_tx: Option<tokio::sync::oneshot::Sender<DetachedDelegation>>,
+        started_tx: Option<tokio::sync::oneshot::Sender<ChildStart>>,
         existing_child: Option<DelegatedChildContinuation>,
         working_directory: Option<String>,
         effort: Option<swage_core::ResolvedEffort>,
@@ -472,7 +472,15 @@ impl DelegationExecutor {
         };
 
         if let Some(started_tx) = started_tx {
-            let _ = started_tx.send(started);
+            let (registered, caller_ready) = tokio::sync::oneshot::channel();
+            let start = ChildStart {
+                child: started,
+                registered,
+            };
+            if started_tx.send(start).is_ok() {
+                // An error is the caller letting go without an answer.
+                let _ = caller_ready.await;
+            }
         }
 
         // Everything from here to the agent's own run can fail before the
@@ -852,6 +860,15 @@ pub enum DelegationOutcome {
     Detached(DetachedDelegation),
 }
 
+/// A child about to run, handed to the caller that tracks it. The child does
+/// no work until the caller sends on `registered` or drops it, so a Stop,
+/// which reaches the child through what the caller registers, reaches
+/// everything the child does.
+pub struct ChildStart {
+    pub child: DetachedDelegation,
+    pub registered: tokio::sync::oneshot::Sender<()>,
+}
+
 /// Durable references for independently running delegated work.
 pub struct DetachedDelegation {
     /// The delegate message that tracks lifecycle and correlates the result.
@@ -1143,7 +1160,7 @@ mod tests {
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
 
-        let result = Box::pin(executor.execute_delegation(
+        let mut execution = Box::pin(executor.execute_delegation(
             &delegate_message,
             None,
             None,
@@ -1162,9 +1179,31 @@ mod tests {
             None,
             None,
             None,
-        ))
-        .await
-        .expect("a child that cannot be built still answers with its Result");
+        ));
+        // Polled until it waits: a child nobody has registered does nothing.
+        assert!(futures::poll!(&mut execution).is_pending());
+        let ChildStart {
+            child: started,
+            registered,
+        } = started_rx
+            .await
+            .expect("the caller learns the failed child's address");
+        assert!(
+            swage_storage::store::MessageStore::list_messages_by_thread(
+                &*storage,
+                started.child_thread_id
+            )
+            .await
+            .expect("read the child's thread")
+            .is_empty(),
+            "the child began before its caller registered it"
+        );
+        registered
+            .send(())
+            .expect("the child waits to be registered");
+        let result = execution
+            .await
+            .expect("a child that cannot be built still answers with its Result");
         let error = result.payload["error"]
             .as_str()
             .expect("the Result carries the construction failure")
@@ -1172,9 +1211,6 @@ mod tests {
         if !schema_retry {
             assert!(error.contains(expected_reason), "{error}");
         }
-        let started = started_rx
-            .await
-            .expect("the caller learns the failed child's address");
         assert_eq!(
             storage
                 .get_agent_message(delegate_message.id)
