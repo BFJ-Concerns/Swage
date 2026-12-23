@@ -208,10 +208,12 @@ impl Handed {
     }
 }
 
+/// Where the person's message is. A tool's results are kept under the same
+/// role.
 fn asked_at(context: &[ChatMessage]) -> Option<usize> {
     context
         .iter()
-        .rposition(|message| message.role() == Role::User)
+        .rposition(|message| message.role() == Role::User && !message.carries_tool_result())
 }
 
 fn texts_by(role: Role, messages: &[ChatMessage]) -> Vec<String> {
@@ -222,17 +224,17 @@ fn texts_by(role: Role, messages: &[ChatMessage]) -> Vec<String> {
         .collect()
 }
 
-/// What was said before the person's message, each message under its
-/// speaker's name.
+/// What was said and done before the person's message: each message under
+/// its speaker's name, the tools called and what they returned among them.
 fn said_before(context: &[ChatMessage]) -> String {
     let asked = asked_at(context);
-    context
+    let before: Vec<_> = context
         .iter()
         .enumerate()
         .filter(|(at, message)| Some(*at) != asked && message.role() != Role::System)
-        .map(|(_, message)| format!("{:?}: {}", message.role(), message.text_content()))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .map(|(_, message)| message.clone())
+        .collect();
+    swage_core::transcript_for_model_context(&before)
 }
 
 /// The session's instructions with what was `said_before` the program's own

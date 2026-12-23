@@ -1227,8 +1227,9 @@ One process per prompt: the program's agent owns the model loop and
   the program carried out are `installed_program_item` events, not tool calls.
 - `threads.program_conversation_json` keeps the program's conversation id, the
   setup it was held under (the provider and the session's folders among it),
-  the last turn it served, and what was said in the thread before it began,
-  which goes with the instructions of every turn that resumes it. A turn
+  the last turn it served, and what was said and which tools were called in the
+  thread before it began, which goes with the instructions of every turn that
+  resumes it. A turn
   resumes it only when that is the thread's previous turn and the setup is
   unchanged; a resume that fails before anything comes of it starts over once
   with the whole conversation. A call or an action the turn took up counts as

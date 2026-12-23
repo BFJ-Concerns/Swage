@@ -11,7 +11,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use swage_agent::AgentConfig;
 use swage_agent::approval::{AnswerScope, ApprovalDecisionValue};
-use swage_core::Effort;
+use swage_core::{Effort, ToolCall};
 use swage_protocol::client::permission::PermissionPreset;
 use swage_storage::store::{AuditStore, ToolCallStore};
 use swage_storage::{NewTurn, ThreadStore};
@@ -661,7 +661,7 @@ async fn a_thread_goes_on_in_the_program_s_own_conversation_while_it_is_whole() 
                 assert_eq!(prompt, "Four?");
                 let instructions = stage.argument_file("--append-system-prompt-file");
                 assert!(instructions.starts_with("Be brief."));
-                assert!(instructions.contains("Assistant: Three."));
+                assert!(instructions.contains("[assistant] Three."));
                 assert!(!instructions.contains("Four?"));
             })],
         )
@@ -677,7 +677,7 @@ async fn a_thread_goes_on_in_the_program_s_own_conversation_while_it_is_whole() 
                 assert_eq!(stage.argument("--resume").unwrap(), "new");
                 assert_eq!(prompt, "Five?");
                 let instructions = stage.argument_file("--append-system-prompt-file");
-                assert!(instructions.contains("Assistant: Three."));
+                assert!(instructions.contains("[assistant] Three."));
                 assert!(!instructions.contains("Four."));
             })],
         )
@@ -693,7 +693,48 @@ async fn a_thread_goes_on_in_the_program_s_own_conversation_while_it_is_whole() 
             [claude_replies("other", "Six.", |stage, _| {
                 assert_eq!(stage.argument("--resume"), None);
                 let instructions = stage.argument_file("--append-system-prompt-file");
-                assert!(instructions.contains("Assistant: Five."));
+                assert!(instructions.contains("[assistant] Five."));
+            })],
+        )
+        .await;
+}
+
+/// What the session's tools have done is told with the rest, so that a
+/// program taking over a thread does not do it again.
+#[tokio::test]
+async fn a_program_taking_over_a_thread_is_told_which_tools_ran_and_what_they_returned() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let mut context = vec![system("Be brief."), user("Take a note.")];
+    context.extend(swage_core::build_tool_round_messages(
+        &[ToolCall {
+            call_id: "c1".into(),
+            name: "note".into(),
+            arguments: json!({ "text": "milk" }),
+        }],
+        &[swage_core::ToolResult {
+            call_id: "c1".into(),
+            content: "kept as note 7".into(),
+            is_error: false,
+        }],
+        "One moment.",
+    ));
+    context.push(user("Go on."));
+    session
+        .run(
+            context,
+            "Go on.",
+            [claude_replies("new", "Done.", |stage, prompt| {
+                assert_eq!(prompt, "Go on.");
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                for told in [
+                    "[user] Take a note.",
+                    "[assistant] One moment.",
+                    "milk",
+                    "[tool] ",
+                    "kept as note 7",
+                ] {
+                    assert!(instructions.contains(told), "{told}: {instructions}");
+                }
             })],
         )
         .await;
@@ -731,7 +772,7 @@ async fn a_conversation_the_program_no_longer_has_starts_over_whole() {
                     assert!(
                         stage
                             .argument_file("--append-system-prompt-file")
-                            .contains("Assistant: One.")
+                            .contains("[assistant] One.")
                     );
                 }),
             ],
