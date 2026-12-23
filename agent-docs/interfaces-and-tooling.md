@@ -2569,8 +2569,8 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 
 ### Configuration
 
-`model_provider`, `topic`, `conversation`, `workflow`, `security_settings`
-and `plugin_settings`: see
+`model_provider`, `topic`, `conversation`, `workflow`,
+`workflow_question`, `security_settings` and `plugin_settings`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
 ### Plugins

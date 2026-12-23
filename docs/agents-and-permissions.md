@@ -159,7 +159,7 @@ tools can also be granted individually in **Settings → Tools**.
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, and choose the saved surfaces each new session in the topic opens with. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder widens what later sessions can reach, so a session that reviews actions asks you first, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. |
-| `security_settings` | The running session’s permission preset and the installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
+| `security_settings` | The installation or topic security settings, including the preset for new sessions. Grant this tool by name or through a named bundle. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
 
 `conversation`, outside the bundle, lists and reads conversations, starts
 an empty one in a topic or in the general scope, branches one from a
@@ -169,10 +169,10 @@ material to one or removes it. It changes no conversation's agent, effort
 or permissions, and sends no message. An agent cannot stop or delete the
 conversation it is running in.
 
-Two tools let an agent act in your place in another conversation, where
-what it does runs with that conversation's agent and permissions rather
-than its own. Neither is in any bundle, and a wildcard grant never gives
-them: you grant each by name. In a session that reviews actions, each
+Three tools let an agent act in your place in another conversation or in a
+workflow run, where what it does runs with that conversation's or run's
+agents and permissions rather than its own. None is in any bundle, and a
+wildcard grant never gives them: you grant each by name. In a session that reviews actions, each
 change is asked about first, even in a sandboxed turn.
 
 - `conversation_turn` sends a message to another conversation, and with
@@ -183,12 +183,18 @@ change is asked about first, even in a sandboxed turn.
   question offers. An answer it remembers never applies to the agent's own
   work, so the agent's own later questions are still put to you; the
   remembered answers in Settings say whose work each such answer leaves
-  out.
+  out. It cannot allow a conversation's switch to unrestricted: that
+  question waits for you.
+- `workflow_question` answers a question a workflow run is waiting on, in
+  any topic: a [decision hold](workflow-engine.md#decision-holds), with one
+  of its verdicts, or an event the script is waiting for. The agent reads
+  what the run asks with `workflow`, so grant it both.
 
-Neither reaches the agent's own work: the conversation it is running in,
-one that started it, one it started, or one started by the same work.
-Everything either does is recorded in the other conversation's record as
-the agent's, not yours.
+None reaches the agent's own work: the conversation it is running in,
+one that started it, one it started, one started by the same work, or a
+workflow run any of those started. Everything they do is recorded as the
+agent's, not yours, in the record of the conversation acted in or, for a
+workflow run, of the conversation that started it.
 
 `surface`, outside the bundle, lists and reads any conversation's
 surfaces and the surface library, and makes the changes the surface panel
@@ -205,7 +211,7 @@ an interrupted one. A Stop an agent asks for is recorded as that agent's,
 in its conversation.
 
 Each of `topic`, `conversation`, `conversation_turn`, `pending_question`,
-`surface` and `workflow` makes its changes through
+`surface`, `workflow` and `workflow_question` makes its changes through
 the routes the screens call, so a change made by an agent is checked,
 applied and recorded as the same change made on the screen is, and the
 screen opened afterwards shows it.
@@ -228,11 +234,10 @@ recorded as plugin events against the session rather than in configuration
 history. See
 [Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
-A granted agent can use `security_settings` with session scope to read its
-current preset or change it during a running turn. A tighter preset stops
-other work in the session and ends the turn’s ability to call tools. A
-looser preset takes effect on the next turn. You can also change the preset
-in the conversation.
+None of these tools changes the permission preset of a conversation, the
+agent's own or any other. You switch it from the **Permissions** menu in
+the conversation. An agent granted `security_settings` can read the preset it
+runs under, and one asked to change it tells you where to.
 
 Applied changes appear in configuration history with the prior and new
 values and the session that made the change. Provider credentials are

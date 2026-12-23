@@ -18,6 +18,8 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 | `POST /api/topics/{id}/workflow-runs` | `{source, args, budget?}`: inline JavaScript source, JSON arguments and optional `WorkflowBudget`. | `WorkflowRun`, including the new run's `id`. |
 | `POST /api/workflow-scripts/{id}/runs` | `{args, budget?}`: JSON arguments and optional `WorkflowBudget`. | `WorkflowRun` for the saved or carried script. |
 | `GET /api/workflow-runs/{id}` | None | `WorkflowRunDetailResponse`. Read `run.state` and, when present, `run.final_output`, `run.error_message`, `run.handover` and `run.terminal_account`. The response also includes `journal`, `timer_wake_at`, `wake_metrics`, `holds` and `hold_metrics`. |
+| `POST /api/workflow-runs/{id}/holds` | `{hold_id, verdict}`: an open hold of this run and one of its `verdicts`. | `AnswerWorkflowRunHoldResponse`. A verdict outside the set is refused with 422 and kept in the hold's `rejections`; a hold of another run is 404. |
+| `POST /api/workflow-runs/{id}/events` | `{kind, payload}`: a namespaced kind and JSON. | `PostWorkflowRunEventResponse`. |
 
 For an argument-free script send `"args": {}`. The `workflow_run` tool
 starts a workflow by name. A saved workflow can also fill the turn graph's
@@ -771,6 +773,9 @@ event posted from an agent worker through `run_event_post`. Pass
 `{action: "post", run_id, kind, payload}` with the target run UUID. The tool
 reaches only runs in the calling session's topic: `post_external_run_event`
 takes that topic as its scope and answers a run outside it as not found.
+`workflow_question` posts to a run in any topic through
+`POST /api/workflow-runs/{id}/events`, in the person's place
+(`stand_in::refuse_own_run`).
 
 ### Awaiting events
 
@@ -793,7 +798,10 @@ hold with fewer is refused at raise and never reaches a decider. The hold is
 registered on the run: the run page shows it and takes no answer, and an
 agent granted the `workflow_hold` tool lists the open holds in its topic
 (`action: "list"`) and answers one (`action: "answer"` with the `hold_id` and a `verdict` from
-the set), the answering session recorded; the script names no decider. An
+the set), the answering session recorded; the script names no decider.
+`POST /api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`)
+answers one in any topic, for the person's client and for an agent granted
+`workflow_question`. An
 answer outside the set is refused with feedback and the hold keeps waiting.
 The run resumes with `{ verdict }`; cancelling the run releases its holds.
 The raise and the answer are journalled (the `hold` entry, settled by the

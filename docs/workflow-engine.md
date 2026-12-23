@@ -516,7 +516,9 @@ A workflow script appends to its run's pending queue with
 sends `action: "post"`, the target run UUID in `run_id`, a `kind` and a JSON
 `payload`. The run must be in the topic of the session that calls the tool: a
 run in another topic is answered as not found, as a run that does not exist
-is.
+is. An agent granted `workflow_question` can post to a run in any topic in
+your place, except one its own work started; see [Configuration in
+conversation](agents-and-permissions.md#configuration-in-conversation).
 
 Event kinds are namespaced. Use two or more non-empty segments of ASCII
 letters, digits, `_` and `-`, joined by `.`, `:` or `/` (for example,
@@ -574,7 +576,10 @@ hold with fewer is refused at raise and never reaches a decider. The hold is
 registered on the run: the run page lists it, and an agent granted the
 `workflow_hold` tool lists the open holds in its topic (`action: "list"`) and
 answers one (`action: "answer"` with the `hold_id` and a `verdict` from the
-set), the answering session recorded; the script names no decider. An answer outside the
+set), the answering session recorded; the script names no decider. An agent
+granted `workflow_question` can answer one in any topic in your place, except
+on a run its own work started, and `POST /api/workflow-runs/{id}/holds` with
+`{hold_id, verdict}` takes your own answer. An answer outside the
 set is refused with feedback and the hold keeps waiting. The run resumes with
 `{ verdict }`; cancelling the run releases its holds. The raise and the answer
 are journalled, each refused answer is kept on the hold's record with its
