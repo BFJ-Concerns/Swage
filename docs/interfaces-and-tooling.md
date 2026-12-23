@@ -7,6 +7,27 @@ description: Provider setup and credentials, protocol selection, network access,
 Use this reference to configure gateway access and providers, operate
 sessions, workspaces and devices, or look up the API and plugin interfaces.
 
+- **Setting up:** [network binding and pairing](#network-binding),
+  [providers and models](#provider-setup), [keys and other
+  credentials](#provider-credentials), [voice](#voice-capabilities).
+- **Working in the web UI:** [sessions](#recent-sessions),
+  [branches](#conversation-branching), [commands and
+  skills](#commands-and-skills), [images](#image-attachments), [reference
+  material](#reference-material), [surfaces](#surfaces), [the memory
+  tab](#settings-memory-view).
+- **Seeing what happened:** [the record](#the-record), [a turn's
+  context](#turn-context-inspector), [how turns
+  end](#turn-completion-states).
+- **Running a gateway:** [lifecycle](#gateway-lifecycle),
+  [devices](#devices), [delivery targets](#delivery-targets), [outbound
+  connections](#outbound-connections).
+- **Building on Swage:** [running a prompt from the command
+  line](#run-a-prompt-from-the-command-line), [the
+  API](#api-reference) and [its errors](#api-error-contract), [building from
+  source](#build-and-test-commands).
+- **Writing a plugin:** [plugins](#plugins), [the turn
+  graph](#the-turn-graph), [the tools a gateway offers](#gateway-tools).
+
 For a source build, follow the [README quick start](../README.md#quick-start),
 including its `PATH` step, before running the CLI examples on this page.
 
@@ -227,10 +248,11 @@ writes nothing in the data root.
 
 The **Memory** tab in Settings lists every memory page — general and
 per-topic — and lets you read any page in full. A chat box at the bottom of
-the tab changes memory by sending an instruction to the platform's curator.
-The curator processes the instruction and returns its reply alongside every
-page it changed, shown in the same view so you can see exactly what was
-updated.
+the tab changes memory by sending an instruction to the curator, the
+built-in agent that keeps memory pages and reads each conversation for
+things worth keeping once it falls quiet. The curator carries out the
+instruction, and its reply appears in the same view beside every page it
+changed.
 
 The curator's background notices link directly to the page they name:
 clicking a notice opens the Memory tab with that page selected. The link
@@ -247,9 +269,8 @@ instruction given in the Memory tab states is cited as
 `(settings instruction, <date>)`, the date the instruction was given; that
 citation is plain text, not a link.
 
-Memory is the only way the operator reads and edits pages from Settings; there
-is no direct page-editing interface — every change made there runs through
-the curator.
+The Memory tab is the only place in Settings to read memory pages. You
+cannot edit a page there by hand: every change goes through the curator.
 
 In a conversation, ask the assistant to remember, correct or forget
 something and it changes memory itself, then says in its reply which page it
@@ -298,6 +319,11 @@ including responses that hit the output limit. Both name the session they
 ran in. An entry with returned content shows it under **What it returned**.
 **Setting changes**, **Variants chosen** and **Turn context** are the
 record's other views.
+
+Each entry under **Setting changes** names the settings that changed, in the
+words Settings uses for them, with their prior and new values. A setting of
+one provider or model appears under it, as in "Models › local:fast › Default
+effort". The whole prior and new objects are collapsed beneath the entry.
 
 A completion's entry also holds what the provider's prompt cache did for
 the call; see [Prompt cache](#prompt-cache).
@@ -350,13 +376,6 @@ cache served or stored, and counts the calls by verdict:
 Each call is compared with earlier calls of the same conversation, provider
 and model that the gateway still holds in memory; a restart forgets them.
 The web UI does not show this report.
-
-Each configuration change entry names the settings that changed, in the
-words Settings uses for them, with their prior and new values. A setting
-of one provider or model appears under it — for example,
-"Models › local:fast › Default effort" — so you can see at a glance what
-moved. The whole prior and new objects are kept collapsed beneath each
-entry for the complete picture.
 
 ## Turn context inspector
 
@@ -774,6 +793,8 @@ says what that rests on; choosing it again clears the model's own answer.
 In `config.toml` the two are `accepts_supplied_reasoning` and
 `drops_earlier_reasoning` under `[models.entries.<model>.capabilities]`. An
 agent granted `model_provider` can also read and change both.
+
+### Short replies
 
 A model on OpenAI's Responses API at OpenAI's own address is asked for
 short replies (OpenAI's low verbosity) when it is a GPT model from GPT-5
@@ -1798,8 +1819,8 @@ to require Chromium for the Rust browser tool tests, as CI does.
 `just test-e2e` runs the browser journeys: it builds the gateway with the
 current frontend embedded, starts it with disposable data and drives the web
 UI in the headless Chromium the frontend's Playwright version pins, which it
-installs when the machine lacks it. Neither `just test` nor `just verify`
-runs them. Arguments go to Playwright, so
+installs when the machine lacks it. `just test` does not run
+them. Arguments go to Playwright, so
 `just test-e2e -g "<journey title>"` runs one journey. Run a journey this
 way rather than through Playwright directly: the recipe's launcher gives each
 run the gateway it built and the directories some journeys read.
@@ -1832,39 +1853,6 @@ The experimental source build uses Cargo directly. After installing the
 run `V8_FROM_SOURCE=1 cargo build --locked --bin swage`. This asks the
 `v8` crate to compile V8 from source. The prebuilt archive is pinned for
 `x86_64-unknown-linux-gnu`.
-
-## Verification gate
-
-Run `just check-gate` for the static checks or `just verify` for the full
-gate. `just ci` is an alias for `just verify`.
-
-The gate runs ten stages. The first eight stop at the first failure.
-The last two both run once the static checks pass.
-
-1. **Tracked-local-state check**
-2. **Tracker-tag check**
-3. **Changelog-entry check** refuses an entry under `changelog.d/` that
-   `just gather-changelog` could not gather.
-4. **Documentation-index check** compares the generated documentation
-   indexes, `llms-full.txt` among them, with their source pages.
-5. **Format check**
-6. **Frontend type check**
-7. **Frontend design-token check**
-8. **Clippy** lints every Rust target, tests included, and is the gate's
-   Rust type check.
-9. **Test suite**, which also parses every workflow the product ships.
-10. **Projection freshness** checks the protocol projections against the
-   artefacts regenerated by the tests.
-
-After the stages, whether or not one failed, `just verify` (and
-`just test`) caps Cargo's target directory at 50 GB with `cargo sweep`,
-skipped with a notice where cargo-sweep is not installed, and prints how
-big the build artefacts are and how much the run cleaned. A failure to
-measure the target directory, before or after, or of that cleanup fails
-the run, as a stage does. Where the run started more than one external
-command, it ends with how long each of those commands took and the total.
-
-See [Build and test commands](#build-and-test-commands) for prerequisites.
 
 ## Client-side route handling
 

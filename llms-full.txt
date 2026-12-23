@@ -1831,77 +1831,28 @@ forwarded request. Enforce downstream access at that proxy.
 
 ## Outbound TLS
 
-The `swage-outbound-tls` crate (`crates/swage-outbound-tls`) holds the TLS
-of the connections Swage opens. A client that dials out is built through
-it, by one of three functions, each given the `PeerTrust` its peer is
-verified by:
-
-| Client | Built with |
-|---|---|
-| A reqwest client | `http_client_builder(&trust)`, which returns a `reqwest::ClientBuilder` for the caller's timeouts, headers, redirects and proxy; it offers HTTP/2 and HTTP/1.1 |
-| A tokio-tungstenite socket | `websocket_connector(&trust)`, handed to `connect_async_tls_with_config` |
-| A connection the caller secures itself | `client_config(&trust)`, a `rustls::ClientConfig` with no application protocol set |
-
-`reqwest::Client::new`, `reqwest::Client::builder` and
-`tokio_tungstenite::connect_async` configure their own TLS and are not for
-a connection that leaves the machine; a test's client on loopback may use
-them. Every client in the `swage` binary is built through the crate:
-
-| Client | How |
-|---|---|
-| Provider calls, model listings, the fetch and search tools, Telegram, deliveries, the DevTools client | `swage_provider::http::build_client_for(address, configure)`, which hands `configure` an `http_client_builder` on `machine_store()` and, where the store cannot be read and `address` is plain HTTP, one on `no_certificate()` |
-| Webhooks | `http_client_builder(&PeerTrust::machine_store())`, since one client serves every address |
-| `swage-client`'s `GatewayClient` and `GatewayWebSocket`; `swage-device`'s registration and link | `http_client_builder` and `websocket_connector` on `PeerTrust::for_address`, following no redirect |
-| A provider call under a wrapper | `client_config`, on the `PeerTrust` the wrapper names (`CallWrapper::peer_trust`), with resumption disabled and HTTP/1.1 alone set on it (`swage-provider`'s `call_wrapper/connection/tls.rs`) |
-
-`PeerTrust` is where a client says whose certificate it accepts; reqwest
-ignores `add_root_certificate` and `tls_certs_only` on a builder that
-carries a configuration.
-
-| `PeerTrust` | Accepts |
-|---|---|
-| `machine_store()` | A peer the machine's certificate store vouches for, checked by rustls-platform-verifier |
-| `machine_store_and(roots)` | The same, and a peer one of `roots` signed; how a test trusts its own peer |
-| `no_certificate()` | No peer. For a client that speaks only plain HTTP or WebSocket, so that it is made on a machine with no certificate store |
-| `for_address(address)` | `machine_store()` for an `https` or `wss` address and `no_certificate()` for any other; for a client that follows no redirect to another scheme |
-
-A function returns `PeerVerificationUnavailable` where the machine's store
-cannot be read.
-
-Every configuration the crate makes is built on `provider()`
-(`src/provider.rs`), a rustls crypto provider on aws-lc-rs, and keeps its
-own session store (`src/session_store.rs`). The store resumes sessions and
-never names the key exchange group a peer chose before, so every connection
-opens with the provider's first key share.
-
-`install()` runs first in `main` and also makes `provider()` the process
-default. No client in the binary depends on it; it covers a client built
-any other way, since reqwest 0.13 on its `rustls` feature reads the default
-each time a client is built and tokio-tungstenite builds its own
-configuration from it. Such a client keeps rustls's own session store,
-which opens the next connection to a name with the group its peer last
-chose. Where a provider is already installed, `install()` accepts that
-provider if its key-exchange groups have the same names in the same order,
-comparing nothing else (cipher suites, signature algorithms and group
-implementations are not checked), and otherwise returns
-`OtherProviderInstalled`.
-
-OpenSSL is not in the build, so a peer that offers only finite-field DHE or
-RSA key exchange, only CBC suites, or only TLS 1.0 or 1.1 is refused.
-
-`provider()` keeps everything aws-lc-rs offers and reorders it:
+Every HTTPS and secure WebSocket connection the `swage` binary opens (provider
+calls, model listings, the fetch and search tools, channels, deliveries,
+webhooks, `swage run` and a device's link to its gateway) offers:
 
 | What | Order |
 |---|---|
+| Versions | TLS 1.2 and 1.3 |
 | Key exchange groups | X25519MLKEM768, SECP256R1MLKEM768, MLKEM1024, MLKEM768, P-384, P-521, X25519, P-256 |
-| First key share | X25519MLKEM768 alone, without its X25519 share; a TLS 1.3 peer without ML-KEM answers with a HelloRetryRequest, one extra round trip; a TLS 1.2 peer (the `tls12` feature is on) picks from `supported_groups` with none |
-| Signature verification | rustls-webpki's ML-DSA-44, -65 and -87 added; schemes asked for in the order ML-DSA, ECDSA P-384 and P-521, then the rest |
-| Cipher suites | SHA-384 suites before SHA-256 ones; ciphers as aws-lc-rs ships them |
+| First key share | X25519MLKEM768 alone, on every connection, whatever the peer chose last time; a TLS 1.3 peer without ML-KEM costs one extra round trip |
+| Signature schemes | ML-DSA, then ECDSA P-384 and P-521, then the rest |
+| Cipher suites | AEAD suites only, SHA-384 before SHA-256 |
 
-P-521 is a group of the crate's own (`SECP521R1`), built on aws-lc-rs's
-agreement API.
+- A peer that offers only finite-field DHE or RSA key exchange, only CBC
+  suites, or only TLS 1.0 or 1.1 is refused.
+- A peer's certificate is checked against the machine's certificate store.
+  Where that store cannot be read, HTTPS and `wss` connections cannot be
+  made, nor can a delivery to a webhook target at any address; other plain
+  HTTP and `ws` ones still can.
+- The command line's and a device's connection to a gateway follows no
+  redirect.
 
-Outside the provider:
+These connections use their own TLS instead:
 
 - The desktop shell's connection to a gateway is Chromium's, inside
   Electron.
@@ -2489,26 +2440,43 @@ provider-specific parts described above.
 
 ## Reference material
 
-The composer's **Attach files** and **Attach folder** controls give a session
-material to work from. A PNG or JPEG image (chosen, or pasted into the message
-field) goes with the next message as an [image attachment](#image-attachments).
-A text file, and each text file of a chosen folder, is registered at once as
-the session's reference material through `POST /api/materials`, titled by its
-name or, for a folder, by its path within the folder. When attaching a folder,
-the composer skips files with any path segment starting with a dot. It rejects the whole folder
-if more than 500 files remain, before checking their size or content. For
-an accepted folder it skips empty files, files over 1 MiB and decoded files
-containing a NUL character. The list under the message field shows the
-session's active material, and **Remove** archives one.
+Reference material is text registered against a session or a topic for its
+agents to read.
 
-Each turn's context carries the active material of its session and, inside a
-topic, of that topic: one entry per material with its title, type, size and
-id. The context quotes materials with a `text/` MIME type whole when
-they fit the 4 KiB per-material limit and the space left in the turn's
-16 KiB quote budget. Other materials remain listed by ID. The agent reads
-material by ID with `material_read`, in parts when it exceeds the tool output limit
-(`[tools] max_output_bytes`). Archived material, and material of another
-session or topic, is neither listed nor readable.
+| Request | Does |
+|---|---|
+| `POST /api/materials` | Registers material and answers `201` with a `MaterialResponse`, whose `id` the other requests take |
+| `GET /api/sessions/{id}/materials`, `GET /api/topics/{id}/materials` | Lists a session's or a topic's material, `{"materials": […]}`, each with its `status` |
+| `GET /api/materials/{id}` | Reads one, with its `content_text` |
+| `POST /api/materials/{id}/archive`, `POST /api/materials/{id}/restore` | Takes one out of context, or puts it back |
+
+`CreateMaterialRequest`:
+
+| Field | Value |
+|---|---|
+| `scope_kind` | `session` or `topic` |
+| `session_id`, `topic_id` | The one `scope_kind` names is required, and the other is refused |
+| `title` | Required, not blank |
+| `relative_path` | Required, not blank: where the text is kept under the scope's own materials directory |
+| `mime_type` | Optional, default `text/markdown` |
+| `content_text` | Required, not empty |
+
+From a conversation, the `conversation` tool's `create_material`,
+`list_session_materials` and `archive_material` make the same requests.
+
+Each turn's context lists the active material of its session and of its
+topic: title, type, size and id. A material with a `text/` MIME type is
+quoted whole when it fits 4 KiB and what is left of the turn's 16 KiB quote
+budget. Read any other with `material_read`: `id`, optional `offset_bytes`
+(the last result's `next_offset_bytes`) and optional `max_output_bytes`,
+bounded by `[tools] max_output_bytes`. Archived material, and material of
+another session or topic, is neither listed nor readable.
+
+The composer's **Attach files** and **Attach folder** register text files as
+session material. A folder of more than 500 files, dot-paths aside, is
+rejected whole; empty files, files over 1 MiB and files holding a NUL
+character are skipped. A PNG or JPEG goes with the next message as an
+[image attachment](#image-attachments) instead.
 
 ## Provider setup
 
@@ -3736,9 +3704,7 @@ Run these from the repository root; each needs `just`.
 | Command | Does |
 |---|---|
 | `just test` | The Rust workspace, frontend and desktop-shell suites. The Rust runner is cargo-nextest; `SWAGE_TEST_RUNNER=cargo` uses Cargo alone. `SWAGE_BROWSER_TESTS=required` fails the Rust browser tool tests where no Chromium is found, where they would otherwise skip. Electron smoke checks need a graphical session and skip without one |
-| `just test-e2e [args]` | The browser journeys, which neither `just test` nor `just verify` runs: builds the gateway with the frontend embedded, starts it on disposable data, installs the Playwright-pinned headless Chromium where missing, and passes `args` to Playwright; `just test-e2e -g "<journey title>"` runs one journey |
-| `just check-gate` | The static checks of `just verify` alone, stopping at the first failure |
-| `just verify` (`just ci`) | The whole gate |
+| `just test-e2e [args]` | The browser journeys, which `just test` does not run: builds the gateway with the frontend embedded, starts it on disposable data, installs the Playwright-pinned headless Chromium where missing, and passes `args` to Playwright; `just test-e2e -g "<journey title>"` runs one journey |
 | `just fetch-v8` | Downloads the V8 static library pinned in `v8-archive.toml` and checks its checksum; the build and test recipes run it first |
 | `just build-dev-embedded` | Builds the gateway with the current frontend embedded |
 | `just install [prefix]` | Builds a release gateway with the frontend embedded, replaces `<prefix>/swage` (default `~/.local/bin`) and runs `gateway restart` where a gateway is running and healthy |
