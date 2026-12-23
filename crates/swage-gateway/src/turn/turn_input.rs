@@ -54,6 +54,10 @@ pub struct TurnInput {
     /// waits, and a choice the catalogue no longer offers by that key
     /// refuses the turn.
     pub(crate) model_choice: Option<String>,
+    /// The turn runs on the model its agent's configuration names now,
+    /// whatever model the session holds, and leaves the session's own as it
+    /// stands. For a turn the platform makes on its own account.
+    pub(crate) on_configured_model: bool,
     /// Skills the person's message named, activated by this turn once its
     /// admission has let the message through.
     pub(crate) skill_names: Vec<String>,
@@ -82,6 +86,7 @@ impl TurnInput {
             step_failure_plan: None,
             held_turn_end: None,
             model_choice: None,
+            on_configured_model: false,
             skill_names: Vec::new(),
         }
     }
@@ -106,6 +111,13 @@ impl TurnInput {
     /// starts.
     pub(crate) fn with_model_choice(mut self, model_choice: Option<String>) -> Self {
         self.model_choice = model_choice;
+        self
+    }
+
+    /// Run this turn on the model its agent's configuration names now, in
+    /// place of any the session holds.
+    pub(crate) fn on_configured_model(mut self) -> Self {
+        self.on_configured_model = true;
         self
     }
 

@@ -309,6 +309,17 @@ handed it over finishes. Beside the switch,
 **Memory curation** sets how many minutes a conversation must be quiet
 before a pass.
 
+Swage looks for quiet conversations as it starts and every minute after, and
+begins at most three passes each time, one after another. A gateway started
+over many conversations with something unread works through them a few at a
+time, the ones you spoke in last first. Each pass runs on the model the
+curator is configured to use at that moment, which is your default model
+unless its topic or its own agent configuration names another; changing the
+default changes it for every conversation. A pass that fails is tried again
+after five minutes, and the wait doubles with each further failure, up to
+six hours. An archived conversation gets no pass. When a new turn brings it
+back, the next pass reads whatever was left unread.
+
 ## The record
 
 **Activity → Record** shows the local audit record under **Events**, with

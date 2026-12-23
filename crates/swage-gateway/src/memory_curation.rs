@@ -8,8 +8,12 @@
 //! has grown since the curator's last position, or an instruction the
 //! operator gave in Settings — holding `memory_read` and `memory_write` and
 //! nothing else. The idle loop runs a pass over every conversation the
-//! operator is in once it has been quiet for the configured minutes; the
-//! Settings route runs one for an instruction. Each pass runs in a curator
+//! operator is in once it has been quiet for the configured minutes, a few
+//! in each sweep ([`PASSES_PER_SWEEP`]), and a conversation whose pass failed
+//! waits longer after each failure ([`retry_wait`]). The Settings route runs
+//! one for an instruction. A pass runs on the model the curator's
+//! configuration names as it starts, never on one its session holds. Each
+//! pass runs in a curator
 //! session whose origin names the conversation it curated (or none, for an
 //! instruction), so the recent list files it beneath that conversation and
 //! the unified record holds the turn, its tool calls, the visit to the
@@ -45,6 +49,24 @@ use crate::thread_selection::resolve_thread_for_session;
 /// How often the idle loop looks for conversations due a pass. The first
 /// look runs as the gateway starts.
 pub const CURATION_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most passes one sweep begins. A gateway that starts over many
+/// conversations with something unread works through them a few at each
+/// sweep, one pass after another, so that a machine serving one model at a
+/// time is free for the person between sweeps.
+const PASSES_PER_SWEEP: usize = 3;
+
+/// How long a conversation waits for its next pass after one fails, and the
+/// longest that wait grows to as further tries fail.
+const FIRST_RETRY_WAIT: Duration = Duration::minutes(5);
+const LONGEST_RETRY_WAIT: Duration = Duration::hours(6);
+
+/// How long a conversation whose last `failures` passes all failed waits for
+/// its next: twice as long after each, up to [`LONGEST_RETRY_WAIT`].
+fn retry_wait(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    (FIRST_RETRY_WAIT * (1 << doublings)).min(LONGEST_RETRY_WAIT)
+}
 
 /// Whether the curator runs passes nobody asked for: the operator has not
 /// switched it off in Settings, and the serving turn graph still carries its
@@ -93,6 +115,19 @@ pub const CURATION_POSITIONS_METADATA_KEY: &str = "memory_curation_positions";
 /// Session metadata: the curator session that follows an attended
 /// conversation, so successive passes share one context.
 pub const CURATOR_SESSION_METADATA_KEY: &str = "memory_curator_session_id";
+
+/// Session metadata: how many passes over an attended conversation have
+/// failed in a row, and the time before which none is tried again. Kept with
+/// the session so that a restart does not try them all at once; absent where
+/// the last pass completed.
+pub const CURATION_RETRY_METADATA_KEY: &str = "memory_curation_retry";
+
+/// The value at [`CURATION_RETRY_METADATA_KEY`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CurationRetry {
+    failures: u32,
+    not_before: DateTime<Utc>,
+}
 
 /// The curator's instructions: the default at `prompts.memory_curator`, and
 /// the curator definition's standing instructions. Instruction text: it
@@ -222,8 +257,11 @@ pub struct CuratorServing {
 }
 
 /// The conversations due a pass at `now`: those a person is in (opened
-/// directly, under a definition other than the curator's), with no turn
-/// executing, whose latest word is at least the configured minutes old.
+/// directly, under a definition other than the curator's), not archived,
+/// with no turn executing, whose latest word is at least the configured
+/// minutes old, and not waiting out a failed pass ([`retry_wait`]). A turn
+/// on an archived conversation returns it to the list, and what it left
+/// unread is read then.
 /// Whether each has anything new to read is the pass's own question.
 pub async fn sessions_due_for_curation(
     state: &AppState,
@@ -247,7 +285,7 @@ pub async fn sessions_due_for_curation(
         .list_recent_sessions(SessionListing {
             topic_id: None,
             archived: false,
-            include_archived: true,
+            include_archived: false,
         })
         .await?;
     Ok(listed
@@ -257,6 +295,7 @@ pub async fn sessions_due_for_curation(
                 && activity.session.agent_id != MEMORY_CURATOR_AGENT_ID
                 && !executing.contains(&activity.session.id)
                 && activity.last_activity <= quiet_since
+                && metadata_retry(&activity.session).is_none_or(|retry| retry.not_before <= now)
                 && curator_switched_off_in(state, activity.session.topic_id).is_none()
         })
         .map(|activity| activity.session)
@@ -278,6 +317,18 @@ fn metadata_position(session: &Session, thread_id: Uuid) -> Option<i32> {
         .get(&thread_id.to_string())
         .and_then(serde_json::Value::as_i64)
         .and_then(|position| i32::try_from(position).ok())
+}
+
+fn metadata_retry(session: &Session) -> Option<CurationRetry> {
+    let kept = session
+        .metadata
+        .as_ref()?
+        .get(CURATION_RETRY_METADATA_KEY)?;
+    serde_json::from_value(kept.clone())
+        .inspect_err(|error| {
+            tracing::warn!(session = %session.id, %error, "the wait after a failed memory pass is unreadable; none is kept");
+        })
+        .ok()
 }
 
 fn metadata_curator_session(session: &Session) -> Option<Uuid> {
@@ -965,6 +1016,7 @@ impl CuratorPassTurn {
         let mut input = crate::turn::TurnInput::text(message)
             .with_origin(MessageOrigin::Platform)
             .with_instructions(instructions)
+            .on_configured_model()
             .with_turn_end_held(self.turn_end.clone());
         input.step_failure_plan = self.step_failure_plan.clone();
         if input.instructions.is_none() {
@@ -1246,16 +1298,38 @@ async fn record_pass(
     Ok(())
 }
 
+/// What one sweep may still do: the passes it has left to begin, and the
+/// signal that the gateway is stopping, after which it begins none.
+struct Sweep {
+    passes_left: usize,
+    stopping: CancellationToken,
+}
+
+impl Sweep {
+    fn new(stopping: CancellationToken) -> Self {
+        Self {
+            passes_left: PASSES_PER_SWEEP,
+            stopping,
+        }
+    }
+
+    fn may_begin_pass(&self) -> bool {
+        self.passes_left > 0 && !self.stopping.is_cancelled()
+    }
+}
+
 /// Run a pass over everything an attended conversation has said since the
 /// curator last read it: its first line, then each branch in the order the
 /// branches were made, one pass for each thread with something unread. A
 /// branch is read from where it parted, since what it holds before that is
 /// a copy of what its parent said, read on the parent. A pass that fails
 /// leaves its thread's stretch, and every thread after it, unread for the
-/// next sweep, as does switching the curator off between passes.
-pub async fn curate_attended_session(
+/// next sweep, as does switching the curator off between passes. So does a
+/// `sweep` with no pass left to begin.
+async fn curate_attended_session(
     state: &AppState,
     attended: &Session,
+    sweep: &mut Sweep,
 ) -> Result<Vec<CurationPass>, GatewayError> {
     let mut attended = attended.clone();
     let first_line = resolve_thread_for_session(state.storage.as_ref(), attended.id, None).await?;
@@ -1268,6 +1342,9 @@ pub async fn curate_attended_session(
     );
     let mut passes = Vec::new();
     for (thread_id, parted_at) in threads {
+        if !sweep.may_begin_pass() {
+            break;
+        }
         // The curator can be switched off while one thread's pass runs: no
         // pass on a later thread begins.
         if !curator_runs_unasked(state) {
@@ -1277,7 +1354,8 @@ pub async fn curate_attended_session(
             tracing::info!(session = %attended.id, %reason, "no further memory curation pass");
             break;
         }
-        if let Some(pass) = curate_thread(state, &mut attended, thread_id, parted_at).await? {
+        if let Some(pass) = curate_thread(state, &mut attended, thread_id, parted_at, sweep).await?
+        {
             passes.push(pass);
         }
     }
@@ -1292,6 +1370,7 @@ async fn curate_thread(
     attended: &mut Session,
     thread_id: Uuid,
     parted_at: Option<DateTime<Utc>>,
+    sweep: &mut Sweep,
 ) -> Result<Option<CurationPass>, GatewayError> {
     let read_through = metadata_position(attended, thread_id).unwrap_or(-1);
     let unread: Vec<Message> = state
@@ -1324,6 +1403,7 @@ async fn curate_thread(
     };
     let brief = transcript_brief(attended, parted_at.map(|_| thread_id), &unread);
     let curator_session_id = curator_session_for(state, attended).await?;
+    sweep.passes_left -= 1;
     let pass = run_curator_turn(state, curator_session_id, brief, None, async |pass| {
         // The position advances only once the pass has run: a pass that fails
         // leaves the stretch unread for the next one. The positions are one key
@@ -1436,23 +1516,38 @@ pub async fn topic_for_scope(
     Ok((topic.id, topic.location()))
 }
 
-/// Pass over every conversation due at `now`; a pass that fails is logged
-/// and the loop goes on to the next conversation.
-pub async fn curate_due_sessions(
+/// One sweep over the conversations due at `now`, the latest spoken in first.
+/// A pass that fails is logged and the sweep goes on to the next
+/// conversation; those it does not reach are due at the next sweep.
+async fn curate_due_sessions(
     state: &AppState,
     now: DateTime<Utc>,
+    stopping: CancellationToken,
 ) -> Result<usize, GatewayError> {
     let due = sessions_due_for_curation(state, now).await?;
-    Ok(curate_sessions(state, due).await)
+    Ok(curate_sessions(state, due, Sweep::new(stopping)).await)
 }
 
-/// Pass over `due` in turn. The curator can be switched off, in Settings or
-/// by its plugin's enablement, or removed from the graph while a sweep runs,
-/// so each pass asks again before it starts: the pass already running
-/// finishes, and none after it begins where the curator is off.
-async fn curate_sessions(state: &AppState, due: Vec<Session>) -> usize {
+/// Pass over `due` in turn, as far as `sweep` goes. The curator can be
+/// switched off, in Settings or by its plugin's enablement, or removed from
+/// the graph while a sweep runs, so each pass asks again before it starts:
+/// the pass already running finishes, and none after it begins where the
+/// curator is off. A conversation archived or deleted since it was listed is
+/// left alone.
+async fn curate_sessions(state: &AppState, due: Vec<Session>, mut sweep: Sweep) -> usize {
     let mut passes = 0;
-    for session in due {
+    for listed in due {
+        if !sweep.may_begin_pass() {
+            break;
+        }
+        let session = match state.storage.get_session(listed.id).await {
+            Ok(Some(session)) if session.archived_at.is_none() => session,
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(session = %listed.id, %error, "conversation could not be read for memory curation");
+                continue;
+            }
+        };
         if !curator_runs_unasked(state) {
             tracing::info!("memory curator switched off; the sweep stops");
             break;
@@ -1461,7 +1556,7 @@ async fn curate_sessions(state: &AppState, due: Vec<Session>) -> usize {
             tracing::info!(session = %session.id, %reason, "no memory curation pass");
             continue;
         }
-        match curate_attended_session(state, &session).await {
+        match curate_attended_session(state, &session, &mut sweep).await {
             Ok(done) => {
                 for pass in &done {
                     tracing::info!(
@@ -1471,27 +1566,81 @@ async fn curate_sessions(state: &AppState, due: Vec<Session>) -> usize {
                     );
                 }
                 passes += done.len();
+                if !done.is_empty() {
+                    forget_failed_passes(state, &session).await;
+                }
+            }
+            // Its curator session is taken, by a person talking there or a
+            // pass still settling: nothing was tried, so nothing failed.
+            Err(GatewayError::TurnInProgress { .. }) => {
+                tracing::info!(session = %session.id, "the curator session is in use; no memory curation pass");
+            }
+            Err(error) if sweep.stopping.is_cancelled() => {
+                tracing::info!(session = %session.id, %error, "memory curation pass ended as the gateway stopped");
             }
             Err(error) => {
-                tracing::warn!(session = %session.id, %error, "memory curation pass failed")
+                tracing::warn!(session = %session.id, %error, "memory curation pass failed");
+                keep_failed_pass(state, session.id).await;
             }
         }
     }
     passes
 }
 
+/// Have a conversation whose pass has just failed wait before the next, for
+/// longer than it waited after the failure before.
+async fn keep_failed_pass(state: &AppState, attended_id: Uuid) {
+    let kept = async {
+        let Some(session) = state.storage.get_session(attended_id).await? else {
+            return Ok(());
+        };
+        let failures = metadata_retry(&session)
+            .map_or(0, |retry| retry.failures)
+            .saturating_add(1);
+        let retry = CurationRetry {
+            failures,
+            not_before: Utc::now() + retry_wait(failures),
+        };
+        state
+            .storage
+            .set_session_metadata_key(attended_id, CURATION_RETRY_METADATA_KEY, json!(retry))
+            .await?;
+        Ok::<_, GatewayError>(())
+    }
+    .await;
+    if let Err(error) = kept {
+        tracing::warn!(session = %attended_id, %error, "the wait after a failed memory pass could not be kept; the next sweep tries again");
+    }
+}
+
+/// Drop the wait a completed pass ends.
+async fn forget_failed_passes(state: &AppState, session: &Session) {
+    if metadata_retry(session).is_none() {
+        return;
+    }
+    if let Err(error) = state
+        .storage
+        .clear_session_metadata_key(session.id, CURATION_RETRY_METADATA_KEY)
+        .await
+    {
+        tracing::warn!(session = %session.id, %error, "the wait after an earlier failed memory pass could not be cleared");
+    }
+}
+
 pub fn spawn_curation_loop_until_cancelled(
     state: AppState,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    let stopping = shutdown.clone();
     crate::background_loop::spawn_periodic_loop(
         CURATION_SWEEP_INTERVAL,
         shutdown,
         "memory curation sweep failed",
         move || {
             let state = state.clone();
+            let stopping = stopping.clone();
             async move {
-                curate_due_sessions(&state, Utc::now()).await?;
+                curate_due_sessions(&state, Utc::now(), stopping).await?;
                 Ok(())
             }
         },
@@ -1500,6 +1649,8 @@ pub fn spawn_curation_loop_until_cancelled(
 
 #[cfg(test)]
 mod slot_tests;
+#[cfg(test)]
+mod sweep_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1539,6 +1690,11 @@ mod tests {
             root.to_path_buf(),
         );
         (state, storage)
+    }
+
+    /// A sweep of a gateway that is not stopping.
+    pub(super) fn sweep() -> Sweep {
+        Sweep::new(CancellationToken::new())
     }
 
     pub(super) async fn attended_conversation(
@@ -1629,7 +1785,7 @@ mod tests {
         .await;
         let mut announcements = state.broadcast.subscribe();
 
-        let pass = curate_attended_session(&state, &attended)
+        let pass = curate_attended_session(&state, &attended, &mut sweep())
             .await
             .expect("pass")
             .pop()
@@ -1710,7 +1866,7 @@ mod tests {
         // A second pass has nothing new: the notice is the platform's, not
         // the operator's, and the position is past it.
         assert!(
-            curate_attended_session(&state, &attended_now)
+            curate_attended_session(&state, &attended_now, &mut sweep())
                 .await
                 .expect("second pass")
                 .is_empty()
@@ -1746,7 +1902,7 @@ mod tests {
         )
         .await;
 
-        curate_attended_session(&state, &attended)
+        curate_attended_session(&state, &attended, &mut sweep())
             .await
             .expect("curation");
         assert!(
@@ -1787,7 +1943,7 @@ mod tests {
         )
         .await;
 
-        let error = curate_attended_session(&state, &attended)
+        let error = curate_attended_session(&state, &attended, &mut sweep())
             .await
             .expect_err("a refused write fails the pass");
         assert!(error.to_string().contains("memory write failed"), "{error}");
@@ -1868,7 +2024,7 @@ mod tests {
         )
         .await;
 
-        let passes = curate_attended_session(&state, &attended)
+        let passes = curate_attended_session(&state, &attended, &mut sweep())
             .await
             .expect("a recovered refusal completes the pass");
         assert_eq!(passes.len(), 1);
@@ -1919,7 +2075,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            curate_attended_session(&state, &attended)
+            curate_attended_session(&state, &attended, &mut sweep())
                 .await
                 .unwrap()
                 .len(),
@@ -1953,7 +2109,7 @@ mod tests {
         let on_first_line = say(first_line.id, "I work as a baker.").await;
 
         let attended_now = storage.get_session(attended.id).await.unwrap().unwrap();
-        let passes = curate_attended_session(&state, &attended_now)
+        let passes = curate_attended_session(&state, &attended_now, &mut sweep())
             .await
             .unwrap();
         assert_eq!(
@@ -2006,7 +2162,7 @@ mod tests {
             Some(on_branch.position)
         );
         assert!(
-            curate_attended_session(&state, &attended_now)
+            curate_attended_session(&state, &attended_now, &mut sweep())
                 .await
                 .unwrap()
                 .is_empty(),
@@ -2020,7 +2176,7 @@ mod tests {
         let (state, storage) = state_with(Vec::new(), root.path()).await;
         let attended = attended_conversation(&storage, &[]).await;
         assert!(
-            curate_attended_session(&state, &attended)
+            curate_attended_session(&state, &attended, &mut sweep())
                 .await
                 .expect("pass")
                 .is_empty()
@@ -2057,7 +2213,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            curate_attended_session(&state, &attended)
+            curate_attended_session(&state, &attended, &mut sweep())
                 .await
                 .expect("pass")
                 .is_empty(),
@@ -2130,7 +2286,7 @@ mod tests {
             .expect_err("the unreadable configuration refuses the turn");
         std::fs::remove_file(agent_dir.join("config.toml")).unwrap();
 
-        let pass = curate_attended_session(&state, &attended)
+        let pass = curate_attended_session(&state, &attended, &mut sweep())
             .await
             .expect("pass")
             .pop()
@@ -2239,7 +2395,12 @@ mod tests {
         config.runtime.memory.curator = false;
         *state.runtime_config.write().unwrap() = config.clone();
         assert!(due(state.clone()).await.is_empty(), "switched off");
-        assert_eq!(curate_due_sessions(&state, later).await.unwrap(), 0);
+        assert_eq!(
+            curate_due_sessions(&state, later, CancellationToken::new())
+                .await
+                .unwrap(),
+            0
+        );
 
         config.runtime.memory.curator = true;
         *state.runtime_config.write().unwrap() = config;
@@ -2279,7 +2440,7 @@ mod tests {
         config.runtime.memory.curator = false;
         *state.runtime_config.write().unwrap() = config;
 
-        assert_eq!(curate_sessions(&state, listed).await, 0);
+        assert_eq!(curate_sessions(&state, listed, sweep()).await, 0);
         assert!(
             storage
                 .list_sessions_by_agent_id(MEMORY_CURATOR_AGENT_ID)
