@@ -423,6 +423,7 @@ fn instruction_provenance_counts_configured_files_at_their_own_levels() {
                     output_max_retries: None,
                 },
                 &config,
+                &swage_tool::registry::ToolRegistry::new(),
             );
             expected.push_str("\n\nAgent file.\n\nTask file.");
             crate::turn::configuration::apply_task_definition(

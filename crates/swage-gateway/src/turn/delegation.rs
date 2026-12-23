@@ -1908,6 +1908,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     &target_dispatcher.enforced_approvals(),
                     &target_dispatcher.offered(),
                     &target_resolved.tools_without_effect,
+                    target_dispatcher.registry(),
                 ),
                 composition.clone(),
                 target_dispatcher.offered(),

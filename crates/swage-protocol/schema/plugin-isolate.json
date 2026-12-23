@@ -623,7 +623,7 @@
       "description": "The expanded tool settings in force for this turn.",
       "properties": {
         "allow": {
-          "description": "What the rules allow: `*` for every tool a wildcard grants, or tools\nby name. A tool `deny` withholds is not listed.",
+          "description": "What the rules allow: `*` for every tool a wildcard grants, or tools\nby name. A tool `deny` withholds is not listed, nor is `*` where\n`deny` withholds every tool it stands for.",
           "items": {
             "type": "string"
           },

@@ -18,6 +18,7 @@ sent?: Array<string> | null,
 without_effect?: Array<ToolWithoutEffect>,
 /**
  * What the rules allow: `*` for every tool a wildcard grants, or tools
- * by name. A tool `deny` withholds is not listed.
+ * by name. A tool `deny` withholds is not listed, nor is `*` where
+ * `deny` withholds every tool it stands for.
  */
 allow: Array<string>, deny: Array<string>, require_approval: Array<RequireApprovalEntry>, };

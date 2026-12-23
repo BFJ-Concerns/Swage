@@ -62,7 +62,8 @@ pub struct EffectiveToolPermissions {
     #[ts(optional, as = "Option<_>")]
     pub without_effect: Vec<ToolWithoutEffect>,
     /// What the rules allow: `*` for every tool a wildcard grants, or tools
-    /// by name. A tool `deny` withholds is not listed.
+    /// by name. A tool `deny` withholds is not listed, nor is `*` where
+    /// `deny` withholds every tool it stands for.
     pub allow: Vec<String>,
     pub deny: Vec<String>,
     pub require_approval: Vec<RequireApprovalEntry>,

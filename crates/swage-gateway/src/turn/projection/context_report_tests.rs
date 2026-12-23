@@ -237,6 +237,7 @@ async fn assembly_report_persisted_as_context_snapshot() {
                 ..Default::default()
             },
             &[],
+            state.active_tool_dispatcher().registry(),
         ))
         .unwrap(),
         "an ordinary turn's diagnostics record the tools its request carried and what they may do"

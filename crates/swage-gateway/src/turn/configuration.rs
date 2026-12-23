@@ -107,9 +107,12 @@ pub(crate) async fn apply_dispatch_bounds(
         )
         .await
         {
-            Ok(Some(definition)) => {
-                super::apply_agent_definition(bound, &definition.definition, &state.active_config())
-            }
+            Ok(Some(definition)) => super::apply_agent_definition(
+                bound,
+                &definition.definition,
+                &state.active_config(),
+                state.active_tool_dispatcher().registry(),
+            ),
             Ok(None) => bound,
             Err(error) => {
                 return Err(GatewayError::ConfigError(format!(
@@ -545,6 +548,7 @@ pub(crate) async fn apply_stored_agent_definition(
             config,
             &resolved.definition,
             &state.active_config(),
+            state.active_tool_dispatcher().registry(),
         ));
     }
     if instructions.is_some() {
@@ -613,11 +617,13 @@ pub(crate) fn load_session_config_from_root(
 /// The tools it names to no effect are kept in `tools_without_effect`, which
 /// is what everything that shows the definition or the turn reads. `install`
 /// is the installation's own configuration, under any file layers `config`
-/// carries.
+/// carries, and `tools` the tools it has, which say whether a wildcard gives
+/// the agent anything.
 pub(crate) fn apply_agent_definition(
     mut config: swage_config::ResolvedConfig,
     definition: &swage_storage::NewAgentDefinition,
     install: &swage_config::ResolvedConfig,
+    tools: &swage_tool::registry::ToolRegistry,
 ) -> swage_config::ResolvedConfig {
     if !definition.instructions.trim().is_empty() {
         if !config.instructions.is_empty() && config.instruction_sources.is_empty() {
@@ -664,6 +670,7 @@ pub(crate) fn apply_agent_definition(
             &permissions,
             &config.runtime.tools.permissions,
             &install.runtime.tools.permissions,
+            tools,
         );
         config = apply_tool_permission_bound(config, &permissions);
     }
@@ -680,7 +687,8 @@ pub(crate) fn apply_agent_definition(
 }
 
 /// The tools a definition's allow list names, bundles of its own expanded,
-/// that an agent run under it is not given, each with why. `grants` is what
+/// that an agent run under it is not given, each with why; its `*` among
+/// them where the agent is given none of the `tools` that stands for. `grants` is what
 /// the agent has before the definition narrows it: the `install`'s rules, or
 /// those a topic's or an agent's configuration file puts in their place. A
 /// tool the definition denies as well is left out, since the definition
@@ -689,11 +697,46 @@ fn tools_without_effect(
     definition: &swage_config::model::ToolPermissionConfig,
     grants: &swage_config::model::ToolPermissionConfig,
     install: &swage_config::model::ToolPermissionConfig,
+    tools: &swage_tool::registry::ToolRegistry,
 ) -> Vec<ToolWithoutEffect> {
     use swage_tool::permission::denies_name;
 
+    let withheld = |tool: &str| {
+        if denies_name(&install.deny, tool) {
+            Some(ToolWithoutEffectReason::Denied)
+        } else if grants_tool(grants, tool) && !denies_name(&grants.deny, tool) {
+            None
+        } else if grants_tool(install, tool) {
+            Some(ToolWithoutEffectReason::WithheldByFile)
+        } else {
+            Some(ToolWithoutEffectReason::NotAllowed)
+        }
+    };
+    let wildcard = definition
+        .allow
+        .iter()
+        .find(|name| *name == "*")
+        .and_then(|name| {
+            let reasons = wildcard_tools(tools)
+                .filter(|tool| !denies_name(&definition.deny, tool))
+                .map(withheld)
+                .collect::<Option<Vec<_>>>()?;
+            // Its tools may be withheld for different reasons. A denial is
+            // given first, since no grant gets past one.
+            let reason = [
+                ToolWithoutEffectReason::Denied,
+                ToolWithoutEffectReason::WithheldByFile,
+                ToolWithoutEffectReason::NotAllowed,
+            ]
+            .into_iter()
+            .find(|reason| reasons.contains(reason))?;
+            Some(ToolWithoutEffect {
+                name: name.clone(),
+                reason,
+            })
+        });
     let named = definition.allow.iter().filter(|name| *name != "*").cloned();
-    expanded_names(named, &definition.bundles)
+    let named = expanded_names(named, &definition.bundles)
         .into_iter()
         .filter(|name| !denies_name(&definition.deny, name))
         .filter_map(|name| {
@@ -710,18 +753,12 @@ fn tools_without_effect(
                     return None;
                 }
                 ToolWithoutEffectReason::InstallationBundle
-            } else if denies_name(&install.deny, &name) {
-                ToolWithoutEffectReason::Denied
-            } else if grants_tool(grants, &name) && !denies_name(&grants.deny, &name) {
-                return None;
-            } else if grants_tool(install, &name) {
-                ToolWithoutEffectReason::WithheldByFile
             } else {
-                ToolWithoutEffectReason::NotAllowed
+                withheld(&name)?
             };
             Some(ToolWithoutEffect { name, reason })
-        })
-        .collect()
+        });
+    wildcard.into_iter().chain(named).collect()
 }
 
 /// Apply a resolved task definition as a final, narrowing child overlay.
@@ -782,6 +819,15 @@ fn grants_tool(permissions: &swage_config::model::ToolPermissionConfig, tool: &s
             .get(entry)
             .is_some_and(|members| members.iter().any(|member| member == tool))
     })
+}
+
+/// Those of `tools` a wildcard stands for: all but the ones that take a
+/// grant by name.
+fn wildcard_tools(tools: &swage_tool::registry::ToolRegistry) -> impl Iterator<Item = &str> {
+    tools
+        .list()
+        .into_iter()
+        .filter(|tool| !swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(tool))
 }
 
 /// Expand an allow list to concrete tool names using the same config's own
@@ -846,15 +892,30 @@ fn expanded_approval_entries(
 /// (`ToolDispatcher::enforced_approvals`), written as approval entries are
 /// configured. The dispatcher's grants, not the configuration's, so the
 /// install's denials that a topic's own list replaces still show. A tool the
-/// grants name and the denials withhold is recorded as denied alone.
+/// grants name and the denials withhold is recorded as denied alone, and so
+/// is a wildcard where the denials withhold every one of the dispatcher's
+/// `tools` it stands for.
 pub(crate) fn effective_tool_permissions_record(
     permissions: &swage_tool::permission::PermissionConfig,
     approvals: &[swage_tool::permission::RequireApprovalEntry],
     sent: &swage_tool::registry::OfferedTools,
     without_effect: &[ToolWithoutEffect],
+    tools: &swage_tool::registry::ToolRegistry,
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
     let allow = if permissions.allow.iter().any(|tool| tool == "*") {
-        let mut names = vec!["*".to_string()];
+        // A dispatcher with no tools leaves only the wildcard itself to hold
+        // against the denials.
+        let mut stands_for = wildcard_tools(tools).collect::<Vec<_>>();
+        if stands_for.is_empty() {
+            stands_for.push("*");
+        }
+        let mut names = Vec::new();
+        if stands_for
+            .into_iter()
+            .any(|tool| !swage_tool::permission::denies_name(&permissions.deny, tool))
+        {
+            names.push("*".to_string());
+        }
         names.extend(
             swage_tool::permission::EXPLICIT_GRANT_TOOLS
                 .iter()
@@ -1543,7 +1604,12 @@ mod tests {
         install: swage_config::ResolvedConfig,
         definition: &swage_storage::NewAgentDefinition,
     ) -> swage_config::ResolvedConfig {
-        apply_agent_definition(install.clone(), definition, &install)
+        apply_agent_definition(
+            install.clone(),
+            definition,
+            &install,
+            &swage_tool::registry::ToolRegistry::new(),
+        )
     }
 
     fn definition_with(
@@ -1755,11 +1821,28 @@ mod tests {
             None,
             Some(serde_json::json!({"allow": allow, "deny": [], "bundles": {}})),
         );
-        apply_agent_definition(file.unwrap_or(install).clone(), &definition, install)
-            .tools_without_effect
-            .into_iter()
-            .map(|tool| (tool.name, tool.reason))
-            .collect()
+        apply_agent_definition(
+            file.unwrap_or(install).clone(),
+            &definition,
+            install,
+            &registry(&["file_read", "shell", "settings"]),
+        )
+        .tools_without_effect
+        .into_iter()
+        .map(|tool| (tool.name, tool.reason))
+        .collect()
+    }
+
+    fn registry(names: &[&'static str]) -> swage_tool::registry::ToolRegistry {
+        let mut registry = swage_tool::registry::ToolRegistry::new();
+        for name in names {
+            registry
+                .register_builtin(std::sync::Arc::new(crate::test_support::NamedTool::new(
+                    name,
+                )))
+                .unwrap();
+        }
+        registry
     }
 
     fn allowing(tools: &[&str]) -> swage_config::ResolvedConfig {
@@ -1836,6 +1919,81 @@ mod tests {
             named_without_effect(&["*", "scheduling"], &allowing(&["*"]), None),
             [],
             "the wildcard gives the agent every tool that bundle holds"
+        );
+    }
+
+    /// A wildcard that gives the agent no tool is named like any other name,
+    /// and one that gives it any is not.
+    #[test]
+    fn a_wildcard_that_gives_no_tool_is_named_without_effect() {
+        use ToolWithoutEffectReason::{Denied, NotAllowed, WithheldByFile};
+
+        let denying = |deny: &[&str]| {
+            let mut config = allowing(&["*"]);
+            config.runtime.tools.permissions.deny =
+                deny.iter().map(|entry| (*entry).to_owned()).collect();
+            config
+        };
+        for deny in [&["*"][..], &["[a-z]*"], &["file_*", "sh*"]] {
+            assert_eq!(
+                named_without_effect(&["*"], &denying(deny), None),
+                [("*".into(), Denied)],
+                "{deny:?}"
+            );
+        }
+        assert_eq!(
+            named_without_effect(&["*"], &denying(&["file_*"]), None),
+            []
+        );
+        assert_eq!(
+            named_without_effect(&["*"], &allowing(&["settings"]), None),
+            [("*".into(), NotAllowed)],
+            "a wildcard does not stand for the one tool granted"
+        );
+        assert_eq!(
+            named_without_effect(&["*"], &allowing(&["shell"]), None),
+            []
+        );
+        assert_eq!(
+            named_without_effect(&["*"], &allowing(&["*"]), Some(&denying(&["*"]))),
+            [("*".into(), WithheldByFile)]
+        );
+    }
+
+    /// Denials that withhold every tool leave nothing recorded as allowed or
+    /// as needing approval, whichever way they are written.
+    #[test]
+    fn a_wildcard_is_recorded_as_allowed_only_where_it_allows_a_tool() {
+        for (deny, allowed) in [
+            (&["*"][..], &[][..]),
+            (&["**"], &[]),
+            (&["[a-z]*"], &[]),
+            (&["file_*", "sh*"], &["*", "settings"]),
+            (&["file_*", "sh*", "settings"], &["*"]),
+            (&["file_*", "sh*", "topic"], &["settings"]),
+            (&["shell"], &["*", "settings"]),
+        ] {
+            let mut config = allowing(&["*", "settings"]);
+            config.runtime.tools.permissions.deny =
+                deny.iter().map(|entry| (*entry).to_owned()).collect();
+            config.runtime.tools.permissions.require_approval =
+                vec![swage_config::model::RequireApprovalEntry::Simple(
+                    "shell".into(),
+                )];
+            let tools = ["file_read", "shell", "topic", "settings"].map(|name| {
+                std::sync::Arc::new(crate::test_support::NamedTool::new(name))
+                    as std::sync::Arc<dyn swage_tool::tool::Tool>
+            });
+            let record = record(&config, None, &tools);
+            assert_eq!(record["allow"], serde_json::json!(allowed), "{deny:?}");
+            assert_eq!(record["require_approval"], serde_json::json!([]));
+        }
+        let mut config = allowing(&["*"]);
+        config.runtime.tools.permissions.deny = vec!["*".into()];
+        assert_eq!(
+            record(&config, None, &[])["allow"],
+            serde_json::json!([]),
+            "with no tool registered either"
         );
     }
 
@@ -2026,6 +2184,12 @@ mod tests {
                 .collect(),
             require_approval: crate::turn::expand_require_approval_entries(config),
         };
+        let mut registry = swage_tool::registry::ToolRegistry::new();
+        for tool in tools {
+            registry
+                .register_builtin(std::sync::Arc::clone(tool))
+                .unwrap();
+        }
         serde_json::to_value(effective_tool_permissions_record(
             &grants,
             &swage_tool::dispatch::enforced_approvals(&grants, policy.as_ref(), tools),
@@ -2034,6 +2198,7 @@ mod tests {
                 ..Default::default()
             },
             &config.tools_without_effect,
+            &registry,
         ))
         .unwrap()
     }
@@ -2066,6 +2231,7 @@ mod tests {
             &[],
             &swage_tool::registry::OfferedTools::default(),
             &[],
+            &swage_tool::registry::ToolRegistry::new(),
         );
 
         assert_eq!(record.deny, vec!["web_search", "shell"]);

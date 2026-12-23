@@ -1848,6 +1848,7 @@ async fn coordinate_turn(
         &dispatcher.enforced_approvals(),
         &sent_tools,
         &config.tools_without_effect,
+        dispatcher.registry(),
     );
     report_json["effective_tool_permissions"] =
         serde_json::to_value(&effective_tool_permissions)

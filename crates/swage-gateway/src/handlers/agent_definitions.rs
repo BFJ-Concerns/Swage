@@ -107,6 +107,7 @@ async fn effective_agent_definitions_for_scope(
         .ok_or_else(|| ApiError::not_found("topic", scope_id))?;
     let scope = topic.location();
     let running = state.active_config();
+    let tools = state.active_tool_dispatcher();
     let mut definitions: Vec<_> =
         crate::service::effective_agent_definitions(state.storage.as_ref(), scope_id)
             .await?
@@ -119,7 +120,12 @@ async fn effective_agent_definitions_for_scope(
                     &effective.definition.id,
                 )
                 .map(|config| {
-                    crate::turn::apply_agent_definition(config, &effective.definition, &running)
+                    crate::turn::apply_agent_definition(
+                        config,
+                        &effective.definition,
+                        &running,
+                        tools.registry(),
+                    )
                 });
                 let tools_without_effect = config
                     .as_ref()

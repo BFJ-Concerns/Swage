@@ -244,10 +244,13 @@ pub(crate) fn tools_without_effect(
     definition: &NewAgentDefinition,
 ) -> Result<Vec<swage_protocol::client::context::ToolWithoutEffect>, GatewayError> {
     let config = crate::turn::load_session_config(state, scope, &definition.id)?;
-    Ok(
-        crate::turn::apply_agent_definition(config, definition, &state.active_config())
-            .tools_without_effect,
+    Ok(crate::turn::apply_agent_definition(
+        config,
+        definition,
+        &state.active_config(),
+        state.active_tool_dispatcher().registry(),
     )
+    .tools_without_effect)
 }
 
 pub(crate) fn stored_definition(
