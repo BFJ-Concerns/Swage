@@ -115,7 +115,7 @@ impl Installation {
     async fn message_begins_turn(&self, sender: Uuid, session_id: Uuid) -> Uuid {
         let turn = self.turn_begins(session_id).await;
         let behind = of_session(&self.state, sender).await.expect("its work");
-        keep(&self.state, Some(session_id), "turn", turn, &behind)
+        keep(&self.state, Some(session_id), TURN, turn, &behind)
             .await
             .expect("kept");
         turn
@@ -203,7 +203,7 @@ impl Installation {
         let [turn] = turns.as_slice() else {
             panic!("one turn ran: {turns:?}");
         };
-        of_turns(&self.state, session_id, &[turn.created_at])
+        of_running(&self.state, session_id, &[turn.created_at], None)
             .await
             .unwrap()
             .sessions
@@ -543,4 +543,63 @@ async fn work_whose_beginning_is_gone_is_nobodys_to_answer_but_the_persons() {
             .await
             .is_err()
     );
+}
+
+/// A turn waiting on a delegated agent when the gateway stops goes on as a
+/// new turn once it starts again, and is the same work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_a_restart_continues_stays_the_work_of_the_agent_that_started_it() {
+    let on = Installation::new().await;
+    let state = &on.state;
+    let agent = on.conversation().await;
+    for (agents, session_id) in [
+        (true, on.conversation().await),
+        (false, on.conversation().await),
+    ] {
+        let parent = if agents {
+            on.message_begins_turn(agent, session_id).await
+        } else {
+            on.turn_begins(session_id).await
+        };
+        state
+            .storage
+            .update_turn_state(parent, TurnState::Delegating)
+            .await
+            .expect("the turn waits");
+        crate::shutdown::recover_orphaned_turns_at_startup(state)
+            .await
+            .expect("recovered");
+        let continued = crate::turn_queue::drain_queue(state, session_id)
+            .await
+            .expect("drained")
+            .expect("the turn goes on");
+        assert_ne!(continued, parent);
+        let behind = kept(state, TURN, continued).await.expect("read");
+        assert_eq!(
+            behind.is_some_and(|behind| behind.sessions.contains(&agent)),
+            agents
+        );
+    }
+}
+
+/// A turn's last steps run after its reply is complete and before it hands
+/// its session on: what they start is still its work, and what comes after
+/// is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_has_replied_is_behind_what_it_does_until_it_hands_on() {
+    let on = Installation::new().await;
+    let agent = on.conversation().await;
+    let other = on.conversation().await;
+    let turn = on.message_begins_turn(agent, other).await;
+    on.turn_ends(turn).await;
+    let now = [Utc::now() + chrono::Duration::seconds(1)];
+    let is_agents = async |held_by| {
+        of_running(&on.state, other, &now, held_by)
+            .await
+            .expect("read")
+            .sessions
+            .contains(&agent)
+    };
+    assert!(is_agents(Some(turn)).await);
+    assert!(!is_agents(None).await);
 }

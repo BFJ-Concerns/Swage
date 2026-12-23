@@ -217,35 +217,40 @@ pub async fn answer_hold(
         .map_err(internal)?
         .filter(|hold| hold.run_id == id)
         .ok_or_else(|| ApiError::not_found("workflow run hold", request.hold_id))?;
-    let response = Box::pin(answer_run_hold(
-        &state,
-        request,
-        None,
-        RunEventSource::of(&caller),
-    ))
-    .await?;
-    let verdict = response.hold.verdict.as_deref().unwrap_or_default();
-    stand_in::record(
-        &state,
-        &caller,
-        stand_in::Act {
-            session_id: dispatching_session(&state, &run).await.map_err(internal)?,
-            entity_kind: "workflow_run",
-            entity_id: id.to_string(),
-            action: "answer_workflow_run_hold",
-            summary: format!(
-                "{} answered a workflow run's decision with {verdict}",
-                caller.author()
-            ),
-            detail: serde_json::json!({
-                "hold_id": response.hold.id,
-                "content": response.hold.content,
-                "verdict": verdict,
-            }),
-        },
-    )
-    .await?;
-    Ok(Json(response))
+    let dispatching = dispatching_session(&state, &run).await.map_err(internal)?;
+    stand_in::to_its_end(async move {
+        let response = Box::pin(answer_run_hold(
+            &state,
+            request,
+            None,
+            RunEventSource::of(&caller),
+        ))
+        .await?;
+        let verdict = response.hold.verdict.as_deref().unwrap_or_default();
+        stand_in::record(
+            &state,
+            &caller,
+            stand_in::Act {
+                session_id: None,
+                entity_kind: "workflow_run",
+                entity_id: id.to_string(),
+                action: "answer_workflow_run_hold",
+                summary: format!(
+                    "{} answered a workflow run's decision with {verdict}",
+                    caller.author()
+                ),
+                detail: serde_json::json!({
+                    "dispatching_session_id": dispatching,
+                    "hold_id": response.hold.id,
+                    "content": response.hold.content,
+                    "verdict": verdict,
+                }),
+            },
+        )
+        .await?;
+        Ok(Json(response))
+    })
+    .await
 }
 
 /// Settle a hold with a verdict, attributed to whoever offered it. An

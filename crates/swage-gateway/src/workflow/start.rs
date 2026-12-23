@@ -363,14 +363,16 @@ pub(super) async fn start_run(
         return Err(ApiError::conflict("the turn was stopped".into()));
     }
     let budget = serde_json::to_value(budget).map_err(internal)?;
+    // Read before the start leaves its caller, while the turn or reply
+    // control that called is still running.
+    let behind = match dispatching_session_id {
+        Some(session_id) => crate::work_behind::of_session(&state, session_id).await?,
+        None => crate::work_behind::Behind::NOTHING,
+    };
     // Recording the run and launching it run apart from the caller, so a
     // caller that goes away between them cannot leave the run recorded as
     // running with nothing to run it.
     tokio::spawn(async move {
-        let behind = match dispatching_session_id {
-            Some(session_id) => crate::work_behind::of_session(&state, session_id).await?,
-            None => crate::work_behind::Behind::NOTHING,
-        };
         let record = state
             .storage
             .create_workflow_run(NewWorkflowRun {

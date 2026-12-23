@@ -146,15 +146,19 @@ async fn an_agents_answer_remembered_everywhere_leaves_its_own_work_out() {
         "a question from a conversation the agent opened is still asked"
     );
 
-    let events = state
-        .storage
-        .list_audit_events_by_session(other)
-        .await
-        .unwrap();
+    // The answer outlasts the conversation that asked, and so does the
+    // account of who gave it.
+    state.storage.delete_session(other).await.unwrap();
+    let events = state.storage.list_audit_events().await.unwrap();
     let stood_in = events
         .iter()
         .find(|event| event.event_kind == crate::stand_in::EVENT_KIND)
         .expect("the answer is recorded as the agent's");
+    assert_eq!(stood_in.entity_id, question.to_string());
+    assert_eq!(
+        stood_in.metadata["detail"]["asking_session_id"],
+        json!(other)
+    );
     assert_eq!(stood_in.metadata["detail"]["scope"], "everywhere");
     assert_eq!(
         stood_in.metadata["detail"]["leaves_out"],

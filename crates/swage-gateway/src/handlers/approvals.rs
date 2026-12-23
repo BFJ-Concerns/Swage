@@ -88,32 +88,43 @@ pub async fn decide_approval(
         scope: req.scope,
         reason: req.reason.clone(),
     };
-    crate::approval_scope::decide_approval(&state, &approval, decision, &leaves_out).await?;
-    stand_in::record(
-        &state,
-        &caller,
-        stand_in::Act {
-            session_id: approval.session_id,
-            entity_kind: "approval",
-            entity_id: approval_id.to_string(),
-            action: "answer_pending_question",
-            summary: format!(
-                "{} {} a question {} asked",
-                caller.author(),
-                if allows { "allowed" } else { "refused" },
-                approval.agent_id
-            ),
-            detail: serde_json::json!({
-                "decision": req.decision,
-                "scope": req.scope,
-                "reason": req.reason,
-                "leaves_out": leaves_out,
-            }),
-        },
-    )
-    .await?;
-    Ok(Json(ApprovalDecisionResponse {
-        approval_id,
-        decision: req.decision,
-    }))
+    // An answer remembered beyond the session that asked outlasts it.
+    let outlasts = allows
+        && matches!(
+            req.scope,
+            swage_protocol::client::question::AnswerScope::Topic
+                | swage_protocol::client::question::AnswerScope::Everywhere
+        );
+    stand_in::to_its_end(async move {
+        crate::approval_scope::decide_approval(&state, &approval, decision, &leaves_out).await?;
+        stand_in::record(
+            &state,
+            &caller,
+            stand_in::Act {
+                session_id: approval.session_id.filter(|_| !outlasts),
+                entity_kind: "approval",
+                entity_id: approval_id.to_string(),
+                action: "answer_pending_question",
+                summary: format!(
+                    "{} {} a question {} asked",
+                    caller.author(),
+                    if allows { "allowed" } else { "refused" },
+                    approval.agent_id
+                ),
+                detail: serde_json::json!({
+                    "asking_session_id": approval.session_id,
+                    "decision": req.decision,
+                    "scope": req.scope,
+                    "reason": req.reason,
+                    "leaves_out": leaves_out,
+                }),
+            },
+        )
+        .await?;
+        Ok(Json(ApprovalDecisionResponse {
+            approval_id,
+            decision: req.decision,
+        }))
+    })
+    .await
 }

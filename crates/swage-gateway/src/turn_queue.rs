@@ -419,8 +419,30 @@ async fn drain_claimed(
         // turn that runs it.
         for run_id in &drained.schedule_run_ids {
             if let Some(behind) = crate::work_behind::kept(state, "schedule_run", *run_id).await? {
-                crate::work_behind::keep(state, Some(session_id), "turn", turn_id, &behind).await?;
+                crate::work_behind::keep(
+                    state,
+                    Some(session_id),
+                    crate::work_behind::TURN,
+                    turn_id,
+                    &behind,
+                )
+                .await?;
             }
+        }
+        for input in &drained.inputs {
+            if input.origin != MessageOrigin::Delegation {
+                continue;
+            }
+            let behind =
+                crate::work_behind::of_continued_turn(state, thread_id, input.created_at).await?;
+            crate::work_behind::keep(
+                state,
+                Some(session_id),
+                crate::work_behind::TURN,
+                turn_id,
+                &behind,
+            )
+            .await?;
         }
         // Each recorded row replaces the queued input it came from. Then
         // the view starts displaying the new turn on that thread.

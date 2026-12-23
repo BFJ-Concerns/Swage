@@ -136,7 +136,7 @@ pub async fn submit_turn(
         crate::work_behind::keep(
             &state,
             Some(conversation_id),
-            "turn",
+            crate::work_behind::TURN,
             submission_id,
             &behind,
         )
@@ -148,30 +148,34 @@ pub async fn submit_turn(
         "retry_of": req.retry_of,
         "attachments": req.attachments.len(),
     });
-    let (response, thread_id) =
+    let recorded = state.clone();
+    let response = crate::stand_in::to_its_end(async move {
+        let (response, thread_id) =
         // A message an agent sends stands in for one the person sends from
         // the composer, which activates the skills it names; a program on
         // the API sends text it means as data, and activates none.
-        tokio::spawn(accept_submission(
-            state.clone(),
+        accept_submission(
+            state,
             req,
             submission_id,
             caller.agent().is_some(),
-        ))
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))??;
-    crate::stand_in::record(
-        &state,
-        &caller,
-        crate::stand_in::Act {
-            session_id: Some(conversation_id),
-            entity_kind: "turn",
-            entity_id: response.turn_id.to_string(),
-            action: "submit_turn",
-            summary: format!("{} sent a message to the conversation", caller.author()),
-            detail: serde_json::json!({ "thread_id": thread_id, "sent": detail }),
-        },
-    )
+        )
+            .await?;
+        crate::stand_in::record(
+            &recorded,
+            &caller,
+            crate::stand_in::Act {
+                session_id: Some(conversation_id),
+                entity_kind: "turn",
+                entity_id: response.turn_id.to_string(),
+                action: "submit_turn",
+                summary: format!("{} sent a message to the conversation", caller.author()),
+                detail: serde_json::json!({ "thread_id": thread_id, "sent": detail }),
+            },
+        )
+        .await?;
+        Ok(response)
+    })
     .await?;
     Ok((
         StatusCode::ACCEPTED,

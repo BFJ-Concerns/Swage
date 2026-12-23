@@ -47,10 +47,13 @@
 //!     let approval = /* read what is to be acted on */;
 //!     stand_in::refuse_own_work(&state, &caller, approval.session_id).await?;
 //!     let leaves_out = stand_in::work_left_out(&state, &caller).await?;
-//!     /* act, as for the person, keeping what outlasts the session with
-//!     `leaves_out` */
-//!     stand_in::record(&state, &caller, Act { /* what was done */ }).await?;
-//!     Ok(Json(response))
+//!     stand_in::to_its_end(async move {
+//!         /* act, as for the person, keeping what outlasts the session with
+//!         `leaves_out` */
+//!         stand_in::record(&state, &caller, Act { /* what was done */ }).await?;
+//!         Ok(Json(response))
+//!     })
+//!     .await
 //! }
 //! ```
 //!
@@ -60,9 +63,11 @@
 //! ([`crate::tool::resource`]), with these besides: its kind joins
 //! `STAND_INS` and `EXPLICIT_GRANT_TOOLS`; every changing operation is
 //! named in its `admits`; and each changing route's handler takes
-//! [`RouteCaller`], refuses the agent's own work before it acts and records
-//! the act after. `pending_question` is the one to copy, and
-//! `workflow_question` where what is acted on is a run.
+//! [`RouteCaller`], refuses the agent's own work before it acts, and acts
+//! and records the act inside [`to_its_end`]. `pending_question` is the one
+//! to copy, and `workflow_question` where what is acted on is a run. An act
+//! that itself goes on to do more, as a reply control does, is recorded
+//! before it begins.
 //!
 //! # An act that reaches beyond the one session
 //!
@@ -227,10 +232,23 @@ pub(crate) fn not_for_own_work() -> ApiError {
     )
 }
 
+/// Carry an act and its record through together, whether or not the caller
+/// is still waiting: an agent stopped part-way through its call leaves no
+/// act without the record that it was an agent's.
+pub(crate) async fn to_its_end<T: Send + 'static>(
+    act: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(Box::pin(act))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+}
+
 /// One thing an agent did in the person's place.
 pub(crate) struct Act<'a> {
-    /// The session it was done in, or whose work it was done to. `None` for
-    /// a workflow run no session started.
+    /// The session it was done in, where what was done goes when that
+    /// session is deleted, since the record goes then too. `None` for what
+    /// outlasts it: an answer to a workflow run, or one remembered beyond
+    /// its session. Its `detail` then names the session.
     pub session_id: Option<Uuid>,
     /// What was acted on, by the kind and id its other audit events carry
     /// (`approval` and the question's id, `turn` and the turn's,
@@ -249,8 +267,9 @@ pub(crate) struct Act<'a> {
 /// Record an act as the agent's. A person's own act keeps the record it
 /// always had, and nothing is added to it here.
 ///
-/// The event is kept in the audit trail of the session acted in, against
-/// the thing acted on, and names the agent, the session it called from and
+/// The event is kept against the thing acted on for as long as what was done
+/// is, in the audit trail of the session acted in where that is as long, and
+/// names the agent, the session it called from and
 /// the tool it called. Like a configuration change's record
 /// ([`crate::config_change`]), it is part of the act: one that cannot be
 /// recorded is answered as the error it is, naming the act as done.

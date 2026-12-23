@@ -1391,7 +1391,14 @@ async fn run_body(
             },
         )
         .await?;
-    crate::work_behind::keep(state, Some(session_id), "turn", turn_id, &behind).await?;
+    crate::work_behind::keep(
+        state,
+        Some(session_id),
+        crate::work_behind::TURN,
+        turn_id,
+        &behind,
+    )
+    .await?;
 
     // The brief is the platform's, not the person's: the recorded row says so,
     // and an open view of a continued conversation sees it arrive.

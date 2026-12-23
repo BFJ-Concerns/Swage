@@ -165,30 +165,35 @@ pub async fn post_run_event(
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("workflow run", id))?;
     stand_in::refuse_own_run(&state, &caller, &run).await?;
-    let response =
-        post_external_run_event(&state, id, request, RunEventSource::of(&caller), None).await?;
-    stand_in::record(
-        &state,
-        &caller,
-        stand_in::Act {
-            session_id: dispatching_session(&state, &run).await.map_err(internal)?,
-            entity_kind: "workflow_run",
-            entity_id: id.to_string(),
-            action: "post_workflow_run_event",
-            summary: format!(
-                "{} sent a workflow run the event {}",
-                caller.author(),
-                response.event.kind
-            ),
-            detail: serde_json::json!({
-                "seq": response.event.seq,
-                "kind": response.event.kind,
-                "payload": response.event.payload,
-            }),
-        },
-    )
-    .await?;
-    Ok(Json(response))
+    let dispatching = dispatching_session(&state, &run).await.map_err(internal)?;
+    stand_in::to_its_end(async move {
+        let response =
+            post_external_run_event(&state, id, request, RunEventSource::of(&caller), None).await?;
+        stand_in::record(
+            &state,
+            &caller,
+            stand_in::Act {
+                session_id: None,
+                entity_kind: "workflow_run",
+                entity_id: id.to_string(),
+                action: "post_workflow_run_event",
+                summary: format!(
+                    "{} sent a workflow run the event {}",
+                    caller.author(),
+                    response.event.kind
+                ),
+                detail: serde_json::json!({
+                    "dispatching_session_id": dispatching,
+                    "seq": response.event.seq,
+                    "kind": response.event.kind,
+                    "payload": response.event.payload,
+                }),
+            },
+        )
+        .await?;
+        Ok(Json(response))
+    })
+    .await
 }
 
 pub(super) fn normalise_run_event_kind(kind: &str) -> Result<String, String> {

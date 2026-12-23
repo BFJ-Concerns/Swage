@@ -11,7 +11,8 @@
 //! - A conversation an agent opens keeps it in its metadata
 //!   ([`METADATA_KEY`]), written with the conversation.
 //! - Everything else keeps it as an event of its own in the audit trail
-//!   ([`EVENT_KIND`]), against the schedule, firing, turn, session or run.
+//!   ([`EVENT_KIND`]), against the schedule, firing, turn, reply control,
+//!   session or run.
 //!   One that must outlive every session is filed under none, since
 //!   deleting a session deletes the events filed under it.
 //!
@@ -37,6 +38,12 @@ pub(crate) const METADATA_KEY: &str = "opened_in_work";
 
 /// The audit event that keeps the work behind the thing it names.
 pub(crate) const EVENT_KIND: &str = "work_behind";
+
+/// What an agent set going in a conversation, as its record names it: a
+/// turn, by the turn's id, and a reply control, by its invocation's. Each is
+/// behind what the conversation does while it runs.
+pub(crate) const TURN: &str = "turn";
+pub(crate) const REPLY_CONTROL: &str = "reply_control";
 
 /// How many sessions work is followed back through where no record cuts the
 /// walk short.
@@ -109,7 +116,7 @@ pub(crate) async fn of_caller(
 }
 
 /// The work `session_id` is doing now: the session, what started it, and
-/// what started the turn it is running.
+/// what started the turn and the reply controls it is running.
 pub(crate) async fn of_session(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayError> {
     Box::pin(follow(state, session_id)).await
 }
@@ -119,6 +126,9 @@ async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayErr
     // Each session with the moments its work led here: when it made what
     // is below it, and when that did what is asked about.
     let mut next = Some((session_id, vec![Utc::now()]));
+    // A turn's last steps run once its reply is complete and before it hands
+    // the session on, and are its work still.
+    let mut held_by = state.turn_ownership.session(session_id).holder().await;
     while let Some((session_id, mut moments)) = next.take() {
         if behind.sessions.len() == MAX_SESSIONS {
             behind.whole = false;
@@ -132,7 +142,7 @@ async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayErr
             behind.whole = false;
             break;
         };
-        behind.add(of_turns(state, session_id, &moments).await?);
+        behind.add(of_running(state, session_id, &moments, held_by.take()).await?);
         if let Some(opened) = opened_in(&session) {
             behind.add(opened);
         }
@@ -176,35 +186,68 @@ async fn follow(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayErr
     Ok(behind)
 }
 
-/// The work behind the turns of `session_id` that were running at one of
-/// `moments`. A session runs one turn at a time, so what it did at a moment
-/// is that turn's.
-async fn of_turns(
+/// The work behind what was running in `session_id` at one of `moments`, or
+/// is the turn `held_by` that holds it: a session runs one turn at a time,
+/// so what it did at a moment is that turn's, or a reply control's.
+///
+/// A control runs beside whatever turn there is, and what the conversation
+/// did meanwhile does not say which of the two did it. It is taken as the
+/// work of both.
+async fn of_running(
     state: &AppState,
     session_id: Uuid,
     moments: &[DateTime<Utc>],
+    held_by: Option<Uuid>,
 ) -> Result<Behind, GatewayError> {
     let mut behind = Behind::NOTHING;
-    let events = state
+    let events = |event_kind: &str| AuditEventFilter {
+        session_id: Some(session_id),
+        event_kind: Some(event_kind.into()),
+        limit: usize::MAX,
+        ..Default::default()
+    };
+    let kept = state
         .storage
-        .list_audit_events_filtered(AuditEventFilter {
-            session_id: Some(session_id),
-            entity_kind: Some("turn".into()),
-            event_kind: Some(EVENT_KIND.into()),
-            limit: usize::MAX,
-            ..Default::default()
-        })
+        .list_audit_events_filtered(events(EVENT_KIND))
         .await?;
-    for event in events {
-        let Ok(turn_id) = event.entity_id.parse() else {
-            continue;
+    let controls_ended = if kept.iter().any(|event| event.entity_kind == REPLY_CONTROL) {
+        state
+            .storage
+            .list_audit_events_filtered(events(crate::plugin::reply_control::INVOKED_EVENT_KIND))
+            .await?
+    } else {
+        Vec::new()
+    };
+    for event in kept {
+        let ran = match event.entity_kind.as_str() {
+            TURN => {
+                let Ok(turn_id) = event.entity_id.parse() else {
+                    continue;
+                };
+                if held_by == Some(turn_id) {
+                    behind.add(read(event.metadata));
+                    continue;
+                }
+                state
+                    .storage
+                    .get_turn(turn_id)
+                    .await?
+                    .map(|turn| (turn.created_at, turn.completed_at))
+            }
+            REPLY_CONTROL => Some((
+                event.created_at,
+                controls_ended
+                    .iter()
+                    .find(|ended| ended.id == event.entity_id)
+                    .map(|ended| ended.created_at),
+            )),
+            _ => None,
         };
-        let running = state.storage.get_turn(turn_id).await?.is_some_and(|turn| {
-            moments.iter().any(|moment| {
-                turn.created_at <= *moment && turn.completed_at.is_none_or(|ended| *moment <= ended)
-            })
-        });
-        if running {
+        if ran.is_some_and(|(began, ended)| {
+            moments
+                .iter()
+                .any(|moment| began <= *moment && ended.is_none_or(|ended| *moment <= ended))
+        }) {
             behind.add(read(event.metadata));
         }
     }
@@ -227,6 +270,29 @@ pub(crate) async fn of_run(
             whole: false,
             ..Behind::NOTHING
         }))
+}
+
+/// The work behind the turn that a queued input goes on with: one waiting on
+/// a delegated agent when the gateway stopped is continued as a new turn of
+/// its thread, queued as it is ended (`crate::shutdown`). It is the newest
+/// turn the thread had then.
+pub(crate) async fn of_continued_turn(
+    state: &AppState,
+    thread_id: Uuid,
+    queued_at: DateTime<Utc>,
+) -> Result<Behind, GatewayError> {
+    let continued = state
+        .storage
+        .list_turns_by_thread(thread_id)
+        .await?
+        .into_iter()
+        .filter(|turn| turn.created_at <= queued_at)
+        .max_by_key(|turn| turn.created_at);
+    Ok(match continued {
+        Some(turn) => kept(state, TURN, turn.id).await?,
+        None => None,
+    }
+    .unwrap_or(Behind::NOTHING))
 }
 
 /// The work behind a session a schedule opened, where any was kept.

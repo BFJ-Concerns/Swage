@@ -125,6 +125,9 @@ async fn an_agent_answers_a_run_in_another_topic_and_it_is_recorded_as_the_agent
         json!(session_id)
     );
 
+    // The run and its answers outlast the conversation that started it, and
+    // so does the account of who answered.
+    state.storage.delete_session(other).await.unwrap();
     let acts = stood_in(&state, &run).await;
     assert_eq!(acts.len(), 2, "{acts:?}");
     for action in ["post_workflow_run_event", "answer_workflow_run_hold"] {
@@ -132,7 +135,10 @@ async fn an_agent_answers_a_run_in_another_topic_and_it_is_recorded_as_the_agent
             .iter()
             .find(|act| act.metadata["action"] == action)
             .expect("each answer is recorded");
-        assert_eq!(act.session_id, Some(other));
+        assert_eq!(
+            act.metadata["detail"]["dispatching_session_id"],
+            json!(other)
+        );
         assert_eq!(act.metadata["agent_id"], "gateway");
         assert_eq!(act.metadata["agent_session_id"], json!(session_id));
         assert_eq!(act.metadata["source"], "workflow_question");

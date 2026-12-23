@@ -144,11 +144,10 @@ pub async fn invoke_offered_reply_control(
 ) -> Result<Json<ReplyControlOutcome>, ApiError> {
     crate::stand_in::refuse_sending_to_own_work(&state, &caller, session_id).await?;
     let outcome = crate::plugin::reply_control::invoke_offered(
-        &state, session_id, message_id, &function, request,
+        &state, &caller, session_id, message_id, &function, request,
     )
     .await
     .map_err(reply_control_error)?;
-    record_reply_control(&state, &caller, session_id, message_id, &function, &outcome).await?;
     Ok(Json(outcome))
 }
 
@@ -164,6 +163,7 @@ pub async fn invoke_reply_control(
     use crate::plugin::reply_control::{ReplyControlCall, invoke};
     let outcome = invoke(
         &state,
+        &caller,
         ReplyControlCall {
             session_id,
             message_id,
@@ -174,42 +174,7 @@ pub async fn invoke_reply_control(
     )
     .await
     .map_err(reply_control_error)?;
-    let named = format!("{plugin}/{control}");
-    record_reply_control(&state, &caller, session_id, message_id, &named, &outcome).await?;
     Ok(Json(outcome))
-}
-
-/// A control can start a reply that runs with the conversation's own agent
-/// and grants, so an agent running one stands in for the person
-/// ([`crate::stand_in`]): refused its own work before, recorded after.
-async fn record_reply_control(
-    state: &AppState,
-    caller: &RouteCaller,
-    session_id: Uuid,
-    message_id: Uuid,
-    control: &str,
-    outcome: &ReplyControlOutcome,
-) -> Result<(), ApiError> {
-    if let Some(started) = &outcome.started_reply {
-        let behind = crate::work_behind::of_caller(state, caller).await?;
-        crate::work_behind::keep(state, Some(session_id), "turn", started.turn_id, &behind).await?;
-    }
-    crate::stand_in::record(
-        state,
-        caller,
-        crate::stand_in::Act {
-            session_id: Some(session_id),
-            entity_kind: "message",
-            entity_id: message_id.to_string(),
-            action: "invoke_reply_control",
-            summary: format!("{} ran the reply control {control}", caller.author()),
-            detail: serde_json::json!({
-                "control": control,
-                "started_turn_id": outcome.started_reply.as_ref().map(|reply| reply.turn_id),
-            }),
-        },
-    )
-    .await
 }
 
 fn reply_control_error(error: crate::plugin::reply_control::ReplyControlError) -> ApiError {
