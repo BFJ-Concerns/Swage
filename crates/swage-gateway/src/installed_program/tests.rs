@@ -342,6 +342,7 @@ impl Session {
             )))
             .storage(self.state.storage.clone())
             .tool_dispatcher(Self::dispatcher())
+            .leak_detector(Arc::new(swage_safety::LeakDetector::default()))
             .approval_registrar(crate::turn::build_approval_registrar(
                 self.state.approval_channels.clone(),
             ))
@@ -774,6 +775,32 @@ async fn a_program_taking_over_a_thread_is_told_which_tools_ran_and_what_they_re
         .await;
 }
 
+/// A result that arrived as the turn began is handed over with the person's
+/// message, and does not take its place.
+#[tokio::test]
+async fn what_was_delivered_after_the_person_spoke_goes_with_what_they_asked() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let context = vec![
+        system("Be brief."),
+        user("Look into it."),
+        assistant("Looking."),
+        user("What of the other matter?"),
+        user("The look is done.").with_delivered(true),
+    ];
+    session
+        .run(
+            context,
+            "What of the other matter?",
+            [claude_replies("new", "Done.", |stage, prompt| {
+                assert_eq!(prompt, "What of the other matter?\n\nThe look is done.");
+                let instructions = stage.argument_file("--append-system-prompt-file");
+                assert!(instructions.contains("[user] Look into it."));
+                assert!(!instructions.contains("other matter"));
+            })],
+        )
+        .await;
+}
+
 #[tokio::test]
 async fn a_conversation_the_program_no_longer_has_starts_over_whole() {
     let session = Session::new(Program::ClaudeCode).await;
@@ -930,12 +957,16 @@ async fn a_program_that_would_bill_another_way_is_not_given_the_turn() {
 /// calls already made are not made again.
 #[tokio::test]
 async fn a_reply_of_the_wrong_shape_is_corrected_where_it_was_given() {
+    // What is wrong with it quotes a key, which goes no further.
+    const KEY: &str = "AKIAABCDEFGHIJKLMNOP"; // Invented. gitleaks:allow
+    const WRONG: &str = r#"{"answer":"yes","AKIAABCDEFGHIJKLMNOP":1}"#; // gitleaks:allow
     let mut session = Session::new(Program::ClaudeCode).await;
     session.schema = Some((
         json!({
             "type": "object",
             "properties": { "answer": { "type": "string" } },
             "required": ["answer"],
+            "additionalProperties": false,
         }),
         1,
     ));
@@ -944,7 +975,7 @@ async fn a_reply_of_the_wrong_shape_is_corrected_where_it_was_given() {
             vec![user("The answer?")],
             "The answer?",
             [
-                claude_replies("kept", "It is yes.", |stage, _| {
+                claude_replies("kept", WRONG, |stage, _| {
                     assert!(
                         stage
                             .argument_file("--append-system-prompt-file")
@@ -954,12 +985,21 @@ async fn a_reply_of_the_wrong_shape_is_corrected_where_it_was_given() {
                 claude_replies("kept", r#"{"answer":"yes"}"#, |stage, prompt| {
                     assert_eq!(stage.argument("--resume").unwrap(), "kept");
                     assert!(!prompt.contains("The answer?"));
+                    assert!(
+                        prompt.contains("unexpected") && !prompt.contains(KEY),
+                        "{prompt}"
+                    );
                 }),
             ],
         )
         .await;
     assert_eq!(ran.reply(), r#"{"answer":"yes"}"#);
-    assert_eq!(ran.shown(), r#"It is yes.{"answer":"yes"}"#);
+    assert_eq!(ran.shown(), format!(r#"{WRONG}{{"answer":"yes"}}"#));
+    assert!(ran.events.iter().any(|event| matches!(
+        event,
+        AgentEvent::OutputSchemaRetry { errors, .. }
+            if !errors.is_empty() && errors.iter().all(|error| !error.message.contains(KEY))
+    )));
     assert_eq!(
         ran.result.unwrap().structured_output,
         Some(json!({ "answer": "yes" }))

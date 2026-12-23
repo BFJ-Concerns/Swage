@@ -147,7 +147,6 @@ pub async fn provider_sign_out(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     use super::*;
@@ -195,8 +194,7 @@ esac
     async fn an_installed_program_answers_for_its_sign_in_and_models() {
         let folder = tempfile::tempdir().unwrap();
         let program = folder.path().join("program");
-        std::fs::write(&program, PROGRAM).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        swage_sandbox::fixtures::write_executable(&program, PROGRAM);
         let state = state_with(&program);
         let id = || Path("subscription".to_owned());
 
@@ -242,8 +240,10 @@ esac
         let folder = tempfile::tempdir().unwrap();
         let ran = folder.path().join("ran");
         let program = folder.path().join("program");
-        std::fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        swage_sandbox::fixtures::write_executable(
+            &program,
+            &format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+        );
         let state = state_with(std::path::Path::new("/saved/program"));
         let draft = serde_json::from_value(serde_json::json!({
             "protocol": "claude-subscription", "command": program,

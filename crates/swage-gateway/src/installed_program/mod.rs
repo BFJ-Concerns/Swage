@@ -182,10 +182,19 @@ struct Handed {
 impl Handed {
     /// Everything, for a program that knows nothing of the conversation.
     fn whole(context: &[ChatMessage], user_message: &str) -> Self {
-        let asked = asked_at(context);
+        let asked: Vec<_> = context
+            .iter()
+            .enumerate()
+            .filter(|(at, message)| is_asked(context, *at, message))
+            .map(|(_, message)| message.text_content())
+            .collect();
         Self {
             instructions: instructions(context, &said_before(context)),
-            prompt: asked.map_or_else(|| user_message.to_owned(), |at| context[at].text_content()),
+            prompt: if asked.is_empty() {
+                user_message.to_owned()
+            } else {
+                asked.join("\n\n")
+            },
         }
     }
 
@@ -208,12 +217,19 @@ impl Handed {
     }
 }
 
-/// Where the person's message is. A tool's results are kept under the same
-/// role.
-fn asked_at(context: &[ChatMessage]) -> Option<usize> {
-    context
-        .iter()
-        .rposition(|message| message.role() == Role::User && !message.carries_tool_result())
+/// Whether `message`, at `at`, is part of what the turn is to answer: the
+/// person's last message with whatever was delivered to the thread after it,
+/// or the last delivery where no person spoke. A tool's results are kept
+/// under the same role and are neither.
+fn is_asked(context: &[ChatMessage], at: usize, message: &ChatMessage) -> bool {
+    let to_answer =
+        |message: &ChatMessage| message.role() == Role::User && !message.carries_tool_result();
+    to_answer(message)
+        && context
+            .iter()
+            .rposition(ChatMessage::is_from_person)
+            .or_else(|| context.iter().rposition(to_answer))
+            .is_some_and(|from| at >= from)
 }
 
 fn texts_by(role: Role, messages: &[ChatMessage]) -> Vec<String> {
@@ -224,14 +240,13 @@ fn texts_by(role: Role, messages: &[ChatMessage]) -> Vec<String> {
         .collect()
 }
 
-/// What was said and done before the person's message: each message under
+/// What was said and done before what the turn is to answer: each message under
 /// its speaker's name, the tools called and what they returned among them.
 fn said_before(context: &[ChatMessage]) -> String {
-    let asked = asked_at(context);
     let before: Vec<_> = context
         .iter()
         .enumerate()
-        .filter(|(at, message)| Some(*at) != asked && message.role() != Role::System)
+        .filter(|(at, message)| message.role() != Role::System && !is_asked(context, *at, message))
         .map(|(_, message)| message.clone())
         .collect();
     swage_core::transcript_for_model_context(&before)
@@ -512,8 +527,9 @@ async fn run_model(
             Some(value) => validator
                 .iter_errors(value)
                 .map(|error| SchemaValidationError {
-                    path: error.instance_path().to_string(),
-                    message: error.to_string(),
+                    // Both can quote the reply.
+                    path: turn.safe_reply(&error.instance_path().to_string()),
+                    message: turn.safe_reply(&error.to_string()),
                 })
                 .collect(),
             None => vec![SchemaValidationError {
@@ -633,7 +649,8 @@ struct Work<'a> {
 struct Round {
     model: Option<TurnServingModel>,
     reasoning: String,
-    /// Whether anything has come of it: words, a call, an action.
+    /// Whether anything has come of it: words, an action, a call of the model
+    /// or of a tool.
     began: bool,
     usage: Option<(u32, u32)>,
 }
@@ -893,6 +910,7 @@ impl Round {
                 self.reasoning.push_str(&text);
             }
             Heard::ModelCall(usage) => {
+                self.began = true;
                 let (input, output) = self.usage.unwrap_or_default();
                 self.usage = Some((
                     input.saturating_add(usage.input),

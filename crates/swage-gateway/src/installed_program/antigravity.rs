@@ -333,7 +333,7 @@ impl Work<'_> {
         let option = |kind: &str| {
             let options = params["options"].as_array()?;
             let option = options.iter().find(|option| option["kind"] == kind)?;
-            Some(option["optionId"].clone())
+            option.get("optionId").filter(|id| !id.is_null()).cloned()
         };
         let (allow, reject) = (option("allow_once"), option("reject_once"));
         let may_allow = allow.is_some();
