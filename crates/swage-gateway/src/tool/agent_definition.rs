@@ -224,14 +224,14 @@ fn session_id(ctx: &dyn ToolContext) -> Option<Uuid> {
 
 /// A stored definition as the tool reports it: its fields with `scope` in
 /// place of the row's topic id.
-fn definition_json(definition: &AgentDefinition) -> Value {
+fn definition_json(definition: &AgentDefinition) -> Map<String, Value> {
     let mut fields = match serde_json::to_value(definition) {
         Ok(Value::Object(fields)) => fields,
         _ => Map::new(),
     };
     fields.remove("topic_id");
     fields.insert("scope".into(), json!(scope_word(definition.topic_id)));
-    Value::Object(fields)
+    fields
 }
 
 /// What a stored definition names to no effect where it is stored: in its
@@ -239,7 +239,7 @@ fn definition_json(definition: &AgentDefinition) -> Value {
 async fn without_effect_at_its_scope(
     state: &AppState,
     definition: AgentDefinition,
-) -> Result<Value, GatewayError> {
+) -> Result<Vec<ToolWithoutEffect>, GatewayError> {
     let topic = match definition.topic_id {
         Some(id) => state
             .topic_store
@@ -249,11 +249,7 @@ async fn without_effect_at_its_scope(
         None => state.topic_store.general_scope().await?,
     };
     let definition = service::stored_definition(definition).definition;
-    Ok(json!(service::tools_without_effect(
-        state,
-        &topic.location(),
-        &definition
-    )?))
+    service::tools_without_effect(state, &topic.location(), &definition)
 }
 
 /// What a create, update or list result says beside a definition's
@@ -281,6 +277,15 @@ fn without_effect_note(tools: &[ToolWithoutEffect]) -> Option<String> {
     ))
 }
 
+/// Put what a definition names to no effect among the fields a result shows
+/// of it, with the note that explains a list that is not empty.
+fn insert_without_effect(fields: &mut Map<String, Value>, tools: &[ToolWithoutEffect]) {
+    fields.insert("tools_without_effect".into(), json!(tools));
+    if let Some(note) = without_effect_note(tools) {
+        fields.insert("tools_without_effect_note".into(), json!(note));
+    }
+}
+
 /// The change the service reports, with the definition as it now stands.
 async fn changed(
     state: &AppState,
@@ -292,9 +297,10 @@ async fn changed(
     {
         Some(definition) => {
             let mut fields = definition_json(&definition);
-            fields["tools_without_effect"] = without_effect_at_its_scope(state, definition)
+            let tools = without_effect_at_its_scope(state, definition)
                 .await
                 .map_err(|error| failed(error).after_execution())?;
+            insert_without_effect(&mut fields, &tools);
             Some(fields)
         }
         None => None,
@@ -546,13 +552,13 @@ impl Tool for AgentDefinitionTool {
                         }
                         fields.insert("scope".into(), json!(scope));
                         fields.insert("selectable".into(), json!(effective.selectable));
-                        fields.insert(
-                            "tools_without_effect".into(),
-                            json!(service::tools_without_effect(
+                        insert_without_effect(
+                            &mut fields,
+                            &service::tools_without_effect(
                                 gateway,
                                 &location,
-                                &effective.definition
-                            )?),
+                                &effective.definition,
+                            )?,
                         );
                         Ok(Value::Object(fields))
                     })
@@ -799,7 +805,8 @@ mod tests {
     }
 
     /// Whoever saves or lists a definition is told which of its tools the
-    /// installation's rules leave without effect, until those rules name them.
+    /// installation's rules leave without effect, with a note on why, until
+    /// those rules name them.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_definition_is_reported_with_the_tools_it_names_without_effect() {
         let (ctx, state, _storage, _) = session_ctx().await;
@@ -809,12 +816,18 @@ mod tests {
             {"name": "settings", "reason": "not_allowed"},
         ]);
 
+        let assert_explained = |definition: &Value| {
+            let note = definition["tools_without_effect_note"].as_str().unwrap();
+            assert!(note.contains("- `channel`, `settings`: "), "{note}");
+        };
+
         for scope in ["global", "topic"] {
             let mut call = heron(Some(scope));
             call["tool_permissions"] =
                 json!({"allow": ["*", "settings", "channel"], "deny": [], "bundles": {}});
             let created = tool.execute(call, &ctx).await.expect("create");
             assert_eq!(created["definition"]["tools_without_effect"], missing);
+            assert_explained(&created["definition"]);
         }
         let listed = |listing: Value| {
             listing["definitions"]
@@ -822,20 +835,21 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find(|row| row["id"] == "heron")
-                .unwrap()["tools_without_effect"]
+                .unwrap()
                 .clone()
         };
         let list = json!({"action": "list"});
-        assert_eq!(
-            listed(tool.execute(list.clone(), &ctx).await.unwrap()),
-            missing
-        );
+        let row = listed(tool.execute(list.clone(), &ctx).await.unwrap());
+        assert_eq!(row["tools_without_effect"], missing);
+        assert_explained(&row);
 
         let mut config = state.active_config();
         config.runtime.tools.permissions.allow =
             vec!["*".into(), "settings".into(), "channel".into()];
         *state.runtime_config.write().unwrap() = config;
-        assert_eq!(listed(tool.execute(list, &ctx).await.unwrap()), json!([]));
+        let row = listed(tool.execute(list, &ctx).await.unwrap());
+        assert_eq!(row["tools_without_effect"], json!([]));
+        assert!(row.get("tools_without_effect_note").is_none(), "{row}");
     }
 
     /// The agent creates a definition, changes one field of it without

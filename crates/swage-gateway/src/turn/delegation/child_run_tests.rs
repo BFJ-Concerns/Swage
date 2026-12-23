@@ -9,6 +9,7 @@ use swage_storage::store::{
 use swage_tool::tool::Tool;
 use tokio::sync::Mutex;
 
+use super::test_support::{delegation_answer, delegation_bounds_state};
 use super::*;
 
 use crate::subscription::SubscriptionState;
@@ -2050,4 +2051,63 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
         &sibling.metadata.as_ref().unwrap()[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY];
     assert!(sibling_directory.is_string());
     assert_ne!(sibling_directory, &original_directory);
+}
+
+/// A delegated child is told, as an agent in a conversation is, which tools
+/// its own definition names that it was not given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegated_child_is_told_which_named_tools_it_was_not_given() {
+    let fixture = delegation_bounds_state(
+        vec![delegation_answer()],
+        swage_config::ResolvedConfig::default(),
+    )
+    .await;
+    fixture
+        .storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            light_work: false,
+            id: "a".into(),
+            topic_id: Some(fixture.topic),
+            display_name: "a".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: Some(serde_json::json!({
+                "allow": ["delegate", "channel"], "deny": [], "bundles": {}
+            })),
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+
+    GatewayDelegationHandler::new(fixture.state.clone())
+        .handle_delegation(
+            "a",
+            "Report the open channels",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "first",
+            "root",
+            fixture.parent_turn,
+            fixture.topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+            false,
+        )
+        .await
+        .expect("the child runs");
+
+    let requests = fixture.captured.lock().unwrap();
+    let context = crate::test_support::system_text(&requests[0]);
+    assert!(
+        context.contains("- `channel`: not granted by the installation's"),
+        "{context}"
+    );
 }

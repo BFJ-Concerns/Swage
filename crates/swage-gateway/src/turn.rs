@@ -1693,6 +1693,7 @@ async fn coordinate_turn(
         environment,
         available_skills,
         offered_tools,
+        config.tools_without_effect.clone(),
         config.default_model_id(),
         context_choices.working_norms_scaffold,
         &hierarchy,

@@ -518,6 +518,7 @@ impl ContextElement for OrientationElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swage_protocol::client::context::ToolWithoutEffectReason;
 
     fn bare_environment() -> SessionEnvironment {
         SessionEnvironment {
@@ -677,6 +678,35 @@ mod tests {
         for covered in ["turn", "tool call", "result", "context", "redacted"] {
             assert!(IDENTITY.contains(covered), "{covered}");
         }
+    }
+
+    /// Only a session with tools its definition names and it was not given
+    /// hears of them, and it hears each by name between the account of what
+    /// that means and what to say of it.
+    #[test]
+    fn tools_not_given_are_stated_only_to_a_session_that_lacks_one() {
+        let element =
+            OrientationElement::new(bare_environment(), vec![], BTreeSet::new(), BTreeMap::new());
+        assert!(
+            !element.content()[0]
+                .text_content()
+                .contains(TOOLS_NOT_GIVEN_HEADING)
+        );
+
+        let tools = vec![ToolWithoutEffect {
+            name: "channel".into(),
+            reason: ToolWithoutEffectReason::NotAllowed,
+        }];
+        let lines = tools_without_effect::lines(&tools);
+        let element = element.with_tools_without_effect(tools);
+        let text = element.content()[0].text_content();
+        assert!(
+            text.contains(&format!(
+                "{TOOLS_NOT_GIVEN_HEADING}\n{TOOLS_NOT_GIVEN_OPENING}\n{lines}\n\n{TOOLS_NOT_GIVEN_CLOSING}"
+            )),
+            "{text}"
+        );
+        assert_eq!(element.source(), "built-in identity, tools not given");
     }
 
     #[test]
