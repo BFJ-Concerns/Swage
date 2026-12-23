@@ -1,5 +1,5 @@
 //! The install's Settings document, as Settings → Providers, Generation,
-//! Voice and Tools read and change it.
+//! Voice, Tools, Appearance and Accessibility read and change it.
 
 use swage_tool::configuration;
 
@@ -11,7 +11,11 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         one serves, the default model, the generation presets, the speech models, and the \
         settings the Settings pages save for tools, memory, context and sessions, such as web \
         search, which tools agents are offered, how long a question waits for an answer, and \
-        after how many days a session is archived.\n\n\
+        after how many days a session is archived. They include the choices under Appearance \
+        and Accessibility, which decide how Swage looks in every browser the person uses: \
+        light or dark theme, spacing, text size and spacing, contrast, movement, underlined \
+        links, the background pattern, whether replies are drawn from their Markdown, and \
+        which messages name their model.\n\n\
         `get_settings` returns every setting under the section and name that `change_settings` \
         takes, except that an address, such as a provider's or the search backend's `base_url`, \
         reads as its origin alone and a provider's key only as `has_credential`, so name an \
@@ -20,6 +24,9 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         object is merged into the object it names, `null` removes an entry such as a preset or \
         a provider or clears a setting that can be unset, and a list replaces the list. So \
         `{\"change\": {\"sessions\": {\"archive_after_days\": 30}}}` changes that one setting. \
+        The Appearance and Accessibility choices are in the `display` section. One that is \
+        unset or `null` there leaves each browser to its own choice, which cannot be read \
+        here. \
         A provider's key is given as `api_key` in that provider's entry; it is stored as a \
         secret and never read back. A key the install already holds, in an environment variable, \
         a stored secret or a sign-in, is the person's to attach on the Providers page, and a \
@@ -30,14 +37,16 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         already given such a service. A \
         change is checked as the Settings page checks a save, \
         and one that is refused says which setting and why.\n\n\
-        Most changes apply to the next turn. One that needs the gateway restarted says so in \
-        `restart_required`; restart it only when the person agrees, since a restart ends every \
-        running turn, this one included.\n\n\
-        It applies when the person asks what a setting is, or asks to add or change a provider \
-        or its models, choose the default model, change a preset, choose a speech model, or \
-        change how tools and sessions behave. The security checks, the sandbox and what an agent \
-        must ask before doing are `security_settings`'s; a plugin's own settings are \
-        `plugin_settings`'s; which skills are switched on is `skill`'s.",
+        Most changes apply to the next turn, and one to `display` at once. One that needs \
+        the gateway restarted says so in `restart_required`; restart it only when the \
+        person agrees, since a restart ends every running turn, this one included.\n\n\
+        It applies when the person asks what a setting is, or asks to add or change a \
+        provider or its models, choose the default model, change a preset, choose a speech \
+        model, change how tools and sessions behave, or change how Swage looks or moves on \
+        their screen, such as larger text, more contrast or a dark theme. The security \
+        checks, the sandbox and what an agent must ask before doing are \
+        `security_settings`'s; a plugin's own settings are `plugin_settings`'s; which \
+        skills are switched on is `skill`'s.",
     operations: &[
         "get_settings",
         "change_settings",
