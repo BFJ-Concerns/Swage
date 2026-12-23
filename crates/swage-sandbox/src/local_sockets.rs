@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
+use crate::bubblewrap::OWN_FILESYSTEMS;
 use crate::config::SandboxConfig;
 
 /// The system's own lookups of host names, users and groups. A program asks
@@ -51,6 +52,33 @@ pub(crate) fn reachable(config: &SandboxConfig) -> Vec<PathBuf> {
         // to a socket is granted by what it points at.
         .map(|path| path.canonicalize().unwrap_or(path))
         .collect()
+}
+
+/// The sockets, and folders of them, that `config` names and this machine
+/// has, for the mount layer to show where an overlay hides them: each by the
+/// name it was given and by the one a link leads to, since a program may
+/// open either. A filesystem the sandbox has of its own, and its shared
+/// memory, are left out: a command needs those to be its own.
+pub(crate) fn named(config: &SandboxConfig) -> Vec<PathBuf> {
+    let mut named = BTreeSet::new();
+    for path in &config.reachable_sockets {
+        let Ok(target) = path.canonicalize() else {
+            continue;
+        };
+        if !(target.is_dir() || is_socket(&target)) {
+            continue;
+        }
+        if let (Some(folder), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(folder) = folder.canonicalize()
+        {
+            named.insert(folder.join(name));
+        }
+        named.insert(target);
+    }
+    named.retain(|path| {
+        path != Path::new("/dev/shm") && !OWN_FILESYSTEMS.iter().any(|own| path == Path::new(own))
+    });
+    named.into_iter().collect()
 }
 
 /// The sockets on this machine a command under `config` could connect to

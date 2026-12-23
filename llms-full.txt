@@ -987,8 +987,10 @@ served outside the sandbox, under every `sandbox.network` value:
 - **Unix sockets.** `SandboxPolicy::reachable_sockets` lists what a turn may
   connect to: its workspace and attachments, the SSH agent (`SSH_AUTH_SOCK`
   and each `IdentityAgent` ssh's configuration names), the sandbox's own
-  channels to the gateway, and `sandbox.local_sockets`. `local_sockets.rs`
-  adds the system's name lookups. Landlock refuses the rest where it can
+  channels to the gateway, and `sandbox.local_sockets`. One hidden by a mask
+  or by the sandbox's own `/tmp` or `/dev` is mounted read-only where it was
+  (`policy_mounts`); `/tmp` itself never is. `local_sockets.rs` adds the
+  system's name lookups. Landlock refuses the rest where it can
   (ABI 9 by path, ABI 6 for abstract sockets). On a kernel below ABI 9
   bubblewrap binds `/dev/null` over each refused socket found as the sandbox
   starts, and the command sandbox starts once more if one goes in between. `/run/user/<uid>` is masked

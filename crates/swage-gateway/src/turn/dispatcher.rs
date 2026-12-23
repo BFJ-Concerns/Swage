@@ -949,16 +949,10 @@ pub(super) fn build_sandbox_config_with_placement(
         builder = builder.reachable_socket(path);
     }
     for listed in &config.sandbox.local_sockets {
-        let listed = match listed.strip_prefix("~/") {
+        builder = builder.reachable_socket(match listed.strip_prefix("~/") {
             Some(rest) => roots.home.join(rest),
             None => PathBuf::from(listed),
-        };
-        let path = sandbox_path(&listed);
-        // One in the person's runtime directory shows through its mask.
-        if path.exists() && masked.iter().any(|private| path.starts_with(private)) {
-            builder = builder.read_only_path(&path);
-        }
-        builder = builder.reachable_socket(path);
+        });
     }
     // The shipped skills' files, which their instructions tell the agent to
     // read and run, are compiled into the gateway and written beneath its
@@ -3750,7 +3744,7 @@ mod tests {
 
     /// The sockets a turn's commands are granted: a server's in the folder
     /// the turn works in, an agent ssh's configuration names, and those the
-    /// person lists, which show through a mask over them. No other.
+    /// person lists. No other.
     #[test]
     fn a_command_may_connect_to_the_local_sockets_its_turn_was_given_and_no_other() {
         let dir = tempfile::tempdir().unwrap();
@@ -3761,7 +3755,6 @@ mod tests {
         for path in [&workspace, &home.join(".ssh"), &home.join(".kube")] {
             std::fs::create_dir_all(path).unwrap();
         }
-        std::fs::write(&listed, "").unwrap();
         std::fs::write(
             home.join(".ssh/config"),
             "IdentityAgent ~/.1password/agent.sock\nHost x\n  IdentityAgent none\n\
@@ -3794,12 +3787,6 @@ mod tests {
         let mut granted = policy.reachable_sockets.clone();
         granted.sort();
         assert_eq!(granted, expected);
-        assert!(policy.read_only_paths.contains(&listed));
-        assert!(
-            !policy
-                .read_only_paths
-                .contains(&PathBuf::from("/srv/absent"))
-        );
     }
 
     /// The session bus is where the system keeps it, whatever runtime

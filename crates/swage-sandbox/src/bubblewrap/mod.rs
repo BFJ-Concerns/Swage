@@ -6,5 +6,6 @@
 mod command;
 mod sandbox;
 
+pub(crate) use command::OWN_FILESYSTEMS;
 pub use command::{build_bwrap_command_for, find_bwrap, policy_command, probe_host};
 pub use sandbox::BubblewrapSandbox;

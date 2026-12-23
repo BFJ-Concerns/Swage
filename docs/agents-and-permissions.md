@@ -850,6 +850,10 @@ folder of them, in the install's `config.toml` or a topic's:
 local_sockets = ["/run/postgresql", "~/.colima/default/docker.sock"]
 ```
 
+A command has a `/tmp` of its own, so name a socket kept in the machine's
+`/tmp` itself, such as `/tmp/.s.PGSQL.5432`, or a folder beneath it: naming
+`/tmp` opens none.
+
 What listens on a socket runs outside the sandbox, with its own reach. Naming
 Docker's (`/run/docker.sock`) lets a command start a container that can read
 and change anything on the machine, the gateway's data included.
