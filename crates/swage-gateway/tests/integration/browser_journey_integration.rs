@@ -1234,9 +1234,24 @@ async fn a_navigation_given_up_with_its_turn_lets_the_next_start_at_once() {
 /// No screenshot is written while a registered secret the browser
 /// entered is anywhere in the page: on the form, on the form restored by
 /// going back to it, on a page whose scripts undo any styling of the
-/// field, or handed to a frame, same-origin or cross-site. Plain typed text, and a page the secret has left, still capture.
+/// field, or handed to a frame, same-origin or cross-site. Plain typed text,
+/// and a page the secret has left, still capture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
+    captures_beside_a_typed_secret(&[]).await;
+}
+
+/// The same where Chromium keeps no page it leaves, and so loads the form
+/// again on going back to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screenshot_is_never_kept_while_a_page_loaded_again_holds_a_typed_secret() {
+    captures_beside_a_typed_secret(&["--disable-features=BackForwardCache"]).await;
+}
+
+/// Drive each page that takes a secret through typing, leaving and going
+/// back, in a Chromium started with `arguments`. Without any it restores the
+/// page it left, unless it is short of processor time and loads it again.
+async fn captures_beside_a_typed_secret(arguments: &[&str]) {
     const SECRET: &str = "REGISTERED-SECRET-123";
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
@@ -1244,12 +1259,16 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
     };
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
-    let host = FixtureBrowser::new(browser_config_with_screenshots(
+    let mut config = browser_config_with_screenshots(
         &binary,
         temp.path(),
         fixture.host(),
         BrowserScreenshotPolicy::default(),
-    ));
+    );
+    config.binary_path = Some(isolated_browser_binary(&binary, temp.path(), arguments));
+    // The framed field's frame is on this name, and loads again with it.
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
     // Each path runs in a session of its own, since a page keeps the
     // secrets typed on it for as long as it lives.
     let click = async |turn: &BrowserTurn, output: &str, name: &str| {
@@ -1295,8 +1314,26 @@ async fn a_screenshot_is_never_kept_while_a_typed_secret_is_on_the_page() {
         let (help, shot) = click(&turn, &on_form.output, "Help").await;
         assert!(help.output.contains("Help page"), "{}", help.output);
         assert!(shot.is_some(), "{path}: a page without the secret captures");
-        let (_, shot) = click(&turn, &help.output, "Back").await;
-        assert!(shot.is_none(), "{path}: a capture showed the restored form");
+        let (back, shot) = click(&turn, &help.output, "Back").await;
+        let restored = back.output.contains("Restored by Chromium");
+        assert!(
+            restored || back.output.contains("Loaded from the site"),
+            "{path}: {}",
+            back.output
+        );
+        assert!(
+            arguments.is_empty() || !restored,
+            "{path}: no page was kept to restore"
+        );
+        // Chromium fills in the fields of a page it loads again, and cannot
+        // for one a script made, so that page comes back without the secret.
+        let holds_secret = restored || path != "/shadow-field";
+        assert_eq!(
+            shot.is_none(),
+            holds_secret,
+            "{path}: restored {restored}, captured {}",
+            shot.is_some()
+        );
     }
     host.shutdown().await;
 }
@@ -1617,7 +1654,8 @@ async fn browser_survives_settings_save_and_grant_update() {
     let temp = TempDir::new().expect("temporary gateway root");
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.browser.binary_path = Some(isolated_browser_binary(&binary, temp.path()));
+    config.runtime.tools.browser.binary_path =
+        Some(isolated_browser_binary(&binary, temp.path(), &[]));
     config.runtime.tools.browser.screenshots = BrowserScreenshotPolicy::Off;
     let state = AppState::new_with_config_root(
         storage.clone(),
@@ -1912,7 +1950,8 @@ async fn a_site_question_that_interrupts_its_turn_is_told_to_the_next_navigation
     let temp = TempDir::new().expect("temporary gateway root");
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.browser.binary_path = Some(isolated_browser_binary(&binary, temp.path()));
+    config.runtime.tools.browser.binary_path =
+        Some(isolated_browser_binary(&binary, temp.path(), &[]));
     config.runtime.tools.browser.screenshots = BrowserScreenshotPolicy::Off;
     let state = AppState::new_with_config_root(
         storage.clone(),
@@ -3101,7 +3140,7 @@ fn browser_config_with_screenshots(
     screenshots: BrowserScreenshotPolicy,
 ) -> BrowserToolConfig {
     BrowserToolConfig {
-        binary_path: Some(isolated_browser_binary(binary, root)),
+        binary_path: Some(isolated_browser_binary(binary, root, &[])),
         page_idle_secs: 30,
         process_idle_secs: 30,
         max_snapshot_bytes: 40_000,
@@ -3143,7 +3182,7 @@ impl std::ops::Deref for FixtureBrowser {
 
 /// Chromium keeps crash reports and certificate stores outside its profile.
 /// Give those child-process paths the same lifetime as the browser fixture.
-fn isolated_browser_binary(binary: &str, root: &std::path::Path) -> String {
+fn isolated_browser_binary(binary: &str, root: &std::path::Path, arguments: &[&str]) -> String {
     use std::os::unix::fs::PermissionsExt;
 
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
@@ -3165,7 +3204,11 @@ fn isolated_browser_binary(binary: &str, root: &std::path::Path) -> String {
             quote(directory.to_str().expect("UTF-8 browser environment path"))
         ));
     }
-    script.push_str(&format!("exec {} \"$@\"\n", quote(binary)));
+    script.push_str(&format!("exec {}", quote(binary)));
+    for argument in arguments {
+        script.push_str(&format!(" {}", quote(argument)));
+    }
+    script.push_str(" \"$@\"\n");
     let launcher = root.join("chromium-isolated");
     std::fs::write(&launcher, script).expect("write isolated browser launcher");
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))
@@ -3418,7 +3461,7 @@ async fn spawn_probe_browser(
         .await
         .expect("probe profile");
     let child = swage_gateway::browser::chromium_command(
-        std::path::Path::new(&isolated_browser_binary(binary, root)),
+        std::path::Path::new(&isolated_browser_binary(binary, root, &[])),
         &profile,
         false,
     )
@@ -3607,9 +3650,24 @@ async fn login_page() -> Html<&'static str> {
     )
 }
 
+// `page`, saying whether Chromium restored it from the pages it keeps or
+// loaded it.
+fn telling_how_it_came(page: &str) -> Html<String> {
+    Html(format!(
+        r#"{page}
+        <p id="arrival"></p>
+        <script>
+            addEventListener('pageshow', event => {{
+                document.getElementById('arrival').textContent =
+                    event.persisted ? 'Restored by Chromium' : 'Loaded from the site';
+            }});
+        </script>"#
+    ))
+}
+
 // A visible text field, a link away and a button that does nothing.
-async fn typed_field_page() -> Html<&'static str> {
-    Html(
+async fn typed_field_page() -> Html<String> {
+    telling_how_it_came(
         r#"<!doctype html>
         <title>Typed field</title>
         <label>Account <input name="account"></label>
@@ -3647,7 +3705,7 @@ async fn same_origin_framed_field_page() -> Html<String> {
 }
 
 fn framed_field(frame: &str) -> Html<String> {
-    Html(format!(
+    telling_how_it_came(&format!(
         r#"<!doctype html>
         <title>Framed field</title>
         <label>Account <input name="account"></label>
@@ -3659,8 +3717,8 @@ fn framed_field(frame: &str) -> Html<String> {
 
 // A field whose button moves its value into a closed shadow root, which
 // shows it, and clears the field.
-async fn shadow_field_page() -> Html<&'static str> {
-    Html(
+async fn shadow_field_page() -> Html<String> {
+    telling_how_it_came(
         r#"<!doctype html>
         <title>Shadow field</title>
         <label>Account <input name="account"></label>
@@ -3684,8 +3742,8 @@ async fn frame_sink_page() -> Html<&'static str> {
 }
 
 // A text area in place of the field.
-async fn typed_area_page() -> Html<&'static str> {
-    Html(
+async fn typed_area_page() -> Html<String> {
+    telling_how_it_came(
         r#"<!doctype html>
         <title>Typed area</title>
         <label>Account <textarea name="account"></textarea></label>
@@ -3695,8 +3753,8 @@ async fn typed_area_page() -> Html<&'static str> {
 }
 
 // The same field, under a script that strips any styling put on it.
-async fn guarded_field_page() -> Html<&'static str> {
-    Html(
+async fn guarded_field_page() -> Html<String> {
+    telling_how_it_came(
         r#"<!doctype html>
         <title>Guarded field</title>
         <label>Account <input name="account"></label>
