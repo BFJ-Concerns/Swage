@@ -3260,7 +3260,7 @@ describe("App", () => {
     await waitForText("This folder is no longer at that path.");
 
     const relinkInput = document.querySelector<HTMLInputElement>(
-      'input[aria-label="Replacement path for Codebase"]',
+      'input[aria-label="Replacement path for Codebase, last at /missing/codebase"]',
     );
     expect(relinkInput).not.toBeNull();
     flushSync(() => {

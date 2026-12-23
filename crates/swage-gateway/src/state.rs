@@ -135,31 +135,6 @@ const REPLAY_TRUNCATED_NOTICE: &str =
 /// Every frame is retained so no text, call or question is ever dropped; only
 /// oversized tool arguments and results are compacted to a short notice once
 /// retained tool payloads reach `max_tool_bytes`.
-#[derive(Default, Clone, Copy)]
-struct TokenEncodingFlags {
-    has_percent: bool,
-    has_plus: bool,
-    has_backslash: bool,
-}
-
-impl TokenEncodingFlags {
-    fn from_text(text: &str) -> Self {
-        let mut flags = Self::default();
-        flags.observe(text);
-        flags
-    }
-
-    fn observe(&mut self, text: &str) {
-        self.has_percent |= text.contains('%');
-        self.has_plus |= text.contains('+');
-        self.has_backslash |= text.contains('\\');
-    }
-
-    fn may_close_decoded_json_string(self, delta: &str) -> bool {
-        delta.contains('"') && (self.has_percent || (self.has_plus && self.has_backslash))
-    }
-}
-
 struct RunningTurn {
     turn_id: Uuid,
     frames: Vec<ServerEvent>,
@@ -168,7 +143,6 @@ struct RunningTurn {
     argument_previews: HashMap<u32, String>,
     retained_tool_bytes: usize,
     max_tool_bytes: usize,
-    last_token_encoding: TokenEncodingFlags,
 }
 
 impl RunningTurn {
@@ -183,7 +157,6 @@ impl RunningTurn {
             argument_previews: HashMap::new(),
             retained_tool_bytes: 0,
             max_tool_bytes,
-            last_token_encoding: TokenEncodingFlags::default(),
         }
     }
 
@@ -197,7 +170,7 @@ impl RunningTurn {
             })
     }
 
-    fn keep(&mut self, event: &ServerEvent, secrets: &[String]) {
+    fn keep(&mut self, event: &ServerEvent) {
         match event {
             ServerEvent::ToolPreparing { index, .. } => {
                 self.argument_previews.insert(*index, String::new());
@@ -217,12 +190,7 @@ impl RunningTurn {
             ServerEvent::Reasoning { content },
         ) = (self.frames.last_mut(), event)
         {
-            let prev_len = kept.len();
             kept.push_str(content);
-            self.last_token_encoding.observe(content);
-            if !secrets.is_empty() {
-                mask_joined_token(kept, prev_len, secrets, &mut self.last_token_encoding);
-            }
             return;
         }
         let mut kept_event = event.clone();
@@ -260,12 +228,6 @@ impl RunningTurn {
             }
             self.retained_tool_bytes = self.retained_tool_bytes.saturating_add(incoming_bytes);
         }
-        self.last_token_encoding = match &kept_event {
-            ServerEvent::Token { content } | ServerEvent::Reasoning { content } => {
-                TokenEncodingFlags::from_text(content)
-            }
-            _ => TokenEncodingFlags::default(),
-        };
         self.frames.push(kept_event);
     }
 
@@ -282,47 +244,6 @@ impl RunningTurn {
             | ServerEvent::Cancelled { turn_id } => *turn_id == self.turn_id,
             _ => false,
         }
-    }
-}
-
-fn mask_joined_token(
-    kept: &mut String,
-    prev_len: usize,
-    secrets: &[String],
-    encoding_flags: &mut TokenEncodingFlags,
-) {
-    // Both `kept[..prev_len]` and the incoming delta `kept[prev_len..]` have
-    // already been masked individually; only a match spanning `prev_len` can
-    // be newly formed. Scan a bounded overlap window for ordinary prose so
-    // streaming a long reply stays O(token + max_secret) instead of O(N^2).
-    // Include a 32-byte margin beyond the longest JSON-escaped form so even
-    // a multi-layer `%25...` sequence reaching the decode limit stays inside
-    // the window.
-    let max_overlap = secrets
-        .iter()
-        .map(|secret| secret.len().saturating_mul(6))
-        .max()
-        .unwrap_or(0)
-        .saturating_add(32);
-    let window_start = kept.floor_char_boundary(prev_len.saturating_sub(max_overlap));
-    let delta = &kept[prev_len..];
-    let has_json_secret = secrets
-        .iter()
-        .any(|secret| secret.trim_start().starts_with(['{', '[']));
-    let needs_full = window_start == 0
-        || kept.trim_start().starts_with(['{', '['])
-        || (has_json_secret && delta.contains(['}', ']']))
-        || kept[window_start..].contains(['%', '+'])
-        || encoding_flags.may_close_decoded_json_string(delta);
-    if needs_full {
-        if swage_core::secret_masking::mask_record_text(kept, secrets) {
-            *encoding_flags = TokenEncodingFlags::from_text(kept);
-        }
-        return;
-    }
-    let mut tail = kept[window_start..].to_owned();
-    if swage_core::secret_masking::mask_record_text(&mut tail, secrets) {
-        kept.replace_range(window_start.., &tail);
     }
 }
 
@@ -997,15 +918,15 @@ impl AppState {
     }
 
     /// Deliver an event to every view attached to the session, and keep it
-    /// with the running turn's frames while a turn runs. Events are masked
-    /// against the registered secret values before being retained so that
-    /// rotating or revoking a secret mid-turn cannot expose a value that the
-    /// original socket masked. The same lock covers a view's attachment, so a
+    /// with the running turn's frames while a turn runs. Events other than
+    /// the model's own words ([`crate::answer_masking::mask_server_event`])
+    /// are masked against the registered secret values before being retained,
+    /// so that rotating or revoking a secret mid-turn cannot expose a value
+    /// that the original socket masked. The same lock covers a view's attachment, so a
     /// view attached while the turn runs is sent each of its frames once.
     pub async fn send_to_session(&self, session_id: Uuid, event: &ServerEvent) {
         let event =
             crate::answer_masking::mask_server_event(self.storage.as_ref(), event.clone()).await;
-        let secrets = self.storage.registered_secret_values().current();
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
         if let ServerEvent::QueueRestored { inputs, .. } = &event {
@@ -1022,7 +943,7 @@ impl AppState {
             if turn.closed_by(&event) {
                 session.running_turn = None;
             } else {
-                turn.keep(&event, &secrets);
+                turn.keep(&event);
             }
         }
         session.senders.retain(|sender| sender.send(event.clone()));
@@ -1476,28 +1397,22 @@ mod tests {
     fn argument_snapshots_keep_interleaved_calls_apart_and_end_with_the_attempt() {
         let mut turn = RunningTurn::new(Uuid::new_v4());
         for index in [0, 1] {
-            turn.keep(
-                &ServerEvent::ToolPreparing {
-                    index,
-                    tool: "file_read".into(),
-                },
-                &[],
-            );
+            turn.keep(&ServerEvent::ToolPreparing {
+                index,
+                tool: "file_read".into(),
+            });
         }
         for (index, piece) in [(0, "a"), (1, "b"), (0, "c")] {
-            turn.keep(
-                &ServerEvent::ToolArguments {
-                    index,
-                    content: piece.into(),
-                    replace: false,
-                },
-                &[],
-            );
+            turn.keep(&ServerEvent::ToolArguments {
+                index,
+                content: piece.into(),
+                replace: false,
+            });
         }
         assert_eq!(turn.frames.len(), 2);
         assert_eq!(turn.previews().count(), 2);
         assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
-        turn.keep(&ServerEvent::ToolPreparationEnded, &[]);
+        turn.keep(&ServerEvent::ToolPreparationEnded);
         assert_eq!(turn.previews().count(), 0);
     }
 
@@ -1505,66 +1420,48 @@ mod tests {
     fn running_turn_bounds_tool_payloads_without_dropping_frames() {
         let mut turn = RunningTurn::with_tool_payload_limit(Uuid::new_v4(), 512);
         let first_payload = "a".repeat(380);
-        turn.keep(
-            &ServerEvent::ToolEnd {
-                admitted_as: None,
-                execution: None,
-                call_id: "call-1".into(),
-                tool: "shell".into(),
-                result: serde_json::json!({ "output": first_payload }),
-                status: "success".into(),
-                duration_ms: 1,
-                truncated: false,
-                total_bytes: None,
-                parent_call_id: None,
-            },
-            &[],
-        );
+        turn.keep(&ServerEvent::ToolEnd {
+            admitted_as: None,
+            execution: None,
+            call_id: "call-1".into(),
+            tool: "shell".into(),
+            result: serde_json::json!({ "output": first_payload }),
+            status: "success".into(),
+            duration_ms: 1,
+            truncated: false,
+            total_bytes: None,
+            parent_call_id: None,
+        });
         // Tokens and later frames are never dropped even after a large tool result.
-        turn.keep(
-            &ServerEvent::Token {
-                content: "First ".into(),
-            },
-            &[],
-        );
-        turn.keep(
-            &ServerEvent::Token {
-                content: "passage.".into(),
-            },
-            &[],
-        );
-        turn.keep(
-            &ServerEvent::ToolStart {
-                call_id: "call-2".into(),
-                tool: "shell".into(),
-                arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
-                parent_call_id: None,
-                summary: None,
-            },
-            &[],
-        );
+        turn.keep(&ServerEvent::Token {
+            content: "First ".into(),
+        });
+        turn.keep(&ServerEvent::Token {
+            content: "passage.".into(),
+        });
+        turn.keep(&ServerEvent::ToolStart {
+            call_id: "call-2".into(),
+            tool: "shell".into(),
+            arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
+            parent_call_id: None,
+            summary: None,
+        });
         // Oversized single tool result is compacted immediately while preserving the frame.
-        turn.keep(
-            &ServerEvent::ToolEnd {
-                admitted_as: None,
-                execution: None,
-                call_id: "call-2".into(),
-                tool: "shell".into(),
-                result: serde_json::json!({ "output": "c".repeat(4_096) }),
-                status: "success".into(),
-                duration_ms: 2,
-                truncated: false,
-                total_bytes: None,
-                parent_call_id: None,
-            },
-            &[],
-        );
-        turn.keep(
-            &ServerEvent::Token {
-                content: "After.".into(),
-            },
-            &[],
-        );
+        turn.keep(&ServerEvent::ToolEnd {
+            admitted_as: None,
+            execution: None,
+            call_id: "call-2".into(),
+            tool: "shell".into(),
+            result: serde_json::json!({ "output": "c".repeat(4_096) }),
+            status: "success".into(),
+            duration_ms: 2,
+            truncated: false,
+            total_bytes: None,
+            parent_call_id: None,
+        });
+        turn.keep(&ServerEvent::Token {
+            content: "After.".into(),
+        });
 
         assert!(turn.retained_tool_bytes <= 512);
         assert_eq!(turn.frames.len(), 5);
@@ -1591,88 +1488,6 @@ mod tests {
             &turn.frames[4],
             ServerEvent::Token { content } if content == "After."
         ));
-    }
-
-    #[test]
-    fn running_turn_masks_split_secrets_without_quadratic_rescanning() {
-        let mut turn = RunningTurn::new(Uuid::new_v4());
-        let secrets = vec!["secret-canary-42".to_string()];
-
-        for _ in 0..200 {
-            turn.keep(
-                &ServerEvent::Token {
-                    content: "ordinary prose token ".into(),
-                },
-                &secrets,
-            );
-        }
-        turn.keep(
-            &ServerEvent::Token {
-                content: "before secret-".into(),
-            },
-            &secrets,
-        );
-        turn.keep(
-            &ServerEvent::Token {
-                content: "canary-42 after".into(),
-            },
-            &secrets,
-        );
-
-        assert_eq!(turn.frames.len(), 1);
-        let ServerEvent::Token { content } = &turn.frames[0] else {
-            panic!("expected coalesced token frame");
-        };
-        assert!(!content.contains("secret-canary-42"));
-        assert!(content.ends_with("before [REDACTED_SECRET] after"));
-    }
-
-    #[test]
-    fn running_turn_preserves_decoding_context_outside_overlap_window() {
-        let mut turn = RunningTurn::new(Uuid::new_v4());
-        let secrets = vec!["password".to_string()];
-
-        let first = format!("prefix %22{}\\u0070ass", "x".repeat(100));
-        let mut first_masked = first.clone();
-        assert!(!swage_core::secret_masking::mask_record_text(
-            &mut first_masked,
-            &secrets
-        ));
-        turn.keep(&ServerEvent::Token { content: first }, &secrets);
-
-        let second = "word\"".to_string();
-        let mut second_masked = second.clone();
-        assert!(!swage_core::secret_masking::mask_record_text(
-            &mut second_masked,
-            &secrets
-        ));
-        turn.keep(&ServerEvent::Token { content: second }, &secrets);
-
-        assert_eq!(turn.frames.len(), 1);
-        let ServerEvent::Token { content } = &turn.frames[0] else {
-            panic!("expected coalesced token frame");
-        };
-        assert_eq!(content, swage_core::secret_masking::REDACTED_SECRET);
-    }
-
-    #[test]
-    fn running_turn_masks_escaped_quote_decoding_context_outside_overlap_window() {
-        let mut turn = RunningTurn::new(Uuid::new_v4());
-        let secrets = vec!["password".to_string()];
-
-        let first = format!(r#"prefix "a\%22{}\u0070ass"#, "x".repeat(100));
-        turn.keep(&ServerEvent::Token { content: first }, &secrets);
-        turn.keep(
-            &ServerEvent::Token {
-                content: r#"word""#.to_string(),
-            },
-            &secrets,
-        );
-
-        let ServerEvent::Token { content } = &turn.frames[0] else {
-            panic!("expected coalesced token frame");
-        };
-        assert_eq!(content, swage_core::secret_masking::REDACTED_SECRET);
     }
 }
 

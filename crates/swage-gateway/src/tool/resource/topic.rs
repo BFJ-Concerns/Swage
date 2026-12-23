@@ -27,6 +27,21 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         Deleting a topic deletes every session in it, and cannot be undone, so say so to the \
         person before deleting one whose sessions they have not plainly asked to lose. The \
         topic this session is in cannot be deleted from here.\n\n\
+        `list_directories` finds the full path of a folder to attach or relink, so that the \
+        person need not type it out. Use it when they name a folder without its full path, \
+        and when a folder attached to a topic has gone missing and has to be pointed at the \
+        place it is in now. It gives the names of the folders inside one folder on the \
+        gateway's machine, hidden ones included, and never a file. `path`, given in `query`, \
+        is the absolute path of the folder to look in; left out, the home directory is \
+        listed. The answer gives that folder as `path`, the folders inside it as \
+        `directories`, and the folder above it as `parent`, which the topmost folder lacks. \
+        A listed folder's own path is `path` joined with its name, and that is what an \
+        attachment or a relink takes; list `parent` to look further up. A `path` that cannot \
+        be opened is refused with the reason. With `nearest` true in `query`, the nearest \
+        folder above it that can be opened is listed instead and the answer's `path` says \
+        which one that is, so a search for a missing folder can start from the path it had. \
+        The listing reads the gateway's machine outside this session's own folders, so the \
+        person may be asked to approve a call, and a read-only session refuses it.\n\n\
         A folder attached to a topic is one its sessions may read, and change where its \
         permissions include `write`; a trusted folder's instruction files are also read into \
         every session's context. Attaching, trusting or relinking a folder therefore widens \
@@ -61,6 +76,7 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         "update_topic",
         "delete_topic",
         "list_topic_workspaces",
+        "list_directories",
         "attach_topic_workspace",
         "update_topic_workspace_trust",
         "relink_topic_workspace",
@@ -73,6 +89,7 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         "set_default_agent",
     ],
     admits: &[
+        "list_directories",
         "set_default_agent",
         "attach_topic_workspace",
         "update_topic_workspace_trust",

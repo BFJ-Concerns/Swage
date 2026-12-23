@@ -2,17 +2,26 @@
 //! the sidebar and the topic's settings page do it.
 
 use serde_json::{Value, json};
-use swage_core::ToolError;
-use swage_tool::session_policy::CallEffect;
+use swage_core::{PermissionDeniedReason, ToolError};
+use swage_protocol::client::permission::PermissionPreset;
+use swage_tool::{
+    permission::{PermissionCheckResult, PermissionConfig},
+    session_policy::{CallEffect, SessionPolicy, TurnAttendance},
+};
 
 use super::super::tests::{context, resource_tool, sqlite_state_with_session};
 
 #[test]
-fn a_change_that_widens_what_later_turns_reach_admits() {
+fn an_operation_that_goes_past_the_sandbox_admits() {
     let tool = resource_tool("topic");
     let cases = [
         (json!({"operation": "list_topics"}), CallEffect::Observe),
         (json!({"operation": "create_topic"}), CallEffect::Act),
+        (json!({"operation": "list_directories"}), CallEffect::Admit),
+        (
+            json!({"operation": "list_directories", "explain": true}),
+            CallEffect::Observe,
+        ),
         (
             json!({"operation": "detach_topic_workspace"}),
             CallEffect::Act,
@@ -33,6 +42,50 @@ fn a_change_that_widens_what_later_turns_reach_admits() {
     for (call, effect) in cases {
         assert_eq!(tool.effect(&call), effect, "{call}");
     }
+}
+
+#[test]
+fn listing_folders_is_asked_about_and_refused_in_a_read_only_session() {
+    let tool = resource_tool("topic");
+    let grants = PermissionConfig {
+        allow: vec!["topic".into()],
+        ..PermissionConfig::default()
+    };
+    let check = |preset, call: Value| {
+        SessionPolicy {
+            preset,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        }
+        .check_call(
+            &grants,
+            tool.as_ref(),
+            &call,
+            TurnAttendance::Attended,
+            true,
+            |_| false,
+        )
+    };
+    let listing = json!({"operation": "list_directories"});
+    assert!(matches!(
+        check(PermissionPreset::Workspace, listing.clone()),
+        Ok(PermissionCheckResult::RequiresApproval { .. })
+    ));
+    assert!(matches!(
+        check(PermissionPreset::ReadOnly, listing),
+        Err(ToolError::PermissionDenied {
+            reason: PermissionDeniedReason::ReadOnlySession,
+            ..
+        })
+    ));
+    assert!(matches!(
+        check(
+            PermissionPreset::ReadOnly,
+            json!({"operation": "list_directories", "explain": true}),
+        ),
+        Ok(PermissionCheckResult::Allowed)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -67,11 +120,21 @@ async fn an_agent_creates_renames_gives_a_folder_to_and_deletes_a_topic() {
         .expect("the rename is recorded");
     assert_eq!(rename.session_id, Some(session_id), "{rename:?}");
 
-    let folder = tempfile::TempDir::new().unwrap();
+    let parent = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(parent.path().join("seedlings")).unwrap();
+    let found = call(json!({
+        "operation": "list_directories",
+        "query": {"path": parent.path().join("gone"), "nearest": true},
+    }))
+    .await
+    .expect("the folders are listed");
+    assert_eq!(found["directories"], json!(["seedlings"]));
+    let folder = std::path::Path::new(found["path"].as_str().unwrap())
+        .join(found["directories"][0].as_str().unwrap());
     let attached = call(json!({
         "operation": "attach_topic_workspace",
         "path": {"id": topic_id},
-        "body": {"path": folder.path(), "permissions": ["read"]},
+        "body": {"path": folder, "permissions": ["read"]},
     }))
     .await
     .expect("the folder is attached");

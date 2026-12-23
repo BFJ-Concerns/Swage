@@ -40,6 +40,10 @@ a **Reasoning** entry to read it again. Where there are no calls, open
 **Reasoning** directly. Saved conversations keep these entries too.
 Some providers send only a summary or no readable reasoning at all.
 
+The answer appears as the model writes it, including any
+registered secret it repeats. When the turn ends, the saved answer takes its
+place, with registered secrets masked and any change a hook made.
+
 When the provider names a tool before it finishes writing the arguments,
 open **Preparing** to see the arguments so far and follow them as they
 arrive. Close it to stop receiving fragments. **Running** names the
@@ -81,11 +85,15 @@ An attached folder is available to all sessions in that topic. To keep
 a project separate, choose **New topic** in Settings, give it a name and
 open its **Folders** tab.
 
-The workspaces section shows an empty list and a path field. Type the
-path to the repository directory you want this topic to work with — for
-example, the project you want agents to know about. The gateway
-canonicalises the path, so a relative path resolves against the gateway
-process's working directory; an absolute path is the safer choice.
+The workspaces section shows an empty list and a folder field. Click
+**Browse folders…** to find the directory you want this topic to work with —
+for example, the project you want agents to know about — or type its full
+path. Browsing shows the folders of the machine the gateway runs on, in the
+desktop app as in a browser, since that is where the agents work. It opens
+at the path in the field, or in the home directory of the account the
+gateway runs as, and leaves hidden folders out until you choose **Show
+hidden folders**. It lists any folder that account can read, to anyone who
+can use the gateway, and never the files in one.
 
 **Agents may change files in it** is selected by default. Leave it selected for coding,
 or clear it for a repository the agent should only read. Click **Attach

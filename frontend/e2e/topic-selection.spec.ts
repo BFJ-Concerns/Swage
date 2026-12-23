@@ -128,8 +128,8 @@ test("browse, cancel, attach and relink a topic folder", async ({ page, request 
     await rename(original, moved);
     await page.reload();
     const row = page.getByRole("listitem").filter({ hasText: original });
-    await row.getByRole("textbox").fill(root);
     await row.getByRole("button", { name: "Browse folders…" }).click();
+    await expect(dialog.getByRole("alert")).toHaveText(`Could not open ${original}. Showing ${root} instead.`);
     await dialog.getByRole("button", { name: "moved", exact: true }).click();
     await expect(dialog.getByText(moved, { exact: true })).toBeVisible();
     await dialog.getByRole("button", { name: "Choose this folder" }).click();

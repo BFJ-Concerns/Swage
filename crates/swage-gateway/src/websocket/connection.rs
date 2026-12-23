@@ -319,8 +319,9 @@ fn is_heartbeat(frame: &str) -> bool {
 }
 
 /// Forward the connection's ordered session stream and unrelated broadcasts,
-/// each frame masked against the registered secret values as every answer is
-/// ([`crate::answer_masking`]).
+/// each frame masked against the registered secret values as every answer is,
+/// but for the model's words as it writes them
+/// ([`crate::answer_masking::mask_server_event`]).
 ///
 /// The first item from `rx` (the opening `attached` frame on a live socket) is
 /// always delivered before `bcast_rx` is polled, and heartbeats on
@@ -336,8 +337,6 @@ async fn forward_events<S>(
 ) where
     S: futures::Sink<Message> + Unpin,
 {
-    let mut streamed = ViewText::default();
-
     // Deliver the opening frame (`attached`) before polling broadcasts so a
     // ready broadcast can never precede `attached` on the wire.
     match rx.recv().await {
@@ -346,15 +345,7 @@ async fn forward_events<S>(
             return;
         }
         Some(item) => {
-            if deliver_view_frame(
-                &mut ws_sink,
-                item,
-                &mut subscription,
-                &mut streamed,
-                store.as_ref(),
-            )
-            .await
-            {
+            if deliver_view_frame(&mut ws_sink, item, &mut subscription, store.as_ref()).await {
                 let _ = ws_sink.send(Message::Close(None)).await;
                 return;
             }
@@ -384,7 +375,6 @@ async fn forward_events<S>(
                             &mut ws_sink,
                             item,
                             &mut subscription,
-                            &mut streamed,
                             store.as_ref(),
                         )
                         .await
@@ -441,7 +431,6 @@ async fn deliver_view_frame<S>(
     ws_sink: &mut S,
     item: ViewFrame,
     subscription: &mut SubscriptionState,
-    streamed: &mut ViewText,
     store: &dyn SecretStore,
 ) -> bool
 where
@@ -465,94 +454,14 @@ where
         }
     };
     let is_shutdown = matches!(event, ServerEvent::Shutdown { .. });
-    let mut disconnected = false;
-    for event in held_back_stream(streamed, event, &store.registered_secret_values()) {
-        match server_event_text(store, event).await {
-            Ok(json) => {
-                if ws_sink.send(Message::Text(json.into())).await.is_err() {
-                    disconnected = true;
-                    break;
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "failed to serialise server event");
-            }
+    let disconnected = match server_event_text(store, event).await {
+        Ok(json) => ws_sink.send(Message::Text(json.into())).await.is_err(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to serialise server event");
+            false
         }
-    }
+    };
     disconnected || is_shutdown
-}
-
-/// A held suffix belongs to the passage which produced it. Switching from
-/// reasoning to answer text (or back) ends that passage.
-#[derive(Default)]
-struct ViewText {
-    masking: swage_core::secret_masking::StreamMasking,
-    reasoning: bool,
-}
-
-impl ViewText {
-    fn frame(&self, content: String) -> ServerEvent {
-        if self.reasoning {
-            ServerEvent::Reasoning { content }
-        } else {
-            ServerEvent::Token { content }
-        }
-    }
-
-    fn push(&mut self, reasoning: bool, content: &str, values: &[String]) -> Vec<ServerEvent> {
-        let mut frames = Vec::new();
-        if self.reasoning != reasoning {
-            frames.extend(self.finish(values));
-            self.reasoning = reasoning;
-        }
-        let content = self.masking.push(content, values);
-        if !content.is_empty() {
-            frames.push(self.frame(content));
-        }
-        frames
-    }
-
-    fn finish(&mut self, values: &[String]) -> Option<ServerEvent> {
-        let tail = self.masking.finish(values);
-        (!tail.is_empty()).then(|| self.frame(tail))
-    }
-}
-
-/// The events to send for one event of the session's stream. Streamed text
-/// is held back while its end could be the start of a registered value, so a
-/// value split across two tokens is masked whole. An event of the turn first
-/// releases what is held, so the text it follows reaches the client ahead of
-/// it; an answer to the client's own request on the connection, or a frame
-/// about the socket itself, interrupts no text, so it goes out at once and
-/// leaves the text held. The end of a replay is such a frame: the text it
-/// follows may be the start of a value whose rest arrives live.
-fn held_back_stream(
-    streamed: &mut ViewText,
-    event: ServerEvent,
-    secret_values: &swage_core::RegisteredSecretValues,
-) -> Vec<ServerEvent> {
-    let values = secret_values.current();
-    match event {
-        ServerEvent::Attached { .. }
-        | ServerEvent::TurnReplayStarted { .. }
-        | ServerEvent::TurnReplayEnded { .. }
-        | ServerEvent::Heartbeat
-        | ServerEvent::Subscribed { .. }
-        | ServerEvent::SkillActivated { .. }
-        | ServerEvent::ToolPreparing { .. }
-        | ServerEvent::ToolArguments { .. }
-        | ServerEvent::ToolPreparationEnded
-        | ServerEvent::SkillAlreadyActive { .. }
-        | ServerEvent::SkillDeactivated { .. }
-        | ServerEvent::ApprovalDecisionError { .. } => vec![event],
-        ServerEvent::Token { content } => streamed.push(false, &content, &values),
-        ServerEvent::Reasoning { content } => streamed.push(true, &content, &values),
-        event => streamed
-            .finish(&values)
-            .into_iter()
-            .chain([event])
-            .collect(),
-    }
 }
 
 pub(super) fn broadcast_event_matches_session(session_id: Uuid, event: &ServerEvent) -> bool {
@@ -658,155 +567,15 @@ mod tests {
         assert_eq!(event["call_id"], "call-1");
     }
 
-    /// A registered value a provider streams in two pieces reaches the
-    /// client masked whole, and the text after it is not lost.
+    /// The model's words reach the person as it writes them: nothing waits
+    /// for what may follow, and a registered value among them is shown.
     #[tokio::test]
-    async fn a_value_split_across_tokens_never_reaches_the_socket() {
+    async fn the_models_words_reach_the_socket_as_they_are_written() {
+        let value = "verifier-canary-7F29";
         let (sender, receiver) = mpsc::unbounded_channel();
         let (_hb_tx, hb_rx) = mpsc::unbounded_channel();
         let (_broadcast_sender, broadcast) = broadcast::channel(4);
-        let (sink, output) = futures::channel::mpsc::unbounded::<Message>();
-        let forwarding = tokio::spawn(forward_events(
-            sink,
-            Uuid::new_v4(),
-            receiver,
-            hb_rx,
-            broadcast,
-            SubscriptionState::new(true),
-            store_masking(&["verifier-canary-7F29"]),
-        ));
-        for content in ["the key is verifier-canary-", "7F29 and verif"] {
-            sender
-                .send(ViewFrame::event(ServerEvent::Token {
-                    content: content.into(),
-                }))
-                .unwrap();
-        }
-        sender
-            .send(ViewFrame::event(ServerEvent::Shutdown {
-                reason: "test finished".into(),
-            }))
-            .unwrap();
-        forwarding.await.unwrap();
-
-        let frames: Vec<serde_json::Value> = output
-            .filter_map(|message| async move {
-                match message {
-                    Message::Text(text) => Some(serde_json::from_str(&text).unwrap()),
-                    _ => None,
-                }
-            })
-            .collect()
-            .await;
-        let streamed: String = frames
-            .iter()
-            .filter(|event| event["type"] == "token")
-            .map(|event| event["content"].as_str().unwrap())
-            .collect();
-        assert_eq!(streamed, "the key is [REDACTED_SECRET] and verif");
-        assert!(
-            frames
-                .iter()
-                .all(|event| !event.to_string().contains("7F29"))
-        );
-    }
-
-    /// A subscription acknowledged between the two pieces of a registered
-    /// value interrupts nothing: the value still reaches the client masked
-    /// whole, and the acknowledgement is delivered.
-    #[tokio::test]
-    async fn an_acknowledgement_between_tokens_does_not_split_a_masked_value() {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let (_hb_tx, hb_rx) = mpsc::unbounded_channel();
-        let (_broadcast_sender, broadcast) = broadcast::channel(4);
-        let (sink, output) = futures::channel::mpsc::unbounded::<Message>();
-        let forwarding = tokio::spawn(forward_events(
-            sink,
-            Uuid::new_v4(),
-            receiver,
-            hb_rx,
-            broadcast,
-            SubscriptionState::new(true),
-            store_masking(&["verifier-canary-7F29"]),
-        ));
-        let token = |content: &str| {
-            ViewFrame::event(ServerEvent::Token {
-                content: content.into(),
-            })
-        };
-        sender.send(token("the key is verifier-canary-")).unwrap();
-        sender
-            .send(ViewFrame::Subscribe(vec!["context".into()]))
-            .unwrap();
-        sender.send(token("7F29 and more")).unwrap();
-        sender
-            .send(ViewFrame::event(ServerEvent::Shutdown {
-                reason: "test finished".into(),
-            }))
-            .unwrap();
-        forwarding.await.unwrap();
-
-        let frames: Vec<serde_json::Value> = output
-            .filter_map(|message| async move {
-                match message {
-                    Message::Text(text) => Some(serde_json::from_str(&text).unwrap()),
-                    _ => None,
-                }
-            })
-            .collect()
-            .await;
-        let streamed: String = frames
-            .iter()
-            .filter(|event| event["type"] == "token")
-            .map(|event| event["content"].as_str().unwrap())
-            .collect();
-        assert_eq!(streamed, "the key is [REDACTED_SECRET] and more");
-        assert!(frames.iter().any(|event| event["type"] == "subscribed"));
-        assert!(
-            frames
-                .iter()
-                .all(|event| !event.to_string().contains("verifier-canary"))
-        );
-    }
-
-    #[test]
-    fn reasoning_and_answer_keep_their_own_masked_text_across_replay() {
-        let store = store_masking(&["test-value"]);
-        let secret_values = store.registered_secret_values();
-        let mut streamed = ViewText::default();
-        let mut deliver = |event| held_back_stream(&mut streamed, event, &secret_values);
-        let reasoning = |text: &str| ServerEvent::Reasoning {
-            content: text.to_owned(),
-        };
-        let frames = deliver(reasoning("Check test-"));
-        assert!(
-            matches!(frames.as_slice(), [ServerEvent::Reasoning { content }] if content == "Check ")
-        );
-        deliver(ServerEvent::TurnReplayEnded {
-            turn_id: Uuid::new_v4(),
-        });
-        let frames = deliver(reasoning("value then test"));
-        assert!(
-            matches!(frames.as_slice(), [ServerEvent::Reasoning { content }] if content == "[REDACTED_SECRET] then ")
-        );
-        let frames = deliver(ServerEvent::Token {
-            content: "Answer".to_owned(),
-        });
-        assert!(
-            matches!(frames.as_slice(), [ServerEvent::Reasoning { content: tail }, ServerEvent::Token { content }] if tail == "test" && content == "Answer")
-        );
-    }
-
-    /// A view attached while a registered value is half written is sent
-    /// its first piece at the end of the replay and the rest live. The
-    /// frame that ends the replay, and a heartbeat after it, release
-    /// nothing: the value reaches the view masked whole.
-    #[tokio::test]
-    async fn the_end_of_a_replay_does_not_split_a_masked_value() {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let (_hb_tx, hb_rx) = mpsc::unbounded_channel();
-        let (_broadcast_sender, broadcast) = broadcast::channel(4);
-        let (sink, output) = futures::channel::mpsc::unbounded::<Message>();
+        let (sink, mut output) = futures::channel::mpsc::unbounded::<Message>();
         let forwarding = tokio::spawn(forward_events(
             sink,
             Uuid::new_v4(),
@@ -814,52 +583,36 @@ mod tests {
             hb_rx,
             broadcast,
             SubscriptionState::new(false),
-            store_masking(&["verifier-canary-7F29"]),
+            store_masking(&[value]),
         ));
-        let turn_id = Uuid::new_v4();
-        let token = |content: &str| ServerEvent::Token {
-            content: content.into(),
-        };
-        for event in [
-            ServerEvent::TurnReplayStarted { turn_id },
-            token("the key is verifier-canary-"),
-            ServerEvent::TurnReplayEnded { turn_id },
-            ServerEvent::Heartbeat,
-            token("7F29 and more"),
-            ServerEvent::Shutdown {
-                reason: "test finished".into(),
+        let words = [
+            ServerEvent::Reasoning {
+                content: "Look for verifier-".into(),
             },
-        ] {
+            ServerEvent::Reasoning {
+                content: format!("canary-7F29, which is {value}."),
+            },
+            ServerEvent::Token {
+                content: "[the key is verifier-canary-".into(),
+            },
+            ServerEvent::Token {
+                content: format!("7F29, or {value}"),
+            },
+        ];
+        for event in words {
+            let expected = serde_json::to_value(&event).unwrap();
             sender.send(ViewFrame::event(event)).unwrap();
+            // Each piece arrives before the next is written.
+            let Some(Message::Text(frame)) = output.next().await else {
+                panic!("expected the piece");
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&frame).unwrap(),
+                expected
+            );
         }
+        drop(sender);
         forwarding.await.unwrap();
-
-        let frames: Vec<serde_json::Value> = output
-            .filter_map(|message| async move {
-                match message {
-                    Message::Text(text) => Some(serde_json::from_str(&text).unwrap()),
-                    _ => None,
-                }
-            })
-            .collect()
-            .await;
-        let streamed: String = frames
-            .iter()
-            .filter(|event| event["type"] == "token")
-            .map(|event| event["content"].as_str().unwrap())
-            .collect();
-        assert_eq!(streamed, "the key is [REDACTED_SECRET] and more");
-        assert!(
-            frames
-                .iter()
-                .any(|event| event["type"] == "turn_replay_ended")
-        );
-        assert!(frames.iter().any(|event| event["type"] == "heartbeat"));
-        assert!(
-            frames
-                .iter()
-                .all(|event| !event.to_string().contains("verifier-canary"))
-        );
     }
 
     #[tokio::test]

@@ -52,6 +52,22 @@
 //! drew the turn as it ran and a view that reads it afterwards show the
 //! same thing.
 //!
+//! `token` and `reasoning` frames carry the model's words as it writes them,
+//! but for a round that a plugin's step settles once the model has answered,
+//! whose text comes as one piece when the step returns. They wait for nothing
+//! that settles the whole reply, so the words may differ from those the turn
+//! records:
+//!
+//! - **A registered secret is shown, and recorded masked.** The view belongs
+//!   to the person whose secret it is. Every other frame is masked.
+//! - **A hook may rewrite the reply** once the model has written it.
+//! - **An output schema may refuse the reply.** `output_schema_retry` says the
+//!   model is answering again: a view drops the reply text it has drawn and
+//!   keeps the reasoning and calls.
+//!
+//! The `message_appended` frame that follows the turn's closing frame carries
+//! the recorded reply, which replaces what the view drew.
+//!
 //! # Joining a running turn
 //!
 //! A view attached while a turn runs is given that turn from its start.
@@ -310,10 +326,12 @@ pub enum ServerEvent {
         /// Recognised channels from this request, in the order requested.
         channels: Vec<String>,
     },
-    /// A piece of the running turn's reply text, in the order the model
-    /// produced it. A replay may carry several pieces as one.
+    /// A piece of the running turn's reply text, as the model wrote it and in
+    /// the order it did. A registered secret in it is not masked. A replay may
+    /// carry several pieces as one.
     Token { content: String },
-    /// A fragment of the model's readable reasoning, separate from the reply.
+    /// A fragment of the model's readable reasoning, separate from the reply
+    /// and, like it, as the model wrote it.
     Reasoning { content: String },
     /// Preparation of a shorter conversation history has begun or ended.
     ContextCompaction { active: bool },
@@ -498,12 +516,10 @@ pub enum ServerEvent {
         #[ts(optional, type = "unknown")]
         structured_output: Option<serde_json::Value>,
     },
-    /// A schema validation attempt failed and the agent will retry.
-    ///
-    /// Only delivered to connections subscribed to the `"context"` channel —
-    /// these are observability events that provide retry progress to developers
-    /// and diagnostic tooling. Normal clients that have not subscribed do not
-    /// receive intermediate retry noise.
+    /// The reply did not meet the turn's output schema and the model is
+    /// answering again. The `token` frames before this one are no part of the
+    /// answer now being written. Where every attempt is refused, the turn
+    /// fails and records what each of them said.
     OutputSchemaRetry {
         turn_id: Uuid,
         /// 1-indexed attempt number (first retry = 1).

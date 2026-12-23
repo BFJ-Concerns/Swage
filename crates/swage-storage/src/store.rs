@@ -2282,8 +2282,9 @@ pub trait ProviderRoundStore: Send + Sync {
     /// reasoning, in the order the provider returned it, which may be none,
     /// and the text its reply settled on, in place of whatever an earlier
     /// run of the same round kept. `emitted_text` is the reply text sent to
-    /// views since the previous recorded round (`Some("")` when held back;
-    /// `None` when delivery order is unknown).
+    /// views since the previous recorded round, masked as the reply is, with
+    /// each passage placed in the masked text (`Some("")` when they were sent
+    /// none; `None` when delivery order is unknown).
     async fn record_provider_round_reply(
         &self,
         turn_id: Uuid,

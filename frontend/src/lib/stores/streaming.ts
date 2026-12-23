@@ -1097,6 +1097,14 @@ export function createStreamingStore(
           }
           break;
         case "output_schema_retry":
+          // The model answers again from the start, so the text drawn so far is
+          // no part of the reply being written. What the turn thought and did
+          // stands. Each passage is emptied in its place, where it is not drawn
+          // but still parts the reasoning before it from the reasoning after.
+          writeOutput(stream, (parts) =>
+            parts.map((part) => (part.type === "text" ? { ...part, text: "" } : part)));
+          break;
+
         case "delegation_started":
         case "delegation_completed":
           // Diagnostic event carrying the context assembly report for this turn.
